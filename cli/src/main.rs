@@ -346,6 +346,9 @@ fn main() -> ExitCode {
                     if let Some(r) = &model.package_rust_version {
                         println!("rust-version {r}");
                     }
+                    for (k, v) in &model.package_inherited {
+                        println!("package.{k}: {v} (workspace)");
+                    }
                     if !model.workspace_members.is_empty() {
                         println!("workspace members: {}", model.workspace_members.join(", "));
                     }

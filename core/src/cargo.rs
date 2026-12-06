@@ -11,8 +11,10 @@
 //! true` specs inherit source/features/optional from the nearest
 //! ancestor manifest's `[workspace.dependencies]` (or the manifest's own
 //! `[workspace]` tables for a root package), and `package.<field> =
-//! { workspace = true }` inherits `[workspace.package].<field>` for
-//! `version`, `edition`, and `rust-version`.
+//! { workspace = true }` inherits `[workspace.package].<field>` —
+//! `version`, `edition`, and `rust-version` get dedicated fields, and
+//! any other string-valued field lands in
+//! [`CargoModel::package_inherited`].
 //! Membership in `members`/`exclude` is not verified, `package.workspace`
 //! path pointers are honored, member-side `features` union with the
 //! workspace entry's, and workspace `path` dependencies are re-rooted at
@@ -131,6 +133,11 @@ pub struct CargoModel {
     /// inherited from `[workspace.package]`).
     pub package_edition: Option<String>,
     pub package_rust_version: Option<String>,
+    /// Other `package.<field> = { workspace = true }` fields resolved to
+    /// string values from `[workspace.package]` (e.g. `license`,
+    /// `repository`, `description`). Non-string workspace values are
+    /// not modeled.
+    pub package_inherited: BTreeMap<String, String>,
     /// `[workspace] members` globs, when present.
     pub workspace_members: Vec<String>,
     pub targets: Vec<CargoTarget>,
@@ -491,6 +498,30 @@ fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
     if model.package_rust_version.is_none() {
         model.package_rust_version = workspace_package_field(member, ws_table, "rust-version");
     }
+
+    // Any other `package.<field> = { workspace = true }` whose
+    // `[workspace.package]` value is a string is recorded verbatim.
+    if let (Some(pkg), Some(ws_pkg)) = (
+        member.get("package").and_then(|p| p.as_table()),
+        ws_table.get("package").and_then(|p| p.as_table()),
+    ) {
+        for (key, val) in pkg {
+            if matches!(key.as_str(), "version" | "edition" | "rust-version") {
+                continue;
+            }
+            let is_inherited = val
+                .as_table()
+                .and_then(|t| t.get("workspace"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if !is_inherited {
+                continue;
+            }
+            if let Some(s) = ws_pkg.get(key).and_then(|v| v.as_str()) {
+                model.package_inherited.insert(key.clone(), s.to_string());
+            }
+        }
+    }
 }
 
 /// Resolve `package.<key> = { workspace = true }` in the member manifest
@@ -837,6 +868,10 @@ members = ["crates/*"]
 version = "9.9.9"
 edition = "2021"
 rust-version = "1.80"
+license = "Apache-2.0"
+description = "workspace crate"
+keywords = ["a", "b"]
+publish = false
 
 [workspace.dependencies]
 serde = "1.0"
@@ -853,6 +888,10 @@ name = "app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+keywords.workspace = true
+publish.workspace = true
 
 [dependencies]
 serde.workspace = true
@@ -867,6 +906,21 @@ missing.workspace = true
         assert_eq!(model.package_version.as_deref(), Some("9.9.9"));
         assert_eq!(model.package_edition.as_deref(), Some("2021"));
         assert_eq!(model.package_rust_version.as_deref(), Some("1.80"));
+        // String-valued workspace.package fields are inherited verbatim;
+        // non-string values (keywords array, publish bool) are skipped.
+        assert_eq!(
+            model.package_inherited.get("license").map(String::as_str),
+            Some("Apache-2.0")
+        );
+        assert_eq!(
+            model
+                .package_inherited
+                .get("description")
+                .map(String::as_str),
+            Some("workspace crate")
+        );
+        assert!(!model.package_inherited.contains_key("keywords"));
+        assert!(!model.package_inherited.contains_key("publish"));
 
         let dep = |name: &str| {
             model
