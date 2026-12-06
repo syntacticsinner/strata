@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, cargo, scan};
+use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::python::cfg::{
     function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
@@ -24,12 +25,12 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]"
     );
     eprintln!("                           run a data-flow analysis on a Rust file");
-    eprintln!("  calls <crate-root.rs|script.py> [--db <path>] [--callers-of NAME]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  concepts <dir> [--db <path>]");
     eprintln!("                           classify repository entities against built-in concepts");
@@ -266,11 +267,15 @@ fn main() -> ExitCode {
                 usage();
             };
             let path = Path::new(&path);
-            let is_python = path.extension().and_then(|e| e.to_str()) == Some("py");
-            let result = if is_python {
-                PythonFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
-            } else {
-                RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+            let ext = path.extension().and_then(|e| e.to_str());
+            let result = match ext {
+                Some("py") => {
+                    PythonFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                Some("go") => {
+                    GoFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
             match result {
                 Ok((has_error, symbols, _comments)) => {
@@ -572,7 +577,7 @@ fn main() -> ExitCode {
                 }
             }
             let path = Path::new(&path);
-            let is_python = path.extension().and_then(|e| e.to_str()) == Some("py");
+            let ext = path.extension().and_then(|e| e.to_str());
             let graph = match calls::build_call_graph(path) {
                 Ok(g) => g,
                 Err(e) => {
@@ -583,10 +588,12 @@ fn main() -> ExitCode {
             if let Some(p) = &db_path {
                 match FactStore::open(Path::new(p)) {
                     Ok(store) => {
-                        let (producer, assumptions) = if is_python {
-                            ("python-call-graph", calls::PYTHON_CALL_GRAPH_ASSUMPTIONS)
-                        } else {
-                            ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS)
+                        let (producer, assumptions) = match ext {
+                            Some("py") => {
+                                ("python-call-graph", calls::PYTHON_CALL_GRAPH_ASSUMPTIONS)
+                            }
+                            Some("go") => ("go-call-graph", calls::GO_CALL_GRAPH_ASSUMPTIONS),
+                            _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
                         if let Err(e) =
                             calls::store_call_edges(&store, path, &graph, producer, assumptions)

@@ -190,3 +190,49 @@ fn call_graph_resolves_fixture_edges() {
         Fact::CallEdge { callee: Some(c), .. } if c.ends_with("format_name")
     )));
 }
+
+#[test]
+fn go_call_graph_resolves_fixture_edges() {
+    use strata_cli::calls;
+
+    let entry = fixture("go-sample/main.go");
+    let graph = calls::build_call_graph(&entry).unwrap();
+
+    // Positive: `transform.TransformRecord` resolves across packages
+    // via the go.mod module mapping.
+    let resolved: Vec<_> = graph.resolved().collect();
+    assert_eq!(resolved.len(), 2);
+    assert!(resolved.iter().any(|e| e.caller.ends_with("main.go::main")
+        && e.callee_text == "transform.TransformRecord"
+        && e.callee
+            .as_deref()
+            .unwrap()
+            .ends_with("transform.go::TransformRecord")));
+    // Same-package bare call resolves too.
+    assert!(resolved
+        .iter()
+        .any(|e| e.callee_text == "helper"
+            && e.callee.as_deref().unwrap().ends_with("main.go::helper")));
+
+    // Negative: stdlib calls (`fmt.Println`, `strings.*`) stay
+    // unresolved rather than being guessed.
+    assert!(graph.unresolved().any(|e| e.callee_text == "fmt.Println"));
+    assert!(graph
+        .unresolved()
+        .any(|e| e.callee_text == "strings.TrimSpace"));
+
+    // Persistence under the go-call-graph producer.
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    calls::store_call_edges(
+        &store,
+        &entry,
+        &graph,
+        "go-call-graph",
+        calls::GO_CALL_GRAPH_ASSUMPTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        store.query_by_type("call_edge").unwrap().len(),
+        graph.edges.len()
+    );
+}
