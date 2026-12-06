@@ -7,6 +7,7 @@
 pub mod build;
 pub mod concepts;
 pub mod dataflow;
+pub mod diff;
 pub mod fact_store;
 pub mod graph;
 pub mod scan;

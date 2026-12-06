@@ -9,8 +9,8 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `core/` — strata-core (library)
 
 - **Purpose:** Core platform: file/project models, durable identifiers, graph and query services, diagnostics, incremental analysis
-- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions engine), `src/concepts.rs` (executable concept definitions, predicates, explainable classification)
-- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`; `fact_store::{FactStore, Fact, Provenance, DefSite}`; `graph::Graph`; `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, reaching_definitions}`; `concepts::{ConceptDefinition, EntityProfile, EntityLocation, SourceRange, Predicate, Classification, Verdict, QueryFilter, QueryHit, evaluate, classify, query, builtin_definitions}`
+- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions engine), `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query), `src/diff.rs` (semantic snapshots and entity-level diff)
+- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`; `fact_store::{FactStore, Fact, Provenance, DefSite}`; `graph::Graph`; `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, reaching_definitions}`; `concepts::{ConceptDefinition, EntityProfile, EntityLocation, SourceRange, Predicate, Classification, Verdict, QueryFilter, QueryHit, evaluate, classify, query, builtin_definitions}`; `diff::{SemanticSnapshot, SemanticDiff, SymbolRecord, TargetRecord, ArtifactRecord, ClassificationRecord, Change, ChangeKind, DiffSummary, diff_snapshots}`
 - **Tests:** unit tests in each module (including tests against the fixture Makefile)
 - **Maturity:** Partial — file inventory, Makefile-subset build model, fact store, graph library, and one data-flow analysis; other build systems and richer analyses not started
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md), [`decisions/sample-project.md`](decisions/sample-project.md)
@@ -29,7 +29,7 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata
-- **Current contents:** `src/main.rs` — argument parsing; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), and `version` subcommands
+- **Current contents:** `src/main.rs` — argument parsing; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `diff <dir-a> <dir-b>` (semantic diff between revisions), and `version` subcommands
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
@@ -39,6 +39,12 @@ This document provides an atlas of the repository's directories and subsystems. 
 - **Purpose:** Synthetic multi-language project for the Phase 1 vertical slice (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
 - **Contents:** Rust app (`app/`), Python report script (`scripts/report.py`), Makefile build with codegen step (`codegen/` → `app/src/gen.rs`), sample data (`data/records.csv`)
 - **Maturity:** Implemented; `make codegen` verified to produce `app/src/gen.rs`
+
+### `tests/fixtures/vertical-slice-r2/`
+
+- **Purpose:** Pinned second revision of the vertical-slice fixture for semantic-diff tests (roadmap 1.10)
+- **Differences from `vertical-slice/`:** adds `transform_records` (lib.rs) and `summarize` (report.py), adds a `punctuation` parameter to `format_name` and a `verbose` parameter to `main`, renames the transform output to `build/records.jsonl`
+- **Maturity:** Implemented
 
 ### `.github/workflows/ci.yml`
 
@@ -113,4 +119,4 @@ Update this document when:
 
 ## Last updated
 
-2026-12-06 (concept system: `core::concepts`, `cli::concepts`, `strata concepts`, `concept_classification` fact type added)
+2026-12-06 (semantic diff: `core::diff`, `cli::diff`, `strata diff`, symbol signatures, `vertical-slice-r2` fixture added)

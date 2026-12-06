@@ -31,9 +31,9 @@ use strata_frontends::{python::PythonFile, rust::RustFile};
 
 /// Parsed inputs shared by profile construction.
 pub struct ProjectContext {
-    repo: Repository,
+    pub repo: Repository,
     /// Build model, if a parseable Makefile was found.
-    build: Option<BuildModel>,
+    pub build: Option<BuildModel>,
     /// target -> transitive dependencies (excluding itself)
     depends_on: BTreeMap<String, BTreeSet<String>>,
     /// target -> transitive dependents (excluding itself)
@@ -222,7 +222,7 @@ fn stage_evidence(ctx: &ProjectContext, rel_path: &str) -> (Vec<String>, Vec<Str
 
 /// Parse a file with the matching frontend; returns (symbols, comments).
 /// Unsupported languages yield empty results.
-fn parse_file_symbols(abs: &Path, language: Language) -> (Vec<Symbol>, Vec<Comment>) {
+pub(crate) fn parse_file_symbols(abs: &Path, language: Language) -> (Vec<Symbol>, Vec<Comment>) {
     match language {
         Language::Rust => match RustFile::parse(abs) {
             Ok(f) => (f.symbols(), f.comments()),

@@ -179,12 +179,41 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         }
     };
 
+    let signature = match kind {
+        SymbolKind::Function => {
+            // Signature = parameters + return type, whitespace-normalized.
+            // Body changes do not affect it.
+            let params = node
+                .child_by_field_name("parameters")
+                .map(|n| node_text(&n, source))
+                .unwrap_or("");
+            let ret = node
+                .child_by_field_name("return_type")
+                .map(|n| node_text(&n, source))
+                .unwrap_or("");
+            // `return_type` excludes the `->` token; add it back.
+            if ret.is_empty() {
+                normalize_ws(params)
+            } else {
+                normalize_ws(&format!("{params} -> {ret}"))
+            }
+        }
+        SymbolKind::Impl | SymbolKind::Use => detail.clone(),
+        _ => String::new(),
+    };
+
     Some(Symbol {
         name,
         kind,
         range: TextRange::of(node),
         detail,
+        signature,
     })
+}
+
+/// Collapse all whitespace runs to single spaces for stable comparison.
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -209,6 +238,7 @@ mod tests {
             .expect("transform_record function");
         assert!(func.range.start_byte < func.range.end_byte);
         assert_eq!(func.range.start_row, 8);
+        assert_eq!(func.signature, "(line: &str) -> Option<String>");
     }
 
     #[test]

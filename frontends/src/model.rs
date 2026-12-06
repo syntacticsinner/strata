@@ -102,6 +102,10 @@ pub struct Symbol {
     pub range: TextRange,
     /// Kind-specific detail (impl self type, use path, etc.).
     pub detail: String,
+    /// Semantic signature: normalized parameter/return type text for
+    /// functions, the detail text for other kinds, empty when unknown.
+    /// Whitespace is collapsed so it is stable across formatting changes.
+    pub signature: String,
 }
 
 /// A comment extracted from source (Tier 1 output).
