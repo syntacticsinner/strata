@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
-use strata_core::{build, cargo, cmake, scan};
+use strata_core::{build, cargo, cmake, scan, versions};
 use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
 use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -26,6 +26,7 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
+    eprintln!("  versions <dir>            detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
@@ -274,6 +275,33 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("versions") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            match versions::detect_versions(Path::new(&path)) {
+                Ok(found) => {
+                    println!("{} version declarations", found.len());
+                    for v in &found {
+                        println!(
+                            "  {:<8} {:<24} {:<10} {}",
+                            v.name,
+                            v.version,
+                            v.kind.name(),
+                            v.source.display()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error scanning {}: {e}", path);
                     ExitCode::FAILURE
                 }
             }
