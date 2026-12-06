@@ -18,9 +18,9 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `frontends/` — strata-frontends (library)
 
 - **Purpose:** Language frontends implementing the tiered model in [`architecture/frontend-model.md`](architecture/frontend-model.md)
-- **Current contents:** `src/lib.rs`, `src/rust.rs` (Rust frontend)
-- **Key symbols:** `rust::RustFile` (`parse`, `symbols`, `comments`, `has_error`), `rust::Symbol`, `rust::SymbolKind`, `rust::TextRange`, `rust::Tier`, `rust::SUPPORTED_TIER`
-- **Tier coverage:** Tier 1 (tree-sitter syntax, error recovery, comments) and Tier 2 (symbol declarations, imports); Tier 3+ not implemented
+- **Current contents:** `src/lib.rs`, `src/rust.rs` (per-file parse + symbols), `src/project.rs` (crate module tree + `use` resolution)
+- **Key symbols:** `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `has_error`), `rust::Symbol`, `rust::SymbolKind`, `rust::TextRange`, `rust::Tier`; `project::RustProject` (`load`, `resolve_use`, `module_of`), `project::Resolution`
+- **Tier coverage:** Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Tier 4+ not implemented
 - **Dependencies:** `tree-sitter`, `tree-sitter-rust`
 - **Tests:** unit tests in `frontends/src/rust.rs` against the fixture and synthetic sources
 - **Maturity:** Partial

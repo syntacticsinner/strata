@@ -3,13 +3,15 @@
 //! Transforms CSV-like `name,amount` records into JSON lines consumed by
 //! `scripts/report.py`.
 
+pub mod format;
+
 /// Transform one input record into a JSON line, or `None` if malformed.
 pub fn transform_record(line: &str) -> Option<String> {
     let (name, amount) = line.trim().split_once(',')?;
     let amount: f64 = amount.trim().parse().ok()?;
     Some(format!(
         "{{\"name\":\"{}\",\"amount\":{}}}",
-        name.trim(),
+        crate::format::format_name(name),
         amount
     ))
 }

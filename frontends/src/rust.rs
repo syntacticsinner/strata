@@ -181,6 +181,31 @@ impl RustFile {
         out
     }
 
+    /// Names of file-level `mod name;` declarations (excludes inline
+    /// `mod name { ... }` bodies). Used for crate/module tree construction.
+    pub fn module_decls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "mod_item"
+                && node.child_by_field_name("body").is_none()
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| !node_text(&n, &self.source).is_empty())
+            {
+                if let Some(name) = node.child_by_field_name("name") {
+                    out.push(node_text(&name, &self.source).to_string());
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out.reverse();
+        out
+    }
+
     /// All comments in the file, in source order (Tier 1).
     pub fn comments(&self) -> Vec<Comment> {
         let mut out = Vec::new();
@@ -281,7 +306,7 @@ mod tests {
             .find(|s| s.kind == SymbolKind::Function && s.name == "transform_record")
             .expect("transform_record function");
         assert!(func.range.start_byte < func.range.end_byte);
-        assert_eq!(func.range.start_row, 6);
+        assert_eq!(func.range.start_row, 8);
     }
 
     #[test]

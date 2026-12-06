@@ -89,7 +89,7 @@ Choose a sample project that has:
 - Test suite with positive, negative, and ambiguous cases
 - Integration with the build model
 
-**Status:** In progress — Rust frontend (`strata-frontends::rust`) implements Tier 1 (tree-sitter parse, comments, error recovery) and Tier 2 (symbol declarations, imports, impl self-types) with tests against the fixture. Tier 3 cross-file resolution not yet implemented.
+**Status:** In progress — Rust frontend implements Tier 1 (tree-sitter parse, comments, error recovery), Tier 2 (symbol declarations, imports, impl self-types), and Tier 3-lite (`RustProject`: crate module tree from `mod` declarations, `use`-path resolution to files/symbols, unresolved-module tracking for generated code). Full Tier 3 (type information, build-variant awareness) remains.
 
 ### 1.3 Second language frontend (Tier 1-2)
 - Choose a different language (e.g., Python or JavaScript)

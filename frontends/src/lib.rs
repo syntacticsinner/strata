@@ -4,4 +4,5 @@
 //! `docs/architecture/frontend-model.md`. Results declare their supported
 //! tier so "parsed" is never confused with "semantically understood".
 
+pub mod project;
 pub mod rust;
