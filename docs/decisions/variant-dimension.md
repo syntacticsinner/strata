@@ -70,10 +70,12 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
   only, and `query_by_type_for_configuration` still requires a concrete
   configuration `Variant` — aggregate queries such as "any linux build"
   across all feature sets are not supported. Automatic derivation is
-  partial: Rust data-flow facts derive `#[cfg]` constraints, while
-  call-graph/concept facts, `cfg_attr`, inner `#![cfg]`, and
-  build-configuration variants still rely on `--variant` or remain
-  agnostic.
+  partial: Rust data-flow facts derive constraints from `#[cfg]`,
+  `cfg_attr`-applied `cfg`s (the `cfg_attr` guard is not modeled; the
+  applied `cfg`'s constraints are a sound under-approximation of when
+  the item is absent), and inner `#![cfg]` attributes, while
+  call-graph/concept facts and build-configuration variants still rely
+  on `--variant` or remain agnostic.
 - Trade-off: exact queries are cheap string comparisons, while
   satisfiability queries scan the requested fact type and parse stored
   variants in Rust; an index on `variant` is the likely next step if

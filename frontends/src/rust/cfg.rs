@@ -843,6 +843,42 @@ mod inner {
     }
 
     #[test]
+    fn cfg_attr_and_inner_cfg_become_function_variants() {
+        let src = r#"
+#![cfg(feature = "alloc")]
+
+#[cfg_attr(feature = "x", cfg(unix))]
+fn gated() {}
+
+mod inner {
+    #![cfg(windows)]
+
+    fn nested() {}
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("cfg.rs"), src.to_string());
+        let graphs = function_graphs_with_variants(&f);
+        let variant_for = |name: &str| {
+            graphs
+                .iter()
+                .find(|(graph, _)| graph.name == name)
+                .map(|(_, variant)| variant)
+                .unwrap_or_else(|| panic!("no function named {name}"))
+        };
+
+        // Crate-level `#![cfg]` applies everywhere; the cfg_attr guard
+        // `feature = "x"` is not a constraint, the applied `cfg(unix)` is.
+        let gated = variant_for("gated");
+        assert!(gated.features.contains("alloc"));
+        assert!(gated.features.contains("unix"));
+        assert!(!gated.features.contains("x"));
+        // The mod's inner `#![cfg]` conjoins with the crate-level gate.
+        let nested = variant_for("nested");
+        assert!(nested.features.contains("alloc"));
+        assert!(nested.features.contains("windows"));
+    }
+
+    #[test]
     fn if_else_expression_records_uses() {
         // `if` in expression position defines no variables, so it is
         // modeled as straight-line uses within the `let` statement.

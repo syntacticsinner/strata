@@ -177,18 +177,25 @@ impl RustFile {
         out
     }
 
-    /// Raw `cfg(...)` predicate expressions from `#[cfg]` attributes
-    /// applicable to `node`, innermost first.
+    /// Raw `cfg(...)` predicate expressions from attributes applicable to
+    /// `node`, innermost first.
     ///
-    /// This includes attributes on enclosing items (for example an `impl`
-    /// or `mod` gate applies to the functions inside it). Only outer
-    /// `#[cfg]` attributes are considered; `cfg_attr` and inner
-    /// `#![cfg]` attributes are not modeled.
+    /// This includes outer `#[cfg]` attributes on enclosing items (for
+    /// example an `impl` or `mod` gate applies to the functions inside
+    /// it) and inner `#![cfg]` attributes on enclosing `source_file` /
+    /// `declaration_list` containers. `#[cfg_attr(P, ..., cfg(Q), ...)]`
+    /// contributes `Q`: the item is absent only where `P` holds and `Q`
+    /// fails, so requiring `Q`'s constraints is a sound under-
+    /// approximation (facts are never claimed for configurations where
+    /// the item is cfg'd out); the guard `P` is not modeled.
     pub fn cfg_predicates_for(&self, node: &Node) -> Vec<String> {
         let mut predicates = Vec::new();
         let mut current = Some(*node);
         while let Some(item) = current {
             predicates.extend(immediate_cfg_predicates(&item, &self.source));
+            if matches!(item.kind(), "source_file" | "declaration_list") {
+                predicates.extend(inner_cfg_predicates(&item, &self.source));
+            }
             current = item.parent();
         }
         predicates
@@ -367,9 +374,7 @@ fn immediate_cfg_predicates(node: &Node, source: &str) -> Vec<String> {
     while let Some(sibling) = current {
         match sibling.kind() {
             "attribute_item" => {
-                if let Some(predicate) = cfg_predicate_text(&sibling, source) {
-                    predicates.push(predicate);
-                }
+                predicates.extend(attribute_cfg_predicates(&sibling, source));
             }
             "line_comment" | "block_comment" => {}
             _ => break,
@@ -380,17 +385,103 @@ fn immediate_cfg_predicates(node: &Node, source: &str) -> Vec<String> {
     predicates
 }
 
-/// Extract the inner expression from an `attribute_item` when it is a
-/// `#[cfg(...)]` attribute. Returns `None` for other attributes.
-fn cfg_predicate_text(attr_item: &Node, source: &str) -> Option<String> {
+/// `cfg(...)` predicate expressions from `inner_attribute_item` children
+/// of a `source_file` or `declaration_list` container.
+fn inner_cfg_predicates(container: &Node, source: &str) -> Vec<String> {
+    let mut predicates = Vec::new();
+    let mut cursor = container.walk();
+    for child in container.children(&mut cursor) {
+        if child.kind() == "inner_attribute_item" {
+            predicates.extend(attribute_cfg_predicates(&child, source));
+        }
+    }
+    predicates
+}
+
+/// `cfg(...)` predicate expressions contributed by one attribute item
+/// (`#[...]` or `#![...]`). For `#[cfg(P)]` this is `P`; for
+/// `#[cfg_attr(G, attr1, ...)]` it is the inner expression of each
+/// applied `cfg(...)` attribute (recursively for nested `cfg_attr`),
+/// since those are the conditions under which the item is gated out.
+/// Other attributes contribute nothing.
+fn attribute_cfg_predicates(attr_item: &Node, source: &str) -> Vec<String> {
     let mut cursor = attr_item.walk();
-    let attr = attr_item
+    let Some(attr) = attr_item
         .named_children(&mut cursor)
-        .find(|n| n.kind() == "attribute")?;
+        .find(|n| n.kind() == "attribute")
+    else {
+        return Vec::new();
+    };
     let text = node_text(&attr, source).trim();
-    let rest = text.strip_prefix("cfg")?.trim_start();
+    if let Some(inner) = call_inner(text, "cfg") {
+        return vec![inner];
+    }
+    if let Some(args) = call_inner(text, "cfg_attr") {
+        let mut predicates = Vec::new();
+        cfg_attr_applied_predicates(&args, &mut predicates);
+        return predicates;
+    }
+    Vec::new()
+}
+
+/// Strip a `name(...)` wrapper, returning the inner text. Returns `None`
+/// when `text` does not start with `name` followed by a parenthesized
+/// argument list.
+fn call_inner(text: &str, name: &str) -> Option<String> {
+    let rest = text.strip_prefix(name)?.trim_start();
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
     Some(inner.trim().to_string())
+}
+
+/// Collect the inner expressions of `cfg(...)` attributes applied by a
+/// `cfg_attr` argument list (`G, attr1, ...`). The first top-level
+/// argument is the guard predicate and is skipped; non-`cfg` attributes
+/// (e.g. `derive`) are ignored; nested `cfg_attr` recurses.
+fn cfg_attr_applied_predicates(args: &str, out: &mut Vec<String>) {
+    let mut segments = split_top_level_commas(args).into_iter();
+    segments.next();
+    for segment in segments {
+        let segment = segment.trim();
+        if let Some(inner) = call_inner(segment, "cfg") {
+            out.push(inner);
+        } else if let Some(inner) = call_inner(segment, "cfg_attr") {
+            cfg_attr_applied_predicates(&inner, out);
+        }
+    }
+}
+
+/// Split on commas that are not nested inside parens/brackets/braces or
+/// string literals.
+fn split_top_level_commas(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in input.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(input[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(input[start..].to_string());
+    parts
 }
 
 fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
@@ -625,6 +716,24 @@ use single;
         assert_eq!(model.symbol_docs.len(), model.symbols.len());
     }
 
+    fn cfg_predicates_for_name(f: &RustFile, name: &str) -> Vec<String> {
+        let mut stack = vec![f.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "function_item"
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(&n, &f.source) == name)
+            {
+                return f.cfg_predicates_for(&node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        panic!("function {name} not found");
+    }
+
     #[test]
     fn cfg_predicates_for_reads_outer_cfg_attributes() {
         let src = r#"
@@ -645,23 +754,7 @@ mod inner {
 }
 "#;
         let f = RustFile::parse_str(PathBuf::from("cfg.rs"), src.to_string());
-        let predicates_for = |name: &str| {
-            let mut stack = vec![f.tree.root_node()];
-            while let Some(node) = stack.pop() {
-                if node.kind() == "function_item"
-                    && node
-                        .child_by_field_name("name")
-                        .is_some_and(|n| node_text(&n, &f.source) == name)
-                {
-                    return f.cfg_predicates_for(&node);
-                }
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    stack.push(child);
-                }
-            }
-            panic!("function {name} not found");
-        };
+        let predicates_for = |name: &str| cfg_predicates_for_name(&f, name);
 
         assert_eq!(
             predicates_for("gated"),
@@ -675,5 +768,61 @@ mod inner {
         assert!(predicates_for("plain").is_empty());
         // The `mod inner` gate applies to functions inside it.
         assert_eq!(predicates_for("nested"), vec!["windows".to_string()]);
+    }
+
+    #[test]
+    fn cfg_predicates_for_reads_cfg_attr_applied_cfgs() {
+        let src = r#"
+#[cfg_attr(feature = "x", cfg(unix))]
+fn gated() {}
+
+#[cfg_attr(all(feature = "a", windows), cfg(any(target_os = "linux", target_os = "macos")), derive(Debug))]
+fn compound() {}
+
+#[cfg_attr(feature = "x", cfg_attr(unix, cfg(test)))]
+fn nested() {}
+
+#[cfg_attr(feature = "x", inline)]
+fn no_cfg() {}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("cfg.rs"), src.to_string());
+        let predicates_for = |name: &str| cfg_predicates_for_name(&f, name);
+
+        // The guard `feature = "x"` is not a constraint; the applied
+        // `cfg(unix)` is.
+        assert_eq!(predicates_for("gated"), vec!["unix".to_string()]);
+        assert_eq!(
+            predicates_for("compound"),
+            vec!["any(target_os = \"linux\", target_os = \"macos\")".to_string()]
+        );
+        // Nested cfg_attr recurses to the innermost applied cfg.
+        assert_eq!(predicates_for("nested"), vec!["test".to_string()]);
+        assert!(predicates_for("no_cfg").is_empty());
+    }
+
+    #[test]
+    fn cfg_predicates_for_reads_inner_cfg_attributes() {
+        let src = r#"
+#![cfg(feature = "alloc")]
+
+fn crate_gated() {}
+
+mod inner {
+    #![cfg(unix)]
+
+    fn mod_gated() {}
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("cfg.rs"), src.to_string());
+        let predicates_for = |name: &str| cfg_predicates_for_name(&f, name);
+
+        assert_eq!(
+            predicates_for("crate_gated"),
+            vec!["feature = \"alloc\"".to_string()]
+        );
+        assert_eq!(
+            predicates_for("mod_gated"),
+            vec!["unix".to_string(), "feature = \"alloc\"".to_string()]
+        );
     }
 }
