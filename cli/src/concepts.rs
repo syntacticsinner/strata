@@ -30,6 +30,7 @@ use strata_core::scan::{self, Language, Repository};
 use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
 use strata_core::variant::Variant;
 use strata_frontends::c::CFile;
+use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
@@ -247,6 +248,58 @@ fn go_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvid
     out
 }
 
+/// Build call-graph evidence for C files. Each directory containing C
+/// sources seeds one [`CProject`] from a `.c` member (falling back to a
+/// `.h` when the directory has none); the project loader pulls in the
+/// sibling `.c` link cluster and the quoted-include closure, so
+/// overlapping seeds merge into the same evidence sets.
+fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
+
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in &ctx.repo.files {
+        if file.language == Language::C {
+            if let Some(parent) = file.absolute_path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let members: Vec<&scan::FileEntry> = ctx
+            .repo
+            .files
+            .iter()
+            .filter(|f| {
+                f.language == Language::C && f.absolute_path.parent() == Some(dir.as_path())
+            })
+            .collect();
+        // Prefer a .c entry (link cluster); a directory of only headers
+        // still yields a project for the header's own definitions.
+        let entry = members
+            .iter()
+            .find(|f| {
+                f.absolute_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == "c")
+            })
+            .or_else(|| members.first())
+            .map(|f| f.absolute_path.clone());
+        let Some(entry) = entry else { continue };
+        let Ok(project) = CProject::load(&entry) else {
+            continue;
+        };
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
 /// Merge Python call evidence into the Rust map, unioning call sets.
 fn merge_call_evidence(
     into: &mut BTreeMap<(String, String), CallEvidence>,
@@ -296,6 +349,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
     let mut call_evidence = rust_call_evidence(ctx);
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
+    merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();

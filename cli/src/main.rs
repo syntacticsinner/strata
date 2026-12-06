@@ -39,7 +39,7 @@ fn usage() -> ! {
         "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables] [--variant JSON]"
     );
     eprintln!("                           run a data-flow analysis on a Rust, Python, or Go file");
-    eprintln!("  calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME] [--variant JSON]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h> [--db <path>] [--callers-of NAME] [--variant JSON]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           classify repository entities against built-in concepts");
@@ -938,6 +938,9 @@ fn main() -> ExitCode {
                                 ("python-call-graph", calls::PYTHON_CALL_GRAPH_ASSUMPTIONS)
                             }
                             Some("go") => ("go-call-graph", calls::GO_CALL_GRAPH_ASSUMPTIONS),
+                            Some("c") | Some("h") => {
+                                ("c-call-graph", calls::C_CALL_GRAPH_ASSUMPTIONS)
+                            }
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
                         if let Err(e) = calls::store_call_edges(

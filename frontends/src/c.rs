@@ -127,6 +127,25 @@ impl CFile {
         out
     }
 
+    /// All `#include` directives in the file, in source order, with the
+    /// `"..."`/`<...>` spelling preserved. Project-level resolution uses
+    /// this to follow quoted includes only.
+    pub fn include_directives(&self) -> Vec<IncludeDirective> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "preproc_include" {
+                out.push(c_include_directive(&node, &self.source));
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out.reverse();
+        out
+    }
+
     /// Lower this file into the canonical [`SemanticFile`] semantic model:
     /// symbols, imports, call sites, comments, and derived documentation.
     pub fn semantic_model(&self) -> SemanticFile {
@@ -225,6 +244,29 @@ fn c_import(node: &Node, source: &str) -> Import {
         names: Vec::new(),
         level: 0,
         wildcard: false,
+        range: range_of(node),
+    }
+}
+
+/// One `#include` directive: the unquoted header path plus whether it
+/// was written `"..."` (quoted) or `<...>` (angle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludeDirective {
+    pub path: String,
+    pub quoted: bool,
+    pub range: TextRange,
+}
+
+/// Extract an [`IncludeDirective`] from a `preproc_include` node.
+fn c_include_directive(node: &Node, source: &str) -> IncludeDirective {
+    let raw = node
+        .child_by_field_name("path")
+        .map(|n| node_text(&n, source))
+        .unwrap_or("");
+    let quoted = raw.trim_start().starts_with('"');
+    IncludeDirective {
+        path: unquote(raw),
+        quoted,
         range: range_of(node),
     }
 }
