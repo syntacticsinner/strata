@@ -183,6 +183,7 @@ fn call_graph_resolves_fixture_edges() {
         "rust-call-graph",
         calls::CALL_GRAPH_ASSUMPTIONS,
         &Variant::agnostic(),
+        None,
     )
     .unwrap();
     let facts = store.query_by_type("call_edge").unwrap();
@@ -232,6 +233,7 @@ fn go_call_graph_resolves_fixture_edges() {
         "go-call-graph",
         calls::GO_CALL_GRAPH_ASSUMPTIONS,
         &Variant::agnostic(),
+        None,
     )
     .unwrap();
     assert_eq!(

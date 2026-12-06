@@ -680,11 +680,7 @@ pub fn store_classifications(
     for c in classifications {
         let mut provenance = c.provenance.clone();
         if let Some(cfg) = config {
-            provenance.assumptions.push(format!(
-                "project config {} (fingerprint {:016x})",
-                cfg.path.display(),
-                cfg.fingerprint()
-            ));
+            provenance.assumptions.push(cfg.provenance_assumption());
         }
         store.insert_with_variant(
             &Fact::ConceptClassification {

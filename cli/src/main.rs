@@ -410,6 +410,7 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
+            let cfg = discover_config(Path::new(&path));
             match versions::detect_versions(Path::new(&path)) {
                 Ok(found) => {
                     println!("{} version declarations", found.len());
@@ -427,6 +428,11 @@ fn main() -> ExitCode {
                             Ok(store) => {
                                 let root = Path::new(&path);
                                 for v in &found {
+                                    let mut assumptions =
+                                        vec![format!("declared in repository {}", root.display())];
+                                    if let Some(c) = &cfg {
+                                        assumptions.push(c.provenance_assumption());
+                                    }
                                     let fact = Fact::LanguageVersion {
                                         name: v.name.clone(),
                                         version: v.version.clone(),
@@ -436,10 +442,7 @@ fn main() -> ExitCode {
                                             source: v.source.display().to_string(),
                                             producer: "version-detection".to_string(),
                                             configuration: None,
-                                            assumptions: vec![format!(
-                                                "declared in repository {}",
-                                                root.display()
-                                            )],
+                                            assumptions,
                                         },
                                     };
                                     if let Err(e) = store.insert_with_variant(&fact, &variant) {
@@ -562,6 +565,7 @@ fn main() -> ExitCode {
                 }
             }
             let path = Path::new(&path);
+            let cfg = discover_config(path);
             let ext = path.extension().and_then(|e| e.to_str());
             let (graphs, assumptions) = match ext {
                 Some("rs") => {
@@ -637,12 +641,15 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
-            let provenance = Provenance {
+            let mut provenance = Provenance {
                 source: path.display().to_string(),
                 producer: analysis.clone(),
                 configuration: None,
                 assumptions,
             };
+            if let Some(c) = &cfg {
+                provenance.assumptions.push(c.provenance_assumption());
+            }
 
             if analysis == "use-def-chains" {
                 let mut total = 0usize;
@@ -860,6 +867,7 @@ fn main() -> ExitCode {
                 }
             }
             let path = Path::new(&path);
+            let cfg = discover_config(path);
             let ext = path.extension().and_then(|e| e.to_str());
             let graph = match calls::build_call_graph(path) {
                 Ok(g) => g,
@@ -885,6 +893,7 @@ fn main() -> ExitCode {
                             producer,
                             assumptions,
                             &variant,
+                            cfg.as_ref(),
                         ) {
                             eprintln!("error storing facts: {e}");
                             return ExitCode::FAILURE;
