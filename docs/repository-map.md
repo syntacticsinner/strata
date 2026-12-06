@@ -18,18 +18,18 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `frontends/` — strata-frontends (library)
 
 - **Purpose:** Language frontends implementing the tiered model in [`architecture/frontend-model.md`](architecture/frontend-model.md)
-- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol types), `src/rust.rs` (per-file parse + symbols), `src/rust/cfg.rs` (Rust function-body → CFG lowering for data-flow analyses), `src/project.rs` (crate module tree + `use` resolution), `src/python.rs` (Python per-file parse + symbols)
-- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `has_error`, `to_sexp`); `rust::cfg::{function_graphs, CFG_ASSUMPTIONS}`; `project::RustProject` (`load`, `resolve_use`, `module_of`), `project::Resolution`; `python::PythonFile` (`parse`, `symbols`, `comments`, `has_error`)
+- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol types), `src/rust.rs` (per-file parse + symbols + call-site extraction), `src/rust/cfg.rs` (Rust function-body → CFG lowering for data-flow analyses), `src/project.rs` (crate module tree + `use` resolution), `src/callgraph.rs` (crate-level call-graph extraction and resolution), `src/python.rs` (Python per-file parse + symbols)
+- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `call_sites`, `has_error`, `to_sexp`), `rust::{Callee, CallSite, FunctionCalls}`; `rust::cfg::{function_graphs, CFG_ASSUMPTIONS}`; `project::RustProject` (`load`, `resolve_use`, `module_of`, `call_graph`), `project::Resolution`; `callgraph::{CallGraph, CallEdge}`; `python::PythonFile` (`parse`, `symbols`, `comments`, `has_error`)
 - **Tier coverage:** Rust — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Python — Tier 1–2 (syntax, comments, function/class/import declarations); Tier 4+ not implemented
 - **Dependencies:** `strata-core` (CFG/data-flow types), `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python`
-- **Tests:** unit tests in `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, and `frontends/src/python.rs` against the fixture and synthetic sources
+- **Tests:** unit tests in `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `frontends/src/callgraph.rs`, and `frontends/src/python.rs` against the fixture and synthetic sources
 - **Maturity:** Partial
 - **Related docs:** [`architecture/frontend-model.md`](architecture/frontend-model.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md)
 
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata — lib (`strata_cli`, orchestration modules) + thin binary (`strata`)
-- **Current contents:** `src/lib.rs` (exposes `concepts`, `diff` modules for integration tests), `src/main.rs` — argument parsing shell; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`/`strata query`; `src/diff.rs` — `SemanticSnapshot` builder and diff reporting for `strata diff`; `tests/integration.rs` — end-to-end Phase 1 pipeline tests; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `diff <dir-a> <dir-b>` (semantic diff between revisions), and `version` subcommands
+- **Current contents:** `src/lib.rs` (exposes `calls`, `concepts`, `diff` modules for integration tests), `src/main.rs` — argument parsing shell; `src/calls.rs` — crate call-graph reporting and `call_edge` fact persistence for `strata calls`; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`/`strata query`; `src/diff.rs` — `SemanticSnapshot` builder and diff reporting for `strata diff`; `tests/integration.rs` — end-to-end pipeline tests; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `calls <crate-root.rs> [--db <path>] [--callers-of NAME]` (Rust call graph, optionally persisted; callers-of traversal query), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `diff <dir-a> <dir-b>` (semantic diff between revisions), and `version` subcommands
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
@@ -119,4 +119,4 @@ Update this document when:
 
 ## Last updated
 
-2026-12-06 (semantic diff: `core::diff`, `cli::diff`, `strata diff`, symbol signatures, `vertical-slice-r2` fixture added)
+2026-12-06 (Rust call graph: `frontends::callgraph`, `rust::RustFile::call_sites`, `cli::calls`, `strata calls`, `call_edge` facts)

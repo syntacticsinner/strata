@@ -145,3 +145,41 @@ fn fact_store_persists_pipeline_outputs() {
             || verdict == "rejected"
     )));
 }
+
+#[test]
+fn call_graph_resolves_fixture_edges() {
+    use strata_cli::calls;
+
+    // Positive: the cross-file `crate::format::format_name` call resolves.
+    let graph = calls::build_call_graph(&vs().join("app/src/lib.rs")).unwrap();
+    let resolved: Vec<_> = graph.resolved().collect();
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved[0].caller.ends_with("lib.rs::transform_record"));
+    assert!(resolved[0]
+        .callee
+        .as_deref()
+        .unwrap()
+        .ends_with("format.rs::format_name"));
+
+    // Negative/ambiguous: std-lib and method calls stay unresolved rather
+    // than being guessed.
+    let main_graph = calls::build_call_graph(&vs().join("app/src/main.rs")).unwrap();
+    assert!(main_graph.resolved().next().is_none());
+    assert!(main_graph
+        .unresolved()
+        .any(|e| e.callee_text == "vertical_slice::transform_record"));
+
+    // Traversal: callers_of finds the resolved caller by entity suffix.
+    let callers = graph.callers_of("format_name");
+    assert_eq!(callers.len(), 1);
+
+    // Persistence: edges round-trip through the fact store.
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    calls::store_call_edges(&store, &vs().join("app/src/lib.rs"), &graph).unwrap();
+    let facts = store.query_by_type("call_edge").unwrap();
+    assert_eq!(facts.len(), graph.edges.len());
+    assert!(facts.iter().any(|f| matches!(
+        f,
+        Fact::CallEdge { callee: Some(c), .. } if c.ends_with("format_name")
+    )));
+}
