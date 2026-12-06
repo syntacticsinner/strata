@@ -9,28 +9,28 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `core/` — strata-core (library)
 
 - **Purpose:** Core platform: file/project models, durable identifiers, graph and query services, diagnostics, incremental analysis
-- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser)
-- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`
-- **Tests:** unit tests in `core/src/scan.rs` and `core/src/build.rs` (including tests against the fixture Makefile)
-- **Maturity:** Partial — file inventory and Makefile-subset build model only; other build systems, fact store, and graph services not started
-- **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`decisions/sample-project.md`](decisions/sample-project.md)
+- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions engine)
+- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`; `fact_store::{FactStore, Fact, Provenance, DefSite}`; `graph::Graph`; `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, reaching_definitions}`
+- **Tests:** unit tests in each module (including tests against the fixture Makefile)
+- **Maturity:** Partial — file inventory, Makefile-subset build model, fact store, graph library, and one data-flow analysis; other build systems and richer analyses not started
+- **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md), [`decisions/sample-project.md`](decisions/sample-project.md)
 
 ### `frontends/` — strata-frontends (library)
 
 - **Purpose:** Language frontends implementing the tiered model in [`architecture/frontend-model.md`](architecture/frontend-model.md)
-- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol types), `src/rust.rs` (per-file parse + symbols), `src/project.rs` (crate module tree + `use` resolution), `src/python.rs` (Python per-file parse + symbols)
-- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `has_error`); `project::RustProject` (`load`, `resolve_use`, `module_of`), `project::Resolution`; `python::PythonFile` (`parse`, `symbols`, `comments`, `has_error`)
+- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol types), `src/rust.rs` (per-file parse + symbols), `src/rust/cfg.rs` (Rust function-body → CFG lowering for data-flow analyses), `src/project.rs` (crate module tree + `use` resolution), `src/python.rs` (Python per-file parse + symbols)
+- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `has_error`, `to_sexp`); `rust::cfg::{function_graphs, CFG_ASSUMPTIONS}`; `project::RustProject` (`load`, `resolve_use`, `module_of`), `project::Resolution`; `python::PythonFile` (`parse`, `symbols`, `comments`, `has_error`)
 - **Tier coverage:** Rust — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Python — Tier 1–2 (syntax, comments, function/class/import declarations); Tier 4+ not implemented
-- **Dependencies:** `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python`
-- **Tests:** unit tests in `frontends/src/rust.rs` against the fixture and synthetic sources
+- **Dependencies:** `strata-core` (CFG/data-flow types), `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python`
+- **Tests:** unit tests in `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, and `frontends/src/python.rs` against the fixture and synthetic sources
 - **Maturity:** Partial
-- **Related docs:** [`architecture/frontend-model.md`](architecture/frontend-model.md)
+- **Related docs:** [`architecture/frontend-model.md`](architecture/frontend-model.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md)
 
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata
-- **Current contents:** `src/main.rs` — argument parsing, `scan <path>`, `build <makefile> [--set K=V]`, `symbols <file.rs>`, and `version` subcommands
-- **Depends on:** `strata-core`
+- **Current contents:** `src/main.rs` — argument parsing; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), and `version` subcommands
+- **Depends on:** `strata-core`, `strata-frontends`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
 
@@ -113,4 +113,4 @@ Update this document when:
 
 ## Last updated
 
-2026-12-06 (core/, cli/, and CI added; most intended structure still proposed)
+2026-12-06 (data-flow analysis: `core::dataflow`, `frontends::rust::cfg`, `strata dataflow` added)

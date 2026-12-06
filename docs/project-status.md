@@ -6,7 +6,7 @@ Current state of the Strata repository as of 2026-12-06.
 
 **Status:** Early implementation — Rust workspace and CI exist; Phase 1 vertical slice in progress
 
-The repository now contains a buildable Rust workspace (`core/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The first roadmap increment (repository scanning and language detection) is implemented. All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
+The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The Phase 1 vertical slice is nearly complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, and a first data-flow analysis (reaching definitions over Rust CFGs) are implemented. All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
 
 ## What exists today
 
@@ -31,6 +31,7 @@ The repository now contains a buildable Rust workspace (`core/`, `cli/`), a repo
 - **Source and generated-artifact mappings:** `core::build` detects generated files from recipes (output redirection patterns), tracks generator identity, inputs, configuration variables, and line-based range mappings; exposed via `strata generated <makefile>`
 - **Typed fact store with provenance:** `core::fact_store` provides SQLite-backed storage for typed facts (files, symbols, build targets, generated artifacts) with provenance tracking (source, producer, configuration, assumptions); basic insertion and query APIs implemented
 - **Call/dependency graph:** `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path); `core::build` extracts dependency graphs from Makefile targets; call graph extraction from Rust frontend deferred to Phase 2
+- **Data-flow analysis (reaching definitions):** `core::dataflow` provides a language-agnostic per-function CFG and a reaching-definitions engine; `frontends::rust::cfg` lowers Rust function bodies (incl. `impl` methods) to CFGs with a documented supported subset; results stored as `reaching_definition` facts with provenance and exposed via `strata dataflow <file.rs> [--db <path>]`
 - **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
 - **Rust frontend (Tier 1–3-lite):** `strata-frontends::rust` parses Rust via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges; `strata-frontends::project` (`RustProject`) builds the crate module tree from `mod` declarations and resolves `use` paths (`crate::`/`self::`/`super::`, globs, braced groups) to files and symbols, tracking unresolved (e.g. generated) modules
 - **Python frontend (Tier 1–2):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, and function/class/import declarations
@@ -143,9 +144,10 @@ The following areas require investigation during implementation:
 2. **Language frontends are early:** Rust frontend covers Tier 1–3-lite (no type information or build-variant awareness); Python covers Tier 1–2 only
 3. **Fact store is minimal:** SQLite-based storage with basic fact types and queries; no graph indexes, no content-addressed caching, no schema evolution, no incremental invalidation
 4. **Call graph extraction is incomplete:** Dependency graph from build model is implemented; call graph extraction from Rust frontend (requires function call analysis) is deferred to Phase 2
-5. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
-6. **No release automation:** Research completed, implementation deferred until first release
-7. **No audit history:** No audits have been performed (nothing substantial to audit yet)
+5. **Data-flow analysis is narrow:** Reaching definitions works on Rust only, over a documented CFG subset (no closures, `?` edges, labeled jumps, destructuring assignment, format-string captures); variable identity is by name only
+6. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
+7. **No release automation:** Research completed, implementation deferred until first release
+8. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 
 ## Next priorities
 

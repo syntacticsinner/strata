@@ -25,6 +25,14 @@ pub struct Provenance {
     pub assumptions: Vec<String>,
 }
 
+/// A definition site reported by a data-flow analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefSite {
+    pub variable: String,
+    pub row: usize,
+    pub col: usize,
+}
+
 /// A typed fact with provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
@@ -53,6 +61,21 @@ pub enum Fact {
         output_path: String,
         generator: String,
         inputs: Vec<String>,
+        provenance: Provenance,
+    },
+    /// A reaching-definitions analysis result for one variable use.
+    ReachingDefinition {
+        /// Analysis that produced this fact (e.g., "reaching-definitions").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Definitions that may reach this use.
+        reaching: Vec<DefSite>,
         provenance: Provenance,
     },
 }
@@ -144,6 +167,30 @@ impl FactStore {
                     "output_path": output_path,
                     "generator": generator,
                     "inputs": inputs
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::ReachingDefinition {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                reaching,
+                provenance,
+            } => (
+                "reaching_definition",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "reaching": reaching.iter().map(|d| serde_json::json!({
+                        "variable": d.variable,
+                        "row": d.row,
+                        "col": d.col
+                    })).collect::<Vec<_>>()
                 })
                 .to_string(),
                 provenance,
@@ -277,6 +324,43 @@ impl FactStore {
                     provenance,
                 })
             }
+            "reaching_definition" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse reaching_definition fact: {}", e))?;
+                let reaching: Vec<DefSite> = value["reaching"]
+                    .as_array()
+                    .ok_or("missing reaching")?
+                    .iter()
+                    .map(|v| {
+                        Ok(DefSite {
+                            variable: v["variable"]
+                                .as_str()
+                                .ok_or("reaching entry missing variable")?
+                                .to_string(),
+                            row: v["row"].as_u64().ok_or("reaching entry missing row")? as usize,
+                            col: v["col"].as_u64().ok_or("reaching entry missing col")? as usize,
+                        })
+                    })
+                    .collect::<Result<_, String>>()?;
+                Ok(Fact::ReachingDefinition {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    reaching,
+                    provenance,
+                })
+            }
             _ => Err(format!("unknown fact type: {}", fact_type)),
         }
     }
@@ -379,6 +463,56 @@ mod tests {
                 assert_eq!(p.assumptions, vec!["make variables expanded".to_string()]);
             }
             _ => panic!("expected build_target fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_reaching_definition_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/main.rs".to_string(),
+            producer: "reaching-definitions".to_string(),
+            configuration: None,
+            assumptions: vec!["field accesses excluded".to_string()],
+        };
+
+        store
+            .insert(&Fact::ReachingDefinition {
+                analysis: "reaching-definitions".to_string(),
+                function: "main".to_string(),
+                variable: "line".to_string(),
+                use_row: 10,
+                use_col: 12,
+                reaching: vec![DefSite {
+                    variable: "line".to_string(),
+                    row: 9,
+                    col: 13,
+                }],
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("reaching_definition").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::ReachingDefinition {
+                analysis,
+                function,
+                variable,
+                use_row,
+                reaching,
+                provenance: p,
+                ..
+            } => {
+                assert_eq!(analysis, "reaching-definitions");
+                assert_eq!(function, "main");
+                assert_eq!(variable, "line");
+                assert_eq!(*use_row, 10);
+                assert_eq!(reaching.len(), 1);
+                assert_eq!(reaching[0].row, 9);
+                assert_eq!(p.producer, "reaching-definitions");
+            }
+            _ => panic!("expected reaching_definition fact"),
         }
     }
 }

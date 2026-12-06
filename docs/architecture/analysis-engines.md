@@ -1,6 +1,6 @@
 # Analysis Engines
 
-This document describes the analysis engine portfolio and orchestration. All is **proposed**, not implemented.
+This document describes the analysis engine portfolio and orchestration. Everything except the first reaching-definitions increment noted below is **proposed**, not implemented.
 
 ## Overview
 
@@ -9,6 +9,8 @@ Different bug classes and software concepts require different reasoning techniqu
 ## Core analyses
 
 ### Control-flow and data-flow analysis
+
+**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and a reaching-definitions engine; `frontends::rust::cfg` lowers Rust function bodies to CFGs over a documented subset (see `CFG_ASSUMPTIONS` in `frontends/src/rust/cfg.rs`). Variable identity is by name only. Liveness, use-def chains, interprocedural analysis, and other languages remain proposed.
 
 **Purpose:** Build control-flow graphs and track how values flow through the program.
 
@@ -206,7 +208,7 @@ Test not only whether the expected warning appears, but also whether its evidenc
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. No implementation exists.
+This document is based on the accompanying technical blueprint, plus the reaching-definitions increment noted above (implemented 2026-12-06).
 
 ## Last updated
 

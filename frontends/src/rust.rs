@@ -13,6 +13,8 @@ use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{Comment, Position, Symbol, SymbolKind, TextRange, Tier};
 
+pub mod cfg;
+
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
 
@@ -55,6 +57,12 @@ impl RustFile {
     /// The syntax tree's root node kind (e.g. `source_file`).
     pub fn root_kind(&self) -> &'static str {
         self.tree.root_node().kind()
+    }
+
+    /// S-expression rendering of the syntax tree, for debugging and
+    /// tests that assert on parse shape.
+    pub fn to_sexp(&self) -> String {
+        self.tree.root_node().to_sexp()
     }
 
     /// All symbol declarations in the file, in source order (Tier 2).

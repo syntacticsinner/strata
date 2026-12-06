@@ -3,8 +3,11 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
+use strata_core::dataflow::reaching_definitions;
+use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, scan};
 use strata_frontends::model::{Symbol, SymbolKind};
+use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
 fn usage() -> ! {
@@ -16,6 +19,8 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
+    eprintln!("  dataflow <file.rs> [--db <path>]");
+    eprintln!("                           run reaching-definitions on a Rust file");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -186,6 +191,110 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Some("dataflow") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let path = Path::new(&path);
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                eprintln!("error: dataflow currently supports .rs files only");
+                return ExitCode::FAILURE;
+            }
+            let file = match RustFile::parse(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error reading {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            if file.has_error() {
+                eprintln!("warning: {} contains syntax errors", path.display());
+            }
+
+            let store = match &db_path {
+                Some(p) => match FactStore::open(Path::new(p)) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("error opening fact store {}: {e}", p);
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let provenance = Provenance {
+                source: path.display().to_string(),
+                producer: "reaching-definitions".to_string(),
+                configuration: None,
+                assumptions: CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+            };
+
+            let mut total = 0usize;
+            for graph in function_graphs(&file) {
+                let results = reaching_definitions(&graph);
+                if results.is_empty() {
+                    continue;
+                }
+                println!("function {}", graph.name);
+                for r in &results {
+                    total += 1;
+                    println!(
+                        "  use '{}' at {}:{}",
+                        r.variable,
+                        r.use_pos.row + 1,
+                        r.use_pos.col
+                    );
+                    if r.reaching.is_empty() {
+                        println!("    <- no reaching definition");
+                    }
+                    for d in &r.reaching {
+                        println!(
+                            "    <- def '{}' at {}:{}",
+                            d.variable,
+                            d.pos.row + 1,
+                            d.pos.col
+                        );
+                    }
+                    if let Some(s) = &store {
+                        let fact = Fact::ReachingDefinition {
+                            analysis: "reaching-definitions".to_string(),
+                            function: r.function.clone(),
+                            variable: r.variable.clone(),
+                            use_row: r.use_pos.row,
+                            use_col: r.use_pos.col,
+                            reaching: r
+                                .reaching
+                                .iter()
+                                .map(|d| DefSite {
+                                    variable: d.variable.clone(),
+                                    row: d.pos.row,
+                                    col: d.pos.col,
+                                })
+                                .collect(),
+                            provenance: provenance.clone(),
+                        };
+                        if let Err(e) = s.insert(&fact) {
+                            eprintln!("error storing fact: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            println!("{} reaching-definition results", total);
+            if store.is_some() {
+                println!("facts stored in {}", db_path.unwrap());
+            }
+            ExitCode::SUCCESS
         }
         Some("version") => {
             println!("strata {}", env!("CARGO_PKG_VERSION"));

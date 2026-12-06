@@ -156,6 +156,8 @@ Choose a sample project that has:
 - Results stored with provenance
 - Test suite
 
+**Status:** Complete — `core::dataflow` provides a language-agnostic per-function CFG (`FunctionGraph`) and a reaching-definitions engine. `frontends::rust::cfg` lowers Rust `function_item`s (free functions and `impl` methods) to CFGs, supporting `let`/destructuring, assignments, `if`/`else if`/`else`, `if let`/`while let`, `match` with guards, `for`/`while`/`loop`, `break`/`continue`, and `return`; documented limitations are exposed as `CFG_ASSUMPTIONS` and attached to fact provenance. Results are stored via `Fact::ReachingDefinition` (fact type `reaching_definition`) and exposed through `strata dataflow <file.rs> [--db <path>]`. Variable identity is by name only; liveness, use-def chains, and other languages are deferred.
+
 ### 1.8 Workflow-level concept definition
 - Define a simple concept (e.g., "request handler" or "data transformer")
 - Write executable rules for the concept

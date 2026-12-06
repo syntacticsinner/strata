@@ -5,6 +5,7 @@
 //! infrastructure described in `docs/architecture/overview.md`.
 
 pub mod build;
+pub mod dataflow;
 pub mod fact_store;
 pub mod graph;
 pub mod scan;
