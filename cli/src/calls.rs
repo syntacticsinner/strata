@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use strata_core::config::ProjectConfig;
 use strata_core::fact_store::{Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_frontends::callgraph::CallGraph;
@@ -59,6 +60,8 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
 }
 
 /// Store every call edge as a `call_edge` fact tagged with `variant`.
+/// When `config` is present, its path and content fingerprint are recorded
+/// in each fact's provenance assumptions.
 pub fn store_call_edges(
     store: &FactStore,
     root: &Path,
@@ -66,12 +69,17 @@ pub fn store_call_edges(
     producer: &str,
     assumptions: &[&str],
     variant: &Variant,
+    config: Option<&ProjectConfig>,
 ) -> Result<(), rusqlite::Error> {
+    let mut all_assumptions: Vec<String> = assumptions.iter().map(|s| s.to_string()).collect();
+    if let Some(cfg) = config {
+        all_assumptions.push(cfg.provenance_assumption());
+    }
     let provenance = Provenance {
         source: root.display().to_string(),
         producer: producer.to_string(),
         configuration: None,
-        assumptions: assumptions.iter().map(|s| s.to_string()).collect(),
+        assumptions: all_assumptions,
     };
     for edge in &graph.edges {
         store.insert_with_variant(

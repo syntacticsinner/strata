@@ -61,9 +61,10 @@ Define an optional `strata.toml` project configuration file:
   because Strata's output feeds provenance and diffing, not personal
   editing preferences.
 - **Provenance:** the config path and a stable FNV-1a 64-bit content
-  fingerprint are recorded in fact provenance assumptions (implemented
-  for `concept_classification` facts; extending to other producers is
-  follow-up work).
+  fingerprint (`ProjectConfig::provenance_assumption`) are recorded in
+  fact provenance assumptions for all CLI fact producers
+  (`concept_classification`, `call_edge`, `language_version`, and the
+  four data-flow fact types).
 - **CLI:** `strata scan` and the profile-building commands
   (`concepts`, `query`, `diff`) apply `extra_excludes` automatically;
   `strata config <dir>` prints the discovered config.

@@ -260,6 +260,16 @@ impl ProjectConfig {
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
+
+    /// Provenance assumption string recording that this config influenced
+    /// the analysis, for appending to `Provenance::assumptions`.
+    pub fn provenance_assumption(&self) -> String {
+        format!(
+            "project config {} (fingerprint {:016x})",
+            self.path.display(),
+            self.fingerprint
+        )
+    }
 }
 
 /// Whether `dir` is a VCS working-copy root (`.git` may be a file for
