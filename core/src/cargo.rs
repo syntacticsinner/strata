@@ -5,7 +5,8 @@
 //! (lib/bins/examples/tests/benches — explicit tables plus Cargo's
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
 //! optional, path/git/workspace sources), features, target
-//! `required-features` gating, and `[patch.<registry>]` overrides.
+//! `required-features` gating, `[patch.<registry>]` overrides, and
+//! `[profile.<name>]` scalar settings.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
@@ -146,6 +147,10 @@ pub struct CargoModel {
     pub features: BTreeMap<String, Vec<String>>,
     /// `[patch.<registry>]` entries, sorted by (registry, name).
     pub patches: Vec<Patch>,
+    /// `[profile.<name>]` build profiles: setting name -> scalar value
+    /// rendered as a string. Nested `package.*`/`build-override` tables
+    /// are not modeled.
+    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl CargoModel {
@@ -416,7 +421,36 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
         .patches
         .sort_by(|a, b| (&a.registry, &a.name).cmp(&(&b.registry, &b.name)));
 
+    // `[profile.<name>]` tables: scalar settings only (opt-level,
+    // debug, lto, codegen-units, panic, ...). `package.*` override
+    // tables contain nested tables and are skipped.
+    if let Some(profiles) = table.get("profile").and_then(|v| v.as_table()) {
+        for (name, settings) in profiles {
+            if let Some(t) = settings.as_table() {
+                let mut map = BTreeMap::new();
+                for (k, v) in t {
+                    if let Some(s) = scalar_string(v) {
+                        map.insert(k.clone(), s);
+                    }
+                }
+                model.profiles.insert(name.clone(), map);
+            }
+        }
+    }
+
     model
+}
+
+/// Render a scalar TOML value as a string; tables and arrays return
+/// `None` (not modeled for profile settings).
+fn scalar_string(v: &toml::Value) -> Option<String> {
+    match v {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        toml::Value::Float(f) => Some(f.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 /// Resolve `workspace = true` specs in `model` against the workspace
@@ -1087,6 +1121,44 @@ anyhow = { git = "https://example.com/anyhow", rev = "abc123" }
                 detail: "rev=abc123".to_string(),
             }
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_profiles() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-prof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "profs"
+version = "0.1.0"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.profiles.len(), 2);
+        let dev = &model.profiles["dev"];
+        assert_eq!(dev.get("opt-level").map(String::as_str), Some("0"));
+        assert_eq!(dev.get("debug").map(String::as_str), Some("true"));
+        // The package."*" override table is nested and skipped.
+        assert!(!dev.contains_key("package"));
+        let release = &model.profiles["release"];
+        assert_eq!(release.get("lto").map(String::as_str), Some("fat"));
+        assert_eq!(release.get("codegen-units").map(String::as_str), Some("1"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

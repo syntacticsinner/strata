@@ -411,6 +411,14 @@ fn main() -> ExitCode {
                             );
                         }
                     }
+                    if !model.profiles.is_empty() {
+                        println!("{} profiles", model.profiles.len());
+                        for (name, settings) in &model.profiles {
+                            let flat: Vec<String> =
+                                settings.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            println!("  {name}: {}", flat.join(", "));
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
