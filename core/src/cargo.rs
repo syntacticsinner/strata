@@ -4,7 +4,8 @@
 //! [`CargoModel`]: package metadata, workspace members, targets
 //! (lib/bins/examples/tests/benches — explicit tables plus Cargo's
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
-//! optional, path/git/workspace sources), and features.
+//! optional, path/git/workspace sources), features, and target
+//! `required-features` gating.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
@@ -33,6 +34,9 @@ pub struct CargoTarget {
     pub name: String,
     /// Path relative to the manifest directory.
     pub path: PathBuf,
+    /// `required-features` gating: the target builds only when all listed
+    /// features are enabled. Empty for auto-discovered targets.
+    pub required_features: Vec<String>,
 }
 
 /// Kind of Cargo target.
@@ -201,6 +205,7 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                 kind: TargetKind::Lib,
                 name,
                 path: PathBuf::from(path),
+                required_features: str_list(lib.get("required-features")),
             });
         } else if dir.join("src/lib.rs").is_file() {
             // Lib target names are the package name with dashes -> underscores.
@@ -208,6 +213,7 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                 kind: TargetKind::Lib,
                 name: crate_name.replace('-', "_"),
                 path: PathBuf::from("src/lib.rs"),
+                required_features: Vec::new(),
             });
         }
     }
@@ -231,7 +237,12 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                         .and_then(|v| v.as_str())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| default_target_path(kind, &name));
-                    model.targets.push(CargoTarget { kind, name, path });
+                    model.targets.push(CargoTarget {
+                        kind,
+                        name,
+                        path,
+                        required_features: str_list(t.get("required-features")),
+                    });
                 }
             }
         }
@@ -246,6 +257,7 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                         kind,
                         name: crate_name.clone(),
                         path: PathBuf::from("src/main.rs"),
+                        required_features: Vec::new(),
                     });
                 }
                 if let Ok(entries) = fs::read_dir(dir.join("src/bin")) {
@@ -260,6 +272,7 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                                 kind,
                                 name,
                                 path: PathBuf::from("src/bin").join(p.file_name().unwrap()),
+                                required_features: Vec::new(),
                             });
                         }
                     }
@@ -284,6 +297,7 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                                 kind,
                                 name,
                                 path: PathBuf::from(dir_name).join(p.file_name().unwrap()),
+                                required_features: Vec::new(),
                             });
                         }
                     }
@@ -474,6 +488,17 @@ fn workspace_manifest_path(model: &CargoModel, member: &toml::Value) -> Option<P
             return None;
         }
     }
+}
+
+/// String array from a TOML value (`required-features`, feature lists).
+fn str_list(v: Option<&toml::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn default_target_path(kind: TargetKind, name: &str) -> PathBuf {
@@ -672,6 +697,46 @@ path = "src/main.rs"
                 "missing bin {name}"
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_target_required_features() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-reqfeat-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("src/bin/gated.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "reqfeat"
+version = "0.1.0"
+
+[features]
+extra = []
+
+[[bin]]
+name = "gated"
+path = "src/bin/gated.rs"
+required-features = ["extra"]
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        let gated = model
+            .targets
+            .iter()
+            .find(|t| t.name == "gated")
+            .expect("gated bin");
+        assert_eq!(gated.required_features, vec!["extra".to_string()]);
+        // Auto-discovered targets carry no gate.
+        let main = model
+            .targets
+            .iter()
+            .find(|t| t.name == "reqfeat")
+            .expect("main bin");
+        assert!(main.required_features.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
