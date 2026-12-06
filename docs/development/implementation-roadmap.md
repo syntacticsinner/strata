@@ -249,6 +249,8 @@ After the vertical slice works for one project:
 - Add export/import capabilities
 - Add configuration management
 
+**Status:** Started — fact-store export/import implemented: `FactStore::export_facts`/`import_facts` preserve rows verbatim (lossless across fact types), exposed as `strata export <facts.db>` (JSON to stdout) and `strata import <facts.db> <file.json>` via `cli::facts`. Configuration management remains.
+
 ### 2.7 Semantic fabric foundations (from 2026-12-06 scaling audit)
 - Promote `no-universal-ir` decision and define the canonical "language semantic model" schema in `core` (symbols, imports, call sites, doc comments) that frontends lower into — before adding language #4
 - Add a `Variant`/configuration dimension (platform, feature flags, build type, language/tool version) to `core`; tag facts by variant instead of enumerating combinations
