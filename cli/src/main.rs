@@ -26,7 +26,7 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
-    eprintln!("  versions <dir>            detect declared language/toolchain versions");
+    eprintln!("  versions <dir> [--db <path>]  detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
@@ -283,8 +283,15 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut db_path: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
             }
             match versions::detect_versions(Path::new(&path)) {
                 Ok(found) => {
@@ -297,6 +304,39 @@ fn main() -> ExitCode {
                             v.kind.name(),
                             v.source.display()
                         );
+                    }
+                    if let Some(p) = &db_path {
+                        match FactStore::open(Path::new(p)) {
+                            Ok(store) => {
+                                let root = Path::new(&path);
+                                for v in &found {
+                                    let fact = Fact::LanguageVersion {
+                                        name: v.name.clone(),
+                                        version: v.version.clone(),
+                                        kind: v.kind.name().to_string(),
+                                        source_file: v.source.display().to_string(),
+                                        provenance: Provenance {
+                                            source: v.source.display().to_string(),
+                                            producer: "version-detection".to_string(),
+                                            configuration: None,
+                                            assumptions: vec![format!(
+                                                "declared in repository {}",
+                                                root.display()
+                                            )],
+                                        },
+                                    };
+                                    if let Err(e) = store.insert(&fact) {
+                                        eprintln!("error storing fact: {e}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                                eprintln!("facts stored in {p}");
+                            }
+                            Err(e) => {
+                                eprintln!("error opening fact store {p}: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
                     }
                     ExitCode::SUCCESS
                 }

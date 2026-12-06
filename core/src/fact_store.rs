@@ -134,6 +134,18 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// A declared language or toolchain version (roadmap 2.7).
+    LanguageVersion {
+        /// Language or tool name (e.g., `rust`, `python`, `go`).
+        name: String,
+        /// Declared version requirement as written.
+        version: String,
+        /// What the version constrains: `language` or `toolchain`.
+        kind: String,
+        /// File the declaration was found in.
+        source_file: String,
+        provenance: Provenance,
+    },
     /// A concept classification result for one entity.
     ConceptClassification {
         /// Concept name (e.g., "data-transformer").
@@ -344,6 +356,23 @@ impl FactStore {
                     "callee_text": callee_text,
                     "callee": callee,
                     "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::LanguageVersion {
+                name,
+                version,
+                kind,
+                source_file,
+                provenance,
+            } => (
+                "language_version",
+                serde_json::json!({
+                    "name": name,
+                    "version": version,
+                    "kind": kind,
+                    "source_file": source_file
                 })
                 .to_string(),
                 provenance,
@@ -649,6 +678,23 @@ impl FactStore {
                     col: value["position"]["col"]
                         .as_u64()
                         .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "language_version" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse language_version fact: {}", e))?;
+                Ok(Fact::LanguageVersion {
+                    name: value["name"].as_str().ok_or("missing name")?.to_string(),
+                    version: value["version"]
+                        .as_str()
+                        .ok_or("missing version")?
+                        .to_string(),
+                    kind: value["kind"].as_str().ok_or("missing kind")?.to_string(),
+                    source_file: value["source_file"]
+                        .as_str()
+                        .ok_or("missing source_file")?
+                        .to_string(),
                     provenance,
                 })
             }
@@ -985,6 +1031,62 @@ mod tests {
                 assert_eq!(p.producer, "dead-stores");
             }
             _ => panic!("expected dead_store fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_language_version_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Cargo.toml".to_string(),
+            producer: "version-detection".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+
+        store
+            .insert(&Fact::LanguageVersion {
+                name: "rust".to_string(),
+                version: "2021".to_string(),
+                kind: "language".to_string(),
+                source_file: "Cargo.toml".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::LanguageVersion {
+                name: "rust".to_string(),
+                version: "1.80.0".to_string(),
+                kind: "toolchain".to_string(),
+                source_file: "rust-toolchain.toml".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("language_version").unwrap();
+        assert_eq!(facts.len(), 2);
+        match &facts[0] {
+            Fact::LanguageVersion {
+                name,
+                version,
+                kind,
+                source_file,
+                provenance: p,
+            } => {
+                assert_eq!(name, "rust");
+                assert_eq!(version, "2021");
+                assert_eq!(kind, "language");
+                assert_eq!(source_file, "Cargo.toml");
+                assert_eq!(p.producer, "version-detection");
+            }
+            _ => panic!("expected language_version fact"),
+        }
+        match &facts[1] {
+            Fact::LanguageVersion { kind, version, .. } => {
+                assert_eq!(kind, "toolchain");
+                assert_eq!(version, "1.80.0");
+            }
+            _ => panic!("expected language_version fact"),
         }
     }
 
