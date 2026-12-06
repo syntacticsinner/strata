@@ -38,10 +38,15 @@ consecutively.
   `docs/development/testing.md` for test expectations, and
   `docs/decisions/branching-strategy.md` for branches and commits.
 - Never perform destructive operations (force-push, history rewrite, deleting
-  data/files you didn't create). If one seems necessary, skip it and record it
-  as a blocker instead.
-- Commit with conventional commits. Do not push unless the docs explicitly call
-  for it.
+  data/files you didn't create, dropping branches with unmerged work). If one
+  seems necessary, skip it and record it as a blocker instead.
+- Follow `docs/decisions/branching-strategy.md`: commit messages, branches, and
+  PRs all use the repo's conventions (conventional commits, `feature/`/`fix/`
+  prefixes). Work on feature branches, push them, and open pull requests with
+  `gh pr create` using the PR template.
+- You are authorized to merge your own PRs once CI checks pass (or immediately
+  if no CI is configured yet). Merge, then start the next task from a fresh
+  branch off updated `main`. Do not push directly to `main`.
 
 ## Token economy
 
@@ -65,7 +70,9 @@ half-finished work to save tokens:
 2. Implement it.
 3. Write and run tests plus verification steps per `docs/development/testing.md`
    and `CONTRIBUTING.md` (build, clippy, fmt once the toolchain exists).
-4. Commit focused changes with a conventional commit message.
+4. Commit focused changes with a conventional commit message, push the branch,
+   and open a PR. Merge it once checks pass (or immediately if no CI exists),
+   then continue from updated `main`.
 5. Update affected docs before moving to the next item.
 
 ## When to stop
