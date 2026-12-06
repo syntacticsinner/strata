@@ -5,6 +5,7 @@
 //! tier so "parsed" is never confused with "semantically understood".
 
 pub mod callgraph;
+pub mod go;
 pub mod model;
 pub mod project;
 pub mod python;

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, cargo, scan};
+use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::python::cfg::{
     function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
@@ -24,7 +25,7 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]"
     );
@@ -266,11 +267,15 @@ fn main() -> ExitCode {
                 usage();
             };
             let path = Path::new(&path);
-            let is_python = path.extension().and_then(|e| e.to_str()) == Some("py");
-            let result = if is_python {
-                PythonFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
-            } else {
-                RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+            let ext = path.extension().and_then(|e| e.to_str());
+            let result = match ext {
+                Some("py") => {
+                    PythonFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                Some("go") => {
+                    GoFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
             match result {
                 Ok((has_error, symbols, _comments)) => {
