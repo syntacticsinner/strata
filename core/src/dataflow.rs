@@ -5,7 +5,7 @@
 //! - A language-agnostic CFG representation (`FunctionGraph`) that
 //!   frontends produce from function bodies
 //! - Data-flow analyses: `reaching_definitions`, `liveness`,
-//!   `dead_stores`, and `use_def_chains`
+//!   `dead_stores`, `use_def_chains`, and `available_variables`
 //!
 //! The CFG is a standard basic-block graph: each block holds an ordered
 //! list of statements, each statement records variable uses (observed
@@ -429,6 +429,109 @@ pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
 
     results.sort_by_key(|d| (d.pos.row, d.pos.col));
     results
+}
+
+/// Available-variables results for one basic block: variables defined
+/// on *every* path to block entry/exit (a must-analysis, the
+/// variable-granularity form of classic available-expressions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockAvailable {
+    /// Index into `FunctionGraph::blocks`.
+    pub block: usize,
+    /// Variables defined on every path reaching block entry.
+    pub available_in: BTreeSet<String>,
+    /// Variables defined on every path reaching block exit.
+    pub available_out: BTreeSet<String>,
+}
+
+/// Run available-variables analysis over a function CFG.
+///
+/// Standard forward must-analysis: `in[b]` is the *intersection* of
+/// `out` sets of predecessors (a variable is available only when every
+/// path defines it); `out[b] = in[b] ∪ defined(b)`. Block statements are
+/// straight-line, so any definition in a block is on every path through
+/// it — redefinition does not remove availability (the variable remains
+/// definitely assigned). `in[entry]` is empty; unreachable blocks (no
+/// predecessors) get the universe of all mentioned variables as their
+/// `in` set, the standard must-analysis boundary. Variable identity is
+/// by name, matching the rest of this module.
+pub fn available_variables(func: &FunctionGraph) -> Vec<BlockAvailable> {
+    // Universe: every variable mentioned anywhere (the must-boundary).
+    let mut universe = BTreeSet::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for u in &stmt.uses {
+                universe.insert(u.variable.clone());
+            }
+            for d in &stmt.defs {
+                universe.insert(d.variable.clone());
+            }
+        }
+    }
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    let defined: Vec<BTreeSet<String>> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            b.statements
+                .iter()
+                .flat_map(|s| s.defs.iter().map(|d| d.variable.clone()))
+                .collect()
+        })
+        .collect();
+
+    // Must-analyses iterate from the top (universe): intersection can
+    // only shrink sets, so starting empty would under-approximate.
+    let mut ins: Vec<BTreeSet<String>> = vec![universe.clone(); func.blocks.len()];
+    let mut outs: Vec<BTreeSet<String>> = vec![universe.clone(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            // in[b] = intersection of predecessor outs; entry and
+            // unreachable blocks get the boundary value.
+            let new_in = if block.id == func.entry || preds[block.id].is_empty() {
+                if block.id == func.entry {
+                    BTreeSet::new()
+                } else {
+                    universe.clone()
+                }
+            } else {
+                let mut it = preds[block.id].iter();
+                let mut inter = outs[*it.next().unwrap()].clone();
+                for &p in it {
+                    inter = inter.intersection(&outs[p]).cloned().collect();
+                }
+                inter
+            };
+            let mut new_out = new_in.clone();
+            new_out.extend(defined[block.id].iter().cloned());
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    func.blocks
+        .iter()
+        .map(|b| BlockAvailable {
+            block: b.id,
+            available_in: ins[b.id].clone(),
+            available_out: outs[b.id].clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1009,5 +1112,125 @@ mod tests {
         assert_eq!(chains[0].uses.len(), 2);
         assert_eq!(chains[0].uses[0].pos, pos(1));
         assert_eq!(chains[0].uses[1].pos, pos(2));
+    }
+
+    /// Both branches define x: x is available at the join.
+    #[test]
+    fn available_vars_when_all_paths_define() {
+        // 0 -> 1 (then, defs x), 2 (else, defs x); 1,2 -> 3 (join)
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 1)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(2, "x", 2)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let avail = available_variables(&func);
+        let join = avail.iter().find(|a| a.block == 3).unwrap();
+        assert!(join.available_in.contains("x"));
+    }
+
+    /// Only one branch defines x: x is NOT available at the join.
+    #[test]
+    fn available_vars_requires_all_paths() {
+        // 0 -> 1 (defs x), 2 (empty); 1,2 -> 3
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 1)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let avail = available_variables(&func);
+        let join = avail.iter().find(|a| a.block == 3).unwrap();
+        assert!(!join.available_in.contains("x"));
+        // Redefinition does not remove availability: after block 3's
+        // successor defines x again it stays available.
+        let entry = avail.iter().find(|a| a.block == 0).unwrap();
+        assert!(entry.available_in.is_empty());
+    }
+
+    /// Loop: a variable defined before the loop stays available inside
+    /// it; one defined only in the body does not reach the header's
+    /// first-iteration entry... it does via the back edge only if all
+    /// preds agree — the pre-header path lacks it, so it is not
+    /// available at the header.
+    #[test]
+    fn available_vars_across_loop() {
+        // 0 defs a -> 1 (head); 1 -> 2 (body defs b), 3 (exit)
+        // 2 -> 1 ; 3 uses a and b
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "a", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![2, 3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(2, "b", 2)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("a", 3), use_("b", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let avail = available_variables(&func);
+        let head = avail.iter().find(|a| a.block == 1).unwrap();
+        assert!(head.available_in.contains("a"));
+        // b is defined in the body but the entry->head path never
+        // defines it, so it is not available at the head.
+        assert!(!head.available_in.contains("b"));
+        let exit = avail.iter().find(|a| a.block == 3).unwrap();
+        assert!(exit.available_in.contains("a"));
+        assert!(!exit.available_in.contains("b"));
     }
 }
