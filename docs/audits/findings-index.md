@@ -14,12 +14,16 @@ This index provides a centralized view of all audit findings, their status, and 
 
 | ID | Finding | Affected Area | Type | Impact | Likelihood | Status | Follow-up |
 |----|---------|---------------|------|--------|------------|--------|-----------|
-| — | No findings yet | — | — | — | — | — | — |
+| F1 | No platform/variant model; conditional compilation parsed unconditionally | core, frontends | Risk | High | Certain (as analyses deepen) | Open | Add `Variant`/`Config` dimension to core; tag facts by variant |
+| F2 | Convergence debt: no canonical semantic-model schema; per-frontend extraction duplicated | frontends, cli, core::concepts | Risk | High | Certain at language #4 | Open | Extract shared semantic-model types into core before next frontend |
+| F3 | No language/tool version awareness (edition, requires-python, cmake_minimum_required unused) | core, frontends | Gap | Medium | Certain | Open | Record versions as facts; model differences as capability facts under variant model |
+
+*Source: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md)*
 
 ## Summary statistics
 
-**Total findings:** 0
-**Open:** 0
+**Total findings:** 3
+**Open:** 3
 **In progress:** 0
 **Resolved:** 0
 **Wontfix:** 0
@@ -27,7 +31,8 @@ This index provides a centralized view of all audit findings, their status, and 
 
 **By type:**
 - Observed defects: 0
-- Risks: 0
+- Risks: 2
+- Gaps: 1
 - Design questions: 0
 - Missing evidence: 0
 - Improvement opportunities: 0
