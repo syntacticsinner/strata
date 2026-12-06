@@ -182,6 +182,8 @@ Choose a sample project that has:
 - Evidence visualization
 - Test cases
 
+**Status:** Complete — `EntityProfile`s now carry `EntityLocation`s (file + optional source range), and `core::concepts::query` joins classifications with locations under a `QueryFilter` (concept, verdict, entity kind). `strata query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` prints each hit as concept → verdict → `file:lines` with the matched evidence chain and an optional capped source excerpt. On the fixture, `--concept data-transformer --verdict match --kind function` navigates to `app/src/lib.rs:9-17` (`transform_record`) and `scripts/report.py:8-17` (`main`). Symbol-level (intra-file) navigation and persisted query results are deferred.
+
 ### 1.10 Version-to-version semantic comparison
 - Implement semantic diff between two revisions
 - Compare the sample project at two revisions

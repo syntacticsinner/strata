@@ -20,7 +20,10 @@ use std::io;
 use std::path::Path;
 
 use strata_core::build::BuildModel;
-use strata_core::concepts::{self, Classification, EntityKind, EntityProfile, EntityRef, Verdict};
+use strata_core::concepts::{
+    self, Classification, EntityKind, EntityLocation, EntityProfile, EntityRef, QueryFilter,
+    SourceRange, Verdict,
+};
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
 use strata_frontends::model::{Comment, Symbol, SymbolKind};
@@ -124,6 +127,10 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             required_by: required_by.clone(),
             generated,
             entry_point,
+            location: Some(EntityLocation {
+                file: rel.clone(),
+                range: None,
+            }),
         });
 
         // Function entities for parsed languages.
@@ -159,6 +166,15 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 required_by: required_by.clone(),
                 generated,
                 entry_point: entry_point && sym.name == "main",
+                location: Some(EntityLocation {
+                    file: rel.clone(),
+                    range: Some(SourceRange {
+                        start_row: sym.range.start_row,
+                        start_col: sym.range.start_col,
+                        end_row: sym.range.end_row,
+                        end_col: sym.range.end_col,
+                    }),
+                }),
             });
         }
     }
@@ -430,6 +446,78 @@ pub fn print_classifications(classifications: &[Classification]) {
     }
 }
 
+/// An owned query result for display (classifications borrow profiles, so
+/// results are cloned out of the query).
+pub struct QueryResult {
+    pub classification: Classification,
+    pub location: Option<EntityLocation>,
+    /// The entity's source text.
+    pub source: String,
+}
+
+/// Run the full pipeline and return query hits matching `filter`.
+pub fn query_repository(root: &Path, filter: &QueryFilter) -> io::Result<Vec<QueryResult>> {
+    let ctx = load_context(root)?;
+    let profiles = build_profiles(&ctx);
+    let classifications = concepts::classify(&concepts::builtin_definitions(), &profiles);
+    Ok(concepts::query(&classifications, &profiles, filter)
+        .into_iter()
+        .map(|h| QueryResult {
+            classification: h.classification.clone(),
+            location: h.location.cloned(),
+            source: h.source.to_string(),
+        })
+        .collect())
+}
+
+/// Print query results as a concept-to-code navigation listing: each hit
+/// shows the verdict, concept, source location, and the evidence chain.
+/// With `show_source`, a capped excerpt of the entity's source is printed.
+pub fn print_query_results(results: &[QueryResult], show_source: bool) {
+    println!("{} query results", results.len());
+    for r in results {
+        let c = &r.classification;
+        let loc = r
+            .location
+            .as_ref()
+            .map(|l| l.display())
+            .unwrap_or_else(|| c.entity.id.clone());
+        println!(
+            "[{}] {} — {} ({} v{})",
+            c.verdict.as_str(),
+            c.concept,
+            loc,
+            c.entity.id,
+            c.concept_version
+        );
+        // Evidence chain: satisfied required evidence, then supporting hits.
+        for e in c
+            .required
+            .iter()
+            .filter(|e| e.matched)
+            .chain(c.supporting.iter())
+        {
+            println!("    + {}", e.description);
+        }
+        for e in c.counterevidence.iter() {
+            println!("    ! counterevidence: {}", e.description);
+        }
+        if !c.alternatives.is_empty() {
+            println!("    alternatives: {}", c.alternatives.join(", "));
+        }
+        if show_source {
+            let excerpt: Vec<&str> = r.source.lines().take(20).collect();
+            for line in &excerpt {
+                println!("    | {line}");
+            }
+            let total = r.source.lines().count();
+            if total > excerpt.len() {
+                println!("    | ... ({total} lines total)");
+            }
+        }
+    }
+}
+
 /// Store classifications as facts in the given fact store.
 pub fn store_classifications(
     store: &FactStore,
@@ -532,6 +620,41 @@ mod tests {
             .find(|p| p.entity.id == "file:app/src/lib.rs")
             .unwrap();
         assert!(lib.stages.is_empty());
+    }
+
+    #[test]
+    fn query_navigates_from_concept_to_source() {
+        let filter = QueryFilter {
+            concept: Some("data-transformer".to_string()),
+            verdict: Some(Verdict::Match),
+            entity_kind: None,
+        };
+        let results = query_repository(&fixture(), &filter).unwrap();
+        assert_eq!(results.len(), 4);
+
+        let transform = results
+            .iter()
+            .find(|r| r.classification.entity.id.contains("transform_record"))
+            .expect("transform_record hit");
+        let loc = transform.location.as_ref().unwrap();
+        assert_eq!(loc.file, "app/src/lib.rs");
+        assert!(loc.range.is_some());
+        // Evidence chain is present on the hit.
+        assert!(transform.classification.required.iter().any(|e| e.matched));
+        // Source excerpt is available for drill-down.
+        assert!(transform.source.contains("split_once"));
+
+        // Kind filter narrows to functions only.
+        let filter = QueryFilter {
+            concept: Some("data-transformer".to_string()),
+            verdict: Some(Verdict::Match),
+            entity_kind: Some("function".to_string()),
+        };
+        let results = query_repository(&fixture(), &filter).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|r| r.classification.entity.kind == EntityKind::Function));
     }
 
     #[test]
