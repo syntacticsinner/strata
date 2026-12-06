@@ -124,8 +124,10 @@ scanner now does too (implemented alongside this decision): per-directory
 `.ignore` taking precedence within a directory and deeper files
 overriding shallower ones. `strata.toml` `extra_excludes` remains
 additive-only on top — it can exclude but never re-include what ignore
-files exclude. Global gitignore and `.git/info/exclude` sources, and
-ignore files above the scan root, are not yet consulted.
+files exclude. Since then the scanner also honors git's global
+`core.excludesFile` and the enclosing repository's `.git/info/exclude`
+(both lower precedence than any `.gitignore`); ignore files above the
+scan root other than those two sources are still not consulted.
 
 ## Consequences and trade-offs
 
@@ -146,9 +148,9 @@ ignore files above the scan root, are not yet consulted.
   in analyzed repos produce warnings users must learn to read.
 - `strata.toml` inside an analyzed repo is itself scanned as a TOML file
   (harmless, but visible in inventories).
-- Gitignore-style matching without full git semantics (global gitignore,
-  `.git/info/exclude`, and ignore files above the scan root are not yet
-  consulted; per-directory `.gitignore`/`.ignore` files are honored).
+- Gitignore-style matching covers git's global `core.excludesFile` and
+  `.git/info/exclude` (lower precedence than `.gitignore`); ignore
+  files above the scan root other than those sources are not consulted.
 
 ### Trade-offs
 
