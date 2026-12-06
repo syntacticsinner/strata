@@ -16,9 +16,10 @@
 //!   calling file and `name` is one of its methods.
 //! - `self.name(...)`: resolves to a method of the caller's own impl
 //!   type in the same file.
+//! - `use path as alias` function imports resolve under their alias.
 //! - Everything else — external crates (`io::stdin()`), receivers other
-//!   than `self`, glob imports, `use ... as` aliases, and macro
-//!   invocations — is recorded as an unresolved call site.
+//!   than `self`, glob imports, module aliases, and macro invocations —
+//!   is recorded as an unresolved call site.
 //!
 //! Function entities are named `name` for free functions and
 //! `SelfType::name` for impl methods; entity ids are
@@ -136,8 +137,15 @@ impl RustProject {
                 for r in self.resolve_use(path, &sym.name) {
                     if r.symbol_kind == Some(SymbolKind::Function) {
                         if let Some(name) = &r.symbol {
+                            // `use path as alias` binds the alias; `as _`
+                            // imports are unnameable and skipped.
+                            let local = match &r.alias {
+                                Some(a) if a == "_" => continue,
+                                Some(a) => a.clone(),
+                                None => name.clone(),
+                            };
                             if let Some(entity) = function_entity(&self.files, &r.file, name) {
-                                map.insert(name.clone(), (r.file.clone(), entity));
+                                map.insert(local, (r.file.clone(), entity));
                             }
                         }
                     }
@@ -449,6 +457,32 @@ fn caller() { make(); }
         let callers = graph.callers_of(&target);
         assert_eq!(callers.len(), 1);
         assert!(callers[0].caller.ends_with("lib.rs::transform_record"));
+    }
+
+    #[test]
+    fn resolves_aliased_use_imports() {
+        let dir = std::env::temp_dir().join(format!("strata-cg-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "mod m;\nuse crate::m::f as g;\nuse crate::m::f as _;\nfn caller() { g(); f(); f2(); }\nfn f2() {}\n",
+        )
+        .unwrap();
+        let project = RustProject::load(&dir.join("lib.rs")).unwrap();
+        let graph = project.call_graph();
+
+        // `g()` resolves through the `as g` alias to `m.rs::f`.
+        let e = edge(&graph, "lib.rs::caller", "g");
+        assert!(e.callee.as_deref().unwrap().ends_with("m.rs::f"));
+        // `f()` does not resolve: `as _` binds no name.
+        let e = edge(&graph, "lib.rs::caller", "f");
+        assert_eq!(e.callee, None);
+        // Same-file `f2()` still resolves directly.
+        let e = edge(&graph, "lib.rs::caller", "f2");
+        assert!(e.callee.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub struct Resolution {
     /// Resolved symbol name, if the path ends in one.
     pub symbol: Option<String>,
     pub symbol_kind: Option<SymbolKind>,
+    /// Local binding name from a `use path as alias` declaration, if any.
+    /// `None` when the path is imported under its own final segment.
+    pub alias: Option<String>,
 }
 
 /// A loaded Rust crate: all reachable module files plus the module map.
@@ -121,6 +124,7 @@ impl RustProject {
     }
 
     fn resolve_single(&self, from_file: &Path, path: &str) -> Option<Resolution> {
+        let (path, alias) = split_use_alias(path);
         let mut segments: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
             return None;
@@ -163,6 +167,7 @@ impl RustProject {
                     module: base,
                     symbol: None,
                     symbol_kind: None,
+                    alias: alias.clone(),
                 });
             }
         }
@@ -176,6 +181,7 @@ impl RustProject {
                 module: base,
                 symbol: None,
                 symbol_kind: None,
+                alias: alias.clone(),
             });
         }
 
@@ -187,6 +193,7 @@ impl RustProject {
                 module: child_mod,
                 symbol: None,
                 symbol_kind: None,
+                alias: alias.clone(),
             });
         }
 
@@ -201,6 +208,7 @@ impl RustProject {
             module: base,
             symbol: symbol.as_ref().map(|s| s.name.clone()),
             symbol_kind: symbol.map(|s| s.kind),
+            alias,
         })
     }
 }
@@ -236,6 +244,22 @@ fn parent_module(module: &str) -> String {
         Some(i) => module[..i].to_string(),
         None => String::new(),
     }
+}
+
+/// Split a trailing `as <ident>` alias off a single use path
+/// (`crate::a::b as c` -> (`crate::a::b`, `Some("c")`)).
+fn split_use_alias(path: &str) -> (&str, Option<String>) {
+    let trimmed = path.trim();
+    if let Some(pos) = trimmed.rfind(" as ") {
+        let alias = trimmed[pos + 4..].trim();
+        let valid = !alias.is_empty()
+            && alias.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !alias.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if valid {
+            return (trimmed[..pos].trim_end(), Some(alias.to_string()));
+        }
+    }
+    (trimmed, None)
 }
 
 /// Split a use tree into single paths, expanding one level of `{a, b}`.
@@ -346,6 +370,18 @@ mod tests {
         let project = RustProject::load(&fixture("app/src/main.rs")).unwrap();
         assert_eq!(project.unresolved_modules.len(), 1);
         assert_eq!(project.unresolved_modules[0].1, "gen");
+    }
+
+    #[test]
+    fn resolves_use_alias() {
+        let project = RustProject::load(&fixture("app/src/lib.rs")).unwrap();
+        let lib = fixture("app/src/lib.rs");
+        let r = &project.resolve_use(&lib, "crate::format::format_name as fname")[0];
+        assert_eq!(r.symbol.as_deref(), Some("format_name"));
+        assert_eq!(r.alias.as_deref(), Some("fname"));
+        // Non-aliased imports report no alias.
+        let r = &project.resolve_use(&lib, "crate::format::format_name")[0];
+        assert_eq!(r.alias, None);
     }
 
     #[test]
