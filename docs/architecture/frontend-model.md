@@ -186,7 +186,7 @@ The platform should not depend on any one frontend's internal AST representation
 
 ## Compiler integrations
 
-For some languages, reliable semantic understanding depends on asking the actual compiler or using its internal data.
+For some languages, reliable semantic understanding depends on asking the actual compiler or using its internal data. Concrete per-language backends surveyed in [`../research/prior-art-open-source-projects.md`](../research/prior-art-open-source-projects.md): Go (`go/types`, `go/analysis`, gopls), C/C++ (libclang/libTooling, clangd), Python (`ast`/`symtable`, pyright, `ty`), Rust (rust-analyzer, rustdoc JSON, rustc internals), JS/TS (TypeScript compiler API — in flux during the 7.x rewrite), Java (javac plugins, JavaParser, JDT, Roslyn for C#).
 
 ### When to use compiler integration
 
@@ -258,7 +258,7 @@ Each language frontend should have a test suite including:
 
 ## Open questions
 
-- **Frontend prioritization:** Which languages to support first?
+- **Frontend prioritization:** Which languages to support first? Informal signal from [`../research/programming-language-landscape.md`](../research/programming-language-landscape.md): by usage, JavaScript/TypeScript, Java, and C/C++ are the largest coverage gaps; C/C++ has a head start via the CMake parser
 - **Compiler API availability:** Which compilers provide usable semantic export APIs?
 - **Generated code coverage:** How to handle the many code generators in practice?
 - **Tier granularity:** Are the five tiers sufficient, or should they be refined?
@@ -272,7 +272,7 @@ Each language frontend should have a test suite including:
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. No implementation exists.
+This document is based on the accompanying technical blueprint. Partial implementation exists (Rust, Python, and Go frontends); most of this document remains proposed.
 
 ## Last updated
 

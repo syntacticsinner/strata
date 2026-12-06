@@ -194,7 +194,7 @@ Test not only whether the expected warning appears, but also whether its evidenc
 
 ## Open questions
 
-- **Engine prioritization:** Which analyses to implement first?
+- **Engine prioritization:** Which analyses to implement first? Prior art surveyed in [`../research/prior-art-open-source-projects.md`](../research/prior-art-open-source-projects.md): CodeQL (facts + QL logic queries), Joern (code property graph + DSL + taint), Semgrep (source-only rules + dataflow), and Infer (separation logic) define the engine landscape; a declarative rule/query layer is worth evaluating early
 - **Precision profiles:** What default profiles to provide?
 - **Symbolic execution scope:** How to bound state explosion effectively?
 - **Theorem proving integration:** Which formal verification tools to integrate?

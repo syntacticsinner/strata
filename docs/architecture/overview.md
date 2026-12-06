@@ -149,7 +149,7 @@ The following questions remain open and should be resolved during implementation
 
 ## Evidence basis
 
-This architecture document is based on the accompanying technical blueprint. No implementation exists to verify these decisions.
+This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store, graph library, Rust/Python/Go frontends); most of this document remains proposed.
 
 ## Last updated
 

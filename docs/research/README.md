@@ -43,6 +43,9 @@ See [`../development/research-protocol.md`](../development/research-protocol.md)
 | Title | Question | Date | Related Decisions |
 |-------|----------|------|-------------------|
 | Git and GitHub Integration | How should Strata integrate git, GitHub CLI (gh), CI/CD, and release workflows? | 2026-12-06 | [`branching-strategy.md`](../decisions/branching-strategy.md) |
+| Programming Language Landscape | Which languages matter for Strata (implementation + frontend targets), what versions are common, and what do typical projects look like? | 2026-12-06 | [`core-platform-language.md`](../decisions/core-platform-language.md), [`variant-dimension.md`](../decisions/variant-dimension.md), [`canonical-semantic-model.md`](../decisions/canonical-semantic-model.md) |
+| Prior-Art Open-Source Projects | Which mature open-source systems (rust-analyzer, Glean, SCIP, Kythe, Joern, CodeQL/Semgrep/Infer, difftastic, Zoekt, stack-graphs, language-server ecosystems) map to Strata's milestones, and what should Strata learn or interoperate with? | 2026-12-06 | [`no-universal-ir.md`](../decisions/no-universal-ir.md), [`evidence-first.md`](../decisions/evidence-first.md), [`canonical-semantic-model.md`](../decisions/canonical-semantic-model.md), [`variant-dimension.md`](../decisions/variant-dimension.md) |
+| Real-World Corpus Projects | Which large open-source projects (Linux, Firefox/Thunderbird, Kubernetes, VS Code, Proton repos, etc.) should serve as Strata's real-world corpus/benchmark targets? | 2026-12-06 | [`sample-project.md`](../decisions/sample-project.md), [`variant-dimension.md`](../decisions/variant-dimension.md) |
 
 ## Creating a research note
 
@@ -90,7 +93,7 @@ Keep these distinct. Research notes go here. Project observations go in document
 
 ## Evidence basis
 
-No research notes have been created yet (repository is empty, no research conducted).
+Research notes exist for git/GitHub integration and the programming language landscape; the repository itself contains no analysis implementation beyond the documented workspace.
 
 ## Last updated
 
