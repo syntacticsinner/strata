@@ -46,7 +46,7 @@ Key characteristics:
 
 ## Current state
 
-The repository contains a Cargo workspace with `strata-core`, `strata-frontends`, and `strata-cli`, plus CI, fixtures, and the documentation foundation. Implemented today: repository scanning, Makefile/Cargo/CMake build-model parsing, generated-artifact detection, a SQLite fact store with provenance and JSON export/import, graph and data-flow analyses, Rust/Python/Go frontends, call graphs, concept classification and query, semantic diff, language/toolchain version detection, configuration variants, and `strata.toml` project configuration.
+The repository contains a Cargo workspace with `strata-core`, `strata-frontends`, and `strata-cli`, plus CI, fixtures, and the documentation foundation. Implemented today: repository scanning, Makefile/Cargo/CMake build-model parsing, generated-artifact detection, a SQLite fact store with provenance and JSON export/import, graph and data-flow analyses, Rust/Python/Go/C frontends, call graphs, concept classification and query, semantic diff, language/toolchain version detection, configuration variants, and `strata.toml` project configuration.
 
 All broader technical direction remains in the proposed state, based on the accompanying technical blueprint.
 

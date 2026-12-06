@@ -4,7 +4,7 @@ This document describes testing expectations and strategies for Strata. Mostly *
 
 ## Current state (2026-12-06, roadmap 1.11)
 
-- **Unit tests:** co-located `#[cfg(test)]` modules in every crate — scanner, Makefile/Cargo/CMake parsers, generated artifacts, fact store, graph, dataflow, concept engine, semantic diff, versions/variants/config, and the Rust/Python/Go frontends
+- **Unit tests:** co-located `#[cfg(test)]` modules in every crate — scanner, Makefile/Cargo/CMake parsers, generated artifacts, fact store, graph, dataflow, concept engine, semantic diff, versions/variants/config, and the Rust/Python/Go/C frontends
 - **Integration tests:** `cli/tests/integration.rs` runs the Phase 1 pipeline and early Phase 2 call-graph coverage end-to-end against `tests/fixtures/vertical-slice/` and `tests/fixtures/go-sample/` (scan → build → symbols → dataflow → calls → concepts → query → diff → fact store) with positive, negative, and ambiguous cases
 - **Fixture revisions:** `vertical-slice/` and pinned `vertical-slice-r2/` for diff tests; `cargo-sample/` and `go-sample/` cover manifest/module parsing and call graphs
 - **CI:** `cargo test` runs in `.github/workflows/ci.yml` on PRs and pushes to `main`

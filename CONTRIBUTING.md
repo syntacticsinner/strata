@@ -68,7 +68,7 @@ cargo fmt
 ```
 strata/
 ├── core/              # strata-core library (partial implementation)
-├── frontends/         # strata-frontends library: Rust/Python/Go (partial)
+├── frontends/         # strata-frontends library: Rust/Python/Go/C (partial)
 ├── cli/               # strata-cli library + `strata` binary (partial)
 ├── tests/             # Fixtures and integration tests
 ├── docs/              # Documentation

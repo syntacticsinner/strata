@@ -7,6 +7,7 @@ use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_core::{build, cargo, cmake, config, scan, versions};
+use strata_frontends::c::CFile;
 use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
 use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -31,7 +32,7 @@ fn usage() -> ! {
     eprintln!("  versions <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h>  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains] [--variant JSON]"
     );
@@ -516,6 +517,9 @@ fn main() -> ExitCode {
                 }
                 Some("go") => {
                     GoFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                Some("c") | Some("h") => {
+                    CFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
                 }
                 _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
