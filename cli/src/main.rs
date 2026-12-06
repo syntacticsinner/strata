@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use strata_core::dataflow::{liveness, reaching_definitions};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
-use strata_core::{build, scan};
+use strata_core::{build, cargo, scan};
 use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
@@ -19,6 +19,7 @@ fn usage() -> ! {
     eprintln!("  scan <path>              scan a repository and print a file inventory");
     eprintln!("  build <makefile> [--set K=V]...");
     eprintln!("                           parse a Makefile and print the build model");
+    eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  dataflow <file.rs> [--db <path>] [--analysis reaching-definitions|liveness]");
@@ -32,6 +33,21 @@ fn usage() -> ! {
     eprintln!("  diff <dir-a> <dir-b>   semantic diff between two project revisions");
     eprintln!("  version                  print the version");
     std::process::exit(2);
+}
+
+fn source_desc(source: &cargo::DepSource) -> String {
+    match source {
+        cargo::DepSource::Registry(v) => format!("v{v}"),
+        cargo::DepSource::Path(p) => format!("path {p}"),
+        cargo::DepSource::Git { url, detail } => {
+            if detail.is_empty() {
+                format!("git {url}")
+            } else {
+                format!("git {url} ({detail})")
+            }
+        }
+        cargo::DepSource::Workspace => "workspace".to_string(),
+    }
 }
 
 fn print_symbol(sym: &Symbol) {
@@ -133,6 +149,66 @@ fn main() -> ExitCode {
                         for line in &target.recipe {
                             println!("      \t{line}");
                         }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("cargo") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            match cargo::parse_cargo_toml(Path::new(&path)) {
+                Ok(model) => {
+                    println!("manifest {}", model.manifest.display());
+                    match (&model.package_name, &model.package_version) {
+                        (Some(n), Some(v)) => println!("package {n} v{v}"),
+                        (Some(n), None) => println!("package {n}"),
+                        (None, _) => println!("virtual manifest (no [package])"),
+                    }
+                    if !model.workspace_members.is_empty() {
+                        println!("workspace members: {}", model.workspace_members.join(", "));
+                    }
+                    println!("{} targets", model.targets.len());
+                    for t in &model.targets {
+                        println!("  {:<8} {:<20} {}", t.kind.name(), t.name, t.path.display());
+                    }
+                    let normal = model.dependencies_of(cargo::DepKind::Normal).count();
+                    let dev = model.dependencies_of(cargo::DepKind::Dev).count();
+                    let build_deps = model.dependencies_of(cargo::DepKind::Build).count();
+                    let optional = model.dependencies.iter().filter(|d| d.optional).count();
+                    println!(
+                        "{} dependencies ({normal} normal, {dev} dev, {build_deps} build, {optional} optional)",
+                        model.dependencies.len()
+                    );
+                    for d in &model.dependencies {
+                        let mut suffix = String::new();
+                        if let Some(t) = &d.target {
+                            suffix.push_str(" [");
+                            suffix.push_str(t);
+                            suffix.push(']');
+                        }
+                        if d.optional {
+                            suffix.push_str(" (optional)");
+                        }
+                        println!(
+                            "  {:<10} {:<24}{}{}",
+                            d.kind.name(),
+                            d.name,
+                            source_desc(&d.source),
+                            suffix
+                        );
+                    }
+                    println!("{} features", model.features.len());
+                    for (name, vals) in &model.features {
+                        println!("  {name} = {}", vals.join(", "));
                     }
                     ExitCode::SUCCESS
                 }

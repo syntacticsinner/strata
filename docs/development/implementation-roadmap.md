@@ -233,6 +233,8 @@ After the vertical slice works for one project:
 - Add frontends for additional build systems (CMake, Make, etc.)
 - Improve configuration variant support
 
+**Status:** Started — `core::cargo` parses a Cargo.toml subset (package, workspace members, targets with auto-discovery, dependencies, features) exposed via `strata cargo <manifest>`. CMake and deeper Cargo semantics (patches, profiles, workspace inheritance) remain.
+
 ### 2.5 Plugin system
 - Design and implement plugin API
 - Implement sandboxing for plugins
