@@ -3,7 +3,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use strata_core::dataflow::{liveness, reaching_definitions};
+use strata_core::dataflow::{dead_stores, liveness, reaching_definitions};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, cargo, scan};
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -22,7 +22,9 @@ fn usage() -> ! {
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
-    eprintln!("  dataflow <file.rs> [--db <path>] [--analysis reaching-definitions|liveness]");
+    eprintln!(
+        "  dataflow <file.rs> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores]"
+    );
     eprintln!("                           run a data-flow analysis on a Rust file");
     eprintln!("  calls <crate-root.rs|script.py> [--db <path>] [--callers-of NAME]");
     eprintln!("                           build the call graph and print call edges");
@@ -300,6 +302,7 @@ fn main() -> ExitCode {
                             analysis = "reaching-definitions".to_string()
                         }
                         Some("liveness") => analysis = "liveness".to_string(),
+                        Some("dead-stores") => analysis = "dead-stores".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
@@ -338,7 +341,40 @@ fn main() -> ExitCode {
                 assumptions: CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
             };
 
-            if analysis == "liveness" {
+            if analysis == "dead-stores" {
+                let mut total = 0usize;
+                for graph in function_graphs(&file) {
+                    let stores = dead_stores(&graph);
+                    if stores.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for d in &stores {
+                        total += 1;
+                        println!(
+                            "  dead store '{}' at {}:{}",
+                            d.variable,
+                            d.pos.row + 1,
+                            d.pos.col
+                        );
+                        if let Some(s) = &store {
+                            let fact = Fact::DeadStore {
+                                analysis: analysis.clone(),
+                                function: d.function.clone(),
+                                variable: d.variable.clone(),
+                                row: d.pos.row,
+                                col: d.pos.col,
+                                provenance: provenance.clone(),
+                            };
+                            if let Err(e) = s.insert(&fact) {
+                                eprintln!("error storing fact: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
+                println!("{} dead stores", total);
+            } else if analysis == "liveness" {
                 let mut total = 0usize;
                 for graph in function_graphs(&file) {
                     let live_blocks: Vec<_> = liveness(&graph)

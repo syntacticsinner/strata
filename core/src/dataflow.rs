@@ -314,6 +314,62 @@ pub fn liveness(func: &FunctionGraph) -> Vec<BlockLiveness> {
         .collect()
 }
 
+/// A dead store: a definition whose value is never used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadStore {
+    /// Function the store belongs to.
+    pub function: String,
+    /// Variable being defined.
+    pub variable: String,
+    /// Position of the definition.
+    pub pos: SourcePos,
+}
+
+/// Run dead-store detection over a function CFG.
+///
+/// A definition is dead when its variable is not live immediately after
+/// the defining statement: no path from that point reads the value
+/// before it is overwritten or the function exits. Built on may-liveness
+/// (`liveness`), so a reported store is dead on *every* path — the
+/// analysis is conservative in the safe direction and does not flag
+/// stores whose values may be used. Variable identity is by name, so a
+/// store is only dead if no same-named variable is used later either.
+pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
+    // live_out per block from the block-level liveness fixpoint.
+    let live_out: HashMap<usize, BTreeSet<String>> = liveness(func)
+        .into_iter()
+        .map(|b| (b.block, b.live_out))
+        .collect();
+
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        // Variables live at the current point, walking backward.
+        let mut live = live_out.get(&block.id).cloned().unwrap_or_default();
+        for stmt in block.statements.iter().rev() {
+            for def in &stmt.defs {
+                if !live.contains(&def.variable) {
+                    results.push(DeadStore {
+                        function: func.name.clone(),
+                        variable: def.variable.clone(),
+                        pos: def.pos,
+                    });
+                }
+            }
+            // Backward transfer for the statement: uses are observed
+            // before defs, so live_before = uses ∪ (live_after − defs).
+            for def in &stmt.defs {
+                live.remove(&def.variable);
+            }
+            for u in &stmt.uses {
+                live.insert(u.variable.clone());
+            }
+        }
+    }
+
+    results.sort_by_key(|d| (d.pos.row, d.pos.col));
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +695,166 @@ mod tests {
         assert_eq!(names(&live[1].live_in), vec!["x"]);
         // Defined in block 1, never used after: not live_out.
         assert!(names(&live[1].live_out).is_empty());
+    }
+
+    fn dead_vars(stores: &[DeadStore]) -> Vec<&str> {
+        stores.iter().map(|d| d.variable.as_str()).collect()
+    }
+
+    /// A definition whose value is never read is a dead store; one that
+    /// is read later is not.
+    #[test]
+    fn dead_store_flags_unused_definition() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![def(2, "y", 1)]),
+                    stmt(vec![], vec![def(3, "z", 2)]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let stores = dead_stores(&func);
+        // x is used at row 1, y is used... no — y is defined but never
+        // used; z is never used either.
+        assert_eq!(dead_vars(&stores), vec!["y", "z"]);
+        assert!(stores.iter().all(|d| d.function == "f"));
+    }
+
+    /// Redefinition without an intervening use kills the first store.
+    #[test]
+    fn dead_store_on_redefinition() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![], vec![def(2, "x", 1)]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let stores = dead_stores(&func);
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].pos, pos(0));
+        assert_eq!(stores[0].variable, "x");
+    }
+
+    /// A store is live when its value is used in a successor block.
+    #[test]
+    fn dead_store_respects_cross_block_liveness() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(dead_stores(&func).is_empty());
+    }
+
+    /// `x = x + 1` as the last statement: the use reads the old value,
+    /// so the new definition is dead even though x is "used".
+    #[test]
+    fn dead_store_use_and_def_same_statement() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![def(2, "x", 1)]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let stores = dead_stores(&func);
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].pos, pos(1));
+    }
+
+    /// A definition inside a loop body whose value is read on the next
+    /// iteration is not dead.
+    #[test]
+    fn dead_store_loop_carried_value() {
+        // 0 -> 1 head; 1 -> 2 body, 3 exit; 2 defines x -> 1; 1 uses x
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![2, 3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 2)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(dead_stores(&func).is_empty());
+    }
+
+    /// A store that is dead on one path but used on another is live
+    /// (may-liveness): only stores dead on every path are reported.
+    #[test]
+    fn dead_store_may_liveness_is_conservative() {
+        // 0 -> 1,2 ; 1 defines x -> 3 ; 2 -> 3 ; 3 uses x
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 1)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(dead_stores(&func).is_empty());
     }
 }
