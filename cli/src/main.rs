@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use strata_core::{build, scan};
-use strata_frontends::rust::{RustFile, SymbolKind};
+use strata_frontends::model::{Symbol, SymbolKind};
+use strata_frontends::{python::PythonFile, rust::RustFile};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -16,6 +17,34 @@ fn usage() -> ! {
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  version                  print the version");
     std::process::exit(2);
+}
+
+fn print_symbol(sym: &Symbol) {
+    let kind = match sym.kind {
+        SymbolKind::Function => "fn",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Enum => "enum",
+        SymbolKind::Union => "union",
+        SymbolKind::Trait => "trait",
+        SymbolKind::Impl => "impl",
+        SymbolKind::Module => "mod",
+        SymbolKind::Class => "class",
+        SymbolKind::Use => "use",
+        SymbolKind::Const => "const",
+        SymbolKind::Static => "static",
+        SymbolKind::TypeAlias => "type",
+        SymbolKind::Macro => "macro",
+        SymbolKind::Variable => "var",
+    };
+    println!(
+        "  {:<7} {:<24} {}:{}-{}:{}",
+        kind,
+        sym.name,
+        sym.range.start_row + 1,
+        sym.range.start_col,
+        sym.range.end_row + 1,
+        sym.range.end_col
+    );
 }
 
 fn main() -> ExitCode {
@@ -96,40 +125,25 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            match RustFile::parse(Path::new(&path)) {
-                Ok(file) => {
-                    if file.has_error() {
-                        eprintln!("warning: {} contains syntax errors", path);
+            let path = Path::new(&path);
+            let is_python = path.extension().and_then(|e| e.to_str()) == Some("py");
+            let result = if is_python {
+                PythonFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+            } else {
+                RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+            };
+            match result {
+                Ok((has_error, symbols, _comments)) => {
+                    if has_error {
+                        eprintln!("warning: {} contains syntax errors", path.display());
                     }
-                    for sym in file.symbols() {
-                        let kind = match sym.kind {
-                            SymbolKind::Function => "fn",
-                            SymbolKind::Struct => "struct",
-                            SymbolKind::Enum => "enum",
-                            SymbolKind::Union => "union",
-                            SymbolKind::Trait => "trait",
-                            SymbolKind::Impl => "impl",
-                            SymbolKind::Module => "mod",
-                            SymbolKind::Use => "use",
-                            SymbolKind::Const => "const",
-                            SymbolKind::Static => "static",
-                            SymbolKind::TypeAlias => "type",
-                            SymbolKind::Macro => "macro",
-                        };
-                        println!(
-                            "  {:<7} {:<24} {}:{}-{}:{}",
-                            kind,
-                            sym.name,
-                            sym.range.start_row + 1,
-                            sym.range.start_col,
-                            sym.range.end_row + 1,
-                            sym.range.end_col
-                        );
+                    for sym in symbols {
+                        print_symbol(&sym);
                     }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("error reading {}: {e}", path);
+                    eprintln!("error reading {}: {e}", path.display());
                     ExitCode::FAILURE
                 }
             }

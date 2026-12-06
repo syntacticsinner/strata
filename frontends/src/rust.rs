@@ -9,118 +9,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use tree_sitter::{Node, Parser, Point, Tree};
+use tree_sitter::{Node, Parser, Tree};
+
+pub use crate::model::{Comment, Position, Symbol, SymbolKind, TextRange, Tier};
 
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
-
-/// Frontend capability tier, per `docs/architecture/frontend-model.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Tier {
-    Zero = 0,
-    One = 1,
-    Two = 2,
-    Three = 3,
-    Four = 4,
-    Five = 5,
-}
-
-/// A source position: zero-based row/column plus byte offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Position {
-    pub byte: usize,
-    pub row: usize,
-    pub column: usize,
-}
-
-impl From<Point> for Position {
-    fn from(p: Point) -> Self {
-        Position {
-            byte: 0,
-            row: p.row,
-            column: p.column,
-        }
-    }
-}
-
-/// A half-open source range `[start, end)` in bytes and rows/columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextRange {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub start_row: usize,
-    pub start_col: usize,
-    pub end_row: usize,
-    pub end_col: usize,
-}
-
-impl TextRange {
-    fn of(node: &Node) -> Self {
-        TextRange {
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-            start_row: node.start_position().row,
-            start_col: node.start_position().column,
-            end_row: node.end_position().row,
-            end_col: node.end_position().column,
-        }
-    }
-}
-
-/// Kind of a declared symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SymbolKind {
-    Function,
-    Struct,
-    Enum,
-    Union,
-    Trait,
-    Impl,
-    Module,
-    Use,
-    Const,
-    Static,
-    TypeAlias,
-    Macro,
-}
-
-impl SymbolKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            SymbolKind::Function => "function",
-            SymbolKind::Struct => "struct",
-            SymbolKind::Enum => "enum",
-            SymbolKind::Union => "union",
-            SymbolKind::Trait => "trait",
-            SymbolKind::Impl => "impl",
-            SymbolKind::Module => "module",
-            SymbolKind::Use => "use",
-            SymbolKind::Const => "const",
-            SymbolKind::Static => "static",
-            SymbolKind::TypeAlias => "type",
-            SymbolKind::Macro => "macro",
-        }
-    }
-}
-
-/// A symbol declaration found in a Rust source file (Tier 2 output).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Symbol {
-    pub name: String,
-    pub kind: SymbolKind,
-    pub range: TextRange,
-    /// Kind-specific detail: the self type for `impl`, the use tree text for
-    /// `use` declarations, empty otherwise.
-    pub detail: String,
-}
-
-/// A comment extracted from source (Tier 1 output).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Comment {
-    pub range: TextRange,
-    /// Raw comment text including the comment marker(s).
-    pub text: String,
-}
 
 /// A parsed Rust source file. Owns the tree-sitter tree and source text.
 pub struct RustFile {
