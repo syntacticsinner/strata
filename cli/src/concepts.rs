@@ -26,7 +26,9 @@ use strata_core::concepts::{
 };
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
+use strata_frontends::callgraph::CallGraph;
 use strata_frontends::model::{Comment, Symbol, SymbolKind};
+use strata_frontends::project::RustProject;
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
 /// Parsed inputs shared by profile construction.
@@ -89,9 +91,95 @@ pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
     })
 }
 
+/// Call-graph evidence for one function entity: resolved callees and
+/// callers, as entity names (`name` or `Type::method`).
+#[derive(Default)]
+struct CallEvidence {
+    calls: BTreeSet<String>,
+    called_by: BTreeSet<String>,
+}
+
+/// Build call-graph evidence for every Rust crate root in the repo
+/// (`lib.rs`/`main.rs` files), keyed by `(repo-relative path, function
+/// name)`. Files not reachable from a crate root get no evidence.
+fn rust_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| -> Option<String> {
+        file.canonicalize()
+            .ok()
+            .and_then(|c| c.strip_prefix(&repo_root).ok().map(|p| p.to_path_buf()))
+            .map(|p| path_to_string(&p))
+    };
+    let fn_name = |entity: &str| entity.rsplit("::").next().unwrap_or(entity).to_string();
+
+    for file in &ctx.repo.files {
+        if file.language != Language::Rust {
+            continue;
+        }
+        let is_root = file
+            .absolute_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "lib.rs" || n == "main.rs");
+        if !is_root {
+            continue;
+        }
+        let Ok(project) = RustProject::load(&file.absolute_path) else {
+            continue;
+        };
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
+fn collect_call_evidence(
+    graph: &CallGraph,
+    rel_of: &dyn Fn(&Path) -> Option<String>,
+    fn_name: &dyn Fn(&str) -> String,
+    out: &mut BTreeMap<(String, String), CallEvidence>,
+) {
+    for edge in &graph.edges {
+        let (Some(caller_rel), Some(callee_entity), Some(callee_file)) = (
+            rel_of(&edge.caller_file),
+            edge.callee_entity(),
+            edge.callee_file.as_ref(),
+        ) else {
+            continue;
+        };
+        let caller_entity = edge.caller_entity();
+        let caller_key = (caller_rel, fn_name(caller_entity));
+        out.entry(caller_key)
+            .or_default()
+            .calls
+            .insert(callee_entity.to_string());
+
+        if let Some(callee_rel) = rel_of(callee_file) {
+            let callee_key = (callee_rel, fn_name(callee_entity));
+            out.entry(callee_key)
+                .or_default()
+                .called_by
+                .insert(caller_entity.to_string());
+        }
+    }
+}
+
 /// Build entity profiles for every scanned file and every function symbol
 /// in parsed Rust/Python files.
 pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
+    let call_evidence = rust_call_evidence(ctx);
+    // File-level aggregation: a file "calls"/"is called by" whatever its
+    // member functions do.
+    let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
+    for ((rel, _), ev) in &call_evidence {
+        let agg = file_calls.entry(rel.clone()).or_default();
+        agg.calls.extend(ev.calls.iter().cloned());
+        agg.called_by.extend(ev.called_by.iter().cloned());
+    }
+
     let mut profiles = Vec::new();
     for file in &ctx.repo.files {
         let abs = file.absolute_path.clone();
@@ -111,6 +199,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             .unwrap_or(false);
         let entry_point = is_entry_point(file.language, &symbols, &source);
         let (stages, depends_on, required_by) = stage_evidence(ctx, &rel);
+        let file_ev = file_calls.get(&rel);
 
         profiles.push(EntityProfile {
             entity: EntityRef {
@@ -127,6 +216,12 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             required_by: required_by.clone(),
             generated,
             entry_point,
+            calls: file_ev
+                .map(|e| e.calls.iter().cloned().collect())
+                .unwrap_or_default(),
+            called_by: file_ev
+                .map(|e| e.called_by.iter().cloned().collect())
+                .unwrap_or_default(),
             location: Some(EntityLocation {
                 file: rel.clone(),
                 range: None,
@@ -150,6 +245,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 .get(sym.range.start_byte..sym.range.end_byte)
                 .unwrap_or("")
                 .to_string();
+            let fn_ev = call_evidence.get(&(rel.clone(), sym.name.clone()));
 
             profiles.push(EntityProfile {
                 entity: EntityRef {
@@ -166,6 +262,12 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 required_by: required_by.clone(),
                 generated,
                 entry_point: entry_point && sym.name == "main",
+                calls: fn_ev
+                    .map(|e| e.calls.iter().cloned().collect())
+                    .unwrap_or_default(),
+                called_by: fn_ev
+                    .map(|e| e.called_by.iter().cloned().collect())
+                    .unwrap_or_default(),
                 location: Some(EntityLocation {
                     file: rel.clone(),
                     range: Some(SourceRange {
@@ -655,6 +757,40 @@ mod tests {
         assert!(results
             .iter()
             .all(|r| r.classification.entity.kind == EntityKind::Function));
+    }
+
+    #[test]
+    fn call_graph_evidence_reaches_profiles() {
+        let ctx = load_context(&fixture()).unwrap();
+        let profiles = build_profiles(&ctx);
+
+        // transform_record calls format_name (resolved crate path).
+        let transform = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:app/src/lib.rs::transform_record")
+            .unwrap();
+        assert!(transform.calls.iter().any(|c| c == "format_name"));
+
+        // format_name is called by transform_record.
+        let format = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:app/src/format.rs::format_name")
+            .unwrap();
+        assert!(format.called_by.iter().any(|c| c == "transform_record"));
+
+        // main.rs's calls are all unresolved (external crate) — no evidence.
+        let main = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:app/src/main.rs::main")
+            .unwrap();
+        assert!(main.calls.is_empty());
+
+        // The containing file aggregates member call evidence.
+        let lib = profiles
+            .iter()
+            .find(|p| p.entity.id == "file:app/src/lib.rs")
+            .unwrap();
+        assert!(lib.calls.iter().any(|c| c == "format_name"));
     }
 
     #[test]

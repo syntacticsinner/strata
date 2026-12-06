@@ -41,9 +41,31 @@ pub struct CallEdge {
     pub callee_text: String,
     /// Resolved callee entity id, or `None` when unresolved.
     pub callee: Option<String>,
+    /// File containing the resolved callee, when resolved.
+    pub callee_file: Option<PathBuf>,
     /// Call-site position (zero-based row/col of the call expression).
     pub row: usize,
     pub col: usize,
+}
+
+impl CallEdge {
+    /// Entity portion of the caller id (`name` or `Type::method`).
+    pub fn caller_entity(&self) -> &str {
+        entity_part(&self.caller, &self.caller_file)
+    }
+
+    /// Entity portion of the resolved callee id, when resolved.
+    pub fn callee_entity(&self) -> Option<&str> {
+        let file = self.callee_file.as_ref()?;
+        self.callee.as_deref().map(|c| entity_part(c, file))
+    }
+}
+
+/// Strip the `{file}::` prefix from an entity id, returning the entity
+/// portion (`name` or `Type::method`).
+fn entity_part<'a>(id: &'a str, file: &Path) -> &'a str {
+    let prefix = format!("{}::", file.display());
+    id.strip_prefix(&prefix).unwrap_or(id)
 }
 
 /// The crate call graph: all function entities plus one edge per call
@@ -152,11 +174,16 @@ impl RustProject {
                             }
                         }
                     };
+                    let (callee, callee_file) = match resolved {
+                        Some((file, entity)) => (Some(entity_id(&file, &entity)), Some(file)),
+                        None => (None, None),
+                    };
                     graph.edges.push(CallEdge {
                         caller: caller_id.clone(),
                         caller_file: path.clone(),
                         callee_text,
-                        callee: resolved,
+                        callee,
+                        callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
                     });
@@ -174,7 +201,7 @@ impl RustProject {
         funcs: &[FuncInfo],
         imports: &BTreeMap<String, (PathBuf, String)>,
         path: &str,
-    ) -> Option<String> {
+    ) -> Option<(PathBuf, String)> {
         let segments: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
             return None;
@@ -188,11 +215,9 @@ impl RustProject {
                 .iter()
                 .find(|f| f.name == name && f.impl_type.is_none())
             {
-                return Some(entity_id(from_file, &f.entity));
+                return Some((from_file.to_path_buf(), f.entity.clone()));
             }
-            return imports
-                .get(name)
-                .map(|(file, entity)| entity_id(file, entity));
+            return imports.get(name).cloned();
         }
 
         // `Type::method(...)` associated-function call.
@@ -201,7 +226,7 @@ impl RustProject {
                 .iter()
                 .find(|f| f.impl_type.as_deref() == Some(segments[0]) && f.name == segments[1])
             {
-                return Some(entity_id(from_file, &f.entity));
+                return Some((from_file.to_path_buf(), f.entity.clone()));
             }
         }
 
@@ -210,7 +235,7 @@ impl RustProject {
             if r.symbol_kind == Some(SymbolKind::Function) {
                 if let Some(name) = &r.symbol {
                     if let Some(entity) = function_entity(&self.files, &r.file, name) {
-                        return Some(entity_id(&r.file, &entity));
+                        return Some((r.file.clone(), entity));
                     }
                 }
             }
@@ -225,12 +250,12 @@ impl RustProject {
         funcs: &[FuncInfo],
         caller: &FuncInfo,
         name: &str,
-    ) -> Option<String> {
+    ) -> Option<(PathBuf, String)> {
         let ty = caller.impl_type.as_ref()?;
         funcs
             .iter()
             .find(|f| f.impl_type.as_deref() == Some(ty.as_str()) && f.name == name)
-            .map(|f| entity_id(from_file, &f.entity))
+            .map(|f| (from_file.to_path_buf(), f.entity.clone()))
     }
 }
 

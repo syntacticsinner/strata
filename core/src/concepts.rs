@@ -109,6 +109,12 @@ pub struct EntityProfile {
     /// Whether the entity is a pipeline entry point (e.g. `fn main`,
     /// `if __name__ == "__main__"`).
     pub entry_point: bool,
+    /// Entities this entity calls (resolved call-graph callees, as entity
+    /// names like `format_name` or `Type::method`). Empty when no call
+    /// graph evidence is available.
+    pub calls: Vec<String>,
+    /// Entities that call this entity (resolved call-graph callers).
+    pub called_by: Vec<String>,
     /// Source location for navigation from a concept classification down
     /// to code. `None` when the caller cannot locate the entity.
     pub location: Option<EntityLocation>,
@@ -163,6 +169,12 @@ pub enum Predicate {
     Generated,
     /// Entity is a pipeline entry point.
     EntryPoint,
+    /// Entity calls a function whose entity name contains `pattern`
+    /// (case-insensitive). Requires call-graph evidence in the profile.
+    Calls(&'static str),
+    /// Entity is called by a function whose entity name contains
+    /// `pattern` (case-insensitive). Requires call-graph evidence.
+    CalledBy(&'static str),
     /// At least one sub-predicate matches.
     Any(Vec<Predicate>),
 }
@@ -224,6 +236,20 @@ impl Predicate {
             }
             Predicate::Generated => (profile.generated, "entity is generated".to_string()),
             Predicate::EntryPoint => (profile.entry_point, "entity is an entry point".to_string()),
+            Predicate::Calls(pat) => {
+                let hit = profile
+                    .calls
+                    .iter()
+                    .any(|c| c.to_lowercase().contains(&pat.to_lowercase()));
+                (hit, format!("calls \"{pat}\""))
+            }
+            Predicate::CalledBy(pat) => {
+                let hit = profile
+                    .called_by
+                    .iter()
+                    .any(|c| c.to_lowercase().contains(&pat.to_lowercase()));
+                (hit, format!("called by \"{pat}\""))
+            }
             Predicate::Any(subs) => {
                 let mut matched_descs = Vec::new();
                 let mut all_descs = Vec::new();
@@ -509,7 +535,7 @@ pub fn query<'a>(
 pub fn builtin_definitions() -> Vec<ConceptDefinition> {
     vec![ConceptDefinition {
         name: "data-transformer".to_string(),
-        version: 1,
+        version: 2,
         applies_to: vec!["file", "function"],
         required: vec![
             Predicate::Any(vec![
@@ -556,6 +582,19 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
                 Predicate::SourceContains("to_string"),
                 Predicate::SourceContains("output"),
             ]),
+            // Call-graph evidence: the entity calls a parse/format/emit
+            // style helper (Rust crates only; other languages have no
+            // call graph yet).
+            Predicate::Any(vec![
+                Predicate::Calls("format"),
+                Predicate::Calls("parse"),
+                Predicate::Calls("convert"),
+                Predicate::Calls("transform"),
+                Predicate::Calls("emit"),
+                Predicate::Calls("write"),
+                Predicate::Calls("load"),
+                Predicate::Calls("read"),
+            ]),
         ],
         counterevidence: vec![Predicate::Any(vec![
             Predicate::SourceContains("#[test]"),
@@ -567,8 +606,9 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
         min_supporting: 2,
         source_links: vec!["docs/architecture/concepts.md".to_string()],
         assumptions: vec![
-            "Role signals are name/doc keyword matches; semantic call-graph \
-             evidence is deferred to Phase 2"
+            "Role signals are name/doc keyword matches plus Rust call-graph \
+             edges (syntax-resolved); Python and unresolved calls provide \
+             no call evidence"
                 .to_string(),
             "Pipeline stages come from Makefile recipe/prerequisite mentions; \
              other build systems are not yet modeled"
