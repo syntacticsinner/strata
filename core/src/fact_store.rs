@@ -151,6 +151,20 @@ pub enum Fact {
     },
 }
 
+/// A fact row exported for portability (roadmap 2.6).
+///
+/// Unlike [`Fact`], this preserves the stored JSON payload verbatim, so
+/// export/import is lossless even for fact types this build does not know
+/// how to deserialize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedFact {
+    /// Fact type discriminator (e.g., `symbol`, `call_edge`).
+    pub fact_type: String,
+    /// JSON-encoded fact payload, exactly as stored.
+    pub data: String,
+    pub provenance: Provenance,
+}
+
 /// The fact store.
 pub struct FactStore {
     conn: Connection,
@@ -393,6 +407,58 @@ impl FactStore {
         )?;
 
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Export every stored fact, ordered by insertion id.
+    pub fn export_facts(&self) -> SqliteResult<Vec<ExportedFact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fact_type, data, source, producer, configuration, assumptions
+             FROM facts ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let assumptions_json: String = row.get(5)?;
+                let assumptions: Vec<String> =
+                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+                Ok(ExportedFact {
+                    fact_type: row.get(0)?,
+                    data: row.get(1)?,
+                    provenance: Provenance {
+                        source: row.get(2)?,
+                        producer: row.get(3)?,
+                        configuration: row.get(4)?,
+                        assumptions,
+                    },
+                })
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Import exported facts, preserving payloads verbatim. Returns the
+    /// number of facts inserted. `created_at` is set to import time.
+    pub fn import_facts(&self, facts: &[ExportedFact]) -> SqliteResult<usize> {
+        let created_at = chrono::Utc::now().timestamp();
+        let mut count = 0;
+        for fact in facts {
+            let assumptions_json =
+                serde_json::to_string(&fact.provenance.assumptions).unwrap_or_default();
+            self.conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    fact.fact_type,
+                    fact.data,
+                    fact.provenance.source,
+                    fact.provenance.producer,
+                    fact.provenance.configuration,
+                    assumptions_json,
+                    created_at,
+                ],
+            )?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Query facts by type.
@@ -986,6 +1052,53 @@ mod tests {
             }
             _ => panic!("expected dead_store fact"),
         }
+    }
+
+    #[test]
+    fn export_import_round_trips_all_fact_types() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            configuration: Some("PROFILE=debug".to_string()),
+            assumptions: vec!["syntax-directed".to_string()],
+        };
+        store
+            .insert(&Fact::Symbol {
+                id: "src/lib.rs::f".to_string(),
+                name: "f".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::CallEdge {
+                caller: "src/lib.rs::f".to_string(),
+                callee_text: "g".to_string(),
+                callee: None,
+                row: 1,
+                col: 2,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let exported = store.export_facts().unwrap();
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0].fact_type, "symbol");
+        assert_eq!(exported[1].fact_type, "call_edge");
+        assert_eq!(
+            exported[0].provenance.configuration,
+            Some("PROFILE=debug".to_string())
+        );
+
+        // Import into a fresh store and verify identical query results.
+        let other = temp_store();
+        let n = other.import_facts(&exported).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(other.export_facts().unwrap(), exported);
+        assert_eq!(other.query_by_type("symbol").unwrap().len(), 1);
+        assert_eq!(other.query_by_type("call_edge").unwrap().len(), 1);
     }
 
     #[test]

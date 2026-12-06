@@ -1,0 +1,143 @@
+//! `strata export` / `strata import`: portable JSON serialization of a
+//! fact store (roadmap 2.6).
+//!
+//! Facts are exported as a JSON array preserving each row's payload
+//! verbatim, so a store can be moved between machines or archived without
+//! depending on this build's fact-type knowledge.
+
+use strata_core::fact_store::{ExportedFact, FactStore, Provenance};
+
+/// Serialize every fact in `store` as a pretty-printed JSON array.
+pub fn export_json(store: &FactStore) -> Result<String, String> {
+    let facts = store.export_facts().map_err(|e| e.to_string())?;
+    let values: Vec<serde_json::Value> = facts.iter().map(exported_to_json).collect();
+    serde_json::to_string_pretty(&serde_json::Value::Array(values)).map_err(|e| e.to_string())
+}
+
+fn exported_to_json(fact: &ExportedFact) -> serde_json::Value {
+    // Embed the payload as structured JSON when possible; fall back to the
+    // raw string so export never fails on unexpected data.
+    let data = serde_json::from_str::<serde_json::Value>(&fact.data)
+        .unwrap_or_else(|_| serde_json::Value::String(fact.data.clone()));
+    serde_json::json!({
+        "fact_type": fact.fact_type,
+        "data": data,
+        "source": fact.provenance.source,
+        "producer": fact.provenance.producer,
+        "configuration": fact.provenance.configuration,
+        "assumptions": fact.provenance.assumptions,
+    })
+}
+
+/// Parse exported JSON and insert every fact into `store`. Returns the
+/// number of facts inserted.
+pub fn import_json(store: &FactStore, text: &str) -> Result<usize, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "expected a JSON array of facts".to_string())?;
+    let mut facts = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        facts.push(json_to_exported(v).map_err(|e| format!("fact {i}: {e}"))?);
+    }
+    store.import_facts(&facts).map_err(|e| e.to_string())
+}
+
+fn json_to_exported(value: &serde_json::Value) -> Result<ExportedFact, String> {
+    let str_field = |key: &str| -> Result<String, String> {
+        value[key]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing or invalid '{key}'"))
+    };
+    let fact_type = str_field("fact_type")?;
+    // `data` was embedded as parsed JSON on export; re-serialize verbatim.
+    let data = match &value["data"] {
+        serde_json::Value::Null => "null".to_string(),
+        other => serde_json::to_string(other).map_err(|e| e.to_string())?,
+    };
+    let configuration = match &value["configuration"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => return Err("invalid 'configuration'".to_string()),
+    };
+    let assumptions = value["assumptions"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ExportedFact {
+        fact_type,
+        data,
+        provenance: Provenance {
+            source: str_field("source")?,
+            producer: str_field("producer")?,
+            configuration,
+            assumptions,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_core::fact_store::Fact;
+
+    fn populated_store() -> FactStore {
+        let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        let provenance = Provenance {
+            source: "Makefile".to_string(),
+            producer: "build-parser".to_string(),
+            configuration: None,
+            assumptions: vec!["expanded".to_string()],
+        };
+        store
+            .insert(&Fact::BuildTarget {
+                name: "build".to_string(),
+                makefile: "Makefile".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Symbol {
+                id: "src/lib.rs::f".to_string(),
+                name: "f".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance,
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn json_export_import_round_trips() {
+        let src = populated_store();
+        let json = export_json(&src).unwrap();
+
+        let dst = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        let n = import_json(&dst, &json).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(export_json(&dst).unwrap(), json);
+        assert_eq!(dst.query_by_type("build_target").unwrap().len(), 1);
+        assert_eq!(dst.query_by_type("symbol").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_rejects_malformed_input() {
+        let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(import_json(&store, "not json").is_err());
+        assert!(import_json(&store, "{}").is_err());
+        assert!(import_json(&store, "[{\"fact_type\":\"file\"}]").is_err());
+    }
+
+    #[test]
+    fn export_empty_store_is_empty_array() {
+        let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        assert_eq!(export_json(&store).unwrap(), "[]");
+    }
+}

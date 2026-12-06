@@ -15,7 +15,7 @@ use strata_frontends::python::cfg::{
 use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
-use strata_cli::{calls, concepts, diff};
+use strata_cli::{calls, concepts, diff, facts};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -40,6 +40,9 @@ fn usage() -> ! {
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
     eprintln!("                           navigate from a concept classification to source code");
     eprintln!("  diff <dir-a> <dir-b>   semantic diff between two project revisions");
+    eprintln!("  export <facts.db>       print all stored facts as JSON");
+    eprintln!("  import <facts.db> <file.json>");
+    eprintln!("                           import facts exported by `strata export`");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -806,6 +809,61 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error diffing {a} -> {b}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("export") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            match FactStore::open(Path::new(&path)) {
+                Ok(store) => match facts::export_json(&store) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error exporting facts: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error opening fact store {path}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("import") => {
+            let (Some(db), Some(file)) = (args.next(), args.next()) else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error reading {file}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match FactStore::open(Path::new(&db)) {
+                Ok(store) => match facts::import_json(&store, &text) {
+                    Ok(n) => {
+                        println!("imported {n} facts into {db}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error importing facts: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
                     ExitCode::FAILURE
                 }
             }
