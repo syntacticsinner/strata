@@ -10,6 +10,8 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
+mod concepts;
+
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
     eprintln!();
@@ -21,6 +23,8 @@ fn usage() -> ! {
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  dataflow <file.rs> [--db <path>]");
     eprintln!("                           run reaching-definitions on a Rust file");
+    eprintln!("  concepts <dir> [--db <path>]");
+    eprintln!("                           classify repository entities against built-in concepts");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -294,6 +298,45 @@ fn main() -> ExitCode {
             if store.is_some() {
                 println!("facts stored in {}", db_path.unwrap());
             }
+            ExitCode::SUCCESS
+        }
+        Some("concepts") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let classifications = match concepts::classify_repository(Path::new(&path)) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error classifying {}: {e}", path);
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(p) = &db_path {
+                match FactStore::open(Path::new(p)) {
+                    Ok(store) => {
+                        if let Err(e) = concepts::store_classifications(&store, &classifications) {
+                            eprintln!("error storing facts: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        eprintln!("facts stored in {p}");
+                    }
+                    Err(e) => {
+                        eprintln!("error opening fact store {p}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            concepts::print_classifications(&classifications);
             ExitCode::SUCCESS
         }
         Some("version") => {

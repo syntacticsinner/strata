@@ -78,6 +78,21 @@ pub enum Fact {
         reaching: Vec<DefSite>,
         provenance: Provenance,
     },
+    /// A concept classification result for one entity.
+    ConceptClassification {
+        /// Concept name (e.g., "data-transformer").
+        concept: String,
+        concept_version: u32,
+        entity_kind: String,
+        entity_id: String,
+        entity_name: String,
+        /// "match" | "candidate" | "rejected".
+        verdict: String,
+        /// JSON-encoded evidence detail (supporting, counterevidence,
+        /// absent evidence, alternatives).
+        evidence: String,
+        provenance: Provenance,
+    },
 }
 
 /// The fact store.
@@ -191,6 +206,31 @@ impl FactStore {
                         "row": d.row,
                         "col": d.col
                     })).collect::<Vec<_>>()
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::ConceptClassification {
+                concept,
+                concept_version,
+                entity_kind,
+                entity_id,
+                entity_name,
+                verdict,
+                evidence,
+                provenance,
+            } => (
+                "concept_classification",
+                serde_json::json!({
+                    "concept": concept,
+                    "concept_version": concept_version,
+                    "entity": {
+                        "kind": entity_kind,
+                        "id": entity_id,
+                        "name": entity_name
+                    },
+                    "verdict": verdict,
+                    "evidence": evidence
                 })
                 .to_string(),
                 provenance,
@@ -361,6 +401,41 @@ impl FactStore {
                     provenance,
                 })
             }
+            "concept_classification" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse concept_classification fact: {}", e))?;
+                Ok(Fact::ConceptClassification {
+                    concept: value["concept"]
+                        .as_str()
+                        .ok_or("missing concept")?
+                        .to_string(),
+                    concept_version: value["concept_version"]
+                        .as_u64()
+                        .ok_or("missing concept_version")?
+                        as u32,
+                    entity_kind: value["entity"]["kind"]
+                        .as_str()
+                        .ok_or("missing entity kind")?
+                        .to_string(),
+                    entity_id: value["entity"]["id"]
+                        .as_str()
+                        .ok_or("missing entity id")?
+                        .to_string(),
+                    entity_name: value["entity"]["name"]
+                        .as_str()
+                        .ok_or("missing entity name")?
+                        .to_string(),
+                    verdict: value["verdict"]
+                        .as_str()
+                        .ok_or("missing verdict")?
+                        .to_string(),
+                    evidence: value["evidence"]
+                        .as_str()
+                        .ok_or("missing evidence")?
+                        .to_string(),
+                    provenance,
+                })
+            }
             _ => Err(format!("unknown fact type: {}", fact_type)),
         }
     }
@@ -513,6 +588,50 @@ mod tests {
                 assert_eq!(p.producer, "reaching-definitions");
             }
             _ => panic!("expected reaching_definition fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_concept_classification_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "data-transformer".to_string(),
+            producer: "concept-engine".to_string(),
+            configuration: None,
+            assumptions: vec!["heuristic rules".to_string()],
+        };
+
+        store
+            .insert(&Fact::ConceptClassification {
+                concept: "data-transformer".to_string(),
+                concept_version: 1,
+                entity_kind: "function".to_string(),
+                entity_id: "function:app/src/lib.rs::transform_record".to_string(),
+                entity_name: "transform_record".to_string(),
+                verdict: "match".to_string(),
+                evidence: "{\"supporting_hits\":3}".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("concept_classification").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::ConceptClassification {
+                concept,
+                concept_version,
+                entity_id,
+                verdict,
+                provenance: p,
+                ..
+            } => {
+                assert_eq!(concept, "data-transformer");
+                assert_eq!(*concept_version, 1);
+                assert!(entity_id.contains("transform_record"));
+                assert_eq!(verdict, "match");
+                assert_eq!(p.producer, "concept-engine");
+            }
+            _ => panic!("expected concept_classification fact"),
         }
     }
 }

@@ -6,7 +6,7 @@ Current state of the Strata repository as of 2026-12-06.
 
 **Status:** Early implementation — Rust workspace and CI exist; Phase 1 vertical slice in progress
 
-The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The Phase 1 vertical slice is nearly complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, and a first data-flow analysis (reaching definitions over Rust CFGs) are implemented. All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
+The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The Phase 1 vertical slice is nearly complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, a first data-flow analysis (reaching definitions over Rust CFGs), and an executable concept system (one built-in concept with explainable classification) are implemented. All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
 
 ## What exists today
 
@@ -37,6 +37,7 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - **Python frontend (Tier 1–2):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, and function/class/import declarations
 - **`strata symbols <file>`:** prints symbols for `.rs` and `.py` files
 - **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
+- **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, and a built-in `data-transformer` concept; `strata concepts <dir> [--db <path>]` builds profiles from scan + frontends + Makefile build model and persists `concept_classification` facts
 
 Everything else described below remains proposed.
 
@@ -147,7 +148,8 @@ The following areas require investigation during implementation:
 5. **Data-flow analysis is narrow:** Reaching definitions works on Rust only, over a documented CFG subset (no closures, `?` edges, labeled jumps, destructuring assignment, format-string captures); variable identity is by name only
 6. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
 7. **No release automation:** Research completed, implementation deferred until first release
-8. **No audit history:** No audits have been performed (nothing substantial to audit yet)
+8. **Concept system is minimal:** One built-in concept (`data-transformer` v1) evaluated over file and function entities; role evidence is name/doc keyword heuristics plus Makefile stage mentions (no call-graph or semantic evidence yet); definitions are in-code rather than versioned data files; no concept relationships, human confirmation, or discovery
+9. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 
 ## Next priorities
 
