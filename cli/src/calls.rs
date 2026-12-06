@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use strata_core::fact_store::{Fact, FactStore, Provenance};
+use strata_core::variant::Variant;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go_project::GoProject;
 use strata_frontends::project::RustProject;
@@ -57,13 +58,14 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
     }
 }
 
-/// Store every call edge as a `call_edge` fact.
+/// Store every call edge as a `call_edge` fact tagged with `variant`.
 pub fn store_call_edges(
     store: &FactStore,
     root: &Path,
     graph: &CallGraph,
     producer: &str,
     assumptions: &[&str],
+    variant: &Variant,
 ) -> Result<(), rusqlite::Error> {
     let provenance = Provenance {
         source: root.display().to_string(),
@@ -72,14 +74,17 @@ pub fn store_call_edges(
         assumptions: assumptions.iter().map(|s| s.to_string()).collect(),
     };
     for edge in &graph.edges {
-        store.insert(&Fact::CallEdge {
-            caller: edge.caller.clone(),
-            callee_text: edge.callee_text.clone(),
-            callee: edge.callee.clone(),
-            row: edge.row,
-            col: edge.col,
-            provenance: provenance.clone(),
-        })?;
+        store.insert_with_variant(
+            &Fact::CallEdge {
+                caller: edge.caller.clone(),
+                callee_text: edge.callee_text.clone(),
+                callee: edge.callee.clone(),
+                row: edge.row,
+                col: edge.col,
+                provenance: provenance.clone(),
+            },
+            variant,
+        )?;
     }
     Ok(())
 }

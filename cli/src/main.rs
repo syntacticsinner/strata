@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
+use strata_core::variant::Variant;
 use strata_core::{build, cargo, cmake, scan, versions};
 use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
 use strata_frontends::go::GoFile;
@@ -26,16 +27,17 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
-    eprintln!("  versions <dir> [--db <path>]  detect declared language/toolchain versions");
+    eprintln!("  versions <dir> [--db <path>] [--variant JSON]");
+    eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]"
+        "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains] [--variant JSON]"
     );
     eprintln!("                           run a data-flow analysis on a Rust, Python, or Go file");
-    eprintln!("  calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME] [--variant JSON]");
     eprintln!("                           build the call graph and print call edges");
-    eprintln!("  concepts <dir> [--db <path>]");
+    eprintln!("  concepts <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           classify repository entities against built-in concepts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
     eprintln!("                           navigate from a concept classification to source code");
@@ -43,8 +45,24 @@ fn usage() -> ! {
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
+    eprintln!();
+    eprintln!("  --variant JSON         tag stored facts with a canonical variant");
+    eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
     eprintln!("  version                  print the version");
     std::process::exit(2);
+}
+
+/// Parse a `--variant` argument: canonical variant JSON.
+fn parse_variant_arg(value: Option<String>) -> Result<Variant, ()> {
+    value
+        .as_deref()
+        .and_then(Variant::from_canonical_string)
+        .ok_or(())
+}
+
+fn variant_arg_error() -> ExitCode {
+    eprintln!("error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'");
+    ExitCode::FAILURE
 }
 
 fn source_desc(source: &cargo::DepSource) -> String {
@@ -287,11 +305,16 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut variant = Variant::agnostic();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
                         None => usage(),
+                    },
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
                     },
                     _ => usage(),
                 }
@@ -328,7 +351,7 @@ fn main() -> ExitCode {
                                             )],
                                         },
                                     };
-                                    if let Err(e) = store.insert(&fact) {
+                                    if let Err(e) = store.insert_with_variant(&fact, &variant) {
                                         eprintln!("error storing fact: {e}");
                                         return ExitCode::FAILURE;
                                     }
@@ -424,11 +447,16 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut analysis = "reaching-definitions".to_string();
+            let mut variant = Variant::agnostic();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
                         None => usage(),
+                    },
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
                     },
                     "--analysis" => match args.next().as_deref() {
                         Some("reaching-definitions") => {
@@ -562,7 +590,7 @@ fn main() -> ExitCode {
                                     .collect(),
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert(&fact) {
+                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
                                 eprintln!("error storing fact: {e}");
                                 return ExitCode::FAILURE;
                             }
@@ -595,7 +623,7 @@ fn main() -> ExitCode {
                                 col: d.pos.col,
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert(&fact) {
+                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
                                 eprintln!("error storing fact: {e}");
                                 return ExitCode::FAILURE;
                             }
@@ -631,7 +659,7 @@ fn main() -> ExitCode {
                                 live_out: b.live_out.iter().cloned().collect(),
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert(&fact) {
+                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
                                 eprintln!("error storing fact: {e}");
                                 return ExitCode::FAILURE;
                             }
@@ -684,7 +712,7 @@ fn main() -> ExitCode {
                                     .collect(),
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert(&fact) {
+                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
                                 eprintln!("error storing fact: {e}");
                                 return ExitCode::FAILURE;
                             }
@@ -704,6 +732,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut callers_of: Option<String> = None;
+            let mut variant = Variant::agnostic();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
@@ -713,6 +742,10 @@ fn main() -> ExitCode {
                     "--callers-of" => match args.next() {
                         Some(v) => callers_of = Some(v),
                         None => usage(),
+                    },
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
                     },
                     _ => usage(),
                 }
@@ -736,9 +769,14 @@ fn main() -> ExitCode {
                             Some("go") => ("go-call-graph", calls::GO_CALL_GRAPH_ASSUMPTIONS),
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
-                        if let Err(e) =
-                            calls::store_call_edges(&store, path, &graph, producer, assumptions)
-                        {
+                        if let Err(e) = calls::store_call_edges(
+                            &store,
+                            path,
+                            &graph,
+                            producer,
+                            assumptions,
+                            &variant,
+                        ) {
                             eprintln!("error storing facts: {e}");
                             return ExitCode::FAILURE;
                         }
@@ -758,11 +796,16 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut variant = Variant::agnostic();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
                         None => usage(),
+                    },
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
                     },
                     _ => usage(),
                 }
@@ -777,7 +820,9 @@ fn main() -> ExitCode {
             if let Some(p) = &db_path {
                 match FactStore::open(Path::new(p)) {
                     Ok(store) => {
-                        if let Err(e) = concepts::store_classifications(&store, &classifications) {
+                        if let Err(e) =
+                            concepts::store_classifications(&store, &classifications, &variant)
+                        {
                             eprintln!("error storing facts: {e}");
                             return ExitCode::FAILURE;
                         }
