@@ -22,7 +22,7 @@
 //! type names, and other non-local bindings are the frontend's
 //! responsibility to exclude when emitting uses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A source position: zero-based row and column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -222,6 +222,98 @@ pub fn reaching_definitions(func: &FunctionGraph) -> Vec<ReachingDefinition> {
     results
 }
 
+/// Liveness results for one basic block: variables live at entry and
+/// at exit (may-liveness, backward analysis).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockLiveness {
+    /// Index into `FunctionGraph::blocks`.
+    pub block: usize,
+    /// Variables that may be used before being redefined on some path
+    /// from block entry.
+    pub live_in: BTreeSet<String>,
+    /// Variables that may be used after the block on some path.
+    pub live_out: BTreeSet<String>,
+}
+
+/// Per-block transfer summary for liveness.
+struct LivenessTransfer {
+    /// Variables used in the block before any definition of them
+    /// within the block (upward-exposed uses).
+    gen: BTreeSet<String>,
+    /// Variables defined anywhere in the block (killed at entry).
+    kill: BTreeSet<String>,
+}
+
+fn liveness_transfer(block: &BasicBlock) -> LivenessTransfer {
+    let mut defined = BTreeSet::new();
+    let mut gen = BTreeSet::new();
+    for stmt in &block.statements {
+        // Uses are observed before this statement's defs, matching the
+        // CFG contract (`x = x + 1` uses the old x).
+        for u in &stmt.uses {
+            if !defined.contains(&u.variable) {
+                gen.insert(u.variable.clone());
+            }
+        }
+        for d in &stmt.defs {
+            defined.insert(d.variable.clone());
+        }
+    }
+    LivenessTransfer { gen, kill: defined }
+}
+
+/// Run liveness analysis over a function CFG.
+///
+/// Standard backward may-analysis: `out[b]` is the union of `in` sets of
+/// successors; `in[b] = gen[b] ∪ (out[b] − kill[b])`. Iterates to a
+/// fixpoint. A variable live at a point may be read later on some path;
+/// liveness does not imply the variable holds a meaningful value.
+pub fn liveness(func: &FunctionGraph) -> Vec<BlockLiveness> {
+    let transfers: Vec<LivenessTransfer> = func.blocks.iter().map(liveness_transfer).collect();
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &s in &block.successors {
+            if s < succs.len() {
+                succs[block.id].push(s);
+            }
+        }
+    }
+
+    let mut ins: Vec<BTreeSet<String>> = vec![BTreeSet::new(); func.blocks.len()];
+    let mut outs: Vec<BTreeSet<String>> = vec![BTreeSet::new(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let mut new_out: BTreeSet<String> = BTreeSet::new();
+            for &s in &succs[block.id] {
+                new_out.extend(ins[s].iter().cloned());
+            }
+            let transfer = &transfers[block.id];
+            let mut new_in = transfer.gen.clone();
+            for v in new_out.difference(&transfer.kill) {
+                new_in.insert(v.clone());
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    func.blocks
+        .iter()
+        .map(|b| BlockLiveness {
+            block: b.id,
+            live_in: ins[b.id].clone(),
+            live_out: outs[b.id].clone(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +482,162 @@ mod tests {
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 1);
         assert!(results[0].reaching.is_empty());
+    }
+
+    fn names(set: &BTreeSet<String>) -> Vec<&str> {
+        set.iter().map(|s| s.as_str()).collect()
+    }
+
+    /// Def-then-use inside one block with no successors: x never crosses
+    /// a block boundary, so block-level live sets stay empty (intra-block
+    /// liveness is not part of this representation).
+    #[test]
+    fn liveness_straight_line() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let live = liveness(&func);
+        assert_eq!(live.len(), 1);
+        // After the use, x is dead; before the def it was never live.
+        assert!(names(&live[0].live_in).is_empty());
+        assert!(names(&live[0].live_out).is_empty());
+    }
+
+    /// Two blocks: def in 0, use in 1 — x is live across the edge.
+    #[test]
+    fn liveness_flows_backward_across_blocks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let live = liveness(&func);
+        assert_eq!(names(&live[0].live_out), vec!["x"]);
+        assert_eq!(names(&live[1].live_in), vec!["x"]);
+        // x is killed by its definition at block 0 entry.
+        assert!(names(&live[0].live_in).is_empty());
+    }
+
+    /// Diamond join: x used only on one branch stays live only there.
+    #[test]
+    fn liveness_branch_sensitive() {
+        // 0 -> 1,2 ; 1 uses x ; 2 -> 3 ; 1 -> 3 ; 3 empty
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let live = liveness(&func);
+        assert_eq!(names(&live[0].live_out), vec!["x"]); // union over successors
+        assert_eq!(names(&live[1].live_in), vec!["x"]);
+        assert!(names(&live[2].live_in).is_empty()); // x not live on this path
+    }
+
+    /// Loop: a variable defined before the loop and used inside stays
+    /// live on the back edge.
+    #[test]
+    fn liveness_across_loop_back_edge() {
+        // 0 def x -> 1 head ; 1 -> 2 body, 3 exit ; 2 uses x -> 1
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![2, 3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 2)], vec![])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let live = liveness(&func);
+        // Head block: x live in (used in body on some iteration) and out
+        // (reaches body and exit-via-head? exit doesn't use x, but body does).
+        assert!(names(&live[1].live_in).contains(&"x"));
+        assert!(names(&live[1].live_out).contains(&"x"));
+        // After the def in block 0, x is live out but not live in.
+        assert!(names(&live[0].live_in).is_empty());
+        assert_eq!(names(&live[0].live_out), vec!["x"]);
+    }
+
+    /// `x = x + 1`: x is live through the statement (used then defined).
+    #[test]
+    fn liveness_use_then_def_same_statement() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![def(2, "x", 1)])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let live = liveness(&func);
+        // Block 1 uses x before defining it: x is upward-exposed → live_in.
+        assert_eq!(names(&live[1].live_in), vec!["x"]);
+        // Defined in block 1, never used after: not live_out.
+        assert!(names(&live[1].live_out).is_empty());
     }
 }
