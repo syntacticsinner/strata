@@ -16,6 +16,17 @@
 //! key is accepted for forward compatibility; with nearest-wins discovery
 //! it currently has no additional effect.
 //!
+//! # User-global defaults
+//!
+//! [`ProjectConfig::load_global`] loads an optional user-global
+//! `strata.toml` (`$STRATA_CONFIG`, else `$XDG_CONFIG_HOME/strata/` or
+//! `~/.config/strata/`). [`ProjectConfig::discover`] layers it beneath
+//! the project config: `analysis.enabled` and `analysis.default_variant`
+//! act as defaults the project file overrides, while `scan.*` and `root`
+//! are project-only and produce warnings when set globally. When only a
+//! global config exists, discovery still returns a config so engine
+//! gating and provenance apply.
+//!
 //! # Robustness
 //!
 //! Unknown keys produce warnings (forward compatibility) rather than
@@ -108,6 +119,9 @@ pub struct ProjectConfig {
     pub analysis_enabled: Option<Vec<String>>,
     /// Non-fatal problems (unknown keys, etc.) found while parsing.
     pub warnings: Vec<String>,
+    /// `(path, fingerprint)` of the user-global `strata.toml` whose
+    /// defaults were applied, when one was found.
+    pub global_source: Option<(PathBuf, u64)>,
     /// Compiled gitignore matcher for `scan_extra_excludes`.
     matcher: Gitignore,
     /// Compiled gitignore matcher for `scan_generated_dirs`.
@@ -117,12 +131,20 @@ pub struct ProjectConfig {
 }
 
 impl ProjectConfig {
-    /// Discover the nearest `strata.toml` at or above `start`.
-    ///
-    /// `start` may be a file or directory; files are replaced by their
-    /// parent directory before the upward search. Returns `Ok(None)` when
-    /// no config exists between `start` and the enclosing VCS root.
+    /// Discover the effective config for `start`: the nearest project
+    /// `strata.toml` layered over the user-global defaults (see module
+    /// docs). Returns `Ok(None)` when neither exists.
     pub fn discover(start: &Path) -> Result<Option<ProjectConfig>, ConfigError> {
+        let global = Self::load_global()?;
+        Self::discover_with_global(start, global.as_ref())
+    }
+
+    /// [`ProjectConfig::discover`] with an explicit global config, for
+    /// tests and embedders that resolve the global file themselves.
+    pub fn discover_with_global(
+        start: &Path,
+        global: Option<&ProjectConfig>,
+    ) -> Result<Option<ProjectConfig>, ConfigError> {
         let mut dir = start.canonicalize().map_err(ConfigError::Io)?;
         if dir.is_file() {
             dir = dir.parent().map(Path::to_path_buf).unwrap_or(dir);
@@ -130,15 +152,43 @@ impl ProjectConfig {
         loop {
             let candidate = dir.join(CONFIG_FILE_NAME);
             if candidate.is_file() {
-                return Self::load(&candidate).map(Some);
+                let mut cfg = Self::load(&candidate)?;
+                cfg.apply_global(global);
+                return Ok(Some(cfg));
             }
             if is_vcs_root(&dir) {
-                return Ok(None);
+                return Ok(global.map(|g| g.as_project_default(&dir)));
             }
             match dir.parent() {
                 Some(parent) => dir = parent.to_path_buf(),
-                None => return Ok(None),
+                None => return Ok(global.map(|g| g.as_project_default(&dir))),
             }
+        }
+    }
+
+    /// Path of the user-global config file, when the environment defines
+    /// one: `$STRATA_CONFIG` (explicit file path), else
+    /// `$XDG_CONFIG_HOME/strata/strata.toml`, else
+    /// `~/.config/strata/strata.toml`.
+    pub fn global_config_path() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("STRATA_CONFIG") {
+            let p = PathBuf::from(p);
+            return p.is_file().then_some(p);
+        }
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        let path = base.join("strata").join(CONFIG_FILE_NAME);
+        path.is_file().then_some(path)
+    }
+
+    /// Load the user-global `strata.toml`, if present. The file uses the
+    /// same schema; project-only sections are reported as warnings when
+    /// the global config is applied (see [`ProjectConfig::apply_global`]).
+    pub fn load_global() -> Result<Option<ProjectConfig>, ConfigError> {
+        match Self::global_config_path() {
+            Some(path) => Self::load(&path).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -306,6 +356,7 @@ impl ProjectConfig {
             analysis_default_variant,
             analysis_enabled,
             warnings,
+            global_source: None,
             matcher,
             generated_matcher,
             fingerprint,
@@ -375,6 +426,51 @@ impl ProjectConfig {
         }
     }
 
+    /// Apply user-global defaults beneath this (project) config.
+    ///
+    /// `analysis.enabled` and `analysis.default_variant` are inherited
+    /// only when the project file leaves them unset — the project config
+    /// stays authoritative. `scan.*` and `root` are project-only; when
+    /// the global file sets them, warnings are recorded instead.
+    fn apply_global(&mut self, global: Option<&ProjectConfig>) {
+        let Some(g) = global else { return };
+        self.global_source = Some((g.path.clone(), g.fingerprint));
+        if self.analysis_enabled.is_none() {
+            self.analysis_enabled = g.analysis_enabled.clone();
+        }
+        if self.analysis_default_variant.is_none() {
+            self.analysis_default_variant = g.analysis_default_variant.clone();
+        }
+        self.warnings
+            .extend(global_scope_warnings(g, "user-global strata.toml"));
+    }
+
+    /// Build the effective config when no project `strata.toml` exists:
+    /// the global file's analysis defaults plus empty project-only
+    /// sections, rooted at `dir` (the scan start's directory).
+    fn as_project_default(&self, dir: &Path) -> ProjectConfig {
+        let root = dir.to_path_buf();
+        let builder = GitignoreBuilder::new(&root);
+        let mut warnings = self.warnings.clone();
+        warnings.extend(global_scope_warnings(self, "user-global strata.toml"));
+        ProjectConfig {
+            path: self.path.clone(),
+            root,
+            schema_version: self.schema_version,
+            root_marker: false,
+            scan_extra_excludes: Vec::new(),
+            scan_include_generated: true,
+            scan_generated_dirs: Vec::new(),
+            analysis_default_variant: self.analysis_default_variant.clone(),
+            analysis_enabled: self.analysis_enabled.clone(),
+            warnings,
+            global_source: Some((self.path.clone(), self.fingerprint)),
+            matcher: builder.build().unwrap_or_else(|_| Gitignore::empty()),
+            generated_matcher: Gitignore::empty(),
+            fingerprint: self.fingerprint,
+        }
+    }
+
     /// FNV-1a 64-bit fingerprint of the config file contents. Stable across
     /// runs and platforms; used for provenance, not security.
     pub fn fingerprint(&self) -> u64 {
@@ -384,12 +480,46 @@ impl ProjectConfig {
     /// Provenance assumption string recording that this config influenced
     /// the analysis, for appending to `Provenance::assumptions`.
     pub fn provenance_assumption(&self) -> String {
-        format!(
+        let mut s = format!(
             "project config {} (fingerprint {:016x})",
             self.path.display(),
             self.fingerprint
-        )
+        );
+        if let Some((path, fp)) = &self.global_source {
+            s.push_str(&format!(
+                "; user-global config {} (fingerprint {:016x})",
+                path.display(),
+                fp
+            ));
+        }
+        s
     }
+}
+
+/// Warnings for project-only settings found in a user-global config.
+fn global_scope_warnings(g: &ProjectConfig, label: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if g.root_marker {
+        out.push(format!(
+            "{label}: 'root' applies only to project configs (ignored)"
+        ));
+    }
+    if !g.scan_extra_excludes.is_empty() {
+        out.push(format!(
+            "{label}: [scan] extra_excludes applies only to project configs (ignored)"
+        ));
+    }
+    if !g.scan_include_generated {
+        out.push(format!(
+            "{label}: [scan] include_generated applies only to project configs (ignored)"
+        ));
+    }
+    if !g.scan_generated_dirs.is_empty() {
+        out.push(format!(
+            "{label}: [scan] generated_dirs applies only to project configs (ignored)"
+        ));
+    }
+    out
 }
 
 /// Whether `name` is a known `[analysis] enabled` engine entry: a family
@@ -759,6 +889,99 @@ default_variant = { platform = "linux", build_type = "debug", features = ["serde
         fs::write(&path, "schema_version = 1\n# changed\n").unwrap();
         let c = ProjectConfig::load(&path).unwrap().fingerprint();
         assert_ne!(a, c);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn write_global(dir: &Path, text: &str) -> ProjectConfig {
+        let path = dir.join("global-strata.toml");
+        fs::write(&path, text).unwrap();
+        ProjectConfig::load(&path).unwrap()
+    }
+
+    #[test]
+    fn global_supplies_analysis_defaults() {
+        let root = temp_dir("global-defaults");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let global = write_global(
+            &root,
+            "[analysis]\ndefault_variant = { platform = \"linux\" }\nenabled = [\"versions\"]\n",
+        );
+
+        let cfg = ProjectConfig::discover_with_global(&root.join("src"), Some(&global))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.path, global.path);
+        assert!(cfg.scan_extra_excludes.is_empty());
+        assert_eq!(
+            cfg.analysis_enabled.as_deref(),
+            Some(&["versions".to_string()][..])
+        );
+        assert!(
+            cfg.analysis_default_variant
+                .as_ref()
+                .unwrap()
+                .platform
+                .as_deref()
+                == Some("linux")
+        );
+        assert!(cfg.global_source.is_some());
+        assert!(cfg.engine_enabled("versions"));
+        assert!(!cfg.engine_enabled("dataflow"));
+        assert!(cfg.provenance_assumption().contains("user-global config"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn project_config_overrides_global_defaults() {
+        let root = temp_dir("global-override");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let global = write_global(&root, "[analysis]\nenabled = [\"versions\"]\n");
+        write_config(&root, "[analysis]\nenabled = [\"dataflow\"]\n");
+
+        let cfg = ProjectConfig::discover_with_global(&root.join("src"), Some(&global))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cfg.path,
+            root.join(CONFIG_FILE_NAME).canonicalize().unwrap()
+        );
+        assert_eq!(
+            cfg.analysis_enabled.as_deref(),
+            Some(&["dataflow".to_string()][..])
+        );
+        assert!(cfg.engine_enabled("dataflow"));
+        assert!(!cfg.engine_enabled("versions"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn global_project_only_keys_warn() {
+        let root = temp_dir("global-scope");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let global = write_global(
+            &root,
+            "root = true\n[scan]\nextra_excludes = [\"vendor/\"]\ninclude_generated = false\n",
+        );
+
+        let cfg = ProjectConfig::discover_with_global(&root.join("src"), Some(&global))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.scan_extra_excludes.is_empty());
+        assert!(cfg.scan_include_generated);
+        assert!(!cfg.root_marker);
+        assert!(cfg.warnings.iter().any(|w| w.contains("extra_excludes")));
+        assert!(cfg.warnings.iter().any(|w| w.contains("include_generated")));
+        assert!(cfg.warnings.iter().any(|w| w.contains("'root'")));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_configs_anywhere_returns_none() {
+        let root = temp_dir("no-configs");
+        fs::create_dir_all(root.join("src")).unwrap();
+        assert!(ProjectConfig::discover_with_global(&root.join("src"), None)
+            .unwrap()
+            .is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 }

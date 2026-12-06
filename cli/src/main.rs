@@ -227,6 +227,9 @@ fn main() -> ExitCode {
                 Ok(Some(c)) => {
                     println!("config {}", c.path.display());
                     println!("  root: {}", c.root.display());
+                    if let Some((gpath, _)) = &c.global_source {
+                        println!("  global defaults: {}", gpath.display());
+                    }
                     println!("  schema_version: {}", c.schema_version);
                     if c.root_marker {
                         println!("  root marker: true");
