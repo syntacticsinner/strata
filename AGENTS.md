@@ -8,6 +8,7 @@ This document provides concise, high-priority instructions for AI agents working
 2. **Understand the architecture:** [`docs/architecture/overview.md`](docs/architecture/overview.md) — grasp the intended technical direction
 3. **Check for relevant decisions:** [`docs/decisions/`](docs/decisions/) — see if architectural decisions affect your task
 4. **Identify the task type:** Is this implementation, research, documentation, or an audit?
+5. **Check for a matching skill:** Repeated workflows may have a skill in `.devin/skills/` — see [`docs/development/agent-skills.md`](docs/development/agent-skills.md)
 
 ## Task-specific guidance
 

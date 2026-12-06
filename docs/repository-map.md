@@ -12,6 +12,7 @@ When implementation begins, the repository is expected to contain:
 strata/
 ├── README.md              # Project overview and quick start
 ├── AGENTS.md              # Instructions for AI agents
+├── .devin/skills/         # Agent skills (SKILL.md workflows, proposed)
 ├── docs/                  # Documentation (this directory)
 │   ├── project-status.md  # Current state and maturity
 │   ├── repository-map.md  # This file
