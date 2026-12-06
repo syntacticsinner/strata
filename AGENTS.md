@@ -9,6 +9,7 @@ This document provides concise, high-priority instructions for AI agents working
 3. **Check for relevant decisions:** [`docs/decisions/`](docs/decisions/) — see if architectural decisions affect your task
 4. **Identify the task type:** Is this implementation, research, documentation, or an audit?
 5. **Check for a matching skill:** Repeated workflows may have a skill in `.devin/skills/` — see [`docs/development/agent-skills.md`](docs/development/agent-skills.md)
+6. **Autonomous sessions:** If started via [`docs/development/agent-kickoff-prompt.md`](docs/development/agent-kickoff-prompt.md), follow that prompt's rules for autonomous multi-task work
 
 ## Task-specific guidance
 

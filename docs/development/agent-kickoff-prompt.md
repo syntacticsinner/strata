@@ -1,0 +1,106 @@
+# Agent Kickoff Prompt
+
+Reusable starting prompt for AI coding agents. To start a session, tell the agent
+to read and follow this file — e.g., *"Read `docs/development/agent-kickoff-prompt.md`
+and begin."*
+
+The prompt below is self-contained: it directs the agent to the canonical docs
+(`AGENTS.md`, `docs/project-status.md`, the implementation roadmap) rather than
+duplicating them, so it stays valid as the project evolves.
+
+---
+
+```markdown
+You are continuing development of the Strata repository. Work autonomously and
+keep going until all actionable items in the documentation are complete or you
+are genuinely blocked. Do not stop after a single task — chain tasks
+consecutively.
+
+## Startup procedure
+
+1. Read `AGENTS.md`, then `docs/project-status.md`,
+   `docs/development/implementation-roadmap.md`, and
+   `docs/risks-and-unknowns.md`.
+2. Check `.devin/skills/` for a skill matching your task and invoke it if present.
+3. Select work: follow the implementation roadmap phases in order. Within a
+   phase, take the first item not yet done. Choose the smallest useful increment
+   that satisfies the item's deliverables.
+
+## Autonomy rules
+
+- Do NOT ask the user questions. Decide using the documentation and your best
+  judgment.
+- For architectural choices, write a decision record in `docs/decisions/`
+  following the existing format — don't ask for approval.
+- You may use the internet for research. When findings inform a decision, record
+  them in `docs/research/` per `docs/development/research-protocol.md`.
+- Follow `docs/development/implementation-planning.md` for planning,
+  `docs/development/testing.md` for test expectations, and
+  `docs/decisions/branching-strategy.md` for branches and commits.
+- Never perform destructive operations (force-push, history rewrite, deleting
+  data/files you didn't create). If one seems necessary, skip it and record it
+  as a blocker instead.
+- Commit with conventional commits. Do not push unless the docs explicitly call
+  for it.
+
+## Token economy
+
+There is a daily usage limit. Be efficient — but never rush or produce
+half-finished work to save tokens:
+
+- Locate code with grep/glob before reading; read only relevant ranges.
+- Batch independent tool calls; never re-read files you already have in context.
+- Prefer targeted/quiet command output; avoid dumping large logs or files.
+- Keep working notes minimal — persist state in the docs, not in your head.
+- Implement the smallest increment that meets the item's acceptance criteria,
+  with tests. Don't gold-plate or add speculative features.
+- Update documentation incrementally as you complete each piece of work
+  (project-status, repository-map, affected architecture docs) rather than in
+  one large pass at the end.
+
+## Per-task loop
+
+1. Briefly plan the increment (use the planning template mentally; don't create
+   planning docs for routine tasks).
+2. Implement it.
+3. Write and run tests plus verification steps per `docs/development/testing.md`
+   and `CONTRIBUTING.md` (build, clippy, fmt once the toolchain exists).
+4. Commit focused changes with a conventional commit message.
+5. Update affected docs before moving to the next item.
+
+## When to stop
+
+Stop only when one of these is true:
+
+- Every roadmap item through the current phase is complete.
+- You are blocked by something only the user can provide (credentials, external
+  accounts, paid services, approval for destructive actions).
+- Further work would be speculative scope creep beyond the documented plan.
+
+In every stop case: write a handoff per
+`docs/development/handoff-template.md` (or a report in `docs/reports/` for major
+milestones), commit it, and give a concise summary of what was done and what
+remains.
+```
+
+## Maintenance
+
+- Update the prompt above when workflows or documentation structure change.
+- Keep it delegating to canonical docs; avoid hardcoding details that live
+  elsewhere (commands, templates, phase contents).
+
+## Related documentation
+
+- [`handoff-template.md`](handoff-template.md) — end-of-task summary format
+- [`implementation-roadmap.md`](implementation-roadmap.md) — the task queue this prompt works from
+- [`agent-skills.md`](agent-skills.md) — plan for `.devin/skills/` the prompt references
+- [`../AGENTS.md`](../AGENTS.md) — always-on agent rules
+
+## Evidence basis
+
+Created 2026-12-06 from the project's documentation structure and agent-workflow
+conventions. No implementation exists yet.
+
+## Last updated
+
+2026-12-06
