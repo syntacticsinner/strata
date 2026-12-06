@@ -535,7 +535,7 @@ pub fn query<'a>(
 pub fn builtin_definitions() -> Vec<ConceptDefinition> {
     vec![ConceptDefinition {
         name: "data-transformer".to_string(),
-        version: 2,
+        version: 3,
         applies_to: vec!["file", "function"],
         required: vec![
             Predicate::Any(vec![
@@ -583,8 +583,8 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
                 Predicate::SourceContains("output"),
             ]),
             // Call-graph evidence: the entity calls a parse/format/emit
-            // style helper (Rust crates only; other languages have no
-            // call graph yet).
+            // style helper (resolved edges from the Rust and Python call
+            // graphs; unresolved calls provide no evidence).
             Predicate::Any(vec![
                 Predicate::Calls("format"),
                 Predicate::Calls("parse"),
@@ -594,6 +594,16 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
                 Predicate::Calls("write"),
                 Predicate::Calls("load"),
                 Predicate::Calls("read"),
+            ]),
+            // Reverse call-graph evidence: the entity is invoked by a
+            // pipeline/report/entry-point driver, suggesting it is a
+            // pipeline stage helper rather than a leaf utility.
+            Predicate::Any(vec![
+                Predicate::CalledBy("report"),
+                Predicate::CalledBy("pipeline"),
+                Predicate::CalledBy("driver"),
+                Predicate::CalledBy("main"),
+                Predicate::CalledBy("entry"),
             ]),
         ],
         counterevidence: vec![Predicate::Any(vec![
@@ -606,9 +616,9 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
         min_supporting: 2,
         source_links: vec!["docs/architecture/concepts.md".to_string()],
         assumptions: vec![
-            "Role signals are name/doc keyword matches plus Rust call-graph \
-             edges (syntax-resolved); Python and unresolved calls provide \
-             no call evidence"
+            "Role signals are name/doc keyword matches plus resolved \
+             call-graph edges from Rust and Python frontends \
+             (syntax-directed); unresolved calls provide no call evidence"
                 .to_string(),
             "Pipeline stages come from Makefile recipe/prerequisite mentions; \
              other build systems are not yet modeled"
@@ -658,6 +668,24 @@ mod tests {
         assert!(m);
         let (m, _) = Predicate::DocContains("json line").evaluate(&p);
         assert!(m);
+    }
+
+    #[test]
+    fn called_by_matches_caller_entity_names() {
+        let mut p = transformer_profile();
+        p.called_by = vec!["Greeter::report".to_string()];
+        let (m, desc) = Predicate::CalledBy("report").evaluate(&p);
+        assert!(m);
+        assert!(desc.contains("report"));
+
+        // Case-insensitive and matches any caller in the set.
+        let (m, _) = Predicate::CalledBy("GREETER").evaluate(&p);
+        assert!(m);
+
+        // No call-graph evidence -> no match.
+        let p2 = transformer_profile();
+        let (m, _) = Predicate::CalledBy("report").evaluate(&p2);
+        assert!(!m);
     }
 
     #[test]
