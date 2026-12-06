@@ -2,7 +2,31 @@
 
 This document provides an atlas of the repository's directories and subsystems. As the repository grows, this will serve as a navigable index to important files and their roles.
 
-**Current status:** This repository is empty. This document is a template for future use.
+**Current status:** Early implementation. The Rust workspace, CI, and the repository scanner exist; everything else in the intended structure below is still proposed.
+
+## Implemented subsystems
+
+### `core/` — strata-core (library)
+
+- **Purpose:** Core platform: file/project models, durable identifiers, graph and query services, diagnostics, incremental analysis
+- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection)
+- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`
+- **Tests:** unit tests in `core/src/scan.rs`
+- **Maturity:** Partial — file inventory only; build parsing, fact store, and graph services not started
+- **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`decisions/sample-project.md`](decisions/sample-project.md)
+
+### `cli/` — strata-cli (binary `strata`)
+
+- **Purpose:** Command-line interface for Strata
+- **Current contents:** `src/main.rs` — argument parsing, `scan <path>` and `version` subcommands
+- **Depends on:** `strata-core`
+- **Maturity:** Skeleton
+- **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
+
+### `.github/workflows/ci.yml`
+
+- **Purpose:** CI — build, test, clippy (`-D warnings`), fmt on PRs and pushes to `main`; ignores docs-only changes; cancels superseded runs
+- **Maturity:** Implemented (branch protection rules still need to be set in GitHub repository settings)
 
 ## Intended structure
 
@@ -72,4 +96,4 @@ Update this document when:
 
 ## Last updated
 
-2026-12-06 (template created; repository is empty)
+2026-12-06 (core/, cli/, and CI added; most intended structure still proposed)

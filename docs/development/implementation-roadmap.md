@@ -23,7 +23,7 @@ The technical blueprint recommends starting with a complete vertical slice throu
 - GitHub templates in place
 - Branching strategy documented
 
-**Status:** Partially complete (documentation foundation done, git structure ready, awaiting Cargo workspace setup)
+**Status:** Complete — Cargo workspace (`core/`, `cli/`) builds and tests pass
 
 ### 0.2 CI/CD foundation
 - Set up basic CI (GitHub Actions)
@@ -40,7 +40,7 @@ The technical blueprint recommends starting with a complete vertical slice throu
 - All quality checks in place
 - Branch protection configured
 
-**Status:** Not started (awaiting Phase 0.1 completion and Cargo workspace)
+**Status:** Mostly complete — `.github/workflows/ci.yml` runs build, test, clippy, and fmt on PRs and pushes to `main` with docs-only changes ignored. Remaining: branch protection rules are a GitHub repository-settings task, not code.
 
 ### 0.3 Documentation foundation
 - Create core documentation (already done in this kickoff)
@@ -74,6 +74,8 @@ Choose a sample project that has:
 - Can parse the sample project's build system
 - Build model with targets and dependencies
 - Support for at least one configuration variant
+
+**Status:** In progress — sample project chosen ([`../decisions/sample-project.md`](../decisions/sample-project.md)); repository scanning and language detection implemented in `core::scan`. Build-system parsing not yet started.
 
 ### 1.2 First language frontend (Tier 2-3)
 - Choose a language (e.g., Rust or Go)

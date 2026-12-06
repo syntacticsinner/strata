@@ -254,7 +254,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 - Consider familiarity and available expertise
 - Create decision record
 
-**Status:** Unknown
+**Status:** Resolved — synthetic fixture at `tests/fixtures/vertical-slice/` per [`decisions/sample-project.md`](decisions/sample-project.md)
 **Related:** Implementation roadmap
 
 ---
