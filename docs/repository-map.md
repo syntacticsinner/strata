@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-06 (generated-file tagging: `[scan] include_generated`/`generated_dirs` in `core::config`, `FileEntry::generated` + marker detection + `ScanOptions` in `core::scan`, `strata scan` generated count, `EntityProfile::generated`)
 2026-12-06 (C CFG lowering: `frontends::c::cfg`, `strata dataflow <file.c|file.h>`, all five analyses on C)
 2026-12-06 (C call graph: `frontends::c_project`, `c::CFile::include_directives`, `strata calls <file.c|file.h>`, `c-call-graph` facts, C call evidence in concepts)
 2026-12-06 (C frontend: `frontends::c`, `strata symbols <file.c|file.h>`, C semantic models in concepts/diff)
