@@ -252,7 +252,7 @@ Reviewers will check:
 
 ### Discussions
 
-- Use GitHub Discussions for questions and ideas
+- Use GitHub Discussions for questions and ideas (if enabled for the repository)
 - Be respectful and constructive
 
 ### Communication
