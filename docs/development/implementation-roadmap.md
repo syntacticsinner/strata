@@ -75,7 +75,7 @@ Choose a sample project that has:
 - Build model with targets and dependencies
 - Support for at least one configuration variant
 
-**Status:** In progress — sample project chosen ([`../decisions/sample-project.md`](../decisions/sample-project.md)); repository scanning and language detection implemented in `core::scan`. Build-system parsing not yet started.
+**Status:** Complete for the fixture's Makefile — `core::build` parses a documented Makefile subset (variables, targets, recipes, `.PHONY`, `$(VAR)` expansion) into a `BuildModel` with configuration-variant overrides (`make PROFILE=debug` equivalent via `--set`). Other build systems are deferred to Phase 2.4.
 
 ### 1.2 First language frontend (Tier 2-3)
 - Choose a language (e.g., Rust or Go)
