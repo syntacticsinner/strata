@@ -68,7 +68,11 @@ pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
             None
         }
     };
-    let repo = scan::scan_repository_filtered(root, config.as_ref().map(|c| c.matcher()))?;
+    let scan_opts = config
+        .as_ref()
+        .map(|c| c.scan_options())
+        .unwrap_or_default();
+    let repo = scan::scan_repository_opts(root, &scan_opts)?;
     let makefile = root.join("Makefile");
     let build = if makefile.is_file() {
         match strata_core::build::parse_makefile(&makefile) {
@@ -368,15 +372,16 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
         let sf = semantic_file_for(&abs, file.language)
             .unwrap_or_else(|| SemanticFile::empty(file.language));
         let file_doc = sf.file_doc.clone();
-        let generated = ctx
-            .build
-            .as_ref()
-            .map(|m| {
-                m.generated_artifacts
-                    .iter()
-                    .any(|a| path_to_string(&a.output_path) == rel)
-            })
-            .unwrap_or(false);
+        let generated = file.generated
+            || ctx
+                .build
+                .as_ref()
+                .map(|m| {
+                    m.generated_artifacts
+                        .iter()
+                        .any(|a| path_to_string(&a.output_path) == rel)
+                })
+                .unwrap_or(false);
         let entry_point = is_entry_point(file.language, &sf.symbols, &source);
         let (stages, depends_on, required_by) = stage_evidence(ctx, &rel);
         let file_ev = file_calls.get(&rel);

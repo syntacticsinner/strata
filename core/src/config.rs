@@ -81,12 +81,20 @@ pub struct ProjectConfig {
     pub root_marker: bool,
     /// `[scan] extra_excludes` patterns, verbatim.
     pub scan_extra_excludes: Vec<String>,
+    /// `[scan] include_generated` (default `true`): when `false`, files
+    /// detected as generated are excluded from the scan entirely.
+    pub scan_include_generated: bool,
+    /// `[scan] generated_dirs` patterns, verbatim: gitignore-style globs
+    /// marking matching files as generated.
+    pub scan_generated_dirs: Vec<String>,
     /// `[analysis] default_variant`, already validated.
     pub analysis_default_variant: Option<Variant>,
     /// Non-fatal problems (unknown keys, etc.) found while parsing.
     pub warnings: Vec<String>,
     /// Compiled gitignore matcher for `scan_extra_excludes`.
     matcher: Gitignore,
+    /// Compiled gitignore matcher for `scan_generated_dirs`.
+    generated_matcher: Gitignore,
     /// FNV-1a 64-bit fingerprint of the file contents, for provenance.
     fingerprint: u64,
 }
@@ -158,12 +166,17 @@ impl ProjectConfig {
         };
 
         let mut scan_extra_excludes = Vec::new();
+        let mut scan_generated_dirs = Vec::new();
+        let mut scan_include_generated = true;
         if let Some(scan) = table.get("scan") {
             let scan = scan
                 .as_table()
                 .ok_or_else(|| ConfigError::Parse("[scan] must be a table".into()))?;
             for key in scan.keys() {
-                if key != "extra_excludes" {
+                if !matches!(
+                    key.as_str(),
+                    "extra_excludes" | "include_generated" | "generated_dirs"
+                ) {
                     warnings.push(format!("unknown [scan] key '{key}' (ignored)"));
                 }
             }
@@ -177,6 +190,27 @@ impl ProjectConfig {
                             .ok_or_else(|| {
                                 ConfigError::Parse(
                                     "scan.extra_excludes entries must be strings".into(),
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(v) = scan.get("include_generated") {
+                scan_include_generated = v.as_bool().ok_or_else(|| {
+                    ConfigError::Parse("scan.include_generated must be a boolean".into())
+                })?;
+            }
+            if let Some(v) = scan.get("generated_dirs") {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Parse("scan.generated_dirs must be an array".into())
+                })?;
+                for item in arr {
+                    scan_generated_dirs.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                ConfigError::Parse(
+                                    "scan.generated_dirs entries must be strings".into(),
                                 )
                             })?
                             .to_string(),
@@ -214,15 +248,28 @@ impl ProjectConfig {
             .build()
             .map_err(|e| ConfigError::Parse(format!("invalid exclude patterns: {e}")))?;
 
+        let mut generated_builder = GitignoreBuilder::new(&root);
+        for pat in &scan_generated_dirs {
+            generated_builder.add_line(None, pat).map_err(|e| {
+                ConfigError::Parse(format!("invalid generated_dirs pattern '{pat}': {e}"))
+            })?;
+        }
+        let generated_matcher = generated_builder
+            .build()
+            .map_err(|e| ConfigError::Parse(format!("invalid generated_dirs patterns: {e}")))?;
+
         Ok(ProjectConfig {
             path: path.to_path_buf(),
             root,
             schema_version,
             root_marker,
             scan_extra_excludes,
+            scan_include_generated,
+            scan_generated_dirs,
             analysis_default_variant,
             warnings,
             matcher,
+            generated_matcher,
             fingerprint,
         })
     }
@@ -253,6 +300,21 @@ impl ProjectConfig {
     /// themselves (e.g. [`crate::scan::scan_repository_filtered`]).
     pub fn matcher(&self) -> &Gitignore {
         &self.matcher
+    }
+
+    /// The compiled matcher for `[scan] generated_dirs` patterns.
+    pub fn generated_matcher(&self) -> &Gitignore {
+        &self.generated_matcher
+    }
+
+    /// [`crate::scan::ScanOptions`] derived from this config, for
+    /// [`crate::scan::scan_repository_opts`].
+    pub fn scan_options(&self) -> crate::scan::ScanOptions<'_> {
+        crate::scan::ScanOptions {
+            excludes: Some(&self.matcher),
+            include_generated: self.scan_include_generated,
+            generated_dirs: Some(&self.generated_matcher),
+        }
     }
 
     /// FNV-1a 64-bit fingerprint of the config file contents. Stable across
@@ -452,6 +514,46 @@ default_variant = { platform = "linux", build_type = "debug", features = ["serde
         assert!(v.features.contains("serde"));
         assert_eq!(v.versions.get("rust").map(String::as_str), Some("1.85"));
         assert!(cfg.warnings.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_generated_scan_options() {
+        let root = temp_dir("generated");
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(root.join("out/gen.rs"), "// @generated\n").unwrap();
+        write_config(
+            &root,
+            "schema_version = 1\n\n[scan]\ninclude_generated = false\ngenerated_dirs = [\"out/\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(!cfg.scan_include_generated);
+        assert_eq!(cfg.scan_generated_dirs, vec!["out/"]);
+
+        let opts = cfg.scan_options();
+        let repo = crate::scan::scan_repository_opts(&root, &opts).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec![CONFIG_FILE_NAME]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn include_generated_defaults_true() {
+        let root = temp_dir("gen-default");
+        write_config(&root, "schema_version = 1\n");
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(cfg.scan_include_generated);
+        assert!(cfg.scan_generated_dirs.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_generated_scan_types() {
+        let root = temp_dir("gen-bad");
+        write_config(&root, "[scan]\ninclude_generated = \"yes\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        write_config(&root, "[scan]\ngenerated_dirs = \"out/\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 

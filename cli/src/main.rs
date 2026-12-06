@@ -162,13 +162,15 @@ fn main() -> ExitCode {
             if let Some(c) = &cfg {
                 println!("config {}", c.path.display());
             }
-            match scan::scan_repository_filtered(
-                Path::new(&path),
-                cfg.as_ref().map(|c| c.matcher()),
-            ) {
+            let opts = cfg.as_ref().map(|c| c.scan_options()).unwrap_or_default();
+            match scan::scan_repository_opts(Path::new(&path), &opts) {
                 Ok(repo) => {
                     println!("scanned {}", repo.root.display());
                     println!("{} files", repo.files.len());
+                    let generated = repo.files.iter().filter(|f| f.generated).count();
+                    if generated > 0 {
+                        println!("  generated: {generated}");
+                    }
                     let mut counts = repo.language_counts();
                     counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
                     for (lang, n) in counts {
@@ -200,6 +202,15 @@ fn main() -> ExitCode {
                     if !c.scan_extra_excludes.is_empty() {
                         println!("  scan.extra_excludes:");
                         for p in &c.scan_extra_excludes {
+                            println!("    {p}");
+                        }
+                    }
+                    if !c.scan_include_generated {
+                        println!("  scan.include_generated: false");
+                    }
+                    if !c.scan_generated_dirs.is_empty() {
+                        println!("  scan.generated_dirs:");
+                        for p in &c.scan_generated_dirs {
                             println!("    {p}");
                         }
                     }
