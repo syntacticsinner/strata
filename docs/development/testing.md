@@ -356,7 +356,7 @@ For performance-critical components:
 
 ## Open questions
 
-- **Corpus selection:** Which projects to include in the initial corpus?
+- **Corpus selection:** Which projects to include in the initial corpus? Candidate list surveyed in [`../research/real-world-corpus-projects.md`](../research/real-world-corpus-projects.md) — tiered by size (small CI fixtures → flagship per-language projects → cross-language monorepos)
 - **Corpus size:** How large should the corpus be?
 - **Differential test availability:** Which compilers provide usable export APIs?
 - **Performance targets:** What are acceptable performance characteristics?

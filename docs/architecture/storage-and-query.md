@@ -290,7 +290,7 @@ Support different update scopes:
 
 ## Open questions
 
-- **Storage technology choices:** Specific databases or storage engines to use
+- **Storage technology choices:** Specific databases or storage engines to use. Prior art surveyed in [`../research/prior-art-open-source-projects.md`](../research/prior-art-open-source-projects.md): Glean (immutable deduplicated fact DAG on RocksDB + Datalog-style Angle queries) and SCIP (protobuf interchange schema) are the primary references; Zoekt-style trigram indexing for the search-index component
 - **Graph database vs. graph indexes:** Whether to use a dedicated graph database or build indexes over relational data
 - **Schema versioning strategy:** How to manage schema evolution with minimal disruption
 - **Cache granularity:** How fine-grained should caching be?

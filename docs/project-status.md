@@ -19,6 +19,9 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - Apache-2.0 LICENSE and CONTRIBUTING.md for human contributors
 - Plan for gradual agent-skills adoption ([`development/agent-skills.md`](development/agent-skills.md)); no skills created yet
 - Research on CI/CD and release automation completed
+- Research on the programming language landscape (versions, features, typical projects, frontend prioritization signals) completed — [`research/programming-language-landscape.md`](research/programming-language-landscape.md)
+- Research on prior-art open-source projects (rust-analyzer/salsa, Glean, SCIP, Kythe, Joern, CodeQL/Semgrep/Infer, difftastic, Zoekt, stack-graphs, compiler fact-export ecosystems) completed, with a milestone map to the roadmap — [`research/prior-art-open-source-projects.md`](research/prior-art-open-source-projects.md)
+- Research on real-world corpus projects (flagship open-source repos per ecosystem for the testing corpus: Linux, Firefox/Thunderbird, Kubernetes, VS Code, Proton repos, etc., with sizes and build systems) completed — [`research/real-world-corpus-projects.md`](research/real-world-corpus-projects.md)
 - Rust toolchain (Cargo workspace) and GitHub Actions CI
 - Repository scanner (`strata-core::scan`) with language detection
 - CLI skeleton (`strata scan <path>`, `strata version`)
