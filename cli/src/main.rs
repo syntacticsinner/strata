@@ -3,7 +3,9 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
+use strata_core::dataflow::{
+    available_variables, dead_stores, liveness, reaching_definitions, use_def_chains,
+};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_core::{build, cargo, cmake, config, scan, versions};
@@ -34,7 +36,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains] [--variant JSON]"
+        "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables] [--variant JSON]"
     );
     eprintln!("                           run a data-flow analysis on a Rust, Python, or Go file");
     eprintln!("  calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME] [--variant JSON]");
@@ -563,6 +565,7 @@ fn main() -> ExitCode {
                         Some("liveness") => analysis = "liveness".to_string(),
                         Some("dead-stores") => analysis = "dead-stores".to_string(),
                         Some("use-def-chains") => analysis = "use-def-chains".to_string(),
+                        Some("available-variables") => analysis = "available-variables".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
@@ -784,6 +787,53 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("{} blocks with live variables", total);
+            } else if analysis == "available-variables" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let avail_blocks: Vec<_> = available_variables(graph)
+                        .into_iter()
+                        .filter(|b| !b.available_in.is_empty() || !b.available_out.is_empty())
+                        .collect();
+                    if avail_blocks.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for b in &avail_blocks {
+                        total += 1;
+                        println!(
+                            "  block {}: avail-in {{{}}} avail-out {{{}}}",
+                            b.block,
+                            b.available_in
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            b.available_out
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        if let Some(s) = &store {
+                            let fact = Fact::AvailableVariables {
+                                analysis: analysis.clone(),
+                                function: graph.name.clone(),
+                                block: b.block,
+                                available_in: b.available_in.iter().cloned().collect(),
+                                available_out: b.available_out.iter().cloned().collect(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{} blocks with available variables", total);
             } else {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {

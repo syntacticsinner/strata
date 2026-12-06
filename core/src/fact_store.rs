@@ -109,6 +109,21 @@ pub enum Fact {
         uses: Vec<DefSite>,
         provenance: Provenance,
     },
+    /// An available-variables analysis result for one basic block:
+    /// variables defined on every path to block entry/exit.
+    AvailableVariables {
+        /// Analysis that produced this fact (e.g., "available-variables").
+        analysis: String,
+        /// Function containing the block.
+        function: String,
+        /// Block index within the function CFG.
+        block: usize,
+        /// Variables available at block entry.
+        available_in: Vec<String>,
+        /// Variables available at block exit.
+        available_out: Vec<String>,
+        provenance: Provenance,
+    },
     /// A dead-store analysis result: a definition whose value is never
     /// used on any path before being overwritten or going out of scope.
     DeadStore {
@@ -356,6 +371,25 @@ impl FactStore {
                         "row": u.row,
                         "col": u.col
                     })).collect::<Vec<_>>()
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::AvailableVariables {
+                analysis,
+                function,
+                block,
+                available_in,
+                available_out,
+                provenance,
+            } => (
+                "available_variables",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "block": block,
+                    "available_in": available_in,
+                    "available_out": available_out
                 })
                 .to_string(),
                 provenance,
@@ -835,6 +869,36 @@ impl FactStore {
                     provenance,
                 })
             }
+            "available_variables" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse available_variables fact: {}", e))?;
+                let vars = |key: &str| -> Result<Vec<String>, String> {
+                    value[key]
+                        .as_array()
+                        .ok_or_else(|| format!("missing {key}"))?
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .ok_or_else(|| format!("{key} entry is not a string"))
+                        })
+                        .collect()
+                };
+                Ok(Fact::AvailableVariables {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    block: value["block"].as_u64().ok_or("missing block")? as usize,
+                    available_in: vars("available_in")?,
+                    available_out: vars("available_out")?,
+                    provenance,
+                })
+            }
             "dead_store" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse dead_store fact: {}", e))?;
@@ -1232,6 +1296,49 @@ mod tests {
                 assert_eq!(p.producer, "dead-stores");
             }
             _ => panic!("expected dead_store fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_available_variable_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "available-variables".to_string(),
+            configuration: None,
+            assumptions: vec!["must-analysis over CFG subset".to_string()],
+        };
+
+        store
+            .insert(&Fact::AvailableVariables {
+                analysis: "available-variables".to_string(),
+                function: "transform_record".to_string(),
+                block: 2,
+                available_in: vec!["record".to_string(), "raw".to_string()],
+                available_out: vec!["record".to_string(), "raw".to_string(), "tmp".to_string()],
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("available_variables").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::AvailableVariables {
+                analysis,
+                function,
+                block,
+                available_in,
+                available_out,
+                provenance: p,
+            } => {
+                assert_eq!(analysis, "available-variables");
+                assert_eq!(function, "transform_record");
+                assert_eq!(*block, 2);
+                assert_eq!(available_in, &vec!["record".to_string(), "raw".to_string()]);
+                assert_eq!(available_out.len(), 3);
+                assert_eq!(p.producer, "available-variables");
+            }
+            _ => panic!("expected available_variables fact"),
         }
     }
 
