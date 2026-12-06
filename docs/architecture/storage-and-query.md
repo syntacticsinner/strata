@@ -1,0 +1,311 @@
+# Storage and Query Architecture
+
+This document describes the storage and query architecture. All is **proposed**, not implemented.
+
+## Overview
+
+A single database technology is unlikely to be ideal for all needs. Strata uses a **logical fact store** with different physical indexes optimized for different access patterns.
+
+## Storage shape
+
+### Immutable, content-addressed artifacts
+
+**Purpose:** Store parser outputs and analysis snapshots.
+
+**Contents:**
+- Parsed syntax trees
+- Semantic snapshots
+- Analysis intermediate results
+- Build graphs
+- Exported compiler data
+
+**Characteristics:**
+- Immutable once written
+- Addressed by content hash
+- Can be cached and reused
+- Supports deduplication
+
+**Use cases:**
+- Incremental parsing and analysis
+- Cache for expensive computations
+- Reproducible snapshots
+- Historical comparison
+
+### Relational store
+
+**Purpose:** Store normalized entities, configurations, diagnostics, and history.
+
+**Contents:**
+- Entities (symbols, files, targets, etc.)
+- Relationships between entities
+- Configurations and variants
+- Diagnostics and findings
+- Historical records
+- Metadata and provenance
+
+**Characteristics:**
+- Schema-enforced structure
+- Efficient for joins and aggregations
+- Supports constraints and transactions
+- Good for structured queries
+
+**Use cases:**
+- Entity lookups and navigation
+- Configuration management
+- Diagnostic storage and retrieval
+- Historical queries
+
+### Graph indexes
+
+**Purpose:** Support reachability, dependency traversal, and relationship exploration.
+
+**Contents:**
+- Indexes over relational data for graph queries
+- Adjacency lists for common traversals
+- Precomputed reachability where beneficial
+- Relationship type indexes
+
+**Characteristics:**
+- Optimized for graph traversals
+- May be materialized views over relational data
+- Supports recursive queries
+
+**Use cases:**
+- Dependency analysis
+- Call graph traversal
+- Impact analysis
+- Concept exploration
+
+### Columnar or analytics storage
+
+**Purpose:** Aggregate metrics over large repositories or many projects.
+
+**Contents:**
+- Aggregate statistics
+- Time-series data
+- Cross-project metrics
+- Performance data
+
+**Characteristics:**
+- Optimized for analytical queries
+- Column-oriented for efficient scans
+- Supports aggregations and rollups
+
+**Use cases:**
+- Repository statistics
+- Trend analysis
+- Cross-repository comparisons
+- Performance monitoring
+
+### Search index
+
+**Purpose:** Fast identifier, comment, documentation, and symbol lookup.
+
+**Contents:**
+- Full-text index of identifiers
+- Comment and documentation text
+- Symbol names and signatures
+- File paths
+
+**Characteristics:**
+- Text search capabilities
+- Fuzzy matching
+- Ranking and relevance
+
+**Use cases:**
+- Symbol search
+- Documentation search
+- Identifier lookup
+- Quick navigation
+
+### Object store
+
+**Purpose:** Store large raw artifacts, intermediate dumps, and optional traces.
+
+**Contents:**
+- Raw source files
+- Large intermediate results
+- Traces and logs
+- Exported data dumps
+
+**Characteristics:**
+- Scalable to large objects
+- Cheap storage
+- Simple API
+
+**Use cases:**
+- Source file archives
+- Large analysis outputs
+- Debugging traces
+- Data exports
+
+## Logical fact store
+
+The user should see one coherent project model, not a collection of unrelated backends. The logical fact store provides:
+
+- Unified query interface
+- Transparent routing to appropriate physical storage
+- Consistency guarantees across storage layers
+- Schema management and evolution
+
+## Query APIs
+
+Expose multiple query modes for different use cases:
+
+### SQL-like structured querying
+
+**Purpose:** Precise, structured queries over entities and relationships.
+
+**Use cases:**
+- "Find all functions that return a specific type"
+- "Count symbols by visibility"
+- "List all targets that depend on this file"
+
+**Characteristics:**
+- Familiar to many developers
+- Well-defined semantics
+- Good for complex joins
+
+### Datalog-like recursive analysis
+
+**Purpose:** Express recursive relationships and rule composition.
+
+**Use cases:**
+- "Find all transitive dependencies"
+- "Propagate a property over the call graph"
+- "Compute reachability"
+
+**Characteristics:**
+- Natural for graph traversal
+- Declarative rule specification
+- Supports fixed-point computation
+
+### Graph traversal
+
+**Purpose:** Navigate relationships directly.
+
+**Use cases:**
+- "Walk the call graph from this function"
+- "Find all callers of this function"
+- "Trace data flow backward"
+
+**Characteristics:**
+- Intuitive for navigation
+- Efficient for local queries
+- Supports depth limits and filters
+
+### Search
+
+**Purpose:** Text-based lookup.
+
+**Use cases:**
+- "Find functions containing 'auth'"
+- "Search for TODO comments"
+- "Look up symbols by name"
+
+**Characteristics:**
+- Fast for fuzzy matching
+- Text-focused
+- Ranked results
+
+### Typed API for tools
+
+**Purpose:** Programmatic access for tools and plugins.
+
+**Use cases:**
+- Editor integration
+- Custom analysis tools
+- External services
+
+**Characteristics:**
+- Type-safe
+- Language-specific bindings
+- Well-documented contracts
+
+### Natural-language-to-query (future optional layer)
+
+**Purpose:** Conversational interface.
+
+**Use cases:**
+- "Show me all database queries"
+- "What depends on this module?"
+
+**Characteristics:**
+- Translates natural language to structured queries
+- Returns results based on inspectable data
+- Explicit limitations
+
+**Important:** The language used to ask the question should not be confused with the engine that verifies the answer. A conversational interface translates requests into structured queries, but results are still based on inspectable data.
+
+## Schema evolution
+
+The fact schema will evolve rapidly. Plan for:
+
+- Schema versions
+- Migrations
+- Compatibility adapters
+- Reprocessing policies
+- Versioned analysis definitions
+- Partial cache reuse
+- Reproducible exports
+
+Do not bake unstable concept categories into the lowest storage layer.
+
+## Incrementality and caching
+
+### Content-addressed cache keys
+
+Cache keys should include every input that affects an analysis:
+- Content hashes
+- Frontend version
+- Compiler version
+- Flags and target
+- Project configuration
+- Analysis implementation version
+- Relevant dependency facts
+
+A cache hit with a mismatched compiler version or feature configuration is not a valid reuse.
+
+### Dependency tracking
+
+Each analysis result should declare what it depends on:
+- Source file content
+- Language version
+- Compiler configuration
+- Build graph
+- Imported symbols
+- Library models
+- Analysis rule versions
+- Other derived facts
+
+### Invalidation scopes
+
+Support different update scopes:
+- Keystroke-level syntax updates
+- File-level semantic updates
+- Module-level dependency invalidation
+- Configuration-level rebuilds
+- Repository-wide re-indexing
+- Historical comparison across revisions
+
+## Open questions
+
+- **Storage technology choices:** Specific databases or storage engines to use
+- **Graph database vs. graph indexes:** Whether to use a dedicated graph database or build indexes over relational data
+- **Schema versioning strategy:** How to manage schema evolution with minimal disruption
+- **Cache granularity:** How fine-grained should caching be?
+- **Cross-storage consistency:** How to maintain consistency across different storage layers
+
+## Related documentation
+
+- [`overview.md`](overview.md) — High-level architecture
+- [`representations.md`](representations.md) — What is being stored
+- [`analysis-engines.md`](analysis-engines.md) — How analyses use storage
+
+## Evidence basis
+
+This document is based on the accompanying technical blueprint. No implementation exists.
+
+## Last updated
+
+2026-12-06

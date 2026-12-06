@@ -1,0 +1,24 @@
+---
+name: Documentation
+about: Report an issue with documentation or suggest documentation improvements
+title: '[DOCS] '
+labels: documentation
+assignees: ''
+---
+
+## Description
+What documentation needs to be added, improved, or fixed?
+
+## Location
+Where in the documentation is this issue?
+- File: [e.g., docs/architecture/overview.md]
+- Section: [e.g., "Representations" section]
+
+## Proposed change
+What should the documentation say instead?
+
+## Additional context
+Add any other context about the documentation issue here.
+- Screenshots
+- Examples
+- Related issues

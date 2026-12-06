@@ -1,0 +1,158 @@
+# Higher-Level Concepts
+
+This document describes the concept system for representing higher-level roles, responsibilities, and architecture. All is **proposed**, not implemented.
+
+## Overview
+
+The concept system provides executable specifications for higher-level software concepts. It turns a "database of concepts" into a concept system where definitions can be tested, evolved, and explained.
+
+## Concept definitions
+
+A concept definition specifies:
+
+- **Entities it applies to:** Which types of entities can have this concept (functions, classes, files, modules, etc.)
+- **Required evidence:** Facts that must be present for the concept to apply
+- **Optional supporting evidence:** Facts that strengthen the classification
+- **Counterevidence:** Facts that contradict the concept
+- **Relationships to other concepts:** How this concept relates to others (subconcepts, mutually exclusive, etc.)
+- **Scope and configuration:** Under what conditions the concept applies
+- **Confidence and ambiguity handling:** How to handle uncertain or conflicting evidence
+- **Source links:** Where the concept is documented or defined
+- **Test cases:** Examples that should and should not match
+
+## Example: "adapter" concept
+
+An "adapter" concept might be inferred from a combination of:
+- Interface relationships (implements an interface)
+- Dependency direction (depends on one interface, implements another)
+- Conversion behavior (transforms between representations)
+- Use sites (called by components expecting the adapted interface)
+
+But it should remain a candidate classification unless the evidence is strong or a maintainer explicitly confirms it.
+
+## Explainable inference
+
+For each inferred role, the system should show:
+
+- **Why the entity matched:** Supporting evidence
+- **Which other candidates were considered:** Alternative classifications
+- **Which evidence was strongest:** Relative strength of evidence
+- **Which evidence was absent:** Missing evidence that would strengthen the classification
+- **What contradictory evidence exists:** Evidence against the classification
+- **Whether a maintainer has confirmed it:** Human confirmation status
+
+This allows users to understand and trust (or question) automated classifications.
+
+## Multiple roles and contexts
+
+Avoid a single label per file or component. A component may serve several roles in different workflows.
+
+Model roles as relations with scope:
+- Component A participates as role R in workflow W
+- Under configuration C
+- Based on evidence E
+
+For example:
+- `UserAuthService` serves as "authentication service" in "HTTP request workflow"
+- Under configuration "production"
+- Based on evidence "implements AuthService interface, called by RequestHandler"
+
+## Evolvable concept definitions
+
+Store concept definitions with versions and test suites. When a definition changes, show:
+
+- Which classifications changed
+- Which projects are affected
+- Whether the change is broader or narrower
+- Which examples became counterexamples
+- Whether old results need recomputation
+
+This allows concept definitions to improve over time without losing track of changes.
+
+## Concept testing
+
+Each concept definition should have a dedicated test suite including:
+
+- **Clear positive examples:** Cases that should match
+- **Clear negatives:** Cases that should not match
+- **Ambiguous examples:** Cases where classification is uncertain
+- **Examples from different languages:** Cross-language applicability
+- **Known counterexamples:** Cases that test the boundaries
+- **Version migration tests:** How classification changes across definition versions
+
+This prevents a concept catalog from becoming a collection of untested intuitions.
+
+## Concept categories
+
+Potential concept categories (examples, not exhaustive):
+
+### Architectural roles
+- Adapter
+- Service
+- Repository
+- Factory
+- Strategy
+- Observer
+- Decorator
+- Proxy
+
+### Workflow roles
+- Request handler
+- Data processor
+- Validator
+- Transformer
+- Orchestrator
+- Coordinator
+
+### Business concepts
+- User session
+- Order processing
+- Payment processing
+- Inventory management
+- Notification delivery
+
+### Cross-cutting concerns
+- Logging
+- Security
+- Caching
+- Monitoring
+- Configuration
+
+## Concept discovery vs. definition
+
+The system may suggest new concept categories based on recurring structure, names, interfaces, dependencies, and history. This is distinct from defining a concept:
+
+- **Discovery:** Suggest candidate concepts based on patterns
+- **Definition:** Formalize a concept with executable specification and tests
+
+Discovered concepts should be proposed for review, not silently made authoritative.
+
+## Bidirectional abstraction
+
+Let users move:
+- **Upward from code to inferred concepts:** "What role does this function serve?"
+- **Downward from concepts to code:** "Show me all adapters"
+
+If a human corrects a high-level classification, the system could use that correction to refine the relevant model without pretending it has changed the source facts.
+
+## Open questions
+
+- **Concept representation language:** How to express concept definitions formally?
+- **Evidence strength modeling:** How to quantify and compare evidence strength?
+- **Concept hierarchy:** How to represent subconcepts and concept relationships?
+- **Human review workflow:** How to integrate human confirmation into the workflow?
+- **Concept discovery algorithms:** How to automatically suggest new concepts?
+
+## Related documentation
+
+- [`overview.md`](overview.md) — High-level architecture
+- [`representations.md`](representations.md) — Concept model as one representation
+- [`analysis-engines.md`](analysis-engines.md) — How concepts are inferred
+
+## Evidence basis
+
+This document is based on the accompanying technical blueprint. No implementation exists.
+
+## Last updated
+
+2026-12-06

@@ -1,0 +1,90 @@
+# Decision Records
+
+This directory contains architectural decision records for Strata. Decisions record the context, alternatives, and trade-offs for significant architectural choices.
+
+## Decision record format
+
+Each decision record should contain:
+
+### Title and status
+- **Title:** Concise description of the decision
+- **Status:** Accepted, Proposed, Rejected, Superseded, or Deprecated
+
+### Date
+- **Date:** When the decision was made
+
+### Context and forces
+- **Context:** Background and motivation for the decision
+- **Forces:** Constraints, requirements, or pressures influencing the decision
+
+### Decision
+- **Decision:** What was decided
+
+### Alternatives considered
+- **Alternative 1:** Description — pros/cons
+- **Alternative 2:** Description — pros/cons
+
+### Consequences and trade-offs
+- **Positive consequences:** Benefits of this decision
+- **Negative consequences:** Drawbacks or costs
+- **Trade-offs:** What was given up
+
+### Evidence or research links
+- **Research:** Links to research notes that informed this decision
+- **Evidence:** Links to code, experiments, or external sources
+
+### Assumptions and conditions
+- **Assumptions:** What assumptions this decision depends on
+- **Conditions:** What conditions would justify revisiting this decision
+
+## Decision index
+
+| Decision | Status | Date | Topic |
+|----------|--------|------|-------|
+| [`core-platform-language.md`](core-platform-language.md) | Proposed | 2026-12-06 | Use Rust for the core platform |
+| [`no-universal-ir.md`](no-universal-ir.md) | Proposed | 2026-12-06 | Use multiple representations instead of a universal IR |
+| [`evidence-first.md`](evidence-first.md) | Proposed | 2026-12-06 | Make evidence, provenance, and uncertainty first-class |
+| [`branching-strategy.md`](branching-strategy.md) | Accepted | 2026-12-06 | Branching strategy and git workflow |
+
+## Creating a decision record
+
+1. **Check for existing decisions:** Search this directory for similar decisions
+2. **Use the format:** Follow the format above
+3. **Be specific:** Describe the decision clearly, not the general problem
+4. **List alternatives:** Show that options were considered
+5. **Document trade-offs:** Be honest about drawbacks
+6. **Link to research:** If research informed the decision, link to it
+7. **Mark the status:** Clearly indicate whether the decision is accepted, proposed, etc.
+
+## Decision statuses
+
+- **Accepted:** The decision has been made and is being followed
+- **Proposed:** The decision is being considered but not yet accepted
+- **Rejected:** The decision was considered and rejected
+- **Superseded:** The decision was accepted but has been replaced by a new decision
+- **Deprecated:** The decision is no longer relevant (e.g., due to external changes)
+
+## Revisiting decisions
+
+When a decision needs to be revisited:
+
+1. **Create a new decision record** for the new decision
+2. **Mark the old decision** as Superseded or Deprecated
+3. **Link the decisions** to each other
+4. **Explain why** the decision is being revisited
+
+## Retroactive decisions
+
+Do not retroactively claim that an undocumented choice was formally accepted. If a decision was made without a record:
+
+1. Create a decision record with the current status
+2. Clearly note that this is being documented after the fact
+3. Include the actual date the decision was made (if known) or note that it's unknown
+
+## Evidence basis
+
+The initial decision records in this directory are based on the technical blueprint. They are marked as "Proposed" because they have not been formally accepted through implementation and review.
+
+## Last updated
+
+2026-12-06

@@ -1,0 +1,319 @@
+# Handoff Template
+
+This document provides a template for handing off work to the next agent or contributor. All is **proposed**, not implemented.
+
+## Overview
+
+A good handoff enables the next person to continue efficiently without rereading the entire repository. Use this template when completing a task.
+
+## Handoff template
+
+### Task summary
+
+**What was the task?**
+[Brief description of what you were asked to do]
+
+**What did you accomplish?**
+[Summary of what was actually done]
+
+**Status:**
+- [ ] Complete
+- [ ] Partially complete (describe what remains)
+- [ ] Blocked (describe blocker)
+
+### What you inspected
+
+**Files examined:**
+- [ ] File path — [why examined]
+- [ ] File path — [why examined]
+
+**Documentation read:**
+- [ ] Doc link — [relevant takeaways]
+- [ ] Doc link — [relevant takeaways]
+
+**Areas investigated:**
+- [ ] Area/subsystem — [what you learned]
+- [ ] Area/subsystem — [what you learned]
+
+### What you changed
+
+**Files created:**
+- `path/to/file` — [purpose]
+- `path/to/file` — [purpose]
+
+**Files modified:**
+- `path/to/file` — [what changed, why]
+- `path/to/file` — [what changed, why]
+
+**Files deleted:**
+- `path/to/file` — [why deleted]
+
+**Dependencies added:**
+- [Dependency name] — [version, why needed]
+
+**Configuration changes:**
+- [Config file] — [what changed, why]
+
+### What remains
+
+**Unfinished work:**
+- [ ] Task — [why not finished, what's needed]
+- [ ] Task — [why not finished, what's needed]
+
+**Known issues:**
+- Issue — [description, impact, suggested fix]
+
+**Technical debt:**
+- Debt item — [description, why it's debt, when to address]
+
+**Follow-up tasks:**
+- [ ] Task — [priority, context]
+- [ ] Task — [priority, context]
+
+### Where to look
+
+**For the next person working on this:**
+- Start here: [file or documentation]
+- Key files: [list relevant files]
+- Key functions/modules: [list important symbols]
+- Related decisions: [link to decision records]
+- Related research: [link to research notes]
+
+**For understanding the context:**
+- Background: [link to relevant docs]
+- Architecture: [link to relevant architecture docs]
+- Prior work: [link to related code or issues]
+
+### Verification performed
+
+**Tests run:**
+```bash
+# Commands you ran
+[command]
+[command]
+```
+
+**Results:**
+- All tests passed / [X] tests failed
+- Build succeeded / failed
+- Linting passed / failed
+
+**Manual checks:**
+- [ ] Check 1 — result
+- [ ] Check 2 — result
+
+### What you learned
+
+**Surprises or discoveries:**
+- [Discovery] — [why it was surprising, implications]
+
+**Things that didn't work:**
+- [Approach] — [why it didn't work, what you tried instead]
+
+**Process improvements:**
+- [Suggestion] — [how the process could be better]
+
+### Uncertainty
+
+**What you couldn't verify:**
+- [Claim] — [why couldn't verify, what would resolve it]
+
+**Assumptions made:**
+- [Assumption] — [why needed, how to validate]
+
+**Open questions:**
+- [Question] — [why it's important, how to investigate]
+
+### Risks
+
+**Risks introduced:**
+- Risk — [description, likelihood, impact, mitigation]
+
+**Existing risks this affects:**
+- Risk — [how this change affects it]
+
+### Documentation updates
+
+**Documentation created:**
+- `path/to/doc` — [purpose]
+
+**Documentation updated:**
+- `path/to/doc` — [what updated, why]
+
+**Documentation that needs updating:**
+- `path/to/doc` — [what needs updating, suggested content]
+
+### Commits
+
+**Commit messages:**
+```
+[Commit hash] - [message]
+[Commit hash] - [message]
+```
+
+**Branch:**
+[Branch name, if applicable]
+
+## Example handoff
+
+### Task summary
+
+**What was the task?**
+Implement a basic Python frontend with Tier 1 (syntax parsing) and Tier 2 (local semantics) support.
+
+**What did you accomplish?**
+Implemented Python frontend using Tree-sitter for parsing and a simple name resolver for local semantics. Can parse Python files, extract symbols, and resolve references within a module. Test suite included.
+
+**Status:**
+- [x] Complete
+
+### What you inspected
+
+**Files examined:**
+- `docs/architecture/frontend-model.md` — To understand frontend tier requirements
+- `docs/architecture/representations.md` — To understand source and semantic model
+- Tree-sitter Python grammar documentation — To understand available syntax constructs
+
+**Documentation read:**
+- `docs/development/testing.md` — To understand testing expectations
+- `docs/development/implementation-planning.md` — To plan the implementation
+
+**Areas investigated:**
+- Tree-sitter Rust bindings — Confirmed they provide the APIs we need
+- Python name resolution rules — Researducted scoping rules for implementation
+
+### What you changed
+
+**Files created:**
+- `frontends/python/Cargo.toml` — Python frontend crate definition
+- `frontends/python/src/lib.rs` — Main frontend implementation
+- `frontends/python/src/parser.rs` — Tree-sitter parser integration
+- `frontends/python/src/resolver.rs` — Local name resolver
+- `frontends/python/tests/` — Test suite
+
+**Files modified:**
+- `Cargo.toml` — Added workspace member for python frontend
+- `docs/project-status.md` — Updated to reflect Python frontend at Tier 2
+- `docs/repository-map.md` — Added Python frontend to repository map
+
+**Dependencies added:**
+- `tree-sitter` — Rust bindings for Tree-sitter
+- `tree-sitter-python` — Python grammar for Tree-sitter
+
+### What remains
+
+**Unfinished work:**
+- [ ] Tier 3 (project semantics, cross-file resolution) — deferred to future work
+- [ ] Type annotation extraction — simple implementation done, needs refinement
+
+**Known issues:**
+- Import resolution is heuristic-based; doesn't handle all Python import edge cases
+
+**Technical debt:**
+- Name resolver doesn't handle comprehension scopes correctly — tracked as issue #42
+
+**Follow-up tasks:**
+- [ ] Implement cross-file symbol resolution (Tier 3)
+- [ ] Add support for Python 3.10+ pattern matching
+- [ ] Improve import resolution accuracy
+
+### Where to look
+
+**For the next person working on this:**
+- Start here: `frontends/python/src/lib.rs` — main entry point
+- Key files: `parser.rs`, `resolver.rs`
+- Key functions: `parse_file()`, `resolve_symbols()`
+- Related decisions: None yet
+
+**For understanding the context:**
+- Background: `docs/architecture/frontend-model.md`
+- Architecture: `docs/architecture/representations.md` (source and semantic models)
+
+### Verification performed
+
+**Tests run:**
+```bash
+cargo test --package frontend-python
+```
+
+**Results:**
+- All 42 tests passed
+- Build succeeded
+- No linting configured yet
+
+**Manual checks:**
+- [x] Parsed several real Python files successfully
+- [x] Verified symbol resolution for simple cases
+- [ ] Not yet tested on large codebases
+
+### What you learned
+
+**Surprises or discoveries:**
+- Tree-sitter's error recovery is better than expected; handles incomplete files well
+
+**Things that didn't work:**
+- Initial approach to import resolution was too complex; simplified to heuristic-based
+
+**Process improvements:**
+- Should set up linting before writing more code
+
+### Uncertainty
+
+**What you couldn't verify:**
+- Performance on large Python files — haven't tested yet
+
+**Assumptions made:**
+- Tree-sitter Python grammar is complete enough for our needs — seems true but not verified for all constructs
+
+**Open questions:**
+- Should we use Python's AST module via an external process for more accurate semantics?
+
+### Risks
+
+**Risks introduced:**
+- Import resolution may be inaccurate for complex package structures — low likelihood, medium impact, mitigate by adding more test cases
+
+### Documentation updates
+
+**Documentation created:**
+- None (updated existing docs instead)
+
+**Documentation updated:**
+- `docs/project-status.md` — Added Python frontend
+- `docs/repository-map.md` — Added frontend-python directory
+
+**Documentation that needs updating:**
+- `docs/development/implementation-roadmap.md` — Mark Python frontend as complete
+
+### Commits
+
+**Commit messages:**
+```
+abc1234 - Implement Python frontend with Tier 1 and Tier 2 support
+def5678 - Add Python frontend to workspace
+ghi9012 - Update project status and repository map
+```
+
+**Branch:**
+feature/python-frontend-tier-1-2
+
+## Best practices
+
+1. **Be specific:** Don't say "I fixed some bugs" — say which bugs and how
+2. **Link, don't duplicate:** Point to existing docs rather than repeating them
+3. **Highlight unknowns:** Explicitly state what you're uncertain about
+4. **Keep it concise:** Focus on what the next person actually needs
+5. **Update as you go:** Don't wait until the end to start the handoff notes
+
+## Related documentation
+
+- [`lifecycle.md`](lifecycle.md) — Development lifecycle
+- [`implementation-planning.md`](implementation-planning.md) — Implementation planning
+
+## Evidence basis
+
+This document is based on collaboration best practices. No implementation exists to verify this template.
+
+## Last updated
+
+2026-12-06

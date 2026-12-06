@@ -1,0 +1,213 @@
+# Analysis Engines
+
+This document describes the analysis engine portfolio and orchestration. All is **proposed**, not implemented.
+
+## Overview
+
+Different bug classes and software concepts require different reasoning techniques. Strata hosts a portfolio of analysis engines rather than relying on a single algorithm.
+
+## Core analyses
+
+### Control-flow and data-flow analysis
+
+**Purpose:** Build control-flow graphs and track how values flow through the program.
+
+**Capabilities:**
+- Control-flow graph construction
+- Reaching definitions
+- Liveness and use-def chains
+- Constant propagation
+- Value-range approximations
+- Nullability or optional-value reasoning (where language semantics support)
+- Interprocedural summaries
+- Effect and side-effect summaries
+- Resource lifecycle state tracking
+
+**Implementation notes:**
+- Use SSA internally where it helps analyses
+- Preserve source and language relationships
+- SSA is an analysis representation, not a replacement for the source model
+
+**Use cases:**
+- Path-sensitive reasoning
+- Dead code detection
+- Value tracking
+- Resource leak detection
+
+### Abstract interpretation
+
+**Purpose:** Analyze many possible executions using approximations.
+
+**Domains:**
+- Numeric intervals
+- Symbolic constants
+- Sets of possible enum or tag values
+- Resource states
+- Taint or provenance sets
+- Configuration states
+- Typestate-like protocols
+
+**Implementation notes:**
+- Make abstract domains composable
+- Explain precision limits (e.g., when paths are merged, when state space is widened)
+- Report approximations explicitly
+
+**Use cases:**
+- Range analysis
+- Protocol verification
+- Configuration analysis
+- Taint tracking
+
+### Context and path sensitivity
+
+**Purpose:** Control analysis precision through configurable dimensions.
+
+**Dimensions:**
+- Context-insensitive vs. context-sensitive calls
+- Flow-insensitive vs. flow-sensitive data tracking
+- Path-insensitive vs. path-sensitive reasoning
+- Object-sensitive or allocation-sensitive abstractions
+- Whole-program vs. module-local scope
+
+**Implementation notes:**
+- Provide named profiles with documented guarantees and measured cost
+- Let users choose precision vs. performance tradeoffs
+- Avoid hiding the tradeoff in a single "deep scan" setting
+
+**Use cases:**
+- Precision tuning for different use cases
+- Editor queries (fast, less precise) vs. command-line checks (slow, more precise)
+- Background indexing (balanced) vs. CI analysis (thorough)
+
+### Symbolic execution and constraint solving
+
+**Purpose:** Validate whether a branch is feasible or whether a value can satisfy a condition.
+
+**Implementation notes:**
+- Use selectively for cases where path conditions can be usefully bounded
+- Do not make this the default engine for every path in every project
+- State explosion is a fundamental limitation
+
+**Use cases:**
+- Feasibility analysis
+- Constraint validation
+- Selected code regions
+- User-designated questions
+- High-value findings
+
+### Model checking and protocol analysis
+
+**Purpose:** Explore state transitions and check invariants for higher-level protocols.
+
+**Implementation notes:**
+- Most useful where the project has an explicit finite model of behavior
+- The model's relation to implementation must be explicit: which code supports each transition
+- Behavior outside the model should be visible
+
+**Use cases:**
+- Component lifecycle verification
+- Protocol checking
+- State machine validation
+- Invariant checking
+
+### Theorem proving and formal verification
+
+**Purpose:** Provide high-confidence results for selected domains.
+
+**Scope:**
+- Small critical algorithms
+- Invariants at module boundaries
+- Protocols with precise preconditions and postconditions
+- Transformations that preserve declared semantics
+
+**Implementation notes:**
+- A universal theorem prover for arbitrary source is not realistic
+- A proof-capable subsystem can coexist with heuristic analysis
+- UI should clearly distinguish a proof from a pattern-based inference
+
+**Use cases:**
+- Critical algorithm verification
+- Safety-critical code
+- High-assurance components
+
+### Statistical ranking
+
+**Purpose:** Prioritize results, cluster similar cases, or identify unusual code patterns.
+
+**Implementation notes:**
+- Should not be the sole basis for a definitive diagnostic
+- Role is to decide *what to inspect first*, not to silently redefine what counts as true
+- Output should include:
+  - Feature evidence used
+  - Calibration information where available
+  - Model version
+  - Clear label indicating probabilistic nature
+
+**Use cases:**
+- Result prioritization
+- Anomaly detection
+- Pattern clustering
+- Code quality metrics
+
+## Analysis orchestration
+
+The analysis scheduler is a scheduler for typed analysis passes. Each pass declares:
+
+- Required inputs (fact types, representations)
+- Produced fact types
+- Configuration requirements
+- Invalidation dependencies
+- Resource budget
+- Determinism level
+- Limitations
+- Whether it is sound within stated assumptions
+
+This lets the platform compose analyses without turning the whole codebase into a monolith.
+
+### Demand-driven vs. batch modes
+
+The same engine should support:
+
+- **Editor queries:** Prioritize low latency, partial analysis
+- **Command-line checks:** Prioritize completeness
+- **Background indexing:** Build a deep model incrementally
+- **CI analyses:** Compare against a baseline
+- **Offline corpus jobs:** Evaluate rules at scale
+
+Use explicit analysis profiles instead of a vague "fast" vs. "slow" toggle.
+
+## Analysis testing
+
+For each analysis, include:
+
+- Positive examples (cases that should trigger the analysis)
+- Negative examples (cases that should not trigger)
+- Counterexamples (edge cases that test precision)
+- Boundary cases
+- Configuration variants
+- Uncertainty cases
+- Performance stress cases
+
+Test not only whether the expected warning appears, but also whether its evidence chain is correct.
+
+## Open questions
+
+- **Engine prioritization:** Which analyses to implement first?
+- **Precision profiles:** What default profiles to provide?
+- **Symbolic execution scope:** How to bound state explosion effectively?
+- **Theorem proving integration:** Which formal verification tools to integrate?
+- **Statistical model training:** How to train and calibrate statistical models?
+
+## Related documentation
+
+- [`overview.md`](overview.md) — High-level architecture
+- [`representations.md`](representations.md) — What analyses operate on
+- [`storage-and-query.md`](storage-and-query.md) — How analysis results are stored
+
+## Evidence basis
+
+This document is based on the accompanying technical blueprint. No implementation exists.
+
+## Last updated
+
+2026-12-06

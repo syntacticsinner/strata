@@ -1,0 +1,287 @@
+# Implementation Roadmap
+
+This document suggests a sequence for implementing Strata. All is **proposed**, not implemented.
+
+## Overview
+
+The technical blueprint recommends starting with a complete vertical slice through one complex project. This roadmap breaks that down into concrete steps.
+
+## Phase 0: Foundation
+
+### 0.1 Project setup
+- Choose language-specific build tools (Cargo for Rust, etc.)
+- Set up directory structure
+- Configure version control (git)
+- Set up .gitignore
+- Create GitHub templates (issues, PRs)
+- Configure branching strategy
+
+**Deliverables:**
+- Buildable project skeleton
+- Git repository initialized
+- .gitignore file
+- GitHub templates in place
+- Branching strategy documented
+
+**Status:** Partially complete (documentation foundation done, git structure ready, awaiting Cargo workspace setup)
+
+### 0.2 CI/CD foundation
+- Set up basic CI (GitHub Actions)
+- Configure Rust toolchain installation
+- Configure build caching
+- Set up build, test, clippy, and fmt checks
+- Configure branch protection rules
+
+**Deliverables:**
+- CI pipeline running on commits
+- All quality checks in place
+- Branch protection configured
+
+**Status:** Not started (awaiting Phase 0.1 completion and Cargo workspace)
+
+### 0.3 Documentation foundation
+- Create core documentation (already done in this kickoff)
+- Establish decision record format
+- Create audit templates
+- Set up documentation update triggers
+
+**Deliverables:**
+- Documentation structure in place
+- Decision record template defined
+- Audit templates defined
+
+**Status:** Complete
+
+## Phase 1: Vertical slice through one complex project
+
+Choose a sample project that has:
+- At least two programming languages
+- A build system with configuration
+- Generated code or schemas
+- A nontrivial workflow spanning components
+
+### 1.1 Repository and build discovery
+- Implement repository scanning (file discovery, language detection)
+- Implement build system parsing for the sample project's build system
+- Represent build targets and dependencies
+- Support at least one configuration variant
+
+**Deliverables:**
+- Can scan a repository and identify files by language
+- Can parse the sample project's build system
+- Build model with targets and dependencies
+- Support for at least one configuration variant
+
+### 1.2 First language frontend (Tier 2-3)
+- Choose a language (e.g., Rust or Go)
+- Implement Tier 1: Syntax parsing (using Tree-sitter or similar)
+- Implement Tier 2: Local semantics (symbol resolution within module)
+- Implement Tier 3: Project semantics (cross-file resolution, basic types)
+- Map to the source model and semantic model representations
+
+**Deliverables:**
+- Language frontend at Tier 3 for the chosen language
+- Test suite with positive, negative, and ambiguous cases
+- Integration with the build model
+
+### 1.3 Second language frontend (Tier 1-2)
+- Choose a different language (e.g., Python or JavaScript)
+- Implement Tier 1: Syntax parsing
+- Implement Tier 2: Local semantics
+- No need for full Tier 3 yet; partial semantics is acceptable
+
+**Deliverables:**
+- Language frontend at Tier 2 for the second language
+- Test suite
+- Integration with the build model
+
+### 1.4 Source and generated-artifact mappings
+- Track which files are source vs. generated
+- For generated files, record:
+  - Generator identity and version
+  - Inputs to generation
+  - Configuration affecting generation
+  - Mappings from generated ranges back to inputs
+
+**Deliverables:**
+- Can distinguish source from generated files
+- Tracks generation metadata for the sample project
+- Mappings from generated to source where possible
+
+### 1.5 Typed fact store with provenance
+- Design the fact schema (entities, relationships, provenance)
+- Implement storage layer (start with SQLite or similar for simplicity)
+- Implement fact insertion and query
+- Attach provenance to every fact (source, frontend, configuration, assumptions)
+
+**Deliverables:**
+- Working fact store
+- Schema for core entities and relationships
+- Provenance tracking
+- Basic query API
+
+### 1.6 Call/dependency graph
+- Extract call relationships from the first language frontend
+- Extract dependency relationships from the build model
+- Build a graph representation
+- Implement basic graph traversal queries
+
+**Deliverables:**
+- Call graph for the sample project
+- Dependency graph for the sample project
+- Graph traversal queries (e.g., "find all callers of this function")
+
+### 1.7 Data-flow analysis (one)
+- Implement a simple data-flow analysis (e.g., reaching definitions)
+- Apply it to the sample project
+- Represent results in the fact store with provenance
+
+**Deliverables:**
+- One working data-flow analysis
+- Results stored with provenance
+- Test suite
+
+### 1.8 Workflow-level concept definition
+- Define a simple concept (e.g., "request handler" or "data transformer")
+- Write executable rules for the concept
+- Apply it to the sample project
+- Show evidence for each classification
+
+**Deliverables:**
+- One concept definition with executable rules
+- Classification results for the sample project
+- Evidence explanation for each classification
+- Test suite for the concept
+
+### 1.9 Query from concept to code
+- Implement a query that starts from a concept and drills down to supporting code
+- Show the evidence chain
+- Allow navigation from concept to symbols to source
+
+**Deliverables:**
+- Query interface for concept-to-code navigation
+- Evidence visualization
+- Test cases
+
+### 1.10 Version-to-version semantic comparison
+- Implement semantic diff between two revisions
+- Compare the sample project at two revisions
+- Show what changed at the semantic level (not just text diff)
+
+**Deliverables:**
+- Semantic diff capability
+- Comparison of sample project at two revisions
+- Test cases
+
+### 1.11 Test suite
+- Create positive examples (cases that should work)
+- Create negative examples (cases that should fail appropriately)
+- Create ambiguous examples (cases where uncertainty is expected)
+- Cover all components implemented in this phase
+
+**Deliverables:**
+- Comprehensive test suite
+- CI integration
+- Test coverage report
+
+## Phase 2: Expand and generalize
+
+After the vertical slice works for one project:
+
+### 2.1 Additional language frontends
+- Add frontends for more languages
+- Improve semantic depth for existing frontends
+- Implement Tier 4+ for selected languages
+
+### 2.2 More analysis engines
+- Add additional data-flow analyses
+- Implement abstract interpretation
+- Add context sensitivity options
+
+### 2.3 Improved storage
+- Move from SQLite to production-grade storage if needed
+- Add graph indexes
+- Implement content-addressed caching
+- Add incremental invalidation
+
+### 2.4 More build systems
+- Add frontends for additional build systems (CMake, Make, etc.)
+- Improve configuration variant support
+
+### 2.5 Plugin system
+- Design and implement plugin API
+- Implement sandboxing for plugins
+- Create example plugins
+
+### 2.6 CLI and tooling
+- Implement CLI for common operations
+- Add export/import capabilities
+- Add configuration management
+
+## Phase 3: Editor integration and UI
+
+### 3.1 Language server protocol
+- Implement LSP server
+- Provide navigation, diagnostics, and queries
+- Support incremental updates
+
+### 3.2 Graph explorer
+- Implement visualization for graphs
+- Support filtering and clustering
+- Add provenance overlays
+
+### 3.3 Web UI (optional)
+- Build web interface for exploration
+- Add dashboard for project overview
+- Support comparison views
+
+## Phase 4: Scale and production
+
+### 4.1 Performance optimization
+- Profile and optimize hot paths
+- Improve caching effectiveness
+- Add parallel processing where beneficial
+
+### 4.2 Real-project corpus
+- Collect diverse test projects
+- Measure performance across corpus
+- Identify and fix scalability issues
+
+### 4.3 Reliability improvements
+- Improve error handling
+- Add better failure recovery
+- Implement resource limits
+
+### 4.4 Security hardening
+- Audit input handling
+- Improve plugin sandboxing
+- Add security tests
+
+## Prioritization principles
+
+1. **Vertical slice first:** Don't build breadth before depth
+2. **Make it work for one case:** Generalize after proving the concept
+3. **Test continuously:** Don't leave testing for the end
+4. **Document as you go:** Keep documentation in sync with code
+5. **Validate architecture:** Use the vertical slice to validate architectural decisions
+
+## Open questions
+
+- **Sample project choice:** Which project to use for the vertical slice?
+- **Storage technology:** When to move from SQLite to production storage?
+- **Language priorities:** Which languages to support first?
+- **Performance targets:** What are acceptable performance characteristics?
+
+## Related documentation
+
+- [`implementation-planning.md`](implementation-planning.md) — Template for planning specific tasks
+- [`lifecycle.md`](lifecycle.md) — Overall development process
+- [`../architecture/overview.md`](../architecture/overview.md) — Technical architecture
+
+## Evidence basis
+
+This roadmap is based on the technical blueprint's recommendation for a vertical slice. No implementation exists to validate this sequence.
+
+## Last updated
+
+2026-12-06
