@@ -6,6 +6,7 @@
 
 pub mod build;
 pub mod cargo;
+pub mod cmake;
 pub mod concepts;
 pub mod dataflow;
 pub mod diff;

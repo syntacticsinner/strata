@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
-use strata_core::{build, cargo, scan};
+use strata_core::{build, cargo, cmake, scan};
 use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
 use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -25,6 +25,7 @@ fn usage() -> ! {
     eprintln!("  build <makefile> [--set K=V]...");
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
+    eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
@@ -216,6 +217,58 @@ fn main() -> ExitCode {
                     println!("{} features", model.features.len());
                     for (name, vals) in &model.features {
                         println!("  {name} = {}", vals.join(", "));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("cmake") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            match cmake::parse_cmake(Path::new(&path)) {
+                Ok(model) => {
+                    println!("manifest {}", model.manifest.display());
+                    if let Some(v) = &model.min_version {
+                        println!("cmake_minimum_required {v}");
+                    }
+                    if let Some(p) = &model.project_name {
+                        println!("project {p}");
+                    }
+                    println!("{} targets", model.targets.len());
+                    for t in &model.targets {
+                        println!(
+                            "  {:<11} {:<20} {} sources",
+                            t.kind.name(),
+                            t.name,
+                            t.sources.len()
+                        );
+                        for s in &t.sources {
+                            println!("      {s}");
+                        }
+                        if !t.link_libraries.is_empty() {
+                            println!("      links: {}", t.link_libraries.join(", "));
+                        }
+                        if !t.include_directories.is_empty() {
+                            println!("      includes: {}", t.include_directories.join(", "));
+                        }
+                    }
+                    println!("{} generated artifacts", model.generated.len());
+                    for g in &model.generated {
+                        println!("  outputs: {}", g.outputs.join(", "));
+                        println!("    command: {}", g.command.join(" "));
+                        println!("    depends: {}", g.depends_on.join(", "));
+                    }
+                    println!("{} variables", model.variables.len());
+                    for (name, value) in &model.variables {
+                        println!("  var {name} = {value}");
                     }
                     ExitCode::SUCCESS
                 }
