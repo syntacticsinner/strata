@@ -1,7 +1,8 @@
 # Decision: Use Multiple Representations Instead of a Universal IR
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-06
+**Accepted:** 2026-12-06 (promoted following `docs/audits/2026-12-06-scaling-architecture-review.md` finding F2)
 
 ## Context and forces
 
