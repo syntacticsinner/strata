@@ -17,9 +17,9 @@
 //!
 //! # Current coverage
 //!
-//! The dimension and fact tagging exist; no producer emits non-agnostic
-//! variants yet. Wiring `#[cfg]`/platform detection and per-variant
-//! analyses is follow-up work.
+//! The dimension, fact tagging, and fact-store queries exist; producers
+//! still emit agnostic variants unless callers pass `--variant`. Wiring
+//! `#[cfg]`/platform detection and per-variant analyses is follow-up work.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

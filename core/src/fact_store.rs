@@ -572,9 +572,62 @@ impl FactStore {
         self.query_facts(fact_type, Some(&variant.to_canonical_string()))
     }
 
+    /// Query facts of a type whose variant constraints are satisfied by
+    /// `configuration`.
+    ///
+    /// A fact tagged `V` is returned when `V.allows(configuration)` — every
+    /// platform/build-type constraint matches exactly, and every required
+    /// feature/version is present in `configuration`. Facts stored before
+    /// the variant column existed are treated as agnostic and match every
+    /// configuration. Unlike [`FactStore::query_by_type_for_variant`], this
+    /// is constraint satisfaction rather than canonical-string equality.
+    pub fn query_by_type_for_configuration(
+        &self,
+        fact_type: &str,
+        configuration: &Variant,
+    ) -> SqliteResult<Vec<Fact>> {
+        let rows = self.query_fact_rows(fact_type, None)?;
+        let mut facts = Vec::new();
+        for (data, provenance, stored_variant) in rows {
+            let fact_variant = match stored_variant.as_deref() {
+                Some(s) => Variant::from_canonical_string(s).ok_or_else(|| {
+                    rusqlite::Error::ToSqlConversionFailure(
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid stored variant: {s}"),
+                        )
+                        .into(),
+                    )
+                })?,
+                None => Variant::agnostic(),
+            };
+            if fact_variant.allows(configuration) {
+                facts.push(
+                    Self::deserialize_fact(fact_type, &data, provenance)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
+                );
+            }
+        }
+        Ok(facts)
+    }
+
     fn query_facts(&self, fact_type: &str, variant: Option<&str>) -> SqliteResult<Vec<Fact>> {
+        let rows = self.query_fact_rows(fact_type, variant)?;
+        rows.into_iter()
+            .map(|(data, provenance, _)| {
+                Self::deserialize_fact(fact_type, &data, provenance)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+            })
+            .collect()
+    }
+
+    fn query_fact_rows(
+        &self,
+        fact_type: &str,
+        variant: Option<&str>,
+    ) -> SqliteResult<Vec<(String, Provenance, Option<String>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT data, source, producer, configuration, assumptions
+            "SELECT data, source, producer, configuration, assumptions, variant
              FROM facts
              WHERE fact_type = ?1
                AND (?2 IS NULL OR variant = ?2
@@ -591,6 +644,7 @@ impl FactStore {
                 let assumptions_json: String = row.get(4)?;
                 let assumptions: Vec<String> =
                     serde_json::from_str(&assumptions_json).unwrap_or_default();
+                let stored_variant: Option<String> = row.get(5)?;
 
                 let provenance = Provenance {
                     source,
@@ -599,15 +653,11 @@ impl FactStore {
                     assumptions,
                 };
 
-                Ok((data, provenance))
+                Ok((data, provenance, stored_variant))
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
 
-        facts
-            .into_iter()
-            .map(|(data, provenance)| Self::deserialize_fact(fact_type, &data, provenance))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+        Ok(facts)
     }
 
     /// Deserialize a fact from JSON.
@@ -1402,6 +1452,131 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn query_by_type_for_configuration_uses_variant_satisfaction() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-frontend".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        let insert = |name: &str, variant: &Variant| {
+            store
+                .insert_with_variant(
+                    &Fact::Symbol {
+                        id: format!("src/lib.rs::{name}"),
+                        name: name.to_string(),
+                        kind: "function".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        provenance: provenance.clone(),
+                    },
+                    variant,
+                )
+                .unwrap();
+        };
+
+        insert(
+            "linux_serde",
+            &Variant::platform("linux").with_feature("serde"),
+        );
+        insert("linux_any", &Variant::platform("linux"));
+        insert("windows", &Variant::platform("windows"));
+        insert(
+            "debug_only",
+            &Variant::platform("linux").with_build_type("debug"),
+        );
+        insert("agnostic", &Variant::agnostic());
+
+        // Simulate a row written before the variant column existed.
+        let legacy_id = store
+            .insert_with_variant(
+                &Fact::Symbol {
+                    id: "src/lib.rs::legacy".to_string(),
+                    name: "legacy".to_string(),
+                    kind: "function".to_string(),
+                    file_path: "src/lib.rs".to_string(),
+                    provenance: provenance.clone(),
+                },
+                &Variant::agnostic(),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE facts SET variant = NULL WHERE id = ?1",
+                rusqlite::params![legacy_id],
+            )
+            .unwrap();
+
+        let configuration = Variant::platform("linux")
+            .with_build_type("release")
+            .with_feature("serde")
+            .with_feature("extra")
+            .with_version("rust", "1.85");
+        let names: Vec<String> = store
+            .query_by_type_for_configuration("symbol", &configuration)
+            .unwrap()
+            .into_iter()
+            .map(|fact| match fact {
+                Fact::Symbol { name, .. } => name,
+                _ => panic!("expected symbol fact"),
+            })
+            .collect();
+
+        assert!(names.contains(&"linux_serde".to_string()));
+        assert!(names.contains(&"linux_any".to_string()));
+        assert!(names.contains(&"agnostic".to_string()));
+        assert!(names.contains(&"legacy".to_string()));
+        assert!(!names.contains(&"windows".to_string()));
+        assert!(!names.contains(&"debug_only".to_string()));
+
+        // An agnostic configuration only admits facts that hold everywhere.
+        let names: Vec<String> = store
+            .query_by_type_for_configuration("symbol", &Variant::agnostic())
+            .unwrap()
+            .into_iter()
+            .map(|fact| match fact {
+                Fact::Symbol { name, .. } => name,
+                _ => panic!("expected symbol fact"),
+            })
+            .collect();
+        assert_eq!(names, vec!["agnostic".to_string(), "legacy".to_string()]);
+    }
+
+    #[test]
+    fn query_by_type_for_configuration_rejects_malformed_variant() {
+        let store = temp_store();
+        let id = store
+            .insert_with_variant(
+                &Fact::Symbol {
+                    id: "src/lib.rs::f".to_string(),
+                    name: "f".to_string(),
+                    kind: "function".to_string(),
+                    file_path: "src/lib.rs".to_string(),
+                    provenance: Provenance {
+                        source: "src/lib.rs".to_string(),
+                        producer: "rust-frontend".to_string(),
+                        configuration: None,
+                        assumptions: vec![],
+                    },
+                },
+                &Variant::agnostic(),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE facts SET variant = 'not json' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+
+        assert!(store
+            .query_by_type_for_configuration("symbol", &Variant::agnostic())
+            .is_err());
     }
 
     #[test]
