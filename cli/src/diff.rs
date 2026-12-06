@@ -22,8 +22,8 @@ use std::path::Path;
 
 use strata_core::build::BuildModel;
 use strata_core::diff::{
-    ArtifactRecord, ClassificationRecord, SemanticDiff, SemanticSnapshot, SymbolRecord,
-    TargetRecord,
+    ArtifactRecord, ClassificationRecord, ConfigRecord, SemanticDiff, SemanticSnapshot,
+    SymbolRecord, TargetRecord,
 };
 
 use crate::concepts::{build_profiles, load_context, semantic_file_for};
@@ -50,6 +50,11 @@ pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
         }
     }
     snap.symbols.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // Discovered project config, so strata.toml changes surface in diffs.
+    if let Some(cfg) = &ctx.config {
+        snap.config = Some(ConfigRecord::capture(cfg, &ctx.repo.root));
+    }
 
     // Build targets and generated artifacts.
     if let Some(model) = &ctx.build {
@@ -161,6 +166,30 @@ mod tests {
         let a = snapshot_repository(&fixture("vertical-slice")).unwrap();
         let diff = strata_core::diff::diff_snapshots(&a, &a);
         assert!(diff.changes.is_empty());
+    }
+
+    #[test]
+    fn diff_reports_project_config_changes() {
+        let base = std::env::temp_dir().join(format!("strata-diff-cfg-{}", std::process::id()));
+        let a = base.join("a");
+        let b = base.join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("main.rs"), "fn main() {}\n").unwrap();
+        }
+        std::fs::write(a.join("strata.toml"), "schema_version = 1\n").unwrap();
+        std::fs::write(
+            b.join("strata.toml"),
+            "schema_version = 1\n\n[analysis]\nenabled = [\"versions\"]\n",
+        )
+        .unwrap();
+
+        let diff = diff_directories(&a, &b).unwrap();
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| { c.domain == "project-config" && c.kind == ChangeKind::Modified }));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
