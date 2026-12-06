@@ -11,6 +11,7 @@ use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
 mod concepts;
+mod diff;
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -27,6 +28,7 @@ fn usage() -> ! {
     eprintln!("                           classify repository entities against built-in concepts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
     eprintln!("                           navigate from a concept classification to source code");
+    eprintln!("  diff <dir-a> <dir-b>   semantic diff between two project revisions");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -48,14 +50,20 @@ fn print_symbol(sym: &Symbol) {
         SymbolKind::Macro => "macro",
         SymbolKind::Variable => "var",
     };
+    let sig = if sym.signature.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", sym.signature)
+    };
     println!(
-        "  {:<7} {:<24} {}:{}-{}:{}",
+        "  {:<7} {:<24} {}:{}-{}:{}{}",
         kind,
         sym.name,
         sym.range.start_row + 1,
         sym.range.start_col,
         sym.range.end_row + 1,
-        sym.range.end_col
+        sym.range.end_col,
+        sig
     );
 }
 
@@ -380,6 +388,24 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error querying {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("diff") => {
+            let (Some(a), Some(b)) = (args.next(), args.next()) else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            match diff::diff_directories(Path::new(&a), Path::new(&b)) {
+                Ok(d) => {
+                    diff::print_diff(&d);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error diffing {a} -> {b}: {e}");
                     ExitCode::FAILURE
                 }
             }

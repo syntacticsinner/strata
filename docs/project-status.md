@@ -32,12 +32,13 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - **Typed fact store with provenance:** `core::fact_store` provides SQLite-backed storage for typed facts (files, symbols, build targets, generated artifacts) with provenance tracking (source, producer, configuration, assumptions); basic insertion and query APIs implemented
 - **Call/dependency graph:** `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path); `core::build` extracts dependency graphs from Makefile targets; call graph extraction from Rust frontend deferred to Phase 2
 - **Data-flow analysis (reaching definitions):** `core::dataflow` provides a language-agnostic per-function CFG and a reaching-definitions engine; `frontends::rust::cfg` lowers Rust function bodies (incl. `impl` methods) to CFGs with a documented supported subset; results stored as `reaching_definition` facts with provenance and exposed via `strata dataflow <file.rs> [--db <path>]`
-- **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
+- **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md)); `tests/fixtures/vertical-slice-r2/` is a pinned second revision for semantic-diff tests
 - **Rust frontend (Tier 1–3-lite):** `strata-frontends::rust` parses Rust via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges; `strata-frontends::project` (`RustProject`) builds the crate module tree from `mod` declarations and resolves `use` paths (`crate::`/`self::`/`super::`, globs, braced groups) to files and symbols, tracking unresolved (e.g. generated) modules
 - **Python frontend (Tier 1–2):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, and function/class/import declarations
 - **`strata symbols <file>`:** prints symbols for `.rs` and `.py` files
 - **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
 - **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, a built-in `data-transformer` concept, and `query` for concept-to-code navigation (`EntityLocation` → `file:lines` + evidence chain); `strata concepts <dir> [--db <path>]` builds profiles from scan + frontends + Makefile build model and persists `concept_classification` facts; `strata query <dir>` drills from a concept to source locations
+- **Semantic diff:** `core::diff` compares `SemanticSnapshot`s (symbol signatures, build targets, generated artifacts, concept classifications) between two revisions; `strata diff <dir-a> <dir-b>` reports added/removed/modified entities; `Symbol.signature` (normalized params + return type) added to both frontends
 
 Everything else described below remains proposed.
 
@@ -149,7 +150,8 @@ The following areas require investigation during implementation:
 6. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
 7. **No release automation:** Research completed, implementation deferred until first release
 8. **Concept system is minimal:** One built-in concept (`data-transformer` v1) evaluated over file and function entities; role evidence is name/doc keyword heuristics plus Makefile stage mentions (no call-graph or semantic evidence yet); definitions are in-code rather than versioned data files; no concept relationships, human confirmation, or discovery
-9. **No audit history:** No audits have been performed (nothing substantial to audit yet)
+9. **Semantic diff is entity-level:** Compares symbol signatures, build targets, generated artifacts, and concept classifications; function bodies, intra-file structure, and non-Rust/Python symbols are not yet modeled
+10. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 
 ## Next priorities
 

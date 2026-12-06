@@ -1,0 +1,422 @@
+//! Semantic diff: compare two project revisions at the entity level.
+//!
+//! First increment of roadmap item 1.10 (version-to-version semantic
+//! comparison). A [`SemanticSnapshot`] is a normalized set of semantic
+//! entities — symbols with signatures, build targets with expanded
+//! prerequisites and recipes, generated artifacts, and concept
+//! classifications — captured from one revision. [`diff_snapshots`]
+//! reports added, removed, and modified entities.
+//!
+//! This is deliberately *not* a text diff: positions, comments, and
+//! formatting are excluded. Function bodies are not yet part of the
+//! semantic model, so body-only changes are invisible (documented
+//! limitation; see `docs/development/implementation-roadmap.md` 1.10).
+
+use std::collections::BTreeMap;
+
+/// A declared symbol at one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolRecord {
+    /// Stable identity, e.g. `app/src/lib.rs::function:transform_record`.
+    pub id: String,
+    pub name: String,
+    /// Display kind ("function", "class", ...).
+    pub kind: String,
+    /// Repo-relative file path.
+    pub file: String,
+    /// Normalized signature (parameters + return type for functions).
+    pub signature: String,
+    /// Kind-specific detail (impl self type, use path, ...).
+    pub detail: String,
+}
+
+/// A build target at one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetRecord {
+    pub name: String,
+    /// Expanded prerequisites.
+    pub prerequisites: Vec<String>,
+    /// Expanded recipe lines.
+    pub recipe: Vec<String>,
+    pub phony: bool,
+}
+
+/// A generated artifact at one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactRecord {
+    pub output_path: String,
+    pub generator: String,
+    pub inputs: Vec<String>,
+    pub config_vars: Vec<String>,
+}
+
+/// A concept classification at one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassificationRecord {
+    pub entity_id: String,
+    pub concept: String,
+    /// "match" | "candidate" | "rejected".
+    pub verdict: String,
+}
+
+/// The semantic content of one project revision.
+#[derive(Debug, Clone, Default)]
+pub struct SemanticSnapshot {
+    pub symbols: Vec<SymbolRecord>,
+    pub targets: Vec<TargetRecord>,
+    pub artifacts: Vec<ArtifactRecord>,
+    pub classifications: Vec<ClassificationRecord>,
+}
+
+/// What kind of change was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+impl ChangeKind {
+    pub fn marker(self) -> &'static str {
+        match self {
+            ChangeKind::Added => "+",
+            ChangeKind::Removed => "-",
+            ChangeKind::Modified => "~",
+        }
+    }
+}
+
+/// One semantic change between two revisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub kind: ChangeKind,
+    /// Domain: "symbol" | "build-target" | "generated-artifact" | "classification".
+    pub domain: &'static str,
+    /// Stable entity id.
+    pub id: String,
+    /// Human-readable explanation (empty for pure adds/removes).
+    pub detail: String,
+}
+
+/// Aggregate counts for reporting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffSummary {
+    pub added: usize,
+    pub removed: usize,
+    pub modified: usize,
+}
+
+/// The result of comparing two snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct SemanticDiff {
+    pub changes: Vec<Change>,
+    pub summary: DiffSummary,
+}
+
+/// Compare two semantic snapshots. Output is sorted by domain then id for
+/// deterministic reporting.
+pub fn diff_snapshots(before: &SemanticSnapshot, after: &SemanticSnapshot) -> SemanticDiff {
+    let mut changes = Vec::new();
+
+    diff_domain(
+        "symbol",
+        before
+            .symbols
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect(),
+        after
+            .symbols
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect(),
+        |b, a| {
+            let mut parts = Vec::new();
+            if b.signature != a.signature {
+                parts.push(format!(
+                    "signature: {:?} -> {:?}",
+                    truncate(&b.signature),
+                    truncate(&a.signature)
+                ));
+            }
+            if b.detail != a.detail {
+                parts.push(format!(
+                    "detail: {:?} -> {:?}",
+                    truncate(&b.detail),
+                    truncate(&a.detail)
+                ));
+            }
+            parts.join("; ")
+        },
+        &mut changes,
+    );
+
+    diff_domain(
+        "build-target",
+        before
+            .targets
+            .iter()
+            .map(|t| (t.name.clone(), t.clone()))
+            .collect(),
+        after
+            .targets
+            .iter()
+            .map(|t| (t.name.clone(), t.clone()))
+            .collect(),
+        |b, a| {
+            let mut parts = Vec::new();
+            if b.prerequisites != a.prerequisites {
+                parts.push(format!(
+                    "prerequisites: [{}] -> [{}]",
+                    b.prerequisites.join(", "),
+                    a.prerequisites.join(", ")
+                ));
+            }
+            if b.recipe != a.recipe {
+                parts.push(format!(
+                    "recipe: [{}] -> [{}]",
+                    b.recipe.join(" | "),
+                    a.recipe.join(" | ")
+                ));
+            }
+            if b.phony != a.phony {
+                parts.push("phony flag changed".to_string());
+            }
+            parts.join("; ")
+        },
+        &mut changes,
+    );
+
+    diff_domain(
+        "generated-artifact",
+        before
+            .artifacts
+            .iter()
+            .map(|a| (a.output_path.clone(), a.clone()))
+            .collect(),
+        after
+            .artifacts
+            .iter()
+            .map(|a| (a.output_path.clone(), a.clone()))
+            .collect(),
+        |b, a| {
+            let mut parts = Vec::new();
+            if b.generator != a.generator {
+                parts.push(format!("generator: {} -> {}", b.generator, a.generator));
+            }
+            if b.inputs != a.inputs {
+                parts.push(format!(
+                    "inputs: [{}] -> [{}]",
+                    b.inputs.join(", "),
+                    a.inputs.join(", ")
+                ));
+            }
+            if b.config_vars != a.config_vars {
+                parts.push(format!(
+                    "config vars: [{}] -> [{}]",
+                    b.config_vars.join(", "),
+                    a.config_vars.join(", ")
+                ));
+            }
+            parts.join("; ")
+        },
+        &mut changes,
+    );
+
+    diff_domain(
+        "classification",
+        before
+            .classifications
+            .iter()
+            .map(|c| (format!("{}:{}", c.concept, c.entity_id), c.clone()))
+            .collect(),
+        after
+            .classifications
+            .iter()
+            .map(|c| (format!("{}:{}", c.concept, c.entity_id), c.clone()))
+            .collect(),
+        |b, a| {
+            if b.verdict != a.verdict {
+                format!("verdict: {} -> {}", b.verdict, a.verdict)
+            } else {
+                String::new()
+            }
+        },
+        &mut changes,
+    );
+
+    changes.sort_by(|a, b| {
+        a.domain
+            .cmp(b.domain)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.kind.marker().cmp(b.kind.marker()))
+    });
+
+    let mut summary = DiffSummary::default();
+    for c in &changes {
+        match c.kind {
+            ChangeKind::Added => summary.added += 1,
+            ChangeKind::Removed => summary.removed += 1,
+            ChangeKind::Modified => summary.modified += 1,
+        }
+    }
+
+    SemanticDiff { changes, summary }
+}
+
+/// Diff one keyed domain: entities present only in `after` are added, only
+/// in `before` are removed, in both but unequal per `describe_change` are
+/// modified.
+fn diff_domain<T: PartialEq>(
+    domain: &'static str,
+    before: BTreeMap<String, T>,
+    after: BTreeMap<String, T>,
+    describe_change: impl Fn(&T, &T) -> String,
+    changes: &mut Vec<Change>,
+) {
+    for (id, new) in &after {
+        match before.get(id) {
+            None => changes.push(Change {
+                kind: ChangeKind::Added,
+                domain,
+                id: id.clone(),
+                detail: String::new(),
+            }),
+            Some(old) if old != new => {
+                let detail = describe_change(old, new);
+                if !detail.is_empty() {
+                    changes.push(Change {
+                        kind: ChangeKind::Modified,
+                        domain,
+                        id: id.clone(),
+                        detail,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for id in before.keys() {
+        if !after.contains_key(id) {
+            changes.push(Change {
+                kind: ChangeKind::Removed,
+                domain,
+                id: id.clone(),
+                detail: String::new(),
+            });
+        }
+    }
+}
+
+/// Truncate long values for readable change details.
+fn truncate(s: &str) -> String {
+    const MAX: usize = 80;
+    if s.chars().count() <= MAX {
+        s.to_string()
+    } else {
+        format!("{}...", s.chars().take(MAX).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn symbol(id: &str, name: &str, sig: &str) -> SymbolRecord {
+        SymbolRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: "function".to_string(),
+            file: "src/lib.rs".to_string(),
+            signature: sig.to_string(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn detects_added_removed_and_modified_symbols() {
+        let before = SemanticSnapshot {
+            symbols: vec![
+                symbol("src/lib.rs::function:old", "old", "(a: &str)"),
+                symbol("src/lib.rs::function:keep", "keep", "()"),
+                symbol("src/lib.rs::function:changed", "changed", "(x: i32)"),
+            ],
+            ..Default::default()
+        };
+        let after = SemanticSnapshot {
+            symbols: vec![
+                symbol("src/lib.rs::function:keep", "keep", "()"),
+                symbol("src/lib.rs::function:changed", "changed", "(x: i64)"),
+                symbol("src/lib.rs::function:new", "new", "()"),
+            ],
+            ..Default::default()
+        };
+
+        let diff = diff_snapshots(&before, &after);
+        assert_eq!(diff.summary.added, 1);
+        assert_eq!(diff.summary.removed, 1);
+        assert_eq!(diff.summary.modified, 1);
+
+        let added = diff.changes.iter().find(|c| c.id.contains("new")).unwrap();
+        assert_eq!(added.kind, ChangeKind::Added);
+
+        let modified = diff
+            .changes
+            .iter()
+            .find(|c| c.id.contains("changed"))
+            .unwrap();
+        assert_eq!(modified.kind, ChangeKind::Modified);
+        assert!(modified.detail.contains("signature"));
+    }
+
+    #[test]
+    fn identical_snapshots_produce_no_changes() {
+        let snap = SemanticSnapshot {
+            symbols: vec![symbol("a::function:f", "f", "()")],
+            ..Default::default()
+        };
+        let diff = diff_snapshots(&snap, &snap);
+        assert!(diff.changes.is_empty());
+        assert_eq!(diff.summary, DiffSummary::default());
+    }
+
+    #[test]
+    fn detects_target_and_classification_changes() {
+        let before = SemanticSnapshot {
+            targets: vec![TargetRecord {
+                name: "build".to_string(),
+                prerequisites: vec!["codegen".to_string()],
+                recipe: vec!["cargo build".to_string()],
+                phony: false,
+            }],
+            classifications: vec![ClassificationRecord {
+                entity_id: "function:f".to_string(),
+                concept: "data-transformer".to_string(),
+                verdict: "candidate".to_string(),
+            }],
+            ..Default::default()
+        };
+        let after = SemanticSnapshot {
+            targets: vec![TargetRecord {
+                name: "build".to_string(),
+                prerequisites: vec!["codegen".to_string(), "vendor".to_string()],
+                recipe: vec!["cargo build".to_string()],
+                phony: false,
+            }],
+            classifications: vec![ClassificationRecord {
+                entity_id: "function:f".to_string(),
+                concept: "data-transformer".to_string(),
+                verdict: "match".to_string(),
+            }],
+            ..Default::default()
+        };
+
+        let diff = diff_snapshots(&before, &after);
+        assert_eq!(diff.summary.modified, 2);
+        assert!(diff.changes.iter().any(|c| c.domain == "build-target"));
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.domain == "classification" && c.detail.contains("candidate -> match")));
+    }
+}

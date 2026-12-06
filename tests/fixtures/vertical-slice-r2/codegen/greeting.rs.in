@@ -1,0 +1,4 @@
+// GENERATED FILE — produced by `make codegen` from codegen/greeting.rs.in.
+// Do not edit by hand.
+
+pub const GREETING: &str = "Hello, @NAME@!";

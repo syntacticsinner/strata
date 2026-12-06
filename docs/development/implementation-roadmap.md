@@ -194,6 +194,8 @@ Choose a sample project that has:
 - Comparison of sample project at two revisions
 - Test cases
 
+**Status:** Complete — `Symbol` now carries a whitespace-normalized `signature` (parameters + return type for Rust/Python functions; detail for impl/use), and `core::diff` provides `SemanticSnapshot` (symbols, build targets with expanded prerequisites/recipes, generated artifacts, concept classifications) plus `diff_snapshots` reporting added/removed/modified entities. `strata diff <dir-a> <dir-b>` prints entity-level changes. The pinned second revision `tests/fixtures/vertical-slice-r2/` demonstrates the capability: added `transform_records`/`summarize` symbols and their classifications, modified `format_name`/`main` signatures, and modified `transform`/`report` target recipes — with no text-diff noise. Limitations: function bodies are not part of the semantic model (body-only changes are invisible), symbol identity is `(file, kind, name)`, and only Rust/Python symbols are extracted.
+
 ### 1.11 Test suite
 - Create positive examples (cases that should work)
 - Create negative examples (cases that should fail appropriately)

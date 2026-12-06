@@ -117,12 +117,38 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         (name, String::new())
     };
 
+    let signature = match kind {
+        SymbolKind::Function => {
+            let params = node
+                .child_by_field_name("parameters")
+                .map(|n| node_text(&n, source))
+                .unwrap_or("");
+            let ret = node
+                .child_by_field_name("return_type")
+                .map(|n| node_text(&n, source))
+                .unwrap_or("");
+            // `return_type` excludes the `->` token; add it back.
+            if ret.is_empty() {
+                normalize_ws(params)
+            } else {
+                normalize_ws(&format!("{params} -> {ret}"))
+            }
+        }
+        _ => String::new(),
+    };
+
     Some(Symbol {
         name,
         kind,
         range: TextRange::of(node),
         detail,
+        signature,
     })
+}
+
+/// Collapse all whitespace runs to single spaces for stable comparison.
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -144,6 +170,11 @@ mod tests {
         assert!(symbols
             .iter()
             .any(|s| { s.kind == SymbolKind::Function && s.name == "main" }));
+        let main = symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Function && s.name == "main")
+            .unwrap();
+        assert_eq!(main.signature, "(path: str) -> int");
         let uses: Vec<_> = symbols
             .iter()
             .filter(|s| s.kind == SymbolKind::Use)

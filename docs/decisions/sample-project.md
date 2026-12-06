@@ -122,8 +122,8 @@ versioned in-repo so semantic-diff tests (item 1.10) can pin two revisions.
 ## Implementation notes
 
 - Create `tests/fixtures/vertical-slice/` with the layout described above
-- Pin a second fixture revision (e.g., `tests/fixtures/vertical-slice-r2/` or
-  a git tag/submodule) when item 1.10 begins
+- ~~Pin a second fixture revision~~ Done: `tests/fixtures/vertical-slice-r2/`
+  is a pinned revision for semantic-diff tests (roadmap 1.10)
 - Keep the fixture buildable with plain `make` so humans can inspect it
 
 ## Evidence basis
