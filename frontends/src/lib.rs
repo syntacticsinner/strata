@@ -8,4 +8,5 @@ pub mod callgraph;
 pub mod model;
 pub mod project;
 pub mod python;
+pub mod python_project;
 pub mod rust;

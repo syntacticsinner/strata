@@ -24,8 +24,8 @@ fn usage() -> ! {
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  dataflow <file.rs> [--db <path>] [--analysis reaching-definitions|liveness]");
     eprintln!("                           run a data-flow analysis on a Rust file");
-    eprintln!("  calls <crate-root.rs> [--db <path>] [--callers-of NAME]");
-    eprintln!("                           build the crate call graph and print call edges");
+    eprintln!("  calls <crate-root.rs|script.py> [--db <path>] [--callers-of NAME]");
+    eprintln!("                           build the call graph and print call edges");
     eprintln!("  concepts <dir> [--db <path>]");
     eprintln!("                           classify repository entities against built-in concepts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
@@ -453,17 +453,25 @@ fn main() -> ExitCode {
                 }
             }
             let path = Path::new(&path);
+            let is_python = path.extension().and_then(|e| e.to_str()) == Some("py");
             let graph = match calls::build_call_graph(path) {
                 Ok(g) => g,
                 Err(e) => {
-                    eprintln!("error loading crate {}: {e}", path.display());
+                    eprintln!("error loading {}: {e}", path.display());
                     return ExitCode::FAILURE;
                 }
             };
             if let Some(p) = &db_path {
                 match FactStore::open(Path::new(p)) {
                     Ok(store) => {
-                        if let Err(e) = calls::store_call_edges(&store, path, &graph) {
+                        let (producer, assumptions) = if is_python {
+                            ("python-call-graph", calls::PYTHON_CALL_GRAPH_ASSUMPTIONS)
+                        } else {
+                            ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS)
+                        };
+                        if let Err(e) =
+                            calls::store_call_edges(&store, path, &graph, producer, assumptions)
+                        {
                             eprintln!("error storing facts: {e}");
                             return ExitCode::FAILURE;
                         }

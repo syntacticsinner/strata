@@ -1,17 +1,20 @@
-//! `strata calls`: crate-level call-graph extraction and queries.
+//! `strata calls`: call-graph extraction and queries.
 //!
-//! Loads a Rust crate from its root (`lib.rs`/`main.rs`), resolves call
-//! sites via `strata_frontends::callgraph`, prints edges, optionally
-//! stores them as `call_edge` facts, and supports `--callers-of`
-//! traversal queries.
+//! For `.rs` paths, loads a Rust crate from its root (`lib.rs`/`main.rs`)
+//! via `strata_frontends::project::RustProject`. For `.py` paths, loads a
+//! Python project from the script's directory via
+//! `strata_frontends::python_project::PythonProject`. Prints edges,
+//! optionally stores them as `call_edge` facts, and supports
+//! `--callers-of` traversal queries.
 
 use std::path::Path;
 
 use strata_core::fact_store::{Fact, FactStore, Provenance};
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::project::RustProject;
+use strata_frontends::python_project::PythonProject;
 
-/// Assumptions attached to stored call-edge facts.
+/// Assumptions attached to stored Rust call-edge facts.
 pub const CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "syntax-directed resolution, not type-checked",
     "calls inside closures are attributed to the enclosing function",
@@ -21,10 +24,24 @@ pub const CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "enum-variant and tuple-struct constructor calls are unresolved",
 ];
 
-/// Load a crate and build its call graph.
+/// Assumptions attached to stored Python call-edge facts.
+pub const PYTHON_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
+    "syntax-directed resolution, not type-checked",
+    "the script's directory is treated as a single module namespace",
+    "dynamic imports (importlib, __import__) are not resolved",
+    "star imports are not expanded",
+    "calls on receivers other than self/cls or imported modules are unresolved",
+    "class constructors and arbitrary attribute calls are unresolved",
+    "calls in class bodies outside methods are not recorded",
+];
+
+/// Load a crate or Python project and build its call graph.
 pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
-    let project = RustProject::load(root)?;
-    Ok(project.call_graph())
+    if root.extension().and_then(|e| e.to_str()) == Some("py") {
+        PythonProject::load(root).map(|p| p.call_graph())
+    } else {
+        RustProject::load(root).map(|p| p.call_graph())
+    }
 }
 
 /// Store every call edge as a `call_edge` fact.
@@ -32,15 +49,14 @@ pub fn store_call_edges(
     store: &FactStore,
     root: &Path,
     graph: &CallGraph,
+    producer: &str,
+    assumptions: &[&str],
 ) -> Result<(), rusqlite::Error> {
     let provenance = Provenance {
         source: root.display().to_string(),
-        producer: "rust-call-graph".to_string(),
+        producer: producer.to_string(),
         configuration: None,
-        assumptions: CALL_GRAPH_ASSUMPTIONS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+        assumptions: assumptions.iter().map(|s| s.to_string()).collect(),
     };
     for edge in &graph.edges {
         store.insert(&Fact::CallEdge {

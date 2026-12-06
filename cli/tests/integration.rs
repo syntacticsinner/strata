@@ -175,7 +175,14 @@ fn call_graph_resolves_fixture_edges() {
 
     // Persistence: edges round-trip through the fact store.
     let store = FactStore::open(Path::new(":memory:")).unwrap();
-    calls::store_call_edges(&store, &vs().join("app/src/lib.rs"), &graph).unwrap();
+    calls::store_call_edges(
+        &store,
+        &vs().join("app/src/lib.rs"),
+        &graph,
+        "rust-call-graph",
+        calls::CALL_GRAPH_ASSUMPTIONS,
+    )
+    .unwrap();
     let facts = store.query_by_type("call_edge").unwrap();
     assert_eq!(facts.len(), graph.edges.len());
     assert!(facts.iter().any(|f| matches!(
