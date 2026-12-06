@@ -1,0 +1,390 @@
+//! Canonical "language semantic model" schema.
+//!
+//! This is the semantic fabric's *Language semantic model* row
+//! (`docs/decisions/no-universal-ir.md`, `docs/architecture/representations.md`):
+//! the typed, language-agnostic record of what a file declares — symbols,
+//! imports, call sites, and comments — that every frontend lowers its parse
+//! into. Frontends keep language-specific detail in their own types; anything
+//! two frontends both compute belongs here so cross-language consumers
+//! (concepts, diff, fact store, future analyses) never see per-frontend
+//! shapes.
+//!
+//! [`SemanticFile`] is the per-file aggregate: one call to a frontend's
+//! `semantic_model()` produces the canonical view of a source file,
+//! including derived documentation (`file_doc`, `symbol_docs`) so consumers
+//! do not reimplement per-language doc-comment heuristics.
+//!
+//! # Documented subset
+//!
+//! - `Import` normalizes `import`/`from`-style declarations across
+//!   languages: `module` is the path as written, `names` the imported
+//!   members, `level` the leading-dot count for relative imports
+//!   (Python), `wildcard` the star/glob form, and `alias` a whole-path
+//!   binding rename. Rust `use` trees are expanded to single paths and
+//!   lowered as `from <prefix> import <last segment>` — crate-root imports
+//!   have an empty `module`. Per-language extras (e.g. Python's dotted
+//!   `import a.b` binding rules) stay in the project-resolution layer.
+//! - `symbol_docs` attaches the contiguous comment block immediately above
+//!   each symbol, matching the heuristic the CLI previously applied.
+//!   `file_doc` collects all doc comments in the file; Python additionally
+//!   prepends the module docstring (computed by the frontend).
+
+use crate::scan::Language;
+
+/// A source position: zero-based row/column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub row: usize,
+    pub column: usize,
+}
+
+/// A half-open source range `[start, end)` in bytes and rows/columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextRange {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_row: usize,
+    pub start_col: usize,
+    pub end_row: usize,
+    pub end_col: usize,
+}
+
+/// Kind of a declared symbol, generalized across languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SymbolKind {
+    Function,
+    Struct,
+    Enum,
+    Union,
+    Trait,
+    Impl,
+    Module,
+    Class,
+    Use,
+    Const,
+    Static,
+    TypeAlias,
+    Macro,
+    Variable,
+}
+
+impl SymbolKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            SymbolKind::Function => "function",
+            SymbolKind::Struct => "struct",
+            SymbolKind::Enum => "enum",
+            SymbolKind::Union => "union",
+            SymbolKind::Trait => "trait",
+            SymbolKind::Impl => "impl",
+            SymbolKind::Module => "module",
+            SymbolKind::Class => "class",
+            SymbolKind::Use => "use",
+            SymbolKind::Const => "const",
+            SymbolKind::Static => "static",
+            SymbolKind::TypeAlias => "type",
+            SymbolKind::Macro => "macro",
+            SymbolKind::Variable => "variable",
+        }
+    }
+}
+
+/// A symbol declaration found in a source file (Tier 2 output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub range: TextRange,
+    /// Kind-specific detail (impl self type, use path, etc.).
+    pub detail: String,
+    /// Semantic signature: normalized parameter/return type text for
+    /// functions, the detail text for other kinds, empty when unknown.
+    /// Whitespace is collapsed so it is stable across formatting changes.
+    pub signature: String,
+}
+
+/// How a call's callee was written at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callee {
+    /// `name(...)`, `a::b::name(...)`, or `a.b.c(...)` — a path or plain
+    /// identifier.
+    Path(String),
+    /// `recv.name(...)` — a field/method call.
+    Method { receiver: String, name: String },
+}
+
+/// One call expression found inside a function body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSite {
+    pub callee: Callee,
+    /// Source range of the whole call expression.
+    pub range: TextRange,
+}
+
+/// Calls found within one function (free function, method, or nested
+/// function).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCalls {
+    /// Function name as written (not qualified by class/impl type).
+    pub name: String,
+    /// Enclosing scope qualifier as written (`Class` for a method,
+    /// `Class::method` for a nested function), `None` for free functions.
+    /// Rust leaves this `None`; impl-method qualification is computed by
+    /// the call-graph builder instead.
+    pub container: Option<String>,
+    /// Range of the function definition node.
+    pub range: TextRange,
+    pub calls: Vec<CallSite>,
+}
+
+/// A comment extracted from source (Tier 1 output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub range: TextRange,
+    /// Raw comment text including the comment marker(s).
+    pub text: String,
+}
+
+/// One imported member in an [`Import`]'s `names` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedName {
+    /// Name as written at the import site.
+    pub name: String,
+    /// Bound name when renamed (`as`), `None` when bound as `name`.
+    pub alias: Option<String>,
+}
+
+/// A normalized import/include declaration, language-agnostic.
+///
+/// See the module docs for the cross-language normalization rules. `level`
+/// is nonzero only for relative imports (Python leading dots); `alias` is a
+/// whole-path binding rename (`import a.b as x`, Go `f "path"`); `names`
+/// carries `from`/`use {..}` member imports; `wildcard` marks star/glob
+/// forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    /// Module/package path as written (`a.b`, `example.com/mod/pkg`,
+    /// `crate::x`). Empty for relative imports with no module part
+    /// (`from . import x`).
+    pub module: String,
+    /// Whole-path binding rename, when written.
+    pub alias: Option<String>,
+    /// Imported member names for `from`-style declarations.
+    pub names: Vec<ImportedName>,
+    /// Leading-dot count for relative imports (0 = absolute).
+    pub level: usize,
+    /// Star/glob import (`from a import *`, `use a::*`).
+    pub wildcard: bool,
+    /// Source range of the declaration (or binding, for multi-name
+    /// statements).
+    pub range: TextRange,
+}
+
+/// The canonical per-file semantic model produced by a frontend's
+/// `semantic_model()`.
+#[derive(Debug, Clone)]
+pub struct SemanticFile {
+    /// Language of the parsed file.
+    pub language: Language,
+    /// Symbol declarations in source order.
+    pub symbols: Vec<Symbol>,
+    /// Import declarations in source order.
+    pub imports: Vec<Import>,
+    /// Call expressions grouped by enclosing function.
+    pub calls: Vec<FunctionCalls>,
+    /// Comments (doc and non-doc) in source order.
+    pub comments: Vec<Comment>,
+    /// Documentation text for the file/module entity: doc comments plus,
+    /// for Python, the module docstring. Empty when none.
+    pub file_doc: String,
+    /// Documentation attached to each entry of `symbols`, aligned by
+    /// index; `None` when the symbol has no doc block.
+    pub symbol_docs: Vec<Option<String>>,
+}
+
+impl Default for SemanticFile {
+    fn default() -> Self {
+        SemanticFile {
+            language: Language::Unknown,
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            calls: Vec::new(),
+            comments: Vec::new(),
+            file_doc: String::new(),
+            symbol_docs: Vec::new(),
+        }
+    }
+}
+
+impl SemanticFile {
+    /// An empty model for `language`, for files a frontend cannot parse.
+    pub fn empty(language: Language) -> Self {
+        SemanticFile {
+            language,
+            ..SemanticFile::default()
+        }
+    }
+}
+
+/// Strip leading comment markers for readable evidence text.
+pub fn strip_comment_markers(text: &str) -> String {
+    text.trim()
+        .trim_start_matches(['#', '/', '!'])
+        .trim()
+        .to_string()
+}
+
+/// Documentation text for a whole-file entity: every comment accepted by
+/// `is_doc`, stripped and joined with newlines.
+pub fn file_doc_text(comments: &[Comment], is_doc: impl Fn(&str) -> bool) -> String {
+    comments
+        .iter()
+        .filter(|c| is_doc(&c.text))
+        .map(|c| strip_comment_markers(&c.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Documentation attached to each symbol: the contiguous block of comments
+/// immediately above the symbol's start, stripped and joined. Any comment
+/// kind counts (matching the heuristic previously applied by the CLI);
+/// language-specific doc filtering applies to `file_doc` instead.
+///
+/// Returns one entry per symbol, aligned by index; `None` when no doc
+/// block is attached.
+pub fn attached_docs(symbols: &[Symbol], comments: &[Comment]) -> Vec<Option<String>> {
+    symbols
+        .iter()
+        .map(|sym| attached_doc(sym, comments))
+        .collect()
+}
+
+/// The contiguous comment block immediately above `sym`, if any.
+fn attached_doc(sym: &Symbol, comments: &[Comment]) -> Option<String> {
+    let start_row = sym.range.start_row;
+    let mut selected: Vec<&Comment> = Vec::new();
+    // Walk upward collecting contiguous comment lines directly above.
+    let mut expected_end = start_row;
+    let mut candidates: Vec<&Comment> = comments
+        .iter()
+        .filter(|c| c.range.end_row < start_row)
+        .collect();
+    candidates.sort_by_key(|c| c.range.end_row);
+    for c in candidates.iter().rev() {
+        // A comment contributes if it ends on the line just above the
+        // current block (allowing the symbol's own line as the anchor).
+        if c.range.end_row + 1 == expected_end {
+            selected.push(c);
+            expected_end = c.range.start_row;
+        } else if c.range.end_row + 1 > expected_end {
+            // Comment ends inside/below the expected window; skip.
+            continue;
+        } else {
+            break;
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    selected.reverse();
+    Some(
+        selected
+            .iter()
+            .map(|c| strip_comment_markers(&c.text))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range() -> TextRange {
+        TextRange {
+            start_byte: 0,
+            end_byte: 0,
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 0,
+        }
+    }
+
+    fn comment(end_row: usize, start_row: usize, text: &str) -> Comment {
+        Comment {
+            range: TextRange {
+                start_row,
+                end_row,
+                ..range()
+            },
+            text: text.to_string(),
+        }
+    }
+
+    fn symbol(start_row: usize) -> Symbol {
+        Symbol {
+            name: "f".to_string(),
+            kind: SymbolKind::Function,
+            range: TextRange {
+                start_row,
+                ..range()
+            },
+            detail: String::new(),
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn attached_docs_collects_contiguous_block() {
+        let symbols = vec![symbol(5)];
+        let comments = vec![
+            comment(1, 1, "/// first"),
+            comment(2, 2, "/// second"),
+            comment(4, 4, "// detached"),
+        ];
+        // Only the comment ending on row 4 (directly above row 5) attaches;
+        // rows 1-2 are separated by a gap.
+        let docs = attached_docs(&symbols, &comments);
+        assert_eq!(docs, vec![Some("detached".to_string())]);
+    }
+
+    #[test]
+    fn attached_docs_joins_multi_line_block() {
+        let symbols = vec![symbol(4)];
+        let comments = vec![
+            comment(1, 1, "/// a"),
+            comment(2, 2, "/// b"),
+            comment(3, 3, "/// c"),
+        ];
+        let docs = attached_docs(&symbols, &comments);
+        assert_eq!(docs, vec![Some("a\nb\nc".to_string())]);
+    }
+
+    #[test]
+    fn attached_docs_none_without_adjacent_comment() {
+        let symbols = vec![symbol(5)];
+        let comments = vec![comment(1, 1, "/// far away")];
+        assert_eq!(attached_docs(&symbols, &comments), vec![None]);
+    }
+
+    #[test]
+    fn file_doc_text_filters_and_strips() {
+        let comments = vec![
+            comment(0, 0, "/// doc one"),
+            comment(1, 1, "// plain"),
+            comment(2, 2, "//! doc two"),
+        ];
+        let doc = file_doc_text(&comments, |t| t.starts_with("///") || t.starts_with("//!"));
+        assert_eq!(doc, "doc one\ndoc two");
+    }
+
+    #[test]
+    fn semantic_file_empty_has_language_only() {
+        let sf = SemanticFile::empty(Language::Python);
+        assert_eq!(sf.language, Language::Python);
+        assert!(sf.symbols.is_empty());
+        assert!(sf.imports.is_empty());
+        assert!(sf.symbol_docs.is_empty());
+    }
+}

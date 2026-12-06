@@ -9,10 +9,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::scan::Language;
+use strata_core::semantic_model::{attached_docs, file_doc_text};
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
-    CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange, Tier,
+    range_of, CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, Position,
+    SemanticFile, Symbol, SymbolKind, TextRange, Tier,
 };
 
 pub mod cfg;
@@ -117,7 +120,7 @@ impl RustFile {
         while let Some(node) = stack.pop() {
             if matches!(node.kind(), "line_comment" | "block_comment") {
                 out.push(Comment {
-                    range: TextRange::of(&node),
+                    range: range_of(&node),
                     text: node_text(&node, &self.source).to_string(),
                 });
             }
@@ -128,6 +131,68 @@ impl RustFile {
         }
         out.reverse();
         out
+    }
+
+    /// All `use` declarations in the file, in source order, lowered to
+    /// the canonical [`Import`] form (Tier 2).
+    ///
+    /// Use trees are expanded to single paths (`use a::{b, c}` yields one
+    /// import per path) and each path lowers as `from <prefix> import
+    /// <last segment>`: `use a::b::c` gives module `a::b` and name `c`;
+    /// `use a::b as d` gives name `b` aliased `d`; `use a::*` gives a
+    /// wildcard import of `a`. Crate-root paths (`use foo;`) have an
+    /// empty `module`. `self`/`super`/`crate` prefixes are kept verbatim
+    /// in `module` — resolution is the project layer's job.
+    pub fn imports(&self) -> Vec<Import> {
+        // Collect declaration nodes first so each declaration's expanded
+        // paths stay in order (the shared stack walk yields reverse order).
+        let mut decls = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "use_declaration" {
+                decls.push(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        decls.reverse();
+
+        let mut out = Vec::new();
+        for node in decls {
+            let text = node_text(&node, &self.source).trim();
+            let path = text
+                .strip_prefix("use")
+                .unwrap_or(text)
+                .trim_end_matches(';')
+                .trim();
+            let range = range_of(&node);
+            for single in crate::project::split_use_paths(path) {
+                if let Some(import) = rust_import(&single, range) {
+                    out.push(import);
+                }
+            }
+        }
+        out
+    }
+
+    /// Lower this file into the canonical [`SemanticFile`] semantic model:
+    /// symbols, imports, call sites, comments, and derived documentation.
+    pub fn semantic_model(&self) -> SemanticFile {
+        let symbols = self.symbols();
+        let comments = self.comments();
+        let symbol_docs = attached_docs(&symbols, &comments);
+        let file_doc = file_doc_text(&comments, is_doc_comment);
+        SemanticFile {
+            language: Language::Rust,
+            symbols,
+            imports: self.imports(),
+            calls: self.call_sites(),
+            comments,
+            file_doc,
+            symbol_docs,
+        }
     }
 
     /// Call expressions grouped by enclosing `function_item`.
@@ -166,7 +231,7 @@ impl RustFile {
                 FunctionCalls {
                     name,
                     container: None,
-                    range: TextRange::of(&func),
+                    range: range_of(&func),
                     calls,
                 }
             })
@@ -183,7 +248,7 @@ fn collect_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
         if let Some(callee) = callee_for(&node, source) {
             out.push(CallSite {
                 callee,
-                range: TextRange::of(&node),
+                range: range_of(&node),
             });
         }
     }
@@ -238,6 +303,44 @@ fn callee_for(call: &Node, source: &str) -> Option<Callee> {
             Some(Callee::Path(text.to_string()))
         }
     }
+}
+
+/// Whether a comment is a Rust doc comment (`///` or `//!`).
+fn is_doc_comment(text: &str) -> bool {
+    text.starts_with("///") || text.starts_with("//!")
+}
+
+/// Lower one expanded `use` path to a canonical [`Import`]. The last
+/// `::` segment becomes an imported name and the prefix the module;
+/// paths without `::` import from the crate root (empty `module`).
+fn rust_import(path: &str, range: TextRange) -> Option<Import> {
+    let (path, alias) = crate::project::split_use_alias(path.trim());
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(module) = path.strip_suffix("::*") {
+        return Some(Import {
+            module: module.to_string(),
+            alias: None,
+            names: Vec::new(),
+            level: 0,
+            wildcard: true,
+            range,
+        });
+    }
+    let (module, name) = match path.rfind("::") {
+        Some(pos) => (path[..pos].to_string(), path[pos + 2..].to_string()),
+        None => (String::new(), path.to_string()),
+    };
+    Some(Import {
+        module,
+        alias: None,
+        names: vec![ImportedName { name, alias }],
+        level: 0,
+        wildcard: false,
+        range,
+    })
 }
 
 fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
@@ -316,7 +419,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     Some(Symbol {
         name,
         kind,
-        range: TextRange::of(node),
+        range: range_of(node),
         detail,
         signature,
     })
@@ -397,5 +500,78 @@ impl Foo {
         assert_eq!(imp.name, "Foo");
         // Method inside impl is also discovered.
         assert!(symbols.iter().any(|s| s.name == "method"));
+    }
+
+    #[test]
+    fn lowers_use_declarations_to_canonical_imports() {
+        let src = r#"
+use std::io::{self, BufRead};
+use crate::gen::GREETING;
+use a::b as c;
+use x::y::*;
+use single;
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let imports = f.imports();
+        let view: Vec<_> = imports
+            .iter()
+            .map(|i| {
+                (
+                    i.module.clone(),
+                    i.alias.clone(),
+                    i.wildcard,
+                    i.names
+                        .iter()
+                        .map(|n| (n.name.clone(), n.alias.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            view,
+            vec![
+                (
+                    "std::io".to_string(),
+                    None,
+                    false,
+                    vec![("self".to_string(), None)]
+                ),
+                (
+                    "std::io".to_string(),
+                    None,
+                    false,
+                    vec![("BufRead".to_string(), None)]
+                ),
+                (
+                    "crate::gen".to_string(),
+                    None,
+                    false,
+                    vec![("GREETING".to_string(), None)]
+                ),
+                (
+                    "a".to_string(),
+                    None,
+                    false,
+                    vec![("b".to_string(), Some("c".to_string()))]
+                ),
+                ("x::y".to_string(), None, true, vec![]),
+                (
+                    "".to_string(),
+                    None,
+                    false,
+                    vec![("single".to_string(), None)]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn semantic_model_collects_file_semantics() {
+        let f = RustFile::parse(&fixture("app/src/lib.rs")).unwrap();
+        let model = f.semantic_model();
+        assert_eq!(model.language, Language::Rust);
+        assert!(model.symbols.iter().any(|s| s.name == "transform_record"));
+        assert!(!model.comments.is_empty());
+        assert_eq!(model.symbol_docs.len(), model.symbols.len());
     }
 }

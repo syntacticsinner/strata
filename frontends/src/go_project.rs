@@ -34,8 +34,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::callgraph::{CallEdge, CallGraph};
-use crate::go::{GoFile, GoImport};
-use crate::model::{Callee, SymbolKind};
+use crate::go::GoFile;
+use crate::model::{Callee, Import, SymbolKind};
 
 /// A loaded Go project: all discovered `.go` files plus the module
 /// mapping and per-package file groups.
@@ -228,7 +228,7 @@ impl GoProject {
                 Some(_) => continue,
                 None => self
                     .package_name(&canon)
-                    .unwrap_or_else(|| package_name_from_path(&import.path)),
+                    .unwrap_or_else(|| package_name_from_path(&import.module)),
             };
             out.insert(local, canon);
         }
@@ -404,12 +404,12 @@ fn find_module(dir: &Path) -> (Option<String>, Option<PathBuf>) {
 /// Map an import path to a directory under the module root. Returns
 /// `None` for stdlib/external paths and when no module was found.
 fn resolve_import(
-    import: &GoImport,
+    import: &Import,
     module_path: Option<&str>,
     module_root: Option<&Path>,
 ) -> Option<PathBuf> {
     let (mp, root) = (module_path?, module_root?);
-    let path = import.path.as_str();
+    let path = import.module.as_str();
     let rel = if path == mp {
         ""
     } else {

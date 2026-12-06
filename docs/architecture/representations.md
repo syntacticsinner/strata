@@ -67,6 +67,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Compiler integrations should emit normalized facts into this model
 - Different languages may have different semantic depth
 
+**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, and derived documentation. All three frontends (Rust, Python, Go) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md). Types, visibility, overloads, macros, and generics remain unmodeled.
+
 ### Control-flow model
 
 **Purpose:** Capture execution paths: blocks, branches, loops, returns, exceptions.
