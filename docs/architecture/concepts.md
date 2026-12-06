@@ -1,6 +1,18 @@
 # Higher-Level Concepts
 
-This document describes the concept system for representing higher-level roles, responsibilities, and architecture. All is **proposed**, not implemented.
+This document describes the concept system for representing higher-level roles, responsibilities, and architecture. Mostly **proposed**; a first executable subset is implemented in `core::concepts` (see below).
+
+## Implemented subset (roadmap 1.8)
+
+`core::concepts` implements the core of this design:
+
+- `ConceptDefinition`: `applies_to` entity kinds, `required` / `supporting` / `counterevidence` predicate lists, `min_supporting` threshold, `source_links`, and recorded `assumptions`
+- `Predicate`: executable checks over `EntityProfile` (kind, language, name/doc/source substring, symbol kinds, build-stage membership and dependency position, generated/entry-point flags, `Any` combinators)
+- `evaluate` / `classify`: deterministic evaluation producing `Classification`s with `match` / `candidate` / `rejected` verdicts and full evidence (matched, absent, and counterevidence items)
+- `builtin_definitions()`: the `data-transformer` v1 concept
+- Persistence via `concept_classification` facts and the `strata concepts <dir> [--db <path>]` command
+
+Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery, versioned/evolvable definition storage with migration tests, and module/class entity coverage.
 
 ## Overview
 
@@ -151,7 +163,7 @@ If a human corrects a high-level classification, the system could use that corre
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. No implementation exists.
+Based on the accompanying technical blueprint. The "Implemented subset" section reflects `core::concepts` and `strata concepts` as of 2026-12-06; everything else remains proposed.
 
 ## Last updated
 

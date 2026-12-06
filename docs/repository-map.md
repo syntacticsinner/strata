@@ -9,8 +9,8 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `core/` — strata-core (library)
 
 - **Purpose:** Core platform: file/project models, durable identifiers, graph and query services, diagnostics, incremental analysis
-- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions engine)
-- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`; `fact_store::{FactStore, Fact, Provenance, DefSite}`; `graph::Graph`; `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, reaching_definitions}`
+- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions engine), `src/concepts.rs` (executable concept definitions, predicates, explainable classification)
+- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`; `fact_store::{FactStore, Fact, Provenance, DefSite}`; `graph::Graph`; `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, reaching_definitions}`; `concepts::{ConceptDefinition, EntityProfile, Predicate, Classification, Verdict, evaluate, classify, builtin_definitions}`
 - **Tests:** unit tests in each module (including tests against the fixture Makefile)
 - **Maturity:** Partial — file inventory, Makefile-subset build model, fact store, graph library, and one data-flow analysis; other build systems and richer analyses not started
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md), [`decisions/sample-project.md`](decisions/sample-project.md)
@@ -29,8 +29,8 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata
-- **Current contents:** `src/main.rs` — argument parsing; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), and `version` subcommands
-- **Depends on:** `strata-core`, `strata-frontends`
+- **Current contents:** `src/main.rs` — argument parsing; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), and `version` subcommands
+- **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
 
@@ -113,4 +113,4 @@ Update this document when:
 
 ## Last updated
 
-2026-12-06 (data-flow analysis: `core::dataflow`, `frontends::rust::cfg`, `strata dataflow` added)
+2026-12-06 (concept system: `core::concepts`, `cli::concepts`, `strata concepts`, `concept_classification` fact type added)

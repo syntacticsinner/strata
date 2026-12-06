@@ -1,0 +1,652 @@
+//! Concept definitions: executable rules and explainable classification.
+//!
+//! First increment of roadmap item 1.8 (workflow-level concept definition).
+//! A [`ConceptDefinition`] declares which entity kinds it applies to, the
+//! evidence that is required, optional supporting evidence, counterevidence,
+//! and how much support is needed for a confident [`Verdict`]. Evaluation is
+//! deterministic and every classification carries the evidence that produced
+//! it, per `docs/architecture/concepts.md` and the evidence-first decision.
+//!
+//! This module is deliberately language-agnostic: callers build
+//! [`EntityProfile`]s from whatever frontends and build models they have.
+//! The CLI (`strata concepts`) currently populates profiles from scanned
+//! files, the Rust/Python frontends, and the Makefile build model.
+
+use crate::fact_store::Provenance;
+
+/// Kind of entity a concept can apply to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EntityKind {
+    #[default]
+    File,
+    Function,
+    Module,
+    Class,
+    /// Catch-all for kinds without a dedicated variant.
+    Other(String),
+}
+
+impl EntityKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            EntityKind::File => "file",
+            EntityKind::Function => "function",
+            EntityKind::Module => "module",
+            EntityKind::Class => "class",
+            EntityKind::Other(s) => s.as_str(),
+        }
+    }
+}
+
+/// Stable identity of a classified entity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntityRef {
+    pub kind: EntityKind,
+    /// Unique within a run, e.g. `file:app/src/lib.rs` or
+    /// `function:app/src/lib.rs::transform_record`.
+    pub id: String,
+    /// Display name (file path or symbol name).
+    pub name: String,
+}
+
+/// Evidence-bearing view of an entity, populated by the caller.
+///
+/// All matching predicates are substring checks; callers should normalize
+/// what they put here (paths use `/` separators relative to the repo root).
+#[derive(Debug, Clone, Default)]
+pub struct EntityProfile {
+    pub entity: EntityRef,
+    /// Language display name (e.g. "Rust"), if known.
+    pub language: Option<String>,
+    /// Documentation text associated with the entity: doc comments for
+    /// functions, module docs for files. May be empty.
+    pub doc: String,
+    /// Source text in scope for this entity: whole file for file entities,
+    /// the item's own text for functions.
+    pub source: String,
+    /// Kinds of symbols this entity declares. For file/module entities these
+    /// are the symbols found inside; for function entities this is
+    /// `["function"]` (the entity itself).
+    pub symbol_kinds: Vec<String>,
+    /// Build targets whose recipes or prerequisites mention this entity's
+    /// file (empty when the build model does not reference it).
+    pub stages: Vec<String>,
+    /// Names of targets transitively depended on by `stages` (via the build
+    /// dependency graph), excluding `stages` themselves.
+    pub depends_on: Vec<String>,
+    /// Names of targets that transitively depend on `stages`.
+    pub required_by: Vec<String>,
+    /// Whether the entity is a generated artifact.
+    pub generated: bool,
+    /// Whether the entity is a pipeline entry point (e.g. `fn main`,
+    /// `if __name__ == "__main__"`).
+    pub entry_point: bool,
+}
+
+impl EntityProfile {
+    fn haystack(&self, field: &str) -> String {
+        match field {
+            "name" => self.entity.name.to_lowercase(),
+            "doc" => self.doc.to_lowercase(),
+            "source" => self.source.to_lowercase(),
+            "language" => self.language.clone().unwrap_or_default().to_lowercase(),
+            _ => String::new(),
+        }
+    }
+
+    fn contains(&self, field: &str, needle: &str) -> bool {
+        self.haystack(field).contains(&needle.to_lowercase())
+    }
+}
+
+/// An executable evidence check evaluated against an [`EntityProfile`].
+///
+/// `Any` predicates take owned vectors because definitions are built in
+/// code; recursive `Any` nesting is allowed but kept shallow in practice.
+#[derive(Debug, Clone)]
+pub enum Predicate {
+    /// Entity kind matches (e.g. `KindIs("function")`).
+    KindIs(&'static str),
+    /// Language name contains the substring (case-insensitive).
+    LanguageContains(&'static str),
+    /// Entity name contains the substring (case-insensitive).
+    NameContains(&'static str),
+    /// Documentation text contains the substring (case-insensitive).
+    DocContains(&'static str),
+    /// Source text contains the substring (case-insensitive).
+    SourceContains(&'static str),
+    /// Entity declares a symbol of this kind (`symbol_kinds` membership).
+    HasSymbolKind(&'static str),
+    /// Entity is associated with at least one build stage.
+    InBuildStage,
+    /// Entity's stages transitively depend on at least one other target.
+    StageDependsOnAny,
+    /// At least one other target transitively depends on entity's stages.
+    StageRequiredByAny,
+    /// Entity's stages depend on a target whose name contains `pattern`.
+    StageDependsOn(&'static str),
+    /// A target whose name contains `pattern` transitively depends on
+    /// entity's stages.
+    StageRequiredBy(&'static str),
+    /// Entity is a generated artifact.
+    Generated,
+    /// Entity is a pipeline entry point.
+    EntryPoint,
+    /// At least one sub-predicate matches.
+    Any(Vec<Predicate>),
+}
+
+impl Predicate {
+    /// Evaluate the predicate, returning whether it matched and a
+    /// human-readable description of the check (used as evidence text).
+    pub fn evaluate(&self, profile: &EntityProfile) -> (bool, String) {
+        match self {
+            Predicate::KindIs(kind) => (
+                profile.entity.kind.as_str() == *kind,
+                format!("entity kind is \"{kind}\""),
+            ),
+            Predicate::LanguageContains(pat) => (
+                profile.contains("language", pat),
+                format!("language contains \"{pat}\""),
+            ),
+            Predicate::NameContains(pat) => (
+                profile.contains("name", pat),
+                format!("name contains \"{pat}\""),
+            ),
+            Predicate::DocContains(pat) => (
+                profile.contains("doc", pat),
+                format!("doc contains \"{pat}\""),
+            ),
+            Predicate::SourceContains(pat) => (
+                profile.contains("source", pat),
+                format!("source contains \"{pat}\""),
+            ),
+            Predicate::HasSymbolKind(kind) => (
+                profile.symbol_kinds.iter().any(|k| k == kind),
+                format!("declares a \"{kind}\" symbol"),
+            ),
+            Predicate::InBuildStage => (
+                !profile.stages.is_empty(),
+                "participates in a build stage".to_string(),
+            ),
+            Predicate::StageDependsOnAny => (
+                !profile.depends_on.is_empty(),
+                "build stage depends on other stages".to_string(),
+            ),
+            Predicate::StageRequiredByAny => (
+                !profile.required_by.is_empty(),
+                "build stage is required by other stages".to_string(),
+            ),
+            Predicate::StageDependsOn(pat) => {
+                let hit = profile
+                    .depends_on
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&pat.to_lowercase()));
+                (hit, format!("build stage depends on \"{pat}\""))
+            }
+            Predicate::StageRequiredBy(pat) => {
+                let hit = profile
+                    .required_by
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&pat.to_lowercase()));
+                (hit, format!("build stage is required by \"{pat}\""))
+            }
+            Predicate::Generated => (profile.generated, "entity is generated".to_string()),
+            Predicate::EntryPoint => (profile.entry_point, "entity is an entry point".to_string()),
+            Predicate::Any(subs) => {
+                let mut matched_descs = Vec::new();
+                let mut all_descs = Vec::new();
+                let mut matched = false;
+                for sub in subs {
+                    let (m, d) = sub.evaluate(profile);
+                    matched |= m;
+                    if m {
+                        matched_descs.push(d.clone());
+                    }
+                    all_descs.push(d);
+                }
+                let desc = if matched {
+                    format!("any of: {}", matched_descs.join("; "))
+                } else {
+                    format!("any of: {}", all_descs.join("; "))
+                };
+                (matched, desc)
+            }
+        }
+    }
+}
+
+/// Classification confidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// All required evidence present, enough supporting evidence, no
+    /// counterevidence.
+    Match,
+    /// Required evidence present but supporting evidence is weak.
+    Candidate,
+    /// Required evidence missing or counterevidence present.
+    Rejected,
+}
+
+impl Verdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verdict::Match => "match",
+            Verdict::Candidate => "candidate",
+            Verdict::Rejected => "rejected",
+        }
+    }
+}
+
+/// One piece of evaluated evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceItem {
+    /// Human-readable description of the predicate that was checked.
+    pub description: String,
+    /// Whether the predicate matched.
+    pub matched: bool,
+}
+
+/// The result of applying a [`ConceptDefinition`] to an [`EntityProfile`].
+pub struct Classification {
+    pub entity: EntityRef,
+    pub concept: String,
+    pub concept_version: u32,
+    pub verdict: Verdict,
+    /// Number of supporting predicates that matched.
+    pub supporting_hits: usize,
+    /// Supporting evidence required for a `Match` verdict.
+    pub min_supporting: usize,
+    /// Matched supporting predicates (evidence for the classification).
+    pub supporting: Vec<EvidenceItem>,
+    /// Supporting predicates that did not match (absent evidence that would
+    /// have strengthened the classification).
+    pub absent_supporting: Vec<EvidenceItem>,
+    /// Matched counterevidence predicates.
+    pub counterevidence: Vec<EvidenceItem>,
+    /// Required predicates that did not match.
+    pub absent_required: Vec<EvidenceItem>,
+    /// All required predicate outcomes (matched and unmatched), so the
+    /// classification shows the full required-evidence picture.
+    pub required: Vec<EvidenceItem>,
+    /// Other concepts that also produced a non-rejected verdict for this
+    /// entity. Filled in by the runner, not by [`evaluate`].
+    pub alternatives: Vec<String>,
+    pub provenance: Provenance,
+}
+
+/// An executable concept definition.
+///
+/// This is the v1 in-code representation. `docs/architecture/concepts.md`
+/// lists additional fields (relationships to other concepts, scope and
+/// configuration, human confirmation, evolvable test suites) that are not
+/// yet modeled; see the module docs and roadmap item 1.8 notes.
+#[derive(Debug, Clone)]
+pub struct ConceptDefinition {
+    pub name: String,
+    pub version: u32,
+    /// Entity kinds this concept applies to (matched against
+    /// [`EntityKind::as_str`]). Entities of other kinds are not classified.
+    pub applies_to: Vec<&'static str>,
+    /// Predicates that must all match for any non-rejected verdict.
+    pub required: Vec<Predicate>,
+    /// Predicates that strengthen the classification when matched.
+    pub supporting: Vec<Predicate>,
+    /// Predicates that contradict the concept; any match rejects.
+    pub counterevidence: Vec<Predicate>,
+    /// Supporting hits needed for `Verdict::Match`.
+    pub min_supporting: usize,
+    /// Where the concept is documented or defined.
+    pub source_links: Vec<String>,
+    /// Assumptions baked into the rule set, recorded in provenance.
+    pub assumptions: Vec<String>,
+}
+
+/// Apply `def` to `profile`.
+///
+/// Returns `None` when the entity kind is outside `applies_to` — such
+/// entities are not classified at all rather than reported as rejected.
+pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Classification> {
+    if !def.applies_to.contains(&profile.entity.kind.as_str()) {
+        return None;
+    }
+
+    let mut absent_required = Vec::new();
+    let mut required = Vec::new();
+    for p in &def.required {
+        let (matched, desc) = p.evaluate(profile);
+        required.push(EvidenceItem {
+            description: desc.clone(),
+            matched,
+        });
+        if !matched {
+            absent_required.push(EvidenceItem {
+                description: desc,
+                matched: false,
+            });
+        }
+    }
+
+    let mut supporting = Vec::new();
+    let mut absent_supporting = Vec::new();
+    for p in &def.supporting {
+        let (matched, desc) = p.evaluate(profile);
+        let item = EvidenceItem {
+            description: desc,
+            matched,
+        };
+        if matched {
+            supporting.push(item);
+        } else {
+            absent_supporting.push(item);
+        }
+    }
+
+    let mut counterevidence = Vec::new();
+    for p in &def.counterevidence {
+        let (matched, desc) = p.evaluate(profile);
+        if matched {
+            counterevidence.push(EvidenceItem {
+                description: desc,
+                matched: true,
+            });
+        }
+    }
+
+    let verdict = if !absent_required.is_empty() || !counterevidence.is_empty() {
+        Verdict::Rejected
+    } else if supporting.len() >= def.min_supporting {
+        Verdict::Match
+    } else {
+        Verdict::Candidate
+    };
+
+    Some(Classification {
+        entity: profile.entity.clone(),
+        concept: def.name.clone(),
+        concept_version: def.version,
+        verdict,
+        supporting_hits: supporting.len(),
+        min_supporting: def.min_supporting,
+        supporting,
+        absent_supporting,
+        counterevidence,
+        absent_required,
+        required,
+        alternatives: Vec::new(),
+        provenance: Provenance {
+            source: def.name.clone(),
+            producer: "concept-engine".to_string(),
+            configuration: None,
+            assumptions: def.assumptions.clone(),
+        },
+    })
+}
+
+/// Apply every definition in `defs` to `profiles`, returning all
+/// classifications. Entities whose kind no definition applies to are
+/// skipped. Each classification's `alternatives` lists the other concepts
+/// that also produced a non-rejected verdict for the same entity.
+pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<Classification> {
+    let mut out = Vec::new();
+    for profile in profiles {
+        for def in defs {
+            if let Some(c) = evaluate(def, profile) {
+                out.push(c);
+            }
+        }
+    }
+    // Alternatives: other non-rejected concepts for the same entity.
+    for i in 0..out.len() {
+        let entity_id = out[i].entity.id.clone();
+        let concept = out[i].concept.clone();
+        let alts: Vec<String> = out
+            .iter()
+            .filter(|o| {
+                o.entity.id == entity_id && o.concept != concept && o.verdict != Verdict::Rejected
+            })
+            .map(|o| o.concept.clone())
+            .collect();
+        out[i].alternatives = alts;
+    }
+    out
+}
+
+/// The built-in concept catalog for the vertical slice.
+///
+/// `data-transformer`: an entity that converts data from one representation
+/// to another within a pipeline. Required evidence is deliberately minimal
+/// (it is or contains a function, and its name or docs signal a
+/// transformation role); pipeline position and parse/emit mechanics are
+/// supporting evidence; test code is counterevidence.
+pub fn builtin_definitions() -> Vec<ConceptDefinition> {
+    vec![ConceptDefinition {
+        name: "data-transformer".to_string(),
+        version: 1,
+        applies_to: vec!["file", "function"],
+        required: vec![
+            Predicate::Any(vec![
+                Predicate::KindIs("function"),
+                Predicate::HasSymbolKind("function"),
+            ]),
+            Predicate::Any(vec![
+                Predicate::NameContains("transform"),
+                Predicate::NameContains("convert"),
+                Predicate::NameContains("format"),
+                Predicate::NameContains("summar"),
+                Predicate::NameContains("report"),
+                Predicate::NameContains("normaliz"),
+                Predicate::NameContains("encod"),
+                Predicate::NameContains("decod"),
+                Predicate::DocContains("transform"),
+                Predicate::DocContains("convert"),
+                Predicate::DocContains("format"),
+                Predicate::DocContains("summar"),
+                Predicate::DocContains("report"),
+                Predicate::DocContains("normaliz"),
+            ]),
+        ],
+        supporting: vec![
+            Predicate::InBuildStage,
+            Predicate::StageDependsOnAny,
+            Predicate::StageRequiredByAny,
+            Predicate::Any(vec![
+                Predicate::SourceContains("parse"),
+                Predicate::SourceContains("split"),
+                Predicate::SourceContains("json"),
+                Predicate::SourceContains("loads"),
+                Predicate::SourceContains("stdin"),
+                Predicate::SourceContains("open"),
+                Predicate::SourceContains("input"),
+            ]),
+            Predicate::Any(vec![
+                Predicate::SourceContains("print"),
+                Predicate::SourceContains("write"),
+                Predicate::SourceContains("format!"),
+                Predicate::SourceContains("writeln"),
+                Predicate::SourceContains("dump"),
+                Predicate::SourceContains("emit"),
+                Predicate::SourceContains("to_string"),
+                Predicate::SourceContains("output"),
+            ]),
+        ],
+        counterevidence: vec![Predicate::Any(vec![
+            Predicate::SourceContains("#[test]"),
+            Predicate::SourceContains("#[cfg(test)]"),
+            Predicate::SourceContains("def test_"),
+            Predicate::SourceContains("import unittest"),
+            Predicate::SourceContains("mod tests"),
+        ])],
+        min_supporting: 2,
+        source_links: vec!["docs/architecture/concepts.md".to_string()],
+        assumptions: vec![
+            "Role signals are name/doc keyword matches; semantic call-graph \
+             evidence is deferred to Phase 2"
+                .to_string(),
+            "Pipeline stages come from Makefile recipe/prerequisite mentions; \
+             other build systems are not yet modeled"
+                .to_string(),
+            "Function entities inherit their containing file's build-stage \
+             evidence"
+                .to_string(),
+        ],
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(kind: &str, name: &str) -> EntityProfile {
+        EntityProfile {
+            entity: EntityRef {
+                kind: match kind {
+                    "file" => EntityKind::File,
+                    "function" => EntityKind::Function,
+                    "module" => EntityKind::Module,
+                    "class" => EntityKind::Class,
+                    other => EntityKind::Other(other.to_string()),
+                },
+                id: format!("{kind}:{name}"),
+                name: name.to_string(),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn transformer_profile() -> EntityProfile {
+        let mut p = profile("function", "transform_record");
+        p.language = Some("Rust".to_string());
+        p.doc = "Transform one input record into a JSON line.".to_string();
+        p.source =
+            "let (name, amount) = line.split_once(',')?; amount.parse(); format!(...)".to_string();
+        p.symbol_kinds = vec!["function".to_string()];
+        p
+    }
+
+    #[test]
+    fn predicate_matching_is_case_insensitive() {
+        let p = transformer_profile();
+        let (m, _) = Predicate::NameContains("TRANSFORM").evaluate(&p);
+        assert!(m);
+        let (m, _) = Predicate::DocContains("json line").evaluate(&p);
+        assert!(m);
+    }
+
+    #[test]
+    fn any_predicate_reports_matched_alternative() {
+        let p = transformer_profile();
+        let pred = Predicate::Any(vec![
+            Predicate::NameContains("nonexistent"),
+            Predicate::NameContains("transform"),
+        ]);
+        let (m, desc) = pred.evaluate(&p);
+        assert!(m);
+        assert!(desc.contains("transform"));
+    }
+
+    #[test]
+    fn match_verdict_with_strong_evidence() {
+        let mut p = transformer_profile();
+        p.stages = vec!["transform".to_string()];
+        p.depends_on = vec!["build".to_string()];
+        p.required_by = vec!["report".to_string()];
+        let def = &builtin_definitions()[0];
+        let c = evaluate(def, &p).unwrap();
+        assert_eq!(c.verdict, Verdict::Match);
+        assert!(c.supporting_hits >= c.min_supporting);
+        assert!(c.absent_required.is_empty());
+        assert!(c.counterevidence.is_empty());
+    }
+
+    #[test]
+    fn candidate_verdict_with_weak_support() {
+        // Required evidence only: a function named format_name with a doc
+        // mention but no pipeline or IO signals.
+        let mut p = profile("function", "format_name");
+        p.doc = "Format a record name for display.".to_string();
+        p.source = "name.trim().to_uppercase()".to_string();
+        p.symbol_kinds = vec!["function".to_string()];
+        let def = &builtin_definitions()[0];
+        let c = evaluate(def, &p).unwrap();
+        assert_eq!(c.verdict, Verdict::Candidate);
+        assert!(!c.absent_required.is_empty() || c.supporting_hits < c.min_supporting);
+    }
+
+    #[test]
+    fn rejected_when_required_evidence_absent() {
+        let mut p = profile("function", "helper");
+        p.source = "fn helper() {}".to_string();
+        p.symbol_kinds = vec!["function".to_string()];
+        let def = &builtin_definitions()[0];
+        let c = evaluate(def, &p).unwrap();
+        assert_eq!(c.verdict, Verdict::Rejected);
+        assert!(!c.absent_required.is_empty());
+    }
+
+    #[test]
+    fn rejected_on_counterevidence() {
+        let mut p = transformer_profile();
+        p.stages = vec!["test".to_string()];
+        p.depends_on = vec!["build".to_string()];
+        p.source.push_str("\n#[test]\nfn it_works() {}");
+        let def = &builtin_definitions()[0];
+        let c = evaluate(def, &p).unwrap();
+        assert_eq!(c.verdict, Verdict::Rejected);
+        assert!(!c.counterevidence.is_empty());
+    }
+
+    #[test]
+    fn inapplicable_kinds_are_not_classified() {
+        let p = profile("class", "Widget");
+        let def = &builtin_definitions()[0];
+        assert!(evaluate(def, &p).is_none());
+    }
+
+    #[test]
+    fn stage_predicates_match_target_names() {
+        let mut p = profile("file", "scripts/report.py");
+        p.stages = vec!["report".to_string()];
+        p.depends_on = vec!["transform".to_string(), "build".to_string()];
+        p.required_by = vec!["all".to_string()];
+        assert!(Predicate::InBuildStage.evaluate(&p).0);
+        assert!(Predicate::StageDependsOn("transform").evaluate(&p).0);
+        assert!(Predicate::StageRequiredBy("all").evaluate(&p).0);
+        assert!(!Predicate::StageDependsOn("codegen").evaluate(&p).0);
+    }
+
+    #[test]
+    fn classify_fills_alternatives() {
+        let defs = vec![
+            ConceptDefinition {
+                name: "a".to_string(),
+                version: 1,
+                applies_to: vec!["function"],
+                required: vec![],
+                supporting: vec![],
+                counterevidence: vec![],
+                min_supporting: 0,
+                source_links: vec![],
+                assumptions: vec![],
+            },
+            ConceptDefinition {
+                name: "b".to_string(),
+                version: 1,
+                applies_to: vec!["function"],
+                required: vec![],
+                supporting: vec![],
+                counterevidence: vec![],
+                min_supporting: 0,
+                source_links: vec![],
+                assumptions: vec![],
+            },
+        ];
+        let p = profile("function", "f");
+        let results = classify(&defs, &[p]);
+        assert_eq!(results.len(), 2);
+        // With no required/supporting/counter predicates both match (0 >= 0),
+        // so each lists the other as an alternative.
+        assert_eq!(results[0].alternatives, vec!["b".to_string()]);
+        assert_eq!(results[1].alternatives, vec!["a".to_string()]);
+    }
+}
