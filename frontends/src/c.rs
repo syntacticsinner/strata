@@ -43,6 +43,8 @@ pub use crate::model::{
     SemanticFile, Symbol, SymbolKind, TextRange, Tier,
 };
 
+pub mod cfg;
+
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
 
