@@ -9,6 +9,7 @@ pub mod cargo;
 pub mod cfgexpr;
 pub mod cmake;
 pub mod concepts;
+pub mod config;
 pub mod dataflow;
 pub mod diff;
 pub mod fact_store;

@@ -24,6 +24,7 @@ use strata_core::concepts::{
     self, Classification, EntityKind, EntityLocation, EntityProfile, EntityRef, QueryFilter,
     SourceRange, Verdict,
 };
+use strata_core::config::ProjectConfig;
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
 use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
@@ -40,6 +41,9 @@ pub struct ProjectContext {
     pub repo: Repository,
     /// Build model, if a parseable Makefile was found.
     pub build: Option<BuildModel>,
+    /// The discovered `strata.toml`, if any; its exclusions were applied
+    /// to `repo`.
+    pub config: Option<ProjectConfig>,
     /// target -> transitive dependencies (excluding itself)
     depends_on: BTreeMap<String, BTreeSet<String>>,
     /// target -> transitive dependents (excluding itself)
@@ -48,7 +52,21 @@ pub struct ProjectContext {
 
 /// Build the project context: scan the repo and parse the Makefile if present.
 pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
-    let repo = scan::scan_repository(root)?;
+    let config = match ProjectConfig::discover(root) {
+        Ok(c) => {
+            if let Some(c) = &c {
+                for w in &c.warnings {
+                    eprintln!("warning: {}: {w}", c.path.display());
+                }
+            }
+            c
+        }
+        Err(e) => {
+            eprintln!("warning: ignoring unreadable project config: {e}");
+            None
+        }
+    };
+    let repo = scan::scan_repository_filtered(root, config.as_ref().map(|c| c.matcher()))?;
     let makefile = root.join("Makefile");
     let build = if makefile.is_file() {
         match strata_core::build::parse_makefile(&makefile) {
@@ -90,6 +108,7 @@ pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
     Ok(ProjectContext {
         repo,
         build,
+        config,
         depends_on,
         required_by,
     })
@@ -649,13 +668,24 @@ pub fn print_query_results(results: &[QueryResult], show_source: bool) {
 }
 
 /// Store classifications as facts in the given fact store, tagged with
-/// `variant`.
+/// `variant`. When `config` is present, its path and content fingerprint
+/// are recorded in each fact's provenance assumptions, since the config
+/// influenced file selection.
 pub fn store_classifications(
     store: &FactStore,
     classifications: &[Classification],
     variant: &Variant,
+    config: Option<&ProjectConfig>,
 ) -> Result<(), rusqlite::Error> {
     for c in classifications {
+        let mut provenance = c.provenance.clone();
+        if let Some(cfg) = config {
+            provenance.assumptions.push(format!(
+                "project config {} (fingerprint {:016x})",
+                cfg.path.display(),
+                cfg.fingerprint()
+            ));
+        }
         store.insert_with_variant(
             &Fact::ConceptClassification {
                 concept: c.concept.clone(),
@@ -665,7 +695,7 @@ pub fn store_classifications(
                 entity_name: c.entity.name.clone(),
                 verdict: c.verdict.as_str().to_string(),
                 evidence: evidence_json(c),
-                provenance: c.provenance.clone(),
+                provenance,
             },
             variant,
         )?;

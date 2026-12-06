@@ -1,0 +1,513 @@
+//! Per-project configuration file (`strata.toml`).
+//!
+//! Strata discovers an optional `strata.toml` by walking up from the scan
+//! root (see [`ProjectConfig::discover`]) and applies it to file selection
+//! ([`ProjectConfig::scan_extra_excludes`]) and analysis defaults
+//! ([`ProjectConfig::analysis_default_variant`]). The format and precedence
+//! rules are documented in `docs/decisions/per-project-config-file.md`.
+//!
+//! # Discovery
+//!
+//! The nearest ancestor directory containing `strata.toml` wins. The search
+//! stops after checking a directory that contains a VCS marker (`.git`,
+//! `.hg`, or `.svn` — a `.git` *file* counts, covering worktrees), so a
+//! config above the repository root is never picked up. A `root = true`
+//! key is accepted for forward compatibility; with nearest-wins discovery
+//! it currently has no additional effect.
+//!
+//! # Robustness
+//!
+//! Unknown keys produce warnings (forward compatibility) rather than
+//! errors. Type errors on known keys and unsupported `schema_version`
+//! values are hard errors. Exclusion patterns use gitignore syntax and are
+//! compiled into an [`ignore::gitignore::Gitignore`] matcher rooted at the
+//! config file's directory, so `!` negation and directory-only patterns
+//! behave as they do for git. As with git itself, a file cannot be
+//! re-included when its parent directory is excluded, because excluded
+//! directories are never descended into.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::variant::Variant;
+
+/// Name of the per-project configuration file.
+pub const CONFIG_FILE_NAME: &str = "strata.toml";
+
+/// The only `schema_version` this build understands.
+const SUPPORTED_SCHEMA_VERSION: u64 = 1;
+
+/// Errors loading or parsing a `strata.toml`.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// Filesystem failure while reading the config or walking ancestors.
+    Io(io::Error),
+    /// The file is not valid TOML or does not match the v1 schema.
+    Parse(String),
+    /// `schema_version` is newer than this build supports.
+    UnsupportedVersion(u64),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(e) => write!(f, "{e}"),
+            ConfigError::Parse(msg) => write!(f, "invalid {CONFIG_FILE_NAME}: {msg}"),
+            ConfigError::UnsupportedVersion(v) => write!(
+                f,
+                "unsupported {CONFIG_FILE_NAME} schema_version {v} (max supported: {SUPPORTED_SCHEMA_VERSION})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// A parsed `strata.toml` plus its compiled exclusion matcher.
+#[derive(Debug)]
+pub struct ProjectConfig {
+    /// Absolute path to the `strata.toml` file.
+    pub path: PathBuf,
+    /// Directory containing the config file; exclusion patterns are
+    /// relative to it.
+    pub root: PathBuf,
+    /// Declared `schema_version` (defaults to 1 when absent).
+    pub schema_version: u64,
+    /// Value of the optional `root` boundary marker.
+    pub root_marker: bool,
+    /// `[scan] extra_excludes` patterns, verbatim.
+    pub scan_extra_excludes: Vec<String>,
+    /// `[analysis] default_variant`, already validated.
+    pub analysis_default_variant: Option<Variant>,
+    /// Non-fatal problems (unknown keys, etc.) found while parsing.
+    pub warnings: Vec<String>,
+    /// Compiled gitignore matcher for `scan_extra_excludes`.
+    matcher: Gitignore,
+    /// FNV-1a 64-bit fingerprint of the file contents, for provenance.
+    fingerprint: u64,
+}
+
+impl ProjectConfig {
+    /// Discover the nearest `strata.toml` at or above `start`.
+    ///
+    /// `start` may be a file or directory; files are replaced by their
+    /// parent directory before the upward search. Returns `Ok(None)` when
+    /// no config exists between `start` and the enclosing VCS root.
+    pub fn discover(start: &Path) -> Result<Option<ProjectConfig>, ConfigError> {
+        let mut dir = start.canonicalize().map_err(ConfigError::Io)?;
+        if dir.is_file() {
+            dir = dir.parent().map(Path::to_path_buf).unwrap_or(dir);
+        }
+        loop {
+            let candidate = dir.join(CONFIG_FILE_NAME);
+            if candidate.is_file() {
+                return Self::load(&candidate).map(Some);
+            }
+            if is_vcs_root(&dir) {
+                return Ok(None);
+            }
+            match dir.parent() {
+                Some(parent) => dir = parent.to_path_buf(),
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Load and validate a specific `strata.toml` file.
+    pub fn load(path: &Path) -> Result<ProjectConfig, ConfigError> {
+        let bytes = fs::read(path).map_err(ConfigError::Io)?;
+        let fingerprint = fnv1a64(&bytes);
+        let text = String::from_utf8(bytes)
+            .map_err(|_| ConfigError::Parse(format!("{}: not valid UTF-8", path.display())))?;
+        let value: toml::Value = toml::from_str(&text)
+            .map_err(|e| ConfigError::Parse(format!("{}: {e}", path.display())))?;
+        let table = value.as_table().ok_or_else(|| {
+            ConfigError::Parse(format!("{}: top level must be a table", path.display()))
+        })?;
+
+        let mut warnings = Vec::new();
+        for key in table.keys() {
+            if !matches!(
+                key.as_str(),
+                "schema_version" | "root" | "scan" | "analysis"
+            ) {
+                warnings.push(format!("unknown key '{key}' (ignored)"));
+            }
+        }
+
+        let schema_version = match table.get("schema_version") {
+            None => 1,
+            Some(v) => v
+                .as_integer()
+                .map(|n| n.max(0) as u64)
+                .ok_or_else(|| ConfigError::Parse("schema_version must be an integer".into()))?,
+        };
+        if schema_version > SUPPORTED_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedVersion(schema_version));
+        }
+
+        let root_marker = match table.get("root") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| ConfigError::Parse("root must be a boolean".into()))?,
+        };
+
+        let mut scan_extra_excludes = Vec::new();
+        if let Some(scan) = table.get("scan") {
+            let scan = scan
+                .as_table()
+                .ok_or_else(|| ConfigError::Parse("[scan] must be a table".into()))?;
+            for key in scan.keys() {
+                if key != "extra_excludes" {
+                    warnings.push(format!("unknown [scan] key '{key}' (ignored)"));
+                }
+            }
+            if let Some(v) = scan.get("extra_excludes") {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Parse("scan.extra_excludes must be an array".into())
+                })?;
+                for item in arr {
+                    scan_extra_excludes.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                ConfigError::Parse(
+                                    "scan.extra_excludes entries must be strings".into(),
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        let mut analysis_default_variant = None;
+        if let Some(analysis) = table.get("analysis") {
+            let analysis = analysis
+                .as_table()
+                .ok_or_else(|| ConfigError::Parse("[analysis] must be a table".into()))?;
+            for key in analysis.keys() {
+                if key != "default_variant" {
+                    warnings.push(format!("unknown [analysis] key '{key}' (ignored)"));
+                }
+            }
+            if let Some(v) = analysis.get("default_variant") {
+                analysis_default_variant = Some(parse_variant(v, &mut warnings)?);
+            }
+        }
+
+        let root = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut builder = GitignoreBuilder::new(&root);
+        for pat in &scan_extra_excludes {
+            builder
+                .add_line(None, pat)
+                .map_err(|e| ConfigError::Parse(format!("invalid exclude pattern '{pat}': {e}")))?;
+        }
+        let matcher = builder
+            .build()
+            .map_err(|e| ConfigError::Parse(format!("invalid exclude patterns: {e}")))?;
+
+        Ok(ProjectConfig {
+            path: path.to_path_buf(),
+            root,
+            schema_version,
+            root_marker,
+            scan_extra_excludes,
+            analysis_default_variant,
+            warnings,
+            matcher,
+            fingerprint,
+        })
+    }
+
+    /// Whether `path` is excluded by `scan.extra_excludes`. `is_dir`
+    /// should reflect the file type so directory-only patterns apply
+    /// correctly. Ancestor directories are checked too, so a path beneath
+    /// an excluded directory reports excluded even when queried directly
+    /// (callers that prune during traversal, like the scanner, rely on the
+    /// same semantics).
+    pub fn is_excluded(&self, path: &Path, is_dir: bool) -> bool {
+        if path.is_absolute() && !path.starts_with(&self.root) {
+            return false;
+        }
+        for (depth, ancestor) in path.ancestors().enumerate() {
+            let dir = depth > 0 || is_dir;
+            if self.matcher.matched(ancestor, dir).is_ignore() {
+                return true;
+            }
+            if ancestor == self.root || ancestor.as_os_str().is_empty() {
+                break;
+            }
+        }
+        false
+    }
+
+    /// The compiled exclusion matcher, for callers that walk trees
+    /// themselves (e.g. [`crate::scan::scan_repository_filtered`]).
+    pub fn matcher(&self) -> &Gitignore {
+        &self.matcher
+    }
+
+    /// FNV-1a 64-bit fingerprint of the config file contents. Stable across
+    /// runs and platforms; used for provenance, not security.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+}
+
+/// Whether `dir` is a VCS working-copy root (`.git` may be a file for
+/// worktrees/submodules), or an `.hg`/`.svn` root.
+fn is_vcs_root(dir: &Path) -> bool {
+    dir.join(".git").exists() || dir.join(".hg").exists() || dir.join(".svn").exists()
+}
+
+/// Parse `[analysis] default_variant` from a TOML table into a [`Variant`].
+fn parse_variant(v: &toml::Value, warnings: &mut Vec<String>) -> Result<Variant, ConfigError> {
+    let table = v
+        .as_table()
+        .ok_or_else(|| ConfigError::Parse("analysis.default_variant must be a table".into()))?;
+    for key in table.keys() {
+        if !matches!(
+            key.as_str(),
+            "platform" | "build_type" | "features" | "versions"
+        ) {
+            warnings.push(format!("unknown default_variant key '{key}' (ignored)"));
+        }
+    }
+
+    let opt_str = |key: &str| -> Result<Option<String>, ConfigError> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                ConfigError::Parse(format!("default_variant.{key} must be a string"))
+            }),
+        }
+    };
+
+    let mut features = Vec::new();
+    if let Some(v) = table.get("features") {
+        let arr = v.as_array().ok_or_else(|| {
+            ConfigError::Parse("default_variant.features must be an array".into())
+        })?;
+        for item in arr {
+            features.push(
+                item.as_str()
+                    .ok_or_else(|| {
+                        ConfigError::Parse(
+                            "default_variant.features entries must be strings".into(),
+                        )
+                    })?
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut versions = Vec::new();
+    if let Some(v) = table.get("versions") {
+        let t = v
+            .as_table()
+            .ok_or_else(|| ConfigError::Parse("default_variant.versions must be a table".into()))?;
+        for (name, ver) in t {
+            let ver = ver.as_str().ok_or_else(|| {
+                ConfigError::Parse(format!("default_variant.versions.{name} must be a string"))
+            })?;
+            versions.push((name.clone(), ver.to_string()));
+        }
+    }
+
+    let mut variant = Variant::agnostic();
+    if let Some(p) = opt_str("platform")? {
+        variant.platform = Some(p);
+    }
+    if let Some(b) = opt_str("build_type")? {
+        variant.build_type = Some(b);
+    }
+    for f in features {
+        variant.features.insert(f);
+    }
+    for (name, ver) in versions {
+        variant.versions.insert(name, ver);
+    }
+    Ok(variant)
+}
+
+/// FNV-1a 64-bit hash — a stable, dependency-free content fingerprint.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "strata-config-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_config(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn discovers_config_in_same_dir() {
+        let root = temp_dir("same-dir");
+        fs::create_dir_all(root.join("src")).unwrap();
+        write_config(&root, "schema_version = 1\n");
+
+        let cfg = ProjectConfig::discover(&root.join("src")).unwrap().unwrap();
+        assert_eq!(cfg.root, root.canonicalize().unwrap());
+        assert_eq!(cfg.schema_version, 1);
+        assert!(cfg.scan_extra_excludes.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn discovers_config_in_parent_dir() {
+        let root = temp_dir("parent");
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        write_config(&root, "schema_version = 1\n");
+
+        let cfg = ProjectConfig::discover(&root.join("a/b/c"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.root, root.canonicalize().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stops_at_vcs_root() {
+        let root = temp_dir("vcs-stop");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        // A config above the VCS root must not be discovered.
+        write_config(&root, "schema_version = 1\n");
+
+        assert!(ProjectConfig::discover(&repo.join("src"))
+            .unwrap()
+            .is_none());
+
+        // A config inside the repo is found.
+        write_config(&repo, "schema_version = 1\n");
+        assert!(ProjectConfig::discover(&repo.join("src"))
+            .unwrap()
+            .is_some());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_scan_and_analysis_sections() {
+        let root = temp_dir("sections");
+        write_config(
+            &root,
+            r#"
+schema_version = 1
+root = true
+
+[scan]
+extra_excludes = ["vendor/", "**/generated/**"]
+
+[analysis]
+default_variant = { platform = "linux", build_type = "debug", features = ["serde"], versions = { rust = "1.85" } }
+"#,
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(cfg.root_marker);
+        assert_eq!(cfg.scan_extra_excludes, vec!["vendor/", "**/generated/**"]);
+        let v = cfg.analysis_default_variant.unwrap();
+        assert_eq!(v.platform.as_deref(), Some("linux"));
+        assert_eq!(v.build_type.as_deref(), Some("debug"));
+        assert!(v.features.contains("serde"));
+        assert_eq!(v.versions.get("rust").map(String::as_str), Some("1.85"));
+        assert!(cfg.warnings.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn warns_on_unknown_keys() {
+        let root = temp_dir("unknown");
+        write_config(
+            &root,
+            "schema_version = 1\nbogus = 1\n\n[scan]\nother = true\n\n[analysis]\nextra = 1\ndefault_variant = { wat = 1 }\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(cfg.warnings.len(), 4);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_version() {
+        let root = temp_dir("version");
+        write_config(&root, "schema_version = 99\n");
+        match ProjectConfig::load(&root.join(CONFIG_FILE_NAME)) {
+            Err(ConfigError::UnsupportedVersion(99)) => {}
+            other => panic!("expected UnsupportedVersion(99), got {other:?}"),
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_toml_and_bad_types() {
+        let root = temp_dir("bad");
+        write_config(&root, "schema_version = [");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        write_config(&root, "schema_version = \"one\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        write_config(&root, "[scan]\nextra_excludes = \"vendor/\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn exclusion_patterns_match_gitignore_style() {
+        let root = temp_dir("exclude");
+        fs::create_dir_all(root.join("vendor/pkg")).unwrap();
+        fs::create_dir_all(root.join("src/generated")).unwrap();
+        fs::create_dir_all(root.join("src/keep")).unwrap();
+        write_config(
+            &root,
+            "schema_version = 1\n\n[scan]\nextra_excludes = [\"vendor/\", \"**/generated/**\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(cfg.is_excluded(&root.join("vendor/pkg"), true));
+        assert!(cfg.is_excluded(&root.join("vendor/pkg/lib.rs"), false));
+        assert!(cfg.is_excluded(&root.join("src/generated/out.rs"), false));
+        assert!(!cfg.is_excluded(&root.join("src/keep/lib.rs"), false));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_content_sensitive() {
+        let root = temp_dir("fingerprint");
+        let path = write_config(&root, "schema_version = 1\n");
+        let a = ProjectConfig::load(&path).unwrap().fingerprint();
+        let b = ProjectConfig::load(&path).unwrap().fingerprint();
+        assert_eq!(a, b);
+        fs::write(&path, "schema_version = 1\n# changed\n").unwrap();
+        let c = ProjectConfig::load(&path).unwrap().fingerprint();
+        assert_ne!(a, c);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

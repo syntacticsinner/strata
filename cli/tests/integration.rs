@@ -136,7 +136,7 @@ fn fact_store_persists_pipeline_outputs() {
     // Persist real classifications from the fixture.
     let classifications = concepts::classify_repository(&vs()).unwrap();
     assert!(!classifications.is_empty());
-    concepts::store_classifications(&store, &classifications, &Variant::agnostic()).unwrap();
+    concepts::store_classifications(&store, &classifications, &Variant::agnostic(), None).unwrap();
     let stored = store.query_by_type("concept_classification").unwrap();
     assert_eq!(stored.len(), classifications.len());
     assert!(stored.iter().all(|f| matches!(
