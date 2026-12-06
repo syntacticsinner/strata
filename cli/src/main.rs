@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, cargo, scan};
+use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
 use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::python::cfg::{
@@ -27,9 +28,9 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]"
+        "  dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]"
     );
-    eprintln!("                           run a data-flow analysis on a Rust file");
+    eprintln!("                           run a data-flow analysis on a Rust, Python, or Go file");
     eprintln!("  calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  concepts <dir> [--db <path>]");
@@ -355,8 +356,24 @@ fn main() -> ExitCode {
                             .collect(),
                     )
                 }
+                Some("go") => {
+                    let file = match GoFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("error reading {}: {e}", path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if file.has_error() {
+                        eprintln!("warning: {} contains syntax errors", path.display());
+                    }
+                    (
+                        go_function_graphs(&file),
+                        GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                    )
+                }
                 _ => {
-                    eprintln!("error: dataflow supports .rs and .py files only");
+                    eprintln!("error: dataflow supports .rs, .py, and .go files only");
                     return ExitCode::FAILURE;
                 }
             };
