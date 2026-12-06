@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use strata_core::build::BuildModel;
 use strata_core::concepts::{
@@ -29,6 +29,7 @@ use strata_core::scan::{self, Language, Repository};
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::model::{Comment, Symbol, SymbolKind};
 use strata_frontends::project::RustProject;
+use strata_frontends::python_project::PythonProject;
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
 /// Parsed inputs shared by profile construction.
@@ -99,6 +100,21 @@ struct CallEvidence {
     called_by: BTreeSet<String>,
 }
 
+/// Repo-relative path for a canonicalized file, or `None` when outside
+/// the repository root.
+fn repo_rel_path(repo_root: &Path, file: &Path) -> Option<String> {
+    file.canonicalize()
+        .ok()
+        .and_then(|c| c.strip_prefix(repo_root).ok().map(|p| p.to_path_buf()))
+        .map(|p| path_to_string(&p))
+}
+
+/// Function-name portion of a call-graph entity (`Type::method` ->
+/// `method`), matching how profile entities are keyed.
+fn entity_fn_name(entity: &str) -> String {
+    entity.rsplit("::").next().unwrap_or(entity).to_string()
+}
+
 /// Build call-graph evidence for every Rust crate root in the repo
 /// (`lib.rs`/`main.rs` files), keyed by `(repo-relative path, function
 /// name)`. Files not reachable from a crate root get no evidence.
@@ -107,13 +123,8 @@ fn rust_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
     let Ok(repo_root) = ctx.repo.root.canonicalize() else {
         return out;
     };
-    let rel_of = |file: &Path| -> Option<String> {
-        file.canonicalize()
-            .ok()
-            .and_then(|c| c.strip_prefix(&repo_root).ok().map(|p| p.to_path_buf()))
-            .map(|p| path_to_string(&p))
-    };
-    let fn_name = |entity: &str| entity.rsplit("::").next().unwrap_or(entity).to_string();
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
 
     for file in &ctx.repo.files {
         if file.language != Language::Rust {
@@ -134,6 +145,57 @@ fn rust_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
         collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
     }
     out
+}
+
+/// Build call-graph evidence for Python files. Each directory containing
+/// `.py` files seeds one [`PythonProject`] (its files' `sys.path[0]`
+/// approximation), so sibling modules and packages resolve; nested
+/// directories get their own project in addition to any ancestor
+/// project that also reaches them.
+fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
+
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in &ctx.repo.files {
+        if file.language == Language::Python {
+            if let Some(parent) = file.absolute_path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let entry = ctx
+            .repo
+            .files
+            .iter()
+            .filter(|f| f.language == Language::Python)
+            .map(|f| f.absolute_path.clone())
+            .find(|p| p.parent() == Some(dir.as_path()));
+        let Some(entry) = entry else { continue };
+        let Ok(project) = PythonProject::load(&entry) else {
+            continue;
+        };
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
+/// Merge Python call evidence into the Rust map, unioning call sets.
+fn merge_call_evidence(
+    into: &mut BTreeMap<(String, String), CallEvidence>,
+    from: BTreeMap<(String, String), CallEvidence>,
+) {
+    for (key, ev) in from {
+        let dst = into.entry(key).or_default();
+        dst.calls.extend(ev.calls);
+        dst.called_by.extend(ev.called_by);
+    }
 }
 
 fn collect_call_evidence(
@@ -170,7 +232,8 @@ fn collect_call_evidence(
 /// Build entity profiles for every scanned file and every function symbol
 /// in parsed Rust/Python files.
 pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
-    let call_evidence = rust_call_evidence(ctx);
+    let mut call_evidence = rust_call_evidence(ctx);
+    merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
@@ -791,6 +854,50 @@ mod tests {
             .find(|p| p.entity.id == "file:app/src/lib.rs")
             .unwrap();
         assert!(lib.calls.iter().any(|c| c == "format_name"));
+    }
+
+    #[test]
+    fn python_call_evidence_reaches_profiles() {
+        // Mini Python project: main.py calls helpers.fmt via an
+        // `import helpers` binding.
+        let dir = std::env::temp_dir().join(format!(
+            "strata-concepts-py-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helpers.py"), "def fmt(x):\n    return x\n").unwrap();
+        std::fs::write(
+            dir.join("main.py"),
+            "import helpers\n\ndef main():\n    helpers.fmt(1)\n",
+        )
+        .unwrap();
+
+        let ctx = load_context(&dir).unwrap();
+        let profiles = build_profiles(&ctx);
+
+        let main = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:main.py::main")
+            .expect("main profile");
+        assert!(main.calls.iter().any(|c| c == "fmt"));
+
+        let fmt = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:helpers.py::fmt")
+            .expect("fmt profile");
+        assert!(fmt.called_by.iter().any(|c| c == "main"));
+
+        // The containing files aggregate member call evidence.
+        let main_file = profiles
+            .iter()
+            .find(|p| p.entity.id == "file:main.py")
+            .unwrap();
+        assert!(main_file.calls.iter().any(|c| c == "fmt"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
