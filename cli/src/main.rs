@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, cargo, cmake, scan, versions};
+use strata_core::{build, cargo, cmake, config, scan, versions};
 use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
 use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -23,6 +23,7 @@ fn usage() -> ! {
     eprintln!();
     eprintln!("commands:");
     eprintln!("  scan <path>              scan a repository and print a file inventory");
+    eprintln!("  config <dir>             show the discovered strata.toml project config");
     eprintln!("  build <makefile> [--set K=V]...");
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
@@ -63,6 +64,36 @@ fn parse_variant_arg(value: Option<String>) -> Result<Variant, ()> {
 fn variant_arg_error() -> ExitCode {
     eprintln!("error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'");
     ExitCode::FAILURE
+}
+
+/// Variant from the nearest `strata.toml` `[analysis] default_variant`,
+/// used when `--variant` is not passed. `path` may be a file or directory;
+/// discovery problems fall back to the agnostic variant.
+fn configured_variant(path: &Path) -> Variant {
+    match config::ProjectConfig::discover(path) {
+        Ok(Some(c)) => c.analysis_default_variant.unwrap_or_default(),
+        _ => Variant::agnostic(),
+    }
+}
+
+/// Discover the project config for `path`, printing its warnings. Returns
+/// `None` (with a warning) when the config is unreadable or invalid —
+/// callers then proceed unfiltered rather than failing.
+fn discover_config(path: &Path) -> Option<config::ProjectConfig> {
+    match config::ProjectConfig::discover(path) {
+        Ok(c) => {
+            if let Some(c) = &c {
+                for w in &c.warnings {
+                    eprintln!("warning: {}: {w}", c.path.display());
+                }
+            }
+            c
+        }
+        Err(e) => {
+            eprintln!("warning: ignoring unreadable project config: {e}");
+            None
+        }
+    }
 }
 
 fn source_desc(source: &cargo::DepSource) -> String {
@@ -121,7 +152,14 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            match scan::scan_repository(Path::new(&path)) {
+            let cfg = discover_config(Path::new(&path));
+            if let Some(c) = &cfg {
+                println!("config {}", c.path.display());
+            }
+            match scan::scan_repository_filtered(
+                Path::new(&path),
+                cfg.as_ref().map(|c| c.matcher()),
+            ) {
                 Ok(repo) => {
                     println!("scanned {}", repo.root.display());
                     println!("{} files", repo.files.len());
@@ -134,6 +172,45 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error scanning {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("config") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            match config::ProjectConfig::discover(Path::new(&path)) {
+                Ok(Some(c)) => {
+                    println!("config {}", c.path.display());
+                    println!("  root: {}", c.root.display());
+                    println!("  schema_version: {}", c.schema_version);
+                    if c.root_marker {
+                        println!("  root marker: true");
+                    }
+                    if !c.scan_extra_excludes.is_empty() {
+                        println!("  scan.extra_excludes:");
+                        for p in &c.scan_extra_excludes {
+                            println!("    {p}");
+                        }
+                    }
+                    if let Some(v) = &c.analysis_default_variant {
+                        println!("  analysis.default_variant: {}", v.to_canonical_string());
+                    }
+                    for w in &c.warnings {
+                        println!("  warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    println!("no {} found at or above {}", config::CONFIG_FILE_NAME, path);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
                     ExitCode::FAILURE
                 }
             }
@@ -319,7 +396,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
-            let mut variant = Variant::agnostic();
+            let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
@@ -461,7 +538,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut analysis = "reaching-definitions".to_string();
-            let mut variant = Variant::agnostic();
+            let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
@@ -764,7 +841,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut callers_of: Option<String> = None;
-            let mut variant = Variant::agnostic();
+            let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
@@ -828,7 +905,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
-            let mut variant = Variant::agnostic();
+            let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
@@ -842,6 +919,7 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
+            let cfg = discover_config(Path::new(&path));
             let classifications = match concepts::classify_repository(Path::new(&path)) {
                 Ok(c) => c,
                 Err(e) => {
@@ -852,9 +930,12 @@ fn main() -> ExitCode {
             if let Some(p) = &db_path {
                 match FactStore::open(Path::new(p)) {
                     Ok(store) => {
-                        if let Err(e) =
-                            concepts::store_classifications(&store, &classifications, &variant)
-                        {
+                        if let Err(e) = concepts::store_classifications(
+                            &store,
+                            &classifications,
+                            &variant,
+                            cfg.as_ref(),
+                        ) {
                             eprintln!("error storing facts: {e}");
                             return ExitCode::FAILURE;
                         }

@@ -8,6 +8,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ignore::gitignore::Gitignore;
+
 /// Programming or file language detected from a file's extension.
 ///
 /// `Unknown` is used for files with no recognized extension; such files are
@@ -140,6 +142,22 @@ const MAX_DEPTH: usize = 64;
 /// lexicographically for deterministic output. Symlinks are not followed.
 /// Returns an error if `root` does not exist or cannot be read.
 pub fn scan_repository(root: &Path) -> io::Result<Repository> {
+    scan_repository_inner(root, None)
+}
+
+/// Scan like [`scan_repository`], additionally skipping files and
+/// directories matched by `excludes` (a gitignore-style matcher, typically
+/// [`crate::config::ProjectConfig::matcher`]). Excluded directories are not
+/// descended into, so `!` re-includes cannot resurrect files beneath them —
+/// the same limitation git has.
+pub fn scan_repository_filtered(
+    root: &Path,
+    excludes: Option<&Gitignore>,
+) -> io::Result<Repository> {
+    scan_repository_inner(root, excludes)
+}
+
+fn scan_repository_inner(root: &Path, excludes: Option<&Gitignore>) -> io::Result<Repository> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
     let mut stack = vec![(root.clone(), 0usize)];
@@ -155,13 +173,20 @@ pub fn scan_repository(root: &Path) -> io::Result<Repository> {
             let file_type = entry.file_type()?;
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
+            let absolute_path = entry.path();
+            let is_dir = file_type.is_dir();
 
-            if file_type.is_dir() {
+            if let Some(excludes) = excludes {
+                if excludes.matched(&absolute_path, is_dir).is_ignore() {
+                    continue;
+                }
+            }
+
+            if is_dir {
                 if !SKIP_DIRS.contains(&name_str.as_ref()) {
                     subdirs.push(entry.path());
                 }
             } else if file_type.is_file() {
-                let absolute_path = entry.path();
                 let relative = absolute_path
                     .strip_prefix(&root)
                     .unwrap_or(&absolute_path)
@@ -263,6 +288,25 @@ mod tests {
         let counts = repo.language_counts();
         assert!(counts.contains(&(Language::Rust, 2)));
         assert!(counts.contains(&(Language::Python, 1)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn filtered_scan_skips_excluded_paths() {
+        use ignore::gitignore::GitignoreBuilder;
+        let root = temp_dir("filtered");
+        fs::create_dir_all(root.join("vendor/pkg")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("vendor/pkg/lib.rs"), "x").unwrap();
+        fs::write(root.join("src/main.rs"), "x").unwrap();
+
+        let mut builder = GitignoreBuilder::new(&root);
+        builder.add_line(None, "vendor/").unwrap();
+        let excludes = builder.build().unwrap();
+
+        let repo = scan_repository_filtered(&root, Some(&excludes)).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/main.rs"]);
         fs::remove_dir_all(&root).unwrap();
     }
 

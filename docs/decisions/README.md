@@ -49,6 +49,7 @@ Each decision record should contain:
 | [`branching-strategy.md`](branching-strategy.md) | Accepted | 2026-12-06 | Branching strategy and git workflow |
 | [`project-type.md`](project-type.md) | Accepted | 2026-12-06 | Project type and licensing |
 | [`sample-project.md`](sample-project.md) | Accepted | 2026-12-06 | Sample project for the Phase 1 vertical slice |
+| [`per-project-config-file.md`](per-project-config-file.md) | Accepted | 2026-12-06 | Per-project `strata.toml` configuration file |
 
 ## Creating a decision record
 
