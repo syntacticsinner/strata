@@ -6,6 +6,7 @@
 
 pub mod build;
 pub mod cargo;
+pub mod cfgexpr;
 pub mod cmake;
 pub mod concepts;
 pub mod dataflow;

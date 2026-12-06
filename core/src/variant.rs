@@ -17,9 +17,10 @@
 //!
 //! # Current coverage
 //!
-//! The dimension, fact tagging, and fact-store queries exist; producers
-//! still emit agnostic variants unless callers pass `--variant`. Wiring
-//! `#[cfg]`/platform detection and per-variant analyses is follow-up work.
+//! The dimension, fact tagging, fact-store queries, `cfg(...)` predicate
+//! parsing ([`crate::cfgexpr`]), and Rust data-flow variant derivation
+//! exist. Call-graph/concept facts and build-configuration derivation
+//! remain follow-up work.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -32,7 +33,10 @@ pub struct Variant {
     pub platform: Option<String>,
     /// Build type (e.g. `debug`, `release`). `None` = any.
     pub build_type: Option<String>,
-    /// Enabled feature flags / cfg names. Empty = unconstrained.
+    /// Enabled feature flags and cfg atoms. `feature = "x"` predicates
+    /// lower to `x`; other cfg predicates use `key=value`, bare flag
+    /// names, or canonical `any(...)`/`not(...)` atoms (see
+    /// [`crate::cfgexpr`]). Empty = unconstrained.
     pub features: BTreeSet<String>,
     /// Declared language/tool versions active under this variant
     /// (e.g. `rust` -> `1.85`). Empty = unconstrained.
@@ -100,6 +104,39 @@ impl Variant {
         self.versions
             .iter()
             .all(|(k, v)| other.versions.get(k) == Some(v))
+    }
+
+    /// Conjoin two constraint sets: the result holds only where both
+    /// variants hold. Features are unioned and version maps are merged;
+    /// returns `None` when scalar dimensions or same-named versions
+    /// conflict.
+    pub fn merge(&self, other: &Variant) -> Option<Variant> {
+        let platform = match (&self.platform, &other.platform) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (_, Some(a)) => Some(a.clone()),
+            _ => None,
+        };
+        let build_type = match (&self.build_type, &other.build_type) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (_, Some(a)) => Some(a.clone()),
+            _ => None,
+        };
+        let mut versions = self.versions.clone();
+        for (name, version) in &other.versions {
+            if let Some(existing) = versions.get(name) {
+                if existing != version {
+                    return None;
+                }
+            } else {
+                versions.insert(name.clone(), version.clone());
+            }
+        }
+        Some(Variant {
+            platform,
+            build_type,
+            features: self.features.union(&other.features).cloned().collect(),
+            versions,
+        })
     }
 
     /// Canonical JSON encoding: sorted keys and collections, empty
@@ -235,6 +272,38 @@ mod tests {
         assert!(!fact_variant.allows(&missing_feature));
         assert!(Variant::agnostic().allows(&wrong_platform));
         assert!(!fact_variant.allows(&Variant::agnostic()));
+    }
+
+    #[test]
+    fn merge_conjoins_constraints() {
+        let invocation = Variant::platform("linux")
+            .with_build_type("release")
+            .with_feature("serde")
+            .with_version("rust", "1.85");
+        let cfg = Variant::agnostic()
+            .with_feature("unix")
+            .with_version("python", "3.12");
+        let merged = invocation.merge(&cfg).unwrap();
+        assert_eq!(merged.platform.as_deref(), Some("linux"));
+        assert_eq!(merged.build_type.as_deref(), Some("release"));
+        assert!(merged.features.contains("serde"));
+        assert!(merged.features.contains("unix"));
+        assert_eq!(
+            merged.versions.get("rust").map(String::as_str),
+            Some("1.85")
+        );
+        assert_eq!(
+            merged.versions.get("python").map(String::as_str),
+            Some("3.12")
+        );
+
+        assert!(Variant::platform("linux")
+            .merge(&Variant::platform("windows"))
+            .is_none());
+        assert!(Variant::agnostic()
+            .with_version("rust", "1.85")
+            .merge(&Variant::agnostic().with_version("rust", "1.86"))
+            .is_none());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Decision: Variant Dimension for the Fact Store
 
 **Status:** Accepted
-**Date:** 2026-12-07
+**Date:** 2026-12-06
 
 ## Context and forces
 
@@ -34,6 +34,12 @@ stored fact with the variant it was extracted under:
   constraints are satisfied by a requested configuration via
   `Variant::allows`. Legacy NULL rows are treated as agnostic and match
   every configuration query.
+- `Variant::merge` conjoins two constraint sets (union features, merge
+  versions, reject scalar conflicts). `core::cfgexpr` parses Rust/Cargo
+  `cfg(...)` predicates into positive variant constraints; Rust
+  data-flow lowering uses it so `strata dataflow <file.rs> --db` tags
+  each function's facts with the invocation variant merged with that
+  function's `#[cfg]` gates (including enclosing item gates).
 - `ExportedFact`/`export_facts`/`import_facts` and the CLI's
   `strata export`/`strata import` JSON carry the variant field, so
   export/import remains lossless. Older exports without the field import
@@ -63,9 +69,11 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
 - Negative: `query_by_type_for_variant` matches exact canonical variants
   only, and `query_by_type_for_configuration` still requires a concrete
   configuration `Variant` — aggregate queries such as "any linux build"
-  across all feature sets are not supported. Variants are populated via
-  the `--variant` CLI flag rather than derived automatically from `#[cfg]`
-  attributes or build configuration.
+  across all feature sets are not supported. Automatic derivation is
+  partial: Rust data-flow facts derive `#[cfg]` constraints, while
+  call-graph/concept facts, `cfg_attr`, inner `#![cfg]`, and
+  build-configuration variants still rely on `--variant` or remain
+  agnostic.
 - Trade-off: exact queries are cheap string comparisons, while
   satisfiability queries scan the requested fact type and parse stored
   variants in Rust; an index on `variant` is the likely next step if
@@ -74,7 +82,7 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
 ## Evidence or research links
 
 - Audit: `docs/audits/2026-12-06-scaling-architecture-review.md` (F1)
-- Code: `core/src/variant.rs`, `core/src/fact_store.rs`, `cli/src/facts.rs`
+- Code: `core/src/variant.rs`, `core/src/cfgexpr.rs`, `core/src/fact_store.rs`, `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `cli/src/main.rs`
 
 ## Assumptions and conditions
 

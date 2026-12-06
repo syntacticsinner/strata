@@ -28,9 +28,11 @@
 //!   are not modeled
 //! - Variable identity is by name only (see `core::dataflow`)
 
+use strata_core::cfgexpr;
 use strata_core::dataflow::{
     BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
 };
+use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{node_text, RustFile};
@@ -50,11 +52,21 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
 
 /// Extract a CFG for every function item in the file, in source order.
 pub fn function_graphs(file: &RustFile) -> Vec<FunctionGraph> {
+    function_graphs_with_variants(file)
+        .into_iter()
+        .map(|(graph, _)| graph)
+        .collect()
+}
+
+/// Extract CFGs paired with the [`Variant`] constraints implied by each
+/// function's `#[cfg]` attributes. Ungated functions get the agnostic
+/// variant; multiple `#[cfg]` attributes are conjoined.
+pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Variant)> {
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "function_item" {
-            graphs.push(build_function(&file.source, node));
+            graphs.push((build_function(&file.source, node), cfg_variant(file, &node)));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -63,6 +75,16 @@ pub fn function_graphs(file: &RustFile) -> Vec<FunctionGraph> {
     }
     graphs.reverse();
     graphs
+}
+
+fn cfg_variant(file: &RustFile, node: &Node) -> Variant {
+    let mut variant = Variant::agnostic();
+    for predicate in file.cfg_predicates_for(node) {
+        let derived = cfgexpr::variant_from_expr(&predicate)
+            .unwrap_or_else(|| Variant::agnostic().with_feature(format!("cfg({predicate})")));
+        variant = variant.merge(&derived).unwrap_or(derived);
+    }
+    variant
 }
 
 fn pos_of(node: &Node) -> SourcePos {
@@ -779,6 +801,45 @@ mod tests {
             .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
             .collect();
         assert_eq!(uses, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn cfg_attributes_become_function_variants() {
+        let src = r#"
+#[cfg(feature = "serde")]
+fn gated() {}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn compound() {}
+
+fn plain() {}
+
+#[cfg(windows)]
+mod inner {
+    fn nested() {}
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("cfg.rs"), src.to_string());
+        let graphs = function_graphs_with_variants(&f);
+        let variant_for = |name: &str| {
+            graphs
+                .iter()
+                .find(|(graph, _)| graph.name == name)
+                .map(|(_, variant)| variant)
+                .unwrap_or_else(|| panic!("no function named {name}"))
+        };
+
+        let gated = variant_for("gated");
+        assert_eq!(gated.features, ["serde".to_string()].into_iter().collect());
+        let compound = variant_for("compound");
+        assert!(compound.features.contains("unix"));
+        assert!(compound.features.contains("target_os=linux"));
+        assert!(variant_for("plain").is_agnostic());
+        // The `mod inner` gate is inherited by the nested function.
+        assert_eq!(
+            variant_for("nested").features,
+            ["windows".to_string()].into_iter().collect()
+        );
     }
 
     #[test]
