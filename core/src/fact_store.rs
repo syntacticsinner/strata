@@ -1,0 +1,384 @@
+//! Fact store: typed facts with provenance.
+//!
+//! This is the first increment of roadmap item 1.5's typed fact store.
+//! It uses SQLite as the storage backend and provides:
+//!
+//! - Fact schema (entities, relationships, provenance)
+//! - Fact insertion with provenance
+//! - Basic query API
+//!
+//! The schema is designed for the vertical slice and will evolve.
+
+use rusqlite::{params, Connection, Result as SqliteResult};
+use std::path::Path;
+
+/// Provenance information for a fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provenance {
+    /// Source file or origin (e.g., file path, build system).
+    pub source: String,
+    /// Frontend or analysis pass that produced this fact.
+    pub producer: String,
+    /// Configuration that affected this fact (e.g., build variant).
+    pub configuration: Option<String>,
+    /// Assumptions made in deriving this fact.
+    pub assumptions: Vec<String>,
+}
+
+/// A typed fact with provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fact {
+    /// A file in the repository.
+    File {
+        path: String,
+        language: String,
+        provenance: Provenance,
+    },
+    /// A symbol (function, class, etc.).
+    Symbol {
+        id: String,
+        name: String,
+        kind: String,
+        file_path: String,
+        provenance: Provenance,
+    },
+    /// A build target.
+    BuildTarget {
+        name: String,
+        makefile: String,
+        provenance: Provenance,
+    },
+    /// A generated artifact.
+    GeneratedArtifact {
+        output_path: String,
+        generator: String,
+        inputs: Vec<String>,
+        provenance: Provenance,
+    },
+}
+
+/// The fact store.
+pub struct FactStore {
+    conn: Connection,
+}
+
+impl FactStore {
+    /// Open or create a fact store at the given path.
+    pub fn open(path: &Path) -> SqliteResult<Self> {
+        let conn = Connection::open(path)?;
+        let store = FactStore { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    /// Initialize the database schema.
+    fn init_schema(&self) -> SqliteResult<()> {
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fact_type TEXT NOT NULL,
+                data TEXT NOT NULL,
+                source TEXT NOT NULL,
+                producer TEXT NOT NULL,
+                configuration TEXT,
+                assumptions TEXT,
+                created_at INTEGER NOT NULL
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fact_type ON facts(fact_type)",
+            [],
+        )?;
+        self.conn
+            .execute("CREATE INDEX IF NOT EXISTS idx_source ON facts(source)", [])?;
+        Ok(())
+    }
+
+    /// Insert a fact into the store.
+    pub fn insert(&self, fact: &Fact) -> SqliteResult<i64> {
+        let (fact_type, data, provenance) = match fact {
+            Fact::File {
+                path,
+                language,
+                provenance,
+            } => (
+                "file",
+                serde_json::json!({ "path": path, "language": language }).to_string(),
+                provenance,
+            ),
+            Fact::Symbol {
+                id,
+                name,
+                kind,
+                file_path,
+                provenance,
+            } => (
+                "symbol",
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "kind": kind,
+                    "file_path": file_path
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::BuildTarget {
+                name,
+                makefile,
+                provenance,
+            } => (
+                "build_target",
+                serde_json::json!({ "name": name, "makefile": makefile }).to_string(),
+                provenance,
+            ),
+            Fact::GeneratedArtifact {
+                output_path,
+                generator,
+                inputs,
+                provenance,
+            } => (
+                "generated_artifact",
+                serde_json::json!({
+                    "output_path": output_path,
+                    "generator": generator,
+                    "inputs": inputs
+                })
+                .to_string(),
+                provenance,
+            ),
+        };
+
+        let assumptions_json = serde_json::to_string(&provenance.assumptions).unwrap_or_default();
+        let created_at = chrono::Utc::now().timestamp();
+
+        self.conn.execute(
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                fact_type,
+                data,
+                provenance.source,
+                provenance.producer,
+                provenance.configuration,
+                assumptions_json,
+                created_at,
+            ],
+        )?;
+
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Query facts by type.
+    pub fn query_by_type(&self, fact_type: &str) -> SqliteResult<Vec<Fact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data, source, producer, configuration, assumptions
+             FROM facts WHERE fact_type = ?1",
+        )?;
+
+        let facts = stmt
+            .query_map([fact_type], |row| {
+                let data: String = row.get(0)?;
+                let source: String = row.get(1)?;
+                let producer: String = row.get(2)?;
+                let configuration: Option<String> = row.get(3)?;
+                let assumptions_json: String = row.get(4)?;
+                let assumptions: Vec<String> =
+                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+
+                let provenance = Provenance {
+                    source,
+                    producer,
+                    configuration,
+                    assumptions,
+                };
+
+                Ok((data, provenance))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+
+        facts
+            .into_iter()
+            .map(|(data, provenance)| Self::deserialize_fact(fact_type, &data, provenance))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+    }
+
+    /// Deserialize a fact from JSON.
+    fn deserialize_fact(
+        fact_type: &str,
+        data: &str,
+        provenance: Provenance,
+    ) -> Result<Fact, String> {
+        match fact_type {
+            "file" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse file fact: {}", e))?;
+                Ok(Fact::File {
+                    path: value["path"].as_str().ok_or("missing path")?.to_string(),
+                    language: value["language"]
+                        .as_str()
+                        .ok_or("missing language")?
+                        .to_string(),
+                    provenance,
+                })
+            }
+            "symbol" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse symbol fact: {}", e))?;
+                Ok(Fact::Symbol {
+                    id: value["id"].as_str().ok_or("missing id")?.to_string(),
+                    name: value["name"].as_str().ok_or("missing name")?.to_string(),
+                    kind: value["kind"].as_str().ok_or("missing kind")?.to_string(),
+                    file_path: value["file_path"]
+                        .as_str()
+                        .ok_or("missing file_path")?
+                        .to_string(),
+                    provenance,
+                })
+            }
+            "build_target" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_target fact: {}", e))?;
+                Ok(Fact::BuildTarget {
+                    name: value["name"].as_str().ok_or("missing name")?.to_string(),
+                    makefile: value["makefile"]
+                        .as_str()
+                        .ok_or("missing makefile")?
+                        .to_string(),
+                    provenance,
+                })
+            }
+            "generated_artifact" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse generated_artifact fact: {}", e))?;
+                let inputs: Vec<String> = value["inputs"]
+                    .as_array()
+                    .ok_or("missing inputs")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or("input is not a string")
+                            .map(|s| s.to_string())
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("failed to parse inputs: {}", e))?;
+                Ok(Fact::GeneratedArtifact {
+                    output_path: value["output_path"]
+                        .as_str()
+                        .ok_or("missing output_path")?
+                        .to_string(),
+                    generator: value["generator"]
+                        .as_str()
+                        .ok_or("missing generator")?
+                        .to_string(),
+                    inputs,
+                    provenance,
+                })
+            }
+            _ => Err(format!("unknown fact type: {}", fact_type)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> FactStore {
+        let path = Path::new(":memory:");
+        FactStore::open(path).unwrap()
+    }
+
+    #[test]
+    fn inserts_and_queries_file_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "scan".to_string(),
+            producer: "strata scan".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+
+        store
+            .insert(&Fact::File {
+                path: "src/main.rs".to_string(),
+                language: "Rust".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let files = store.query_by_type("file").unwrap();
+        assert_eq!(files.len(), 1);
+        match &files[0] {
+            Fact::File { path, language, .. } => {
+                assert_eq!(path, "src/main.rs");
+                assert_eq!(language, "Rust");
+            }
+            _ => panic!("expected file fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_symbol_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/main.rs".to_string(),
+            producer: "rust-frontend".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+
+        store
+            .insert(&Fact::Symbol {
+                id: "src/main.rs::main".to_string(),
+                name: "main".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/main.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let symbols = store.query_by_type("symbol").unwrap();
+        assert_eq!(symbols.len(), 1);
+        match &symbols[0] {
+            Fact::Symbol { name, kind, .. } => {
+                assert_eq!(name, "main");
+                assert_eq!(kind, "function");
+            }
+            _ => panic!("expected symbol fact"),
+        }
+    }
+
+    #[test]
+    fn tracks_provenance() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Makefile".to_string(),
+            producer: "build-parser".to_string(),
+            configuration: Some("PROFILE=debug".to_string()),
+            assumptions: vec!["make variables expanded".to_string()],
+        };
+
+        store
+            .insert(&Fact::BuildTarget {
+                name: "build".to_string(),
+                makefile: "Makefile".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let targets = store.query_by_type("build_target").unwrap();
+        assert_eq!(targets.len(), 1);
+        match &targets[0] {
+            Fact::BuildTarget { provenance: p, .. } => {
+                assert_eq!(p.source, "Makefile");
+                assert_eq!(p.producer, "build-parser");
+                assert_eq!(p.configuration, Some("PROFILE=debug".to_string()));
+                assert_eq!(p.assumptions, vec!["make variables expanded".to_string()]);
+            }
+            _ => panic!("expected build_target fact"),
+        }
+    }
+}

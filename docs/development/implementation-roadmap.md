@@ -131,6 +131,8 @@ Choose a sample project that has:
 - Provenance tracking
 - Basic query API
 
+**Status:** Complete — `core::fact_store` provides SQLite-backed storage with a minimal schema (files, symbols, build targets, generated artifacts), provenance tracking (source, producer, configuration, assumptions), and basic insertion/query APIs. Schema evolution, graph indexes, and incremental invalidation are deferred to Phase 2.
+
 ### 1.6 Call/dependency graph
 - Extract call relationships from the first language frontend
 - Extract dependency relationships from the build model
@@ -141,6 +143,8 @@ Choose a sample project that has:
 - Call graph for the sample project
 - Dependency graph for the sample project
 - Graph traversal queries (e.g., "find all callers of this function")
+
+**Status:** Partially complete — `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path). Dependency graph extraction from build model is implemented. Call graph extraction from Rust frontend (requires function call analysis in the frontend) is deferred to Phase 2.
 
 ### 1.7 Data-flow analysis (one)
 - Implement a simple data-flow analysis (e.g., reaching definitions)
