@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use strata_core::{build, scan};
+use strata_frontends::rust::{RustFile, SymbolKind};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -12,6 +13,7 @@ fn usage() -> ! {
     eprintln!("  scan <path>              scan a repository and print a file inventory");
     eprintln!("  build <makefile> [--set K=V]...");
     eprintln!("                           parse a Makefile and print the build model");
+    eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -86,6 +88,48 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("symbols") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            match RustFile::parse(Path::new(&path)) {
+                Ok(file) => {
+                    if file.has_error() {
+                        eprintln!("warning: {} contains syntax errors", path);
+                    }
+                    for sym in file.symbols() {
+                        let kind = match sym.kind {
+                            SymbolKind::Function => "fn",
+                            SymbolKind::Struct => "struct",
+                            SymbolKind::Enum => "enum",
+                            SymbolKind::Union => "union",
+                            SymbolKind::Trait => "trait",
+                            SymbolKind::Impl => "impl",
+                            SymbolKind::Module => "mod",
+                            SymbolKind::Use => "use",
+                            SymbolKind::Const => "const",
+                            SymbolKind::Static => "static",
+                            SymbolKind::TypeAlias => "type",
+                            SymbolKind::Macro => "macro",
+                        };
+                        println!(
+                            "  {:<7} {:<24} {}:{}-{}:{}",
+                            kind,
+                            sym.name,
+                            sym.range.start_row + 1,
+                            sym.range.start_col,
+                            sym.range.end_row + 1,
+                            sym.range.end_col
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error reading {}: {e}", path);
                     ExitCode::FAILURE
                 }
             }

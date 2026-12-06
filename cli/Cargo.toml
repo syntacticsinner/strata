@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 strata-core = { path = "../core" }
+strata-frontends = { path = "../frontends" }

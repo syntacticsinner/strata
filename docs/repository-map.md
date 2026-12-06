@@ -15,10 +15,21 @@ This document provides an atlas of the repository's directories and subsystems. 
 - **Maturity:** Partial — file inventory and Makefile-subset build model only; other build systems, fact store, and graph services not started
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`decisions/sample-project.md`](decisions/sample-project.md)
 
+### `frontends/` — strata-frontends (library)
+
+- **Purpose:** Language frontends implementing the tiered model in [`architecture/frontend-model.md`](architecture/frontend-model.md)
+- **Current contents:** `src/lib.rs`, `src/rust.rs` (Rust frontend)
+- **Key symbols:** `rust::RustFile` (`parse`, `symbols`, `comments`, `has_error`), `rust::Symbol`, `rust::SymbolKind`, `rust::TextRange`, `rust::Tier`, `rust::SUPPORTED_TIER`
+- **Tier coverage:** Tier 1 (tree-sitter syntax, error recovery, comments) and Tier 2 (symbol declarations, imports); Tier 3+ not implemented
+- **Dependencies:** `tree-sitter`, `tree-sitter-rust`
+- **Tests:** unit tests in `frontends/src/rust.rs` against the fixture and synthetic sources
+- **Maturity:** Partial
+- **Related docs:** [`architecture/frontend-model.md`](architecture/frontend-model.md)
+
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata
-- **Current contents:** `src/main.rs` — argument parsing, `scan <path>`, `build <makefile> [--set K=V]`, and `version` subcommands
+- **Current contents:** `src/main.rs` — argument parsing, `scan <path>`, `build <makefile> [--set K=V]`, `symbols <file.rs>`, and `version` subcommands
 - **Depends on:** `strata-core`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
@@ -54,11 +65,11 @@ strata/
 │   ├── glossary.md        # Terminology
 │   └── risks-and-unknowns.md  # Risks and open questions
 ├── core/                  # Rust core platform (proposed)
-├── frontends/             # Language frontends (proposed)
+├── frontends/             # Language frontends (Rust Tier 1-2 implemented)
 ├── analysis/              # Analysis engines (proposed)
 ├── storage/               # Storage clients and adapters (proposed)
 ├── concepts/              # Concept definitions (proposed)
-├── cli/                   # Command-line interface (proposed)
+├── cli/                   # Command-line interface (skeleton implemented)
 ├── language-server/       # LSP implementation (proposed)
 ├── plugins/               # Plugin system and plugins (proposed)
 ├── tests/                 # Test suites and fixtures (proposed)
