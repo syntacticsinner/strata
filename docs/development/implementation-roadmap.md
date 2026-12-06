@@ -218,14 +218,14 @@ After the vertical slice works for one project:
 - Improve semantic depth for existing frontends
 - Implement Tier 4+ for selected languages
 
-**Status:** Started — Python frontend deepened to Tier 3-lite: `PythonFile::imports`/`call_sites`, `python_project::PythonProject` (module discovery + import/relative-import resolution), and a Python call graph exposed via `strata calls <script.py>` (`call_edge` facts, `python-call-graph` producer). Resolved Python call edges now feed concept-classification `calls`/`called_by` profile evidence alongside Rust, and the builtin `data-transformer` concept (v3) uses both `Calls` and `CalledBy` predicates. Shared `Callee`/`CallSite`/`FunctionCalls` types moved to `model.rs`. Tier 4+ (types, build variants) and additional languages remain.
+**Status:** Started — Python frontend deepened to Tier 3-lite: `PythonFile::imports`/`call_sites`, `python_project::PythonProject` (module discovery + import/relative-import resolution), and a Python call graph exposed via `strata calls <script.py>` (`call_edge` facts, `python-call-graph` producer). Resolved Python call edges now feed concept-classification `calls`/`called_by` profile evidence alongside Rust, and the builtin `data-transformer` concept (v3) uses both `Calls` and `CalledBy` predicates. Shared `Callee`/`CallSite`/`FunctionCalls` types moved to `model.rs`. `python::cfg` now lowers Python function bodies to CFGs, so the shared data-flow analyses (reaching definitions, liveness, dead stores) run on Python via `strata dataflow <file.py>`. Tier 4+ (types, build variants) and additional languages remain.
 
 ### 2.2 More analysis engines
 - Add additional data-flow analyses
 - Implement abstract interpretation
 - Add context sensitivity options
 
-**Status:** Started — `core::dataflow` now provides three analyses over the Rust CFG subset: reaching definitions, may-liveness (block granularity), and dead-store detection (`dead_stores`, derived from liveness; reports only stores dead on every path). All persist as `reaching_definition`/`liveness`/`dead_store` facts via `strata dataflow --analysis`. Use-def chains, available expressions, abstract interpretation, context sensitivity, and non-Rust languages remain.
+**Status:** Started — `core::dataflow` now provides three analyses over the CFG subset: reaching definitions, may-liveness (block granularity), and dead-store detection (`dead_stores`, derived from liveness; reports only stores dead on every path). Rust (`rust::cfg`) and Python (`python::cfg`) function bodies both lower to CFGs, so all three analyses run on both languages via `strata dataflow <file.rs|file.py> --analysis`; results persist as `reaching_definition`/`liveness`/`dead_store` facts. Use-def chains, available expressions, abstract interpretation, context sensitivity, and additional languages remain.
 
 ### 2.3 Improved storage
 - Move from SQLite to production-grade storage if needed
