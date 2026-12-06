@@ -15,6 +15,33 @@ pub use crate::model::{Comment, Position, Symbol, SymbolKind, TextRange, Tier};
 
 pub mod cfg;
 
+/// How a call's callee was written at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callee {
+    /// `name(...)` or `a::b::name(...)` — a path or plain identifier.
+    Path(String),
+    /// `recv.name(...)` — a field/method call.
+    Method { receiver: String, name: String },
+}
+
+/// One call expression found inside a function body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSite {
+    pub callee: Callee,
+    /// Source range of the whole call expression.
+    pub range: TextRange,
+}
+
+/// Calls found within one `function_item` (free function or impl method).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCalls {
+    /// Function name as written (not qualified by impl type).
+    pub name: String,
+    /// Range of the `function_item` node.
+    pub range: TextRange,
+    pub calls: Vec<CallSite>,
+}
+
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
 
@@ -126,6 +153,114 @@ impl RustFile {
         }
         out.reverse();
         out
+    }
+
+    /// Call expressions grouped by enclosing `function_item`.
+    ///
+    /// Every `function_item` — free functions, impl methods, and nested
+    /// functions — gets its own entry. Calls inside nested items are
+    /// attributed to the nested function; calls inside closures are
+    /// attributed to the enclosing function. Macro invocations
+    /// (`format!`, `writeln!`, ...) are not call expressions and are
+    /// not recorded.
+    pub fn call_sites(&self) -> Vec<FunctionCalls> {
+        let mut funcs = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "function_item" {
+                funcs.push(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        funcs.reverse();
+
+        funcs
+            .into_iter()
+            .map(|func| {
+                let name = func
+                    .child_by_field_name("name")
+                    .map(|n| node_text(&n, &self.source).to_string())
+                    .unwrap_or_else(|| "<anonymous>".to_string());
+                let mut calls = Vec::new();
+                if let Some(body) = func.child_by_field_name("body") {
+                    collect_calls(body, &self.source, &mut calls);
+                }
+                FunctionCalls {
+                    name,
+                    range: TextRange::of(&func),
+                    calls,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Depth-first collection of `call_expression` nodes. Nested items
+/// (including nested `function_item`s) are skipped — they produce their
+/// own `FunctionCalls` entries — while closures are descended into so
+/// their calls are attributed to the enclosing function.
+fn collect_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
+    if node.kind() == "call_expression" {
+        if let Some(callee) = callee_for(&node, source) {
+            out.push(CallSite {
+                callee,
+                range: TextRange::of(&node),
+            });
+        }
+    }
+    if is_nested_item(node.kind()) {
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_calls(child, source, out);
+    }
+}
+
+fn is_nested_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "impl_item"
+            | "mod_item"
+            | "use_declaration"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "macro_definition"
+            | "extern_crate_declaration"
+    )
+}
+
+fn callee_for(call: &Node, source: &str) -> Option<Callee> {
+    let f = call.child_by_field_name("function")?;
+    if f.kind() == "field_expression" {
+        let receiver = f
+            .child_by_field_name("value")
+            .map(|n| node_text(&n, source).trim().to_string())
+            .unwrap_or_default();
+        let name = f
+            .child_by_field_name("field")
+            .map(|n| node_text(&n, source).to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return None;
+        }
+        Some(Callee::Method { receiver, name })
+    } else {
+        let text = node_text(&f, source).trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(Callee::Path(text.to_string()))
+        }
     }
 }
 

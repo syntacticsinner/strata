@@ -4,5 +4,6 @@
 //! these modules so the same pipelines can be exercised by integration
 //! tests in `tests/`.
 
+pub mod calls;
 pub mod concepts;
 pub mod diff;

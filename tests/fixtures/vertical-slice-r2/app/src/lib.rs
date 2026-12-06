@@ -9,10 +9,10 @@ pub mod format;
 pub fn transform_record(line: &str) -> Option<String> {
     let (name, amount) = line.trim().split_once(',')?;
     let amount: f64 = amount.trim().parse().ok()?;
+    let name = crate::format::format_name(name, false);
     Some(format!(
         "{{\"name\":\"{}\",\"amount\":{}}}",
-        crate::format::format_name(name, false),
-        amount
+        name, amount
     ))
 }
 

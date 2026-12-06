@@ -1,0 +1,435 @@
+//! Crate-level call-graph extraction (roadmap item 1.6, call half).
+//!
+//! [`RustFile::call_sites`](crate::rust::RustFile::call_sites) finds call
+//! expressions per function; this module resolves them against the
+//! [`RustProject`] module tree and `use` imports to produce a
+//! [`CallGraph`] of function-entity edges.
+//!
+//! # Resolution rules (syntax-directed, not type-checked)
+//!
+//! - `name(...)`: resolves to a same-file free function, else to a
+//!   function imported by a `use` declaration in the calling file.
+//! - `a::b::name(...)`: resolved like a `use` path (`crate::`, `self::`,
+//!   `super::`, crate-relative plain paths). Only resolutions to
+//!   `function` symbols produce edges.
+//! - `Type::name(...)`: resolves when `Type` is an impl self-type in the
+//!   calling file and `name` is one of its methods.
+//! - `self.name(...)`: resolves to a method of the caller's own impl
+//!   type in the same file.
+//! - Everything else — external crates (`io::stdin()`), receivers other
+//!   than `self`, glob imports, `use ... as` aliases, and macro
+//!   invocations — is recorded as an unresolved call site.
+//!
+//! Function entities are named `name` for free functions and
+//! `SelfType::name` for impl methods; entity ids are
+//! `{file_display}::{entity}`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::model::SymbolKind;
+use crate::project::RustProject;
+use crate::rust::{Callee, RustFile, TextRange};
+
+/// A resolved or unresolved call site in the crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallEdge {
+    /// Caller entity id: `{file}::{name}` or `{file}::{Type}::{method}`.
+    pub caller: String,
+    pub caller_file: PathBuf,
+    /// Callee as written at the call site (e.g. `crate::format::format_name`).
+    pub callee_text: String,
+    /// Resolved callee entity id, or `None` when unresolved.
+    pub callee: Option<String>,
+    /// Call-site position (zero-based row/col of the call expression).
+    pub row: usize,
+    pub col: usize,
+}
+
+/// The crate call graph: all function entities plus one edge per call
+/// site. Edges with `callee: None` are unresolved (external, method on
+/// an unknown receiver, or unresolvable path).
+#[derive(Debug, Clone, Default)]
+pub struct CallGraph {
+    /// All known function entity ids.
+    pub functions: BTreeSet<String>,
+    /// Call edges in deterministic order (file order, then source order).
+    pub edges: Vec<CallEdge>,
+}
+
+impl CallGraph {
+    /// Edges whose callee resolved to a known function.
+    pub fn resolved(&self) -> impl Iterator<Item = &CallEdge> {
+        self.edges.iter().filter(|e| e.callee.is_some())
+    }
+
+    /// Call sites that could not be resolved to a crate function.
+    pub fn unresolved(&self) -> impl Iterator<Item = &CallEdge> {
+        self.edges.iter().filter(|e| e.callee.is_none())
+    }
+
+    /// All callers of a function entity. `callee` may be a full entity
+    /// id (`{file}::{entity}`) or an entity suffix (`name`,
+    /// `Type::method`) matched against the id's `::{suffix}` tail.
+    pub fn callers_of(&self, callee: &str) -> Vec<&CallEdge> {
+        let suffix = format!("::{callee}");
+        self.edges
+            .iter()
+            .filter(|e| {
+                e.callee
+                    .as_deref()
+                    .is_some_and(|c| c == callee || c.ends_with(&suffix))
+            })
+            .collect()
+    }
+}
+
+/// A function (free or method) known within one file.
+struct FuncInfo {
+    name: String,
+    /// `name` for free functions, `SelfType::name` for impl methods.
+    entity: String,
+    range: TextRange,
+    impl_type: Option<String>,
+}
+
+impl RustProject {
+    /// Build the crate call graph: resolve every call site in every
+    /// loaded file against the module tree and `use` imports.
+    pub fn call_graph(&self) -> CallGraph {
+        let mut graph = CallGraph::default();
+        let mut imports: BTreeMap<PathBuf, BTreeMap<String, (PathBuf, String)>> = BTreeMap::new();
+
+        for (path, file) in &self.files {
+            let funcs = file_functions(file);
+            for f in &funcs {
+                graph.functions.insert(entity_id(path, &f.entity));
+            }
+            // Local name -> (file, entity) for `use`-imported functions.
+            let mut map = BTreeMap::new();
+            for sym in file.symbols() {
+                if sym.kind != SymbolKind::Use {
+                    continue;
+                }
+                for r in self.resolve_use(path, &sym.name) {
+                    if r.symbol_kind == Some(SymbolKind::Function) {
+                        if let Some(name) = &r.symbol {
+                            if let Some(entity) = function_entity(&self.files, &r.file, name) {
+                                map.insert(name.clone(), (r.file.clone(), entity));
+                            }
+                        }
+                    }
+                }
+            }
+            imports.insert(path.clone(), map);
+        }
+
+        for (path, file) in &self.files {
+            let funcs = file_functions(file);
+            let file_imports = imports.get(path).cloned().unwrap_or_default();
+            for fc in file.call_sites() {
+                let Some(caller) = funcs
+                    .iter()
+                    .find(|f| f.name == fc.name && f.range == fc.range)
+                else {
+                    continue;
+                };
+                let caller_id = entity_id(path, &caller.entity);
+                for site in &fc.calls {
+                    let callee_text = callee_text(&site.callee);
+                    let resolved = match &site.callee {
+                        Callee::Path(p) => self.resolve_path_callee(
+                            path,
+                            &funcs,
+                            &file_imports,
+                            &strip_generics(p),
+                        ),
+                        Callee::Method { receiver, name } => {
+                            if receiver == "self" {
+                                self.resolve_self_method(path, &funcs, caller, name)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    graph.edges.push(CallEdge {
+                        caller: caller_id.clone(),
+                        caller_file: path.clone(),
+                        callee_text,
+                        callee: resolved,
+                        row: site.range.start_row,
+                        col: site.range.start_col,
+                    });
+                }
+            }
+        }
+        graph
+    }
+
+    /// Resolve a path callee (`name`, `a::b::name`, `Type::name`,
+    /// `self::name`, ...) to a function entity id.
+    fn resolve_path_callee(
+        &self,
+        from_file: &Path,
+        funcs: &[FuncInfo],
+        imports: &BTreeMap<String, (PathBuf, String)>,
+        path: &str,
+    ) -> Option<String> {
+        let segments: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+
+        if segments.len() == 1 {
+            let name = segments[0];
+            // Same-file free function first (methods are not callable
+            // unqualified), then `use` imports.
+            if let Some(f) = funcs
+                .iter()
+                .find(|f| f.name == name && f.impl_type.is_none())
+            {
+                return Some(entity_id(from_file, &f.entity));
+            }
+            return imports
+                .get(name)
+                .map(|(file, entity)| entity_id(file, entity));
+        }
+
+        // `Type::method(...)` associated-function call.
+        if segments.len() == 2 {
+            if let Some(f) = funcs
+                .iter()
+                .find(|f| f.impl_type.as_deref() == Some(segments[0]) && f.name == segments[1])
+            {
+                return Some(entity_id(from_file, &f.entity));
+            }
+        }
+
+        // General path: reuse `use`-path resolution.
+        for r in self.resolve_use(from_file, path) {
+            if r.symbol_kind == Some(SymbolKind::Function) {
+                if let Some(name) = &r.symbol {
+                    if let Some(entity) = function_entity(&self.files, &r.file, name) {
+                        return Some(entity_id(&r.file, &entity));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve `self.name(...)` to a method of the caller's impl type.
+    fn resolve_self_method(
+        &self,
+        from_file: &Path,
+        funcs: &[FuncInfo],
+        caller: &FuncInfo,
+        name: &str,
+    ) -> Option<String> {
+        let ty = caller.impl_type.as_ref()?;
+        funcs
+            .iter()
+            .find(|f| f.impl_type.as_deref() == Some(ty.as_str()) && f.name == name)
+            .map(|f| entity_id(from_file, &f.entity))
+    }
+}
+
+fn entity_id(file: &Path, entity: &str) -> String {
+    format!("{}::{}", file.display(), entity)
+}
+
+fn callee_text(callee: &Callee) -> String {
+    match callee {
+        Callee::Path(p) => p.clone(),
+        Callee::Method { receiver, name } => format!("{receiver}.{name}"),
+    }
+}
+
+/// All functions in a file, with impl-method qualification.
+fn file_functions(file: &RustFile) -> Vec<FuncInfo> {
+    let symbols = file.symbols();
+    let impls: Vec<(TextRange, String)> = symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Impl)
+        .map(|s| (s.range, s.detail.clone()))
+        .collect();
+    symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Function)
+        .map(|s| {
+            let impl_type = impls
+                .iter()
+                .find(|(r, _)| r.start_byte <= s.range.start_byte && s.range.end_byte <= r.end_byte)
+                .map(|(_, t)| t.clone());
+            let entity = match &impl_type {
+                Some(t) => format!("{t}::{}", s.name),
+                None => s.name.clone(),
+            };
+            FuncInfo {
+                name: s.name.clone(),
+                entity,
+                range: s.range,
+                impl_type,
+            }
+        })
+        .collect()
+}
+
+/// Entity name (`name` or `Type::name`) of function `name` in `file`,
+/// or `None` if the file has no such function.
+fn function_entity(files: &BTreeMap<PathBuf, RustFile>, file: &Path, name: &str) -> Option<String> {
+    let rust_file = files.get(file)?;
+    file_functions(rust_file)
+        .into_iter()
+        .find(|f| f.name == name)
+        .map(|f| f.entity)
+}
+
+/// Remove turbofish generic arguments (`::<T>`) from a call path so
+/// `foo::<u8>` resolves as `foo` and `Vec::<T>::new` as `Vec::new`.
+fn strip_generics(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' && chars.peek() == Some(&':') {
+            // Look ahead: `::<` starts a turbofish.
+            let mut lookahead = chars.clone();
+            lookahead.next(); // second ':'
+            if lookahead.peek() == Some(&'<') {
+                chars.next(); // consume second ':'
+                              // Skip balanced <...>.
+                let mut depth = 0i32;
+                for c2 in chars.by_ref() {
+                    match c2 {
+                        '<' => depth += 1,
+                        '>' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn fixture(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/vertical-slice")
+            .join(rel)
+    }
+
+    fn edge<'a>(graph: &'a CallGraph, caller_suffix: &str, callee_text: &str) -> &'a CallEdge {
+        graph
+            .edges
+            .iter()
+            .find(|e| e.caller.ends_with(caller_suffix) && e.callee_text == callee_text)
+            .unwrap_or_else(|| panic!("no edge {caller_suffix} -> {callee_text}"))
+    }
+
+    #[test]
+    fn resolves_crate_path_call_across_files() {
+        let project = RustProject::load(&fixture("app/src/lib.rs")).unwrap();
+        let graph = project.call_graph();
+        let e = edge(
+            &graph,
+            "lib.rs::transform_record",
+            "crate::format::format_name",
+        );
+        let expected = format!(
+            "{}::format_name",
+            fixture("app/src/format.rs")
+                .canonicalize()
+                .unwrap()
+                .display()
+        );
+        assert_eq!(e.callee.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn records_unresolved_external_and_method_calls() {
+        let project = RustProject::load(&fixture("app/src/main.rs")).unwrap();
+        let graph = project.call_graph();
+        // `io::stdin()`, `stdin.lock()`, `writeln!`-adjacent calls, etc.
+        assert!(graph.unresolved().count() > 0);
+        let e = edge(&graph, "main.rs::main", "io::stdin");
+        assert_eq!(e.callee, None);
+        let e = edge(&graph, "main.rs::main", "stdin.lock");
+        assert_eq!(e.callee, None);
+    }
+
+    #[test]
+    fn resolves_same_file_and_self_calls() {
+        let src = r#"
+struct Foo;
+impl Foo {
+    fn new() -> Foo { Foo }
+    fn helper(&self) {}
+    fn run(&self) {
+        self.helper();
+        Foo::new();
+        let _ = make();
+    }
+}
+fn make() -> i32 { 1 }
+fn caller() { make(); }
+"#;
+        // Exercise file-level extraction + method resolution via a temp
+        // crate: write files under a tempdir.
+        let dir = std::env::temp_dir().join(format!("strata-cg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("lib.rs");
+        std::fs::write(&lib, src).unwrap();
+        let project = RustProject::load(&lib).unwrap();
+        let graph = project.call_graph();
+
+        let run = edge(&graph, "lib.rs::Foo::run", "self.helper");
+        assert!(run.callee.as_deref().unwrap().ends_with("Foo::helper"));
+        let new = edge(&graph, "lib.rs::Foo::run", "Foo::new");
+        assert!(new.callee.as_deref().unwrap().ends_with("Foo::new"));
+        let make_in_run = edge(&graph, "lib.rs::Foo::run", "make");
+        assert!(make_in_run
+            .callee
+            .as_deref()
+            .unwrap()
+            .ends_with("lib.rs::make"));
+        let make_in_caller = edge(&graph, "lib.rs::caller", "make");
+        assert!(make_in_caller.callee.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn callers_of_finds_incoming_edges() {
+        let project = RustProject::load(&fixture("app/src/lib.rs")).unwrap();
+        let graph = project.call_graph();
+        let target = format!(
+            "{}::format_name",
+            fixture("app/src/format.rs")
+                .canonicalize()
+                .unwrap()
+                .display()
+        );
+        let callers = graph.callers_of(&target);
+        assert_eq!(callers.len(), 1);
+        assert!(callers[0].caller.ends_with("lib.rs::transform_record"));
+    }
+
+    #[test]
+    fn strips_turbofish_from_call_paths() {
+        assert_eq!(strip_generics("foo::<u8>"), "foo");
+        assert_eq!(strip_generics("Vec::<T>::new"), "Vec::new");
+        assert_eq!(strip_generics("a::b::c"), "a::b::c");
+    }
+}

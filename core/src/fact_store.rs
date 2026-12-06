@@ -78,6 +78,19 @@ pub enum Fact {
         reaching: Vec<DefSite>,
         provenance: Provenance,
     },
+    /// A call-graph edge: one call site and its resolution.
+    CallEdge {
+        /// Caller entity id (`{file}::{fn}` or `{file}::{Type}::{method}`).
+        caller: String,
+        /// Callee as written at the call site.
+        callee_text: String,
+        /// Resolved callee entity id, if any.
+        callee: Option<String>,
+        /// Call-site position (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A concept classification result for one entity.
     ConceptClassification {
         /// Concept name (e.g., "data-transformer").
@@ -206,6 +219,24 @@ impl FactStore {
                         "row": d.row,
                         "col": d.col
                     })).collect::<Vec<_>>()
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::CallEdge {
+                caller,
+                callee_text,
+                callee,
+                row,
+                col,
+                provenance,
+            } => (
+                "call_edge",
+                serde_json::json!({
+                    "caller": caller,
+                    "callee_text": callee_text,
+                    "callee": callee,
+                    "position": { "row": row, "col": col }
                 })
                 .to_string(),
                 provenance,
@@ -398,6 +429,28 @@ impl FactStore {
                     use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     reaching,
+                    provenance,
+                })
+            }
+            "call_edge" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse call_edge fact: {}", e))?;
+                Ok(Fact::CallEdge {
+                    caller: value["caller"]
+                        .as_str()
+                        .ok_or("missing caller")?
+                        .to_string(),
+                    callee_text: value["callee_text"]
+                        .as_str()
+                        .ok_or("missing callee_text")?
+                        .to_string(),
+                    callee: value["callee"].as_str().map(|s| s.to_string()),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
                     provenance,
                 })
             }
@@ -632,6 +685,60 @@ mod tests {
                 assert_eq!(p.producer, "concept-engine");
             }
             _ => panic!("expected concept_classification fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_call_edge_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            configuration: None,
+            assumptions: vec!["syntax-directed resolution".to_string()],
+        };
+
+        store
+            .insert(&Fact::CallEdge {
+                caller: "app/src/lib.rs::transform_record".to_string(),
+                callee_text: "crate::format::format_name".to_string(),
+                callee: Some("app/src/format.rs::format_name".to_string()),
+                row: 12,
+                col: 13,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::CallEdge {
+                caller: "app/src/main.rs::main".to_string(),
+                callee_text: "io::stdin".to_string(),
+                callee: None,
+                row: 8,
+                col: 17,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("call_edge").unwrap();
+        assert_eq!(facts.len(), 2);
+        match &facts[0] {
+            Fact::CallEdge {
+                caller,
+                callee_text,
+                callee,
+                row,
+                ..
+            } => {
+                assert!(caller.ends_with("transform_record"));
+                assert_eq!(callee_text, "crate::format::format_name");
+                assert!(callee.as_deref().unwrap().ends_with("format_name"));
+                assert_eq!(*row, 12);
+            }
+            _ => panic!("expected call_edge fact"),
+        }
+        match &facts[1] {
+            Fact::CallEdge { callee, .. } => assert_eq!(*callee, None),
+            _ => panic!("expected call_edge fact"),
         }
     }
 }

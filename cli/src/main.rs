@@ -10,7 +10,7 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
-use strata_cli::{concepts, diff};
+use strata_cli::{calls, concepts, diff};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -23,6 +23,8 @@ fn usage() -> ! {
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  dataflow <file.rs> [--db <path>]");
     eprintln!("                           run reaching-definitions on a Rust file");
+    eprintln!("  calls <crate-root.rs> [--db <path>] [--callers-of NAME]");
+    eprintln!("                           build the crate call graph and print call edges");
     eprintln!("  concepts <dir> [--db <path>]");
     eprintln!("                           classify repository entities against built-in concepts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
@@ -307,6 +309,51 @@ fn main() -> ExitCode {
             if store.is_some() {
                 println!("facts stored in {}", db_path.unwrap());
             }
+            ExitCode::SUCCESS
+        }
+        Some("calls") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            let mut callers_of: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--callers-of" => match args.next() {
+                        Some(v) => callers_of = Some(v),
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let path = Path::new(&path);
+            let graph = match calls::build_call_graph(path) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("error loading crate {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(p) = &db_path {
+                match FactStore::open(Path::new(p)) {
+                    Ok(store) => {
+                        if let Err(e) = calls::store_call_edges(&store, path, &graph) {
+                            eprintln!("error storing facts: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        eprintln!("facts stored in {p}");
+                    }
+                    Err(e) => {
+                        eprintln!("error opening fact store {p}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            calls::print_call_graph(path, &graph, callers_of.as_deref());
             ExitCode::SUCCESS
         }
         Some("concepts") => {
