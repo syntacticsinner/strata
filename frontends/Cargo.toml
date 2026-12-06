@@ -8,4 +8,5 @@ description = "Language frontends for Strata: syntax parsing and semantic extrac
 
 [dependencies]
 tree-sitter = "0.25"
+tree-sitter-python = "0.23"
 tree-sitter-rust = "0.24"

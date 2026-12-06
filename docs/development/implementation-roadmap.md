@@ -102,6 +102,8 @@ Choose a sample project that has:
 - Test suite
 - Integration with the build model
 
+**Status:** In progress — Python frontend (`strata-frontends::python`) implements Tier 1 (tree-sitter parse, comments, error recovery) and Tier 2 (function/class/import declarations) with tests against the fixture. Build-model integration and deeper semantics remain.
+
 ### 1.4 Source and generated-artifact mappings
 - Track which files are source vs. generated
 - For generated files, record:

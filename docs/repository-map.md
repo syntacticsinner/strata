@@ -18,10 +18,10 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `frontends/` — strata-frontends (library)
 
 - **Purpose:** Language frontends implementing the tiered model in [`architecture/frontend-model.md`](architecture/frontend-model.md)
-- **Current contents:** `src/lib.rs`, `src/rust.rs` (per-file parse + symbols), `src/project.rs` (crate module tree + `use` resolution)
-- **Key symbols:** `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `has_error`), `rust::Symbol`, `rust::SymbolKind`, `rust::TextRange`, `rust::Tier`; `project::RustProject` (`load`, `resolve_use`, `module_of`), `project::Resolution`
-- **Tier coverage:** Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Tier 4+ not implemented
-- **Dependencies:** `tree-sitter`, `tree-sitter-rust`
+- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol types), `src/rust.rs` (per-file parse + symbols), `src/project.rs` (crate module tree + `use` resolution), `src/python.rs` (Python per-file parse + symbols)
+- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `has_error`); `project::RustProject` (`load`, `resolve_use`, `module_of`), `project::Resolution`; `python::PythonFile` (`parse`, `symbols`, `comments`, `has_error`)
+- **Tier coverage:** Rust — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Python — Tier 1–2 (syntax, comments, function/class/import declarations); Tier 4+ not implemented
+- **Dependencies:** `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python`
 - **Tests:** unit tests in `frontends/src/rust.rs` against the fixture and synthetic sources
 - **Maturity:** Partial
 - **Related docs:** [`architecture/frontend-model.md`](architecture/frontend-model.md)
