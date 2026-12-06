@@ -3,7 +3,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use strata_core::dataflow::reaching_definitions;
+use strata_core::dataflow::{liveness, reaching_definitions};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, scan};
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -21,8 +21,8 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
-    eprintln!("  dataflow <file.rs> [--db <path>]");
-    eprintln!("                           run reaching-definitions on a Rust file");
+    eprintln!("  dataflow <file.rs> [--db <path>] [--analysis reaching-definitions|liveness]");
+    eprintln!("                           run a data-flow analysis on a Rust file");
     eprintln!("  calls <crate-root.rs> [--db <path>] [--callers-of NAME]");
     eprintln!("                           build the crate call graph and print call edges");
     eprintln!("  concepts <dir> [--db <path>]");
@@ -212,11 +212,19 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut analysis = "reaching-definitions".to_string();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
                         None => usage(),
+                    },
+                    "--analysis" => match args.next().as_deref() {
+                        Some("reaching-definitions") => {
+                            analysis = "reaching-definitions".to_string()
+                        }
+                        Some("liveness") => analysis = "liveness".to_string(),
+                        _ => usage(),
                     },
                     _ => usage(),
                 }
@@ -249,63 +257,101 @@ fn main() -> ExitCode {
             };
             let provenance = Provenance {
                 source: path.display().to_string(),
-                producer: "reaching-definitions".to_string(),
+                producer: analysis.clone(),
                 configuration: None,
                 assumptions: CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
             };
 
-            let mut total = 0usize;
-            for graph in function_graphs(&file) {
-                let results = reaching_definitions(&graph);
-                if results.is_empty() {
-                    continue;
-                }
-                println!("function {}", graph.name);
-                for r in &results {
-                    total += 1;
-                    println!(
-                        "  use '{}' at {}:{}",
-                        r.variable,
-                        r.use_pos.row + 1,
-                        r.use_pos.col
-                    );
-                    if r.reaching.is_empty() {
-                        println!("    <- no reaching definition");
+            if analysis == "liveness" {
+                let mut total = 0usize;
+                for graph in function_graphs(&file) {
+                    let live_blocks: Vec<_> = liveness(&graph)
+                        .into_iter()
+                        .filter(|b| !b.live_in.is_empty() || !b.live_out.is_empty())
+                        .collect();
+                    if live_blocks.is_empty() {
+                        continue;
                     }
-                    for d in &r.reaching {
+                    println!("function {}", graph.name);
+                    for b in &live_blocks {
+                        total += 1;
                         println!(
-                            "    <- def '{}' at {}:{}",
-                            d.variable,
-                            d.pos.row + 1,
-                            d.pos.col
+                            "  block {}: in {{{}}} out {{{}}}",
+                            b.block,
+                            b.live_in.iter().cloned().collect::<Vec<_>>().join(", "),
+                            b.live_out.iter().cloned().collect::<Vec<_>>().join(", ")
                         );
-                    }
-                    if let Some(s) = &store {
-                        let fact = Fact::ReachingDefinition {
-                            analysis: "reaching-definitions".to_string(),
-                            function: r.function.clone(),
-                            variable: r.variable.clone(),
-                            use_row: r.use_pos.row,
-                            use_col: r.use_pos.col,
-                            reaching: r
-                                .reaching
-                                .iter()
-                                .map(|d| DefSite {
-                                    variable: d.variable.clone(),
-                                    row: d.pos.row,
-                                    col: d.pos.col,
-                                })
-                                .collect(),
-                            provenance: provenance.clone(),
-                        };
-                        if let Err(e) = s.insert(&fact) {
-                            eprintln!("error storing fact: {e}");
-                            return ExitCode::FAILURE;
+                        if let Some(s) = &store {
+                            let fact = Fact::Liveness {
+                                analysis: analysis.clone(),
+                                function: graph.name.clone(),
+                                block: b.block,
+                                live_in: b.live_in.iter().cloned().collect(),
+                                live_out: b.live_out.iter().cloned().collect(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Err(e) = s.insert(&fact) {
+                                eprintln!("error storing fact: {e}");
+                                return ExitCode::FAILURE;
+                            }
                         }
                     }
                 }
+                println!("{} blocks with live variables", total);
+            } else {
+                let mut total = 0usize;
+                for graph in function_graphs(&file) {
+                    let results = reaching_definitions(&graph);
+                    if results.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for r in &results {
+                        total += 1;
+                        println!(
+                            "  use '{}' at {}:{}",
+                            r.variable,
+                            r.use_pos.row + 1,
+                            r.use_pos.col
+                        );
+                        if r.reaching.is_empty() {
+                            println!("    <- no reaching definition");
+                        }
+                        for d in &r.reaching {
+                            println!(
+                                "    <- def '{}' at {}:{}",
+                                d.variable,
+                                d.pos.row + 1,
+                                d.pos.col
+                            );
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::ReachingDefinition {
+                                analysis: analysis.clone(),
+                                function: r.function.clone(),
+                                variable: r.variable.clone(),
+                                use_row: r.use_pos.row,
+                                use_col: r.use_pos.col,
+                                reaching: r
+                                    .reaching
+                                    .iter()
+                                    .map(|d| DefSite {
+                                        variable: d.variable.clone(),
+                                        row: d.pos.row,
+                                        col: d.pos.col,
+                                    })
+                                    .collect(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Err(e) = s.insert(&fact) {
+                                eprintln!("error storing fact: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
+                println!("{} reaching-definition results", total);
             }
-            println!("{} reaching-definition results", total);
             if store.is_some() {
                 println!("facts stored in {}", db_path.unwrap());
             }

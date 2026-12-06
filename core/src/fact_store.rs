@@ -78,6 +78,20 @@ pub enum Fact {
         reaching: Vec<DefSite>,
         provenance: Provenance,
     },
+    /// A liveness-analysis result for one basic block.
+    Liveness {
+        /// Analysis that produced this fact (e.g., "liveness").
+        analysis: String,
+        /// Function containing the block.
+        function: String,
+        /// Block index within the function CFG.
+        block: usize,
+        /// Variables live at block entry.
+        live_in: Vec<String>,
+        /// Variables live at block exit.
+        live_out: Vec<String>,
+        provenance: Provenance,
+    },
     /// A call-graph edge: one call site and its resolution.
     CallEdge {
         /// Caller entity id (`{file}::{fn}` or `{file}::{Type}::{method}`).
@@ -219,6 +233,25 @@ impl FactStore {
                         "row": d.row,
                         "col": d.col
                     })).collect::<Vec<_>>()
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::Liveness {
+                analysis,
+                function,
+                block,
+                live_in,
+                live_out,
+                provenance,
+            } => (
+                "liveness",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "block": block,
+                    "live_in": live_in,
+                    "live_out": live_out
                 })
                 .to_string(),
                 provenance,
@@ -429,6 +462,36 @@ impl FactStore {
                     use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     reaching,
+                    provenance,
+                })
+            }
+            "liveness" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse liveness fact: {}", e))?;
+                let vars = |key: &str| -> Result<Vec<String>, String> {
+                    value[key]
+                        .as_array()
+                        .ok_or_else(|| format!("missing {key}"))?
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .ok_or_else(|| format!("{key} entry is not a string"))
+                        })
+                        .collect()
+                };
+                Ok(Fact::Liveness {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    block: value["block"].as_u64().ok_or("missing block")? as usize,
+                    live_in: vars("live_in")?,
+                    live_out: vars("live_out")?,
                     provenance,
                 })
             }
