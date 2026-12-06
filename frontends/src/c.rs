@@ -2,9 +2,9 @@
 //!
 //! Tier 1 (syntax parsing via tree-sitter) and Tier 2 (local semantics:
 //! function/type/macro/variable declarations, `#include` imports,
-//! comments) are implemented. Cross-file resolution (headers, translation
-//! units) is not yet implemented; results declare their tier per
-//! `docs/architecture/frontend-model.md`.
+//! comments) are implemented. Cross-file resolution lives in
+//! [`crate::c_project`] (Tier 3-lite link clusters and call graphs);
+//! results declare their tier per `docs/architecture/frontend-model.md`.
 //!
 //! # Documented subset
 //!
