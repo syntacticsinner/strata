@@ -4,4 +4,5 @@
 //! graph and query services, diagnostics, and incremental analysis
 //! infrastructure described in `docs/architecture/overview.md`.
 
+pub mod build;
 pub mod scan;

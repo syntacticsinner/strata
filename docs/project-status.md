@@ -27,6 +27,8 @@ The repository now contains a buildable Rust workspace (`core/`, `cli/`), a repo
 
 - **Cargo workspace:** `core/` (strata-core library) and `cli/` (strata-cli binary), edition 2021, Apache-2.0
 - **Repository scanning:** recursive file discovery with extension-based language detection, deterministic ordering, skips `.git`/`target`/`node_modules`, exposed via `strata scan`
+- **Makefile build-model parsing:** `core::build` parses a documented Makefile subset into targets, prerequisites, recipes, and variables with `$(VAR)` expansion and configuration overrides (`strata build <makefile> --set K=V`)
+- **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
 - **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
 
 Everything else described below remains proposed.
@@ -131,10 +133,10 @@ The following areas require investigation during implementation:
 
 ## Known gaps
 
-1. **No build-system parsing:** The scanner inventories files but cannot yet parse build files (Makefile, Cargo.toml, etc.) into the build model
+1. **Build-model coverage is a Makefile subset:** No Cargo.toml/CMake/etc. parsing yet; unsupported Make constructs (`include`, conditionals, pattern rules) are rejected
 2. **No language frontends:** No syntax or semantic parsing exists yet
 3. **No storage layer:** No fact store, graph, or query infrastructure
-4. **No test fixtures:** The vertical-slice fixture project is decided but not yet created
+4. **Generated-artifact mappings not tracked:** The fixture's codegen step exists but Strata doesn't yet record generator identity, inputs, or range mappings
 5. **No release automation:** Research completed, implementation deferred until first release
 6. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 

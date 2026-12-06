@@ -1,15 +1,18 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use strata_core::scan;
+use strata_core::{build, scan};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
     eprintln!();
     eprintln!("commands:");
-    eprintln!("  scan <path>   scan a repository and print a file inventory");
-    eprintln!("  version       print the version");
+    eprintln!("  scan <path>              scan a repository and print a file inventory");
+    eprintln!("  build <makefile> [--set K=V]...");
+    eprintln!("                           parse a Makefile and print the build model");
+    eprintln!("  version                  print the version");
     std::process::exit(2);
 }
 
@@ -33,6 +36,56 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error scanning {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("build") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut overrides = BTreeMap::new();
+            let mut rest = args.peekable();
+            while let Some(arg) = rest.next() {
+                if arg == "--set" {
+                    match rest.next().as_deref().and_then(|kv| kv.split_once('=')) {
+                        Some((k, v)) => {
+                            overrides.insert(k.to_string(), v.to_string());
+                        }
+                        None => usage(),
+                    }
+                } else {
+                    usage();
+                }
+            }
+            match build::parse_makefile(Path::new(&path)) {
+                Ok(model) => {
+                    println!("makefile {}", model.makefile.display());
+                    println!(
+                        "{} variables, {} targets",
+                        model.variables.len(),
+                        model.targets.len()
+                    );
+                    for name in model.variables.keys() {
+                        let value = model.effective_value(name, &overrides);
+                        println!("  var {:<16} = {}", name, value);
+                    }
+                    for target in model.targets.values() {
+                        let prereqs = model.expanded_prerequisites(&target.name, &overrides);
+                        println!(
+                            "  target {:<24}{} <- {}",
+                            target.name,
+                            if target.phony { " (phony)" } else { "" },
+                            prereqs.join(", ")
+                        );
+                        for line in &target.recipe {
+                            println!("      \t{line}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
                     ExitCode::FAILURE
                 }
             }

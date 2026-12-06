@@ -9,19 +9,25 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `core/` — strata-core (library)
 
 - **Purpose:** Core platform: file/project models, durable identifiers, graph and query services, diagnostics, incremental analysis
-- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection)
-- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`
-- **Tests:** unit tests in `core/src/scan.rs`
-- **Maturity:** Partial — file inventory only; build parsing, fact store, and graph services not started
+- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser)
+- **Key symbols:** `scan::scan_repository`, `scan::Repository`, `scan::FileEntry`, `scan::Language`, `scan::detect_language`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`
+- **Tests:** unit tests in `core/src/scan.rs` and `core/src/build.rs` (including tests against the fixture Makefile)
+- **Maturity:** Partial — file inventory and Makefile-subset build model only; other build systems, fact store, and graph services not started
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`decisions/sample-project.md`](decisions/sample-project.md)
 
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata
-- **Current contents:** `src/main.rs` — argument parsing, `scan <path>` and `version` subcommands
+- **Current contents:** `src/main.rs` — argument parsing, `scan <path>`, `build <makefile> [--set K=V]`, and `version` subcommands
 - **Depends on:** `strata-core`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
+
+### `tests/fixtures/vertical-slice/`
+
+- **Purpose:** Synthetic multi-language project for the Phase 1 vertical slice (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
+- **Contents:** Rust app (`app/`), Python report script (`scripts/report.py`), Makefile build with codegen step (`codegen/` → `app/src/gen.rs`), sample data (`data/records.csv`)
+- **Maturity:** Implemented; `make codegen` verified to produce `app/src/gen.rs`
 
 ### `.github/workflows/ci.yml`
 
