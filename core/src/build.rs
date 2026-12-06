@@ -53,6 +53,22 @@ pub struct BuildTarget {
     pub phony: bool,
 }
 
+/// Metadata for a generated artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedArtifact {
+    /// Path of the generated file (relative to the Makefile directory).
+    pub output_path: PathBuf,
+    /// Generator command or tool that produced this artifact.
+    pub generator: String,
+    /// Input files used in generation (relative to the Makefile directory).
+    pub inputs: Vec<PathBuf>,
+    /// Configuration variables that affected generation.
+    pub config_vars: Vec<String>,
+    /// Range mappings from generated locations back to source locations.
+    /// For simple line-based generators, each mapping is (output_line, input_file, input_line).
+    pub range_mappings: Vec<(usize, PathBuf, usize)>,
+}
+
 /// A parsed Makefile: variables plus targets.
 #[derive(Debug, Clone)]
 pub struct BuildModel {
@@ -62,6 +78,8 @@ pub struct BuildModel {
     pub variables: BTreeMap<String, Variable>,
     /// Targets keyed by name.
     pub targets: BTreeMap<String, BuildTarget>,
+    /// Generated artifacts identified from build recipes.
+    pub generated_artifacts: Vec<GeneratedArtifact>,
 }
 
 /// Error type for Makefile parsing failures.
@@ -105,6 +123,7 @@ pub fn parse_makefile_str(path: &Path, text: &str) -> Result<BuildModel, ParseEr
         makefile: path.to_path_buf(),
         variables: BTreeMap::new(),
         targets: BTreeMap::new(),
+        generated_artifacts: Vec::new(),
     };
     let mut phony: Vec<String> = Vec::new();
     let mut current_targets: Vec<String> = Vec::new();
@@ -199,6 +218,10 @@ pub fn parse_makefile_str(path: &Path, text: &str) -> Result<BuildModel, ParseEr
             t.phony = true;
         }
     }
+
+    // Detect generated artifacts from recipes.
+    model.detect_generated_artifacts();
+
     Ok(model)
 }
 
@@ -247,6 +270,155 @@ impl BuildModel {
             })
             .unwrap_or_default()
     }
+
+    /// Detect generated artifacts by analyzing build recipes.
+    ///
+    /// This is a simple heuristic implementation for the vertical slice.
+    /// It detects output redirection patterns (`> $@`) and treats targets
+    /// with such recipes as generated artifacts.
+    fn detect_generated_artifacts(&mut self) {
+        let _makefile_dir = self.makefile.parent().unwrap_or(Path::new("."));
+
+        for target in self.targets.values() {
+            // Skip phony targets and targets without recipes.
+            if target.phony || target.recipe.is_empty() {
+                continue;
+            }
+
+            // Look for output redirection to $@ in the recipe.
+            let has_output_redirect = target
+                .recipe
+                .iter()
+                .any(|line| line.contains("> $@") || line.contains(">$@"));
+
+            if !has_output_redirect {
+                continue;
+            }
+
+            // Extract generator from the recipe line that has output redirection.
+            let generator = target
+                .recipe
+                .iter()
+                .find(|line| line.contains("> $@") || line.contains(">$@"))
+                .and_then(|line| {
+                    // Remove leading @ if present
+                    let line = line.strip_prefix('@').unwrap_or(line);
+                    // Extract the command before the redirection
+                    line.split('>').next().map(|cmd| {
+                        // For chained commands (cmd1; cmd2 > file), get the last command
+                        let parts: Vec<&str> = cmd.split(';').collect();
+                        let last_cmd = parts.last().unwrap_or(&cmd);
+                        // Get the first word of the last command
+                        last_cmd.split_whitespace().next().unwrap_or("unknown")
+                    })
+                })
+                .unwrap_or("unknown")
+                .to_string();
+
+            // Use expanded prerequisites as inputs.
+            let inputs: Vec<PathBuf> = target
+                .prerequisites
+                .iter()
+                .map(|p| PathBuf::from(self.expand(p)))
+                .collect();
+
+            // Detect configuration variables used in the recipe.
+            let config_vars: Vec<String> = target
+                .recipe
+                .iter()
+                .flat_map(|line| extract_variable_references(line))
+                .collect();
+
+            // For simple line-based generators (like sed), create line mappings.
+            // This is a placeholder; real implementation would need to parse
+            // the specific generator and maybe run it to get accurate mappings.
+            let range_mappings = if generator == "sed" {
+                // Assume line-to-line mapping for sed substitution.
+                // Try to read the input file to create accurate mappings.
+                create_line_based_mappings(&inputs, &target.name, _makefile_dir)
+            } else {
+                Vec::new()
+            };
+
+            self.generated_artifacts.push(GeneratedArtifact {
+                output_path: PathBuf::from(&target.name),
+                generator,
+                inputs,
+                config_vars,
+                range_mappings,
+            });
+        }
+    }
+}
+
+/// Extract variable references like `$(VAR)` or `${VAR}` from a string.
+fn extract_variable_references(text: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            match chars.peek() {
+                Some('(') => {
+                    chars.next();
+                    let mut name = String::new();
+                    for c in chars.by_ref() {
+                        if c == ')' {
+                            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                                vars.push(name);
+                            }
+                            break;
+                        }
+                        name.push(c);
+                    }
+                }
+                Some('{') => {
+                    chars.next();
+                    let mut name = String::new();
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                                vars.push(name);
+                            }
+                            break;
+                        }
+                        name.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    vars
+}
+
+/// Create line-based range mappings for simple generators.
+/// Assumes each output line maps to the corresponding line in the first input.
+fn create_line_based_mappings(
+    inputs: &[PathBuf],
+    _output: &str,
+    makefile_dir: &Path,
+) -> Vec<(usize, PathBuf, usize)> {
+    let mut mappings = Vec::new();
+
+    // For now, we create mappings based on the input file only.
+    // A complete implementation would:
+    // 1. Read the input file to count lines
+    // 2. Read the output file to count lines
+    // 3. Map lines based on the generator's behavior
+    // Since the output may not exist yet at parse time, we use the input.
+
+    if let Some(first_input) = inputs.first() {
+        let input_path = makefile_dir.join(first_input);
+        if let Ok(text) = fs::read_to_string(&input_path) {
+            let line_count = text.lines().count();
+            // Create 1:1 line mappings (output line i maps to input line i)
+            for i in 0..line_count {
+                mappings.push((i, first_input.clone(), i));
+            }
+        }
+    }
+
+    mappings
 }
 
 fn expand_inner(text: &str, lookup: &dyn Fn(&str) -> String, depth: usize) -> String {
@@ -532,5 +704,30 @@ mod tests {
         let mut o = BTreeMap::new();
         o.insert("PROFILE".to_string(), "debug".to_string());
         assert_eq!(m.effective_value("PROFILE", &o), "debug");
+
+        // Generated artifact detection: app/src/gen.rs is generated by sed.
+        assert!(!m.generated_artifacts.is_empty());
+        let gen_artifact = m
+            .generated_artifacts
+            .iter()
+            .find(|a| a.output_path == PathBuf::from("app/src/gen.rs"))
+            .expect("should detect app/src/gen.rs as generated");
+        assert_eq!(gen_artifact.generator, "sed");
+        assert!(gen_artifact
+            .inputs
+            .iter()
+            .any(|i| i.to_str().unwrap().contains("greeting.rs.in")));
+        assert!(gen_artifact
+            .inputs
+            .iter()
+            .any(|i| i.to_str().unwrap().contains("config.txt")));
+        // Should have line-based range mappings (4 lines in the input template).
+        assert_eq!(gen_artifact.range_mappings.len(), 4);
+        // Check that mappings are 1:1 (output line i maps to input line i).
+        for (i, (out_line, _input_file, in_line)) in gen_artifact.range_mappings.iter().enumerate()
+        {
+            assert_eq!(*out_line, i);
+            assert_eq!(*in_line, i);
+        }
     }
 }

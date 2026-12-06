@@ -14,6 +14,7 @@ fn usage() -> ! {
     eprintln!("  scan <path>              scan a repository and print a file inventory");
     eprintln!("  build <makefile> [--set K=V]...");
     eprintln!("                           parse a Makefile and print the build model");
+    eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!("  version                  print the version");
     std::process::exit(2);
@@ -111,6 +112,44 @@ fn main() -> ExitCode {
                         );
                         for line in &target.recipe {
                             println!("      \t{line}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("generated") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            match build::parse_makefile(Path::new(&path)) {
+                Ok(model) => {
+                    println!("makefile {}", model.makefile.display());
+                    println!("{} generated artifacts", model.generated_artifacts.len());
+                    for artifact in &model.generated_artifacts {
+                        println!("  {}", artifact.output_path.display());
+                        println!("    generator: {}", artifact.generator);
+                        println!(
+                            "    inputs: {}",
+                            artifact
+                                .inputs
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        if !artifact.config_vars.is_empty() {
+                            println!("    config vars: {}", artifact.config_vars.join(", "));
+                        }
+                        if !artifact.range_mappings.is_empty() {
+                            println!(
+                                "    range mappings: {} entries",
+                                artifact.range_mappings.len()
+                            );
                         }
                     }
                     ExitCode::SUCCESS

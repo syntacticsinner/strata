@@ -28,6 +28,7 @@ The repository now contains a buildable Rust workspace (`core/`, `cli/`), a repo
 - **Cargo workspace:** `core/` (strata-core library) and `cli/` (strata-cli binary), edition 2021, Apache-2.0
 - **Repository scanning:** recursive file discovery with extension-based language detection, deterministic ordering, skips `.git`/`target`/`node_modules`, exposed via `strata scan`
 - **Makefile build-model parsing:** `core::build` parses a documented Makefile subset into targets, prerequisites, recipes, and variables with `$(VAR)` expansion and configuration overrides (`strata build <makefile> --set K=V`)
+- **Source and generated-artifact mappings:** `core::build` detects generated files from recipes (output redirection patterns), tracks generator identity, inputs, configuration variables, and line-based range mappings; exposed via `strata generated <makefile>`
 - **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
 - **Rust frontend (Tier 1–3-lite):** `strata-frontends::rust` parses Rust via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges; `strata-frontends::project` (`RustProject`) builds the crate module tree from `mod` declarations and resolves `use` paths (`crate::`/`self::`/`super::`, globs, braced groups) to files and symbols, tracking unresolved (e.g. generated) modules
 - **Python frontend (Tier 1–2):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, and function/class/import declarations
@@ -139,7 +140,7 @@ The following areas require investigation during implementation:
 1. **Build-model coverage is a Makefile subset:** No Cargo.toml/CMake/etc. parsing yet; unsupported Make constructs (`include`, conditionals, pattern rules) are rejected
 2. **Language frontends are early:** Rust frontend covers Tier 1–3-lite (no type information or build-variant awareness); Python covers Tier 1–2 only
 3. **No storage layer:** No fact store, graph, or query infrastructure
-4. **Generated-artifact mappings not tracked:** The fixture's codegen step exists but Strata doesn't yet record generator identity, inputs, or range mappings
+4. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
 5. **No release automation:** Research completed, implementation deferred until first release
 6. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 
