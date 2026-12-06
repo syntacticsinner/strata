@@ -94,11 +94,14 @@ hand-edit, and adds a new parser dependency.
 
 ### Alternative 4: Honor `.gitignore` as the exclusion mechanism
 
-Every surveyed ignore-file tool honors `.gitignore` natively. This is
-still planned as a separate increment (the `ignore` crate is already in
-the dependency tree via `Gitignore`); `strata.toml` carries only what
-gitignore cannot express — project-specific analysis exclusions that
-should not affect version control.
+Every surveyed ignore-file tool honors `.gitignore` natively, so the
+scanner now does too (implemented alongside this decision): per-directory
+`.gitignore` and `.ignore` files are honored at every tree level, with
+`.ignore` taking precedence within a directory and deeper files
+overriding shallower ones. `strata.toml` `extra_excludes` remains
+additive-only on top — it can exclude but never re-include what ignore
+files exclude. Global gitignore and `.git/info/exclude` sources, and
+ignore files above the scan root, are not yet consulted.
 
 ## Consequences and trade-offs
 
