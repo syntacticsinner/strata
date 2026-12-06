@@ -10,8 +10,7 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
-mod concepts;
-mod diff;
+use strata_cli::{concepts, diff};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");

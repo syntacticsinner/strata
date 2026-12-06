@@ -207,6 +207,8 @@ Choose a sample project that has:
 - CI integration
 - Test coverage report
 
+**Status:** Complete — every module has co-located unit tests covering positive/negative/ambiguous cases (concept verdicts explicitly exercise match/candidate/rejected; frontends cover error recovery; fact store covers round-trips; diff covers add/remove/modify). `cli` is now a lib+bin split and `cli/tests/integration.rs` exercises the full Phase 1 pipeline end-to-end against the fixture. CI already runs `cargo test` on PRs and pushes to `main`. Coverage reporting is documented in `docs/development/testing.md` ("Current state") but no coverage tool is wired into CI yet — deferred to conserve Actions minutes; `cargo llvm-cov` is the intended reporter. Differential/metamorphic/corpus testing remains Phase 2+ scope.
+
 ## Phase 2: Expand and generalize
 
 After the vertical slice works for one project:
