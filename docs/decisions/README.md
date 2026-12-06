@@ -45,6 +45,8 @@ Each decision record should contain:
 | [`no-universal-ir.md`](no-universal-ir.md) | Proposed | 2026-12-06 | Use multiple representations instead of a universal IR |
 | [`evidence-first.md`](evidence-first.md) | Proposed | 2026-12-06 | Make evidence, provenance, and uncertainty first-class |
 | [`branching-strategy.md`](branching-strategy.md) | Accepted | 2026-12-06 | Branching strategy and git workflow |
+| [`project-type.md`](project-type.md) | Accepted | 2026-12-06 | Project type and licensing |
+| [`sample-project.md`](sample-project.md) | Accepted | 2026-12-06 | Sample project for the Phase 1 vertical slice |
 
 ## Creating a decision record
 

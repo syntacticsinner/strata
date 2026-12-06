@@ -4,9 +4,9 @@ Current state of the Strata repository as of 2026-12-06.
 
 ## Summary
 
-**Status:** Greenfield project with git and GitHub workflow foundation
+**Status:** Early implementation — Rust workspace and CI exist; Phase 1 vertical slice in progress
 
-This repository has no product code, tests, or build configuration yet. However, git and GitHub workflow infrastructure has been established. All technical direction is in the proposed state, based on the accompanying technical blueprint.
+The repository now contains a buildable Rust workspace (`core/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The first roadmap increment (repository scanning and language detection) is implemented. All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
 
 ## What exists today
 
@@ -19,10 +19,17 @@ This repository has no product code, tests, or build configuration yet. However,
 - Apache-2.0 LICENSE and CONTRIBUTING.md for human contributors
 - Plan for gradual agent-skills adoption ([`development/agent-skills.md`](development/agent-skills.md)); no skills created yet
 - Research on CI/CD and release automation completed
+- Rust toolchain (Cargo workspace) and GitHub Actions CI
+- Repository scanner (`strata-core::scan`) with language detection
+- CLI skeleton (`strata scan <path>`, `strata version`)
 
 ## What is implemented
 
-**None.** No product code has been written.
+- **Cargo workspace:** `core/` (strata-core library) and `cli/` (strata-cli binary), edition 2021, Apache-2.0
+- **Repository scanning:** recursive file discovery with extension-based language detection, deterministic ordering, skips `.git`/`target`/`node_modules`, exposed via `strata scan`
+- **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
+
+Everything else described below remains proposed.
 
 ## What is proposed
 
@@ -124,13 +131,12 @@ The following areas require investigation during implementation:
 
 ## Known gaps
 
-1. **No implementation foundation:** Even the basic project structure (Cargo.toml, Python requirements, etc.) has not been created
-2. **No test infrastructure:** No test framework, fixtures, or corpus exists
-3. **No build system:** No mechanism to build, test, or package the project
-4. **No CI/CD:** No continuous integration or deployment configuration (research completed, implementation pending)
-5. **No development tooling:** No formatters, linters, or pre-commit hooks configured
-6. **No release automation:** Research completed, implementation deferred until first release
-7. **No audit history:** No audits have been performed (nothing to audit yet)
+1. **No build-system parsing:** The scanner inventories files but cannot yet parse build files (Makefile, Cargo.toml, etc.) into the build model
+2. **No language frontends:** No syntax or semantic parsing exists yet
+3. **No storage layer:** No fact store, graph, or query infrastructure
+4. **No test fixtures:** The vertical-slice fixture project is decided but not yet created
+5. **No release automation:** Research completed, implementation deferred until first release
+6. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 
 ## Next priorities
 

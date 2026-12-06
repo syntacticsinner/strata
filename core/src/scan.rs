@@ -1,0 +1,274 @@
+//! Repository scanning: file discovery and language detection.
+//!
+//! This is the first increment of roadmap item 1.1 (repository and build
+//! discovery). It walks a directory tree and classifies files by language
+//! based on extension. Build-system parsing is a separate, later increment.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Programming or file language detected from a file's extension.
+///
+/// `Unknown` is used for files with no recognized extension; such files are
+/// still inventoried so the scan remains complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Language {
+    Rust,
+    Python,
+    JavaScript,
+    TypeScript,
+    C,
+    Cpp,
+    Go,
+    Java,
+    Shell,
+    Toml,
+    Json,
+    Yaml,
+    Markdown,
+    Html,
+    Css,
+    Sql,
+    Protobuf,
+    Unknown,
+}
+
+impl Language {
+    /// Human-readable name for diagnostics and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::Rust => "Rust",
+            Language::Python => "Python",
+            Language::JavaScript => "JavaScript",
+            Language::TypeScript => "TypeScript",
+            Language::C => "C",
+            Language::Cpp => "C++",
+            Language::Go => "Go",
+            Language::Java => "Java",
+            Language::Shell => "Shell",
+            Language::Toml => "TOML",
+            Language::Json => "JSON",
+            Language::Yaml => "YAML",
+            Language::Markdown => "Markdown",
+            Language::Html => "HTML",
+            Language::Css => "CSS",
+            Language::Sql => "SQL",
+            Language::Protobuf => "Protocol Buffers",
+            Language::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Detect a language from a file name or path, using the extension.
+///
+/// The match is case-insensitive on the final extension. Files without an
+/// extension or with an unrecognized extension return `Language::Unknown`.
+pub fn detect_language(path: &Path) -> Language {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return Language::Unknown;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => Language::Rust,
+        "py" | "pyi" => Language::Python,
+        "js" | "jsx" | "mjs" | "cjs" => Language::JavaScript,
+        "ts" | "tsx" | "mts" | "cts" => Language::TypeScript,
+        "c" | "h" => Language::C,
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
+        "go" => Language::Go,
+        "java" => Language::Java,
+        "sh" | "bash" | "zsh" => Language::Shell,
+        "toml" => Language::Toml,
+        "json" | "jsonc" => Language::Json,
+        "yaml" | "yml" => Language::Yaml,
+        "md" | "markdown" => Language::Markdown,
+        "html" | "htm" => Language::Html,
+        "css" | "scss" | "less" => Language::Css,
+        "sql" => Language::Sql,
+        "proto" => Language::Protobuf,
+        _ => Language::Unknown,
+    }
+}
+
+/// A single file discovered during a repository scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// Path relative to the scanned root, using `/` separators.
+    pub path: String,
+    /// Absolute path on disk.
+    pub absolute_path: PathBuf,
+    pub language: Language,
+    pub size_bytes: u64,
+}
+
+/// Result of scanning a repository root.
+#[derive(Debug, Clone)]
+pub struct Repository {
+    pub root: PathBuf,
+    pub files: Vec<FileEntry>,
+}
+
+impl Repository {
+    /// Files classified as the given language.
+    pub fn files_with_language(&self, language: Language) -> impl Iterator<Item = &FileEntry> {
+        self.files.iter().filter(move |f| f.language == language)
+    }
+
+    /// Count of files per language, in first-seen order of `Language` variants.
+    pub fn language_counts(&self) -> Vec<(Language, usize)> {
+        let mut counts: Vec<(Language, usize)> = Vec::new();
+        for file in &self.files {
+            match counts.iter_mut().find(|(l, _)| *l == file.language) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((file.language, 1)),
+            }
+        }
+        counts
+    }
+}
+
+/// Directories skipped during traversal. These are tool/build outputs or VCS
+/// internals that are never source inputs.
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".svn", ".hg"];
+
+/// Maximum directory depth to traverse, guarding against pathological trees.
+const MAX_DEPTH: usize = 64;
+
+/// Scan a repository rooted at `root`, returning all regular files found.
+///
+/// Paths in the result are relative to `root` with `/` separators, sorted
+/// lexicographically for deterministic output. Symlinks are not followed.
+/// Returns an error if `root` does not exist or cannot be read.
+pub fn scan_repository(root: &Path) -> io::Result<Repository> {
+    let root = root.canonicalize()?;
+    let mut files = Vec::new();
+    let mut stack = vec![(root.clone(), 0usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)?;
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+
+            if file_type.is_dir() {
+                if !SKIP_DIRS.contains(&name_str.as_ref()) {
+                    subdirs.push(entry.path());
+                }
+            } else if file_type.is_file() {
+                let absolute_path = entry.path();
+                let relative = absolute_path
+                    .strip_prefix(&root)
+                    .unwrap_or(&absolute_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                files.push(FileEntry {
+                    language: detect_language(&absolute_path),
+                    path: relative,
+                    absolute_path,
+                    size_bytes,
+                });
+            }
+            // Symlinks and other special file types are ignored.
+        }
+        // Push in reverse so traversal order is deterministic.
+        subdirs.sort();
+        for subdir in subdirs.into_iter().rev() {
+            stack.push((subdir, depth + 1));
+        }
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Repository { root, files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("strata-scan-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_common_languages() {
+        assert_eq!(detect_language(Path::new("main.rs")), Language::Rust);
+        assert_eq!(detect_language(Path::new("app.py")), Language::Python);
+        assert_eq!(
+            detect_language(Path::new("index.tsx")),
+            Language::TypeScript
+        );
+        assert_eq!(
+            detect_language(Path::new("script.jsx")),
+            Language::JavaScript
+        );
+        assert_eq!(detect_language(Path::new("main.go")), Language::Go);
+        assert_eq!(detect_language(Path::new("Main.CPP")), Language::Cpp);
+        assert_eq!(detect_language(Path::new("Makefile")), Language::Unknown);
+        assert_eq!(detect_language(Path::new("data.bin")), Language::Unknown);
+    }
+
+    #[test]
+    fn scans_files_recursively_and_sorts() {
+        let root = temp_dir("recursive");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("b.py"), "x = 1\n").unwrap();
+        fs::write(root.join("src/nested/a.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("src/lib.go"), "package lib\n").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["b.py", "src/lib.go", "src/nested/a.rs"]);
+
+        assert_eq!(repo.files[0].language, Language::Python);
+        assert_eq!(repo.files[2].language, Language::Rust);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn skips_vcs_and_build_dirs() {
+        let root = temp_dir("skip");
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join(".git/config"), "x").unwrap();
+        fs::write(root.join("target/out.rs"), "x").unwrap();
+        fs::write(root.join("keep.rs"), "x").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        assert_eq!(repo.files.len(), 1);
+        assert_eq!(repo.files[0].path, "keep.rs");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reports_language_counts() {
+        let root = temp_dir("counts");
+        fs::write(root.join("a.rs"), "x").unwrap();
+        fs::write(root.join("b.rs"), "x").unwrap();
+        fs::write(root.join("c.py"), "x").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        let counts = repo.language_counts();
+        assert!(counts.contains(&(Language::Rust, 2)));
+        assert!(counts.contains(&(Language::Python, 1)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn errors_on_missing_root() {
+        let missing = std::env::temp_dir().join("strata-scan-test-does-not-exist");
+        assert!(scan_repository(&missing).is_err());
+    }
+}
