@@ -7,6 +7,9 @@ use strata_core::dataflow::{dead_stores, liveness, reaching_definitions};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, cargo, scan};
 use strata_frontends::model::{Symbol, SymbolKind};
+use strata_frontends::python::cfg::{
+    function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
+};
 use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
@@ -309,20 +312,48 @@ fn main() -> ExitCode {
                 }
             }
             let path = Path::new(&path);
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                eprintln!("error: dataflow currently supports .rs files only");
-                return ExitCode::FAILURE;
-            }
-            let file = match RustFile::parse(path) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("error reading {}: {e}", path.display());
+            let ext = path.extension().and_then(|e| e.to_str());
+            let (graphs, assumptions): (_, Vec<String>) = match ext {
+                Some("rs") => {
+                    let file = match RustFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("error reading {}: {e}", path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if file.has_error() {
+                        eprintln!("warning: {} contains syntax errors", path.display());
+                    }
+                    (
+                        function_graphs(&file),
+                        CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                    )
+                }
+                Some("py") => {
+                    let file = match PythonFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("error reading {}: {e}", path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if file.has_error() {
+                        eprintln!("warning: {} contains syntax errors", path.display());
+                    }
+                    (
+                        python_function_graphs(&file),
+                        PYTHON_CFG_ASSUMPTIONS
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                    )
+                }
+                _ => {
+                    eprintln!("error: dataflow supports .rs and .py files only");
                     return ExitCode::FAILURE;
                 }
             };
-            if file.has_error() {
-                eprintln!("warning: {} contains syntax errors", path.display());
-            }
 
             let store = match &db_path {
                 Some(p) => match FactStore::open(Path::new(p)) {
@@ -338,13 +369,13 @@ fn main() -> ExitCode {
                 source: path.display().to_string(),
                 producer: analysis.clone(),
                 configuration: None,
-                assumptions: CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                assumptions,
             };
 
             if analysis == "dead-stores" {
                 let mut total = 0usize;
-                for graph in function_graphs(&file) {
-                    let stores = dead_stores(&graph);
+                for graph in &graphs {
+                    let stores = dead_stores(graph);
                     if stores.is_empty() {
                         continue;
                     }
@@ -376,8 +407,8 @@ fn main() -> ExitCode {
                 println!("{} dead stores", total);
             } else if analysis == "liveness" {
                 let mut total = 0usize;
-                for graph in function_graphs(&file) {
-                    let live_blocks: Vec<_> = liveness(&graph)
+                for graph in &graphs {
+                    let live_blocks: Vec<_> = liveness(graph)
                         .into_iter()
                         .filter(|b| !b.live_in.is_empty() || !b.live_out.is_empty())
                         .collect();
@@ -412,8 +443,8 @@ fn main() -> ExitCode {
                 println!("{} blocks with live variables", total);
             } else {
                 let mut total = 0usize;
-                for graph in function_graphs(&file) {
-                    let results = reaching_definitions(&graph);
+                for graph in &graphs {
+                    let results = reaching_definitions(graph);
                     if results.is_empty() {
                         continue;
                     }
