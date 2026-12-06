@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-06 (Cargo [profile.*.package/build-override] overrides modeled as profile_overrides)
 2026-12-06 (user-global strata.toml `[analysis]` defaults layered under project config)
 2026-12-06 (`[analysis] enabled` engine gating, Cargo workspace.package/patch/profile/member verification, CMake include/subdirectory following, VCS ignore sources, project-config diff domain)
 2026-12-06 (`[analysis] enabled` engine selection: `ProjectConfig::engine_enabled`, `dataflow::ANALYSES`, CLI gating of `versions`/`dataflow`/`calls`/`concepts`/`query`/`diff`/`build`/`cargo`/`cmake`/`generated`)
