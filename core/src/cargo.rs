@@ -6,6 +6,17 @@
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
 //! optional, path/git/workspace sources), and features.
 //!
+//! Workspace inheritance is resolved one level deep: `dep.workspace =
+//! true` specs inherit source/features/optional from the nearest
+//! ancestor manifest's `[workspace.dependencies]` (or the manifest's own
+//! `[workspace]` tables for a root package), and `package.version =
+//! { workspace = true }` inherits `[workspace.package].version`.
+//! Membership in `members`/`exclude` is not verified, `package.workspace`
+//! path pointers are honored, member-side `features` union with the
+//! workspace entry's, and workspace `path` dependencies are re-rooted at
+//! the workspace directory. Deps that cannot be resolved keep
+//! [`DepSource::Workspace`].
+//!
 //! Unknown keys are ignored rather than rejected: Cargo manifests evolve
 //! faster than this parser, and partial models are more useful than hard
 //! failures. Fields that *are* modeled but malformed produce an error.
@@ -73,7 +84,8 @@ pub enum DepSource {
     Path(String),
     /// `git = "..."` (optional `rev`/`branch`/`tag` recorded in `detail`).
     Git { url: String, detail: String },
-    /// `workspace = true`.
+    /// `workspace = true` that could not be resolved against a workspace
+    /// root's `[workspace.dependencies]`.
     Workspace,
 }
 
@@ -88,6 +100,8 @@ pub struct Dependency {
     pub optional: bool,
     pub features: Vec<String>,
     pub source: DepSource,
+    /// `workspace = true` resolved against `[workspace.dependencies]`.
+    pub workspace_inherited: bool,
 }
 
 /// Parsed Cargo manifest.
@@ -122,7 +136,9 @@ pub fn parse_cargo_toml(path: &Path) -> io::Result<CargoModel> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    Ok(build_model(path, &manifest_dir, &value))
+    let mut model = build_model(path, &manifest_dir, &value);
+    resolve_workspace_inheritance(&mut model, &value);
+    Ok(model)
 }
 
 fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
@@ -335,6 +351,131 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
     model
 }
 
+/// Resolve `workspace = true` specs in `model` against the workspace
+/// root's `[workspace.dependencies]` and `[workspace.package]` tables.
+/// `member` is the manifest's parsed TOML (for `package.workspace`
+/// pointers and `package.version = { workspace = true }`).
+fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
+    let Some(ws_path) = workspace_manifest_path(model, member) else {
+        return;
+    };
+    let ws_value = if ws_path == model.manifest {
+        member.clone()
+    } else {
+        let Ok(text) = fs::read_to_string(&ws_path) else {
+            return;
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+            return;
+        };
+        value
+    };
+    let Some(ws_table) = ws_value.get("workspace").and_then(|v| v.as_table()) else {
+        return;
+    };
+    let ws_dir = ws_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // `[workspace.dependencies]` parsed with the same rules as member
+    // dep tables; looked up by table key.
+    let mut ws_deps: BTreeMap<String, Dependency> = BTreeMap::new();
+    if let Some(deps) = ws_table.get("dependencies").and_then(|v| v.as_table()) {
+        let mut parsed = Vec::new();
+        collect_deps(deps, DepKind::Normal, None, &mut parsed);
+        for d in parsed {
+            ws_deps.insert(d.name.clone(), d);
+        }
+    }
+
+    for dep in &mut model.dependencies {
+        if dep.source != DepSource::Workspace {
+            continue;
+        }
+        let Some(ws_dep) = ws_deps.get(&dep.name) else {
+            continue;
+        };
+        // Member-side features union with the workspace entry's;
+        // `optional` is inherited or set by either side.
+        let mut features = ws_dep.features.clone();
+        for f in &dep.features {
+            if !features.contains(f) {
+                features.push(f.clone());
+            }
+        }
+        features.sort();
+        features.dedup();
+        let mut source = ws_dep.source.clone();
+        // Workspace `path` deps are relative to the workspace root.
+        if let DepSource::Path(p) = &source {
+            if ws_dir != model.manifest.parent().unwrap_or(Path::new("")) {
+                source = DepSource::Path(ws_dir.join(p).to_string_lossy().into_owned());
+            }
+        }
+        dep.source = source;
+        dep.optional = dep.optional || ws_dep.optional;
+        dep.features = features;
+        dep.workspace_inherited = true;
+    }
+
+    // `package.version = { workspace = true }` inherits
+    // `[workspace.package].version`.
+    let version_inherited = member
+        .get("package")
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("workspace"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    if version_inherited && model.package_version.is_none() {
+        model.package_version = ws_table
+            .get("package")
+            .and_then(|p| p.as_table())
+            .and_then(|p| p.get("version"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+    }
+}
+
+/// Locate the manifest whose `[workspace]` tables govern `model`:
+/// the manifest itself when it has `[workspace]` or `package.workspace`
+/// points at a root, otherwise the nearest ancestor `Cargo.toml`
+/// containing `[workspace]`.
+fn workspace_manifest_path(model: &CargoModel, member: &toml::Value) -> Option<PathBuf> {
+    let own_dir = model
+        .manifest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    if member.get("workspace").is_some() {
+        return Some(model.manifest.clone());
+    }
+    if let Some(rel) = member
+        .get("package")
+        .and_then(|p| p.get("workspace"))
+        .and_then(|v| v.as_str())
+    {
+        return Some(own_dir.join(rel).join("Cargo.toml"));
+    }
+    let mut dir = own_dir.clone();
+    loop {
+        let candidate = dir.join("Cargo.toml");
+        if candidate != model.manifest && candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                if let Ok(value) = toml::from_str::<toml::Value>(&text) {
+                    if value.get("workspace").is_some() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
 fn default_target_path(kind: TargetKind, name: &str) -> PathBuf {
     match kind {
         TargetKind::Bin => PathBuf::from(format!("src/bin/{name}.rs")),
@@ -403,6 +544,7 @@ fn collect_deps(
             optional,
             features,
             source,
+            workspace_inherited: false,
         });
     }
 }
@@ -546,6 +688,122 @@ path = "src/main.rs"
         .unwrap();
         let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
         assert!(!model.targets.iter().any(|t| t.kind == TargetKind::Bin));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolves_workspace_inherited_deps_and_version() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-ws-{}", std::process::id()));
+        let app = dir.join("crates/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+version = "9.9.9"
+
+[workspace.dependencies]
+serde = "1.0"
+helper = { path = "helper", version = "0.1" }
+feat = { version = "1", features = ["a"], optional = true }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+serde.workspace = true
+helper = { workspace = true, features = ["b"] }
+feat.workspace = true
+missing.workspace = true
+"#,
+        )
+        .unwrap();
+
+        let model = parse_cargo_toml(&app.join("Cargo.toml")).unwrap();
+        assert_eq!(model.package_version.as_deref(), Some("9.9.9"));
+
+        let dep = |name: &str| {
+            model
+                .dependencies
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("missing dep {name}"))
+        };
+
+        let serde = dep("serde");
+        assert_eq!(serde.source, DepSource::Registry("1.0".to_string()));
+        assert!(serde.workspace_inherited);
+
+        // Workspace path deps are re-rooted at the workspace directory.
+        let helper = dep("helper");
+        assert_eq!(
+            helper.source,
+            DepSource::Path(dir.join("helper").to_string_lossy().into_owned())
+        );
+        assert_eq!(helper.features, vec!["b".to_string()]);
+        assert!(helper.workspace_inherited);
+
+        // Workspace features/optional merge with member-side values.
+        let feat = dep("feat");
+        assert_eq!(feat.source, DepSource::Registry("1".to_string()));
+        assert_eq!(feat.features, vec!["a".to_string()]);
+        assert!(feat.optional);
+        assert!(feat.workspace_inherited);
+
+        // Not present in [workspace.dependencies]: left unresolved.
+        let missing = dep("missing");
+        assert_eq!(missing.source, DepSource::Workspace);
+        assert!(!missing.workspace_inherited);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn root_package_inherits_from_own_workspace() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-wsroot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["."]
+
+[workspace.package]
+version = "2.0.0"
+
+[workspace.dependencies]
+serde = "1.0"
+
+[package]
+name = "root-pkg"
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+"#,
+        )
+        .unwrap();
+
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.package_version.as_deref(), Some("2.0.0"));
+        let serde = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "serde")
+            .expect("serde dep");
+        assert_eq!(serde.source, DepSource::Registry("1.0".to_string()));
+        assert!(serde.workspace_inherited);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

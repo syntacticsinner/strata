@@ -228,6 +228,9 @@ fn main() -> ExitCode {
                         if d.optional {
                             suffix.push_str(" (optional)");
                         }
+                        if d.workspace_inherited {
+                            suffix.push_str(" (workspace)");
+                        }
                         println!(
                             "  {:<10} {:<24}{}{}",
                             d.kind.name(),
