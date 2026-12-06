@@ -4,7 +4,8 @@
 //!
 //! - A language-agnostic CFG representation (`FunctionGraph`) that
 //!   frontends produce from function bodies
-//! - A reaching-definitions analysis (`reaching_definitions`)
+//! - Data-flow analyses: `reaching_definitions`, `liveness`,
+//!   `dead_stores`, and `use_def_chains`
 //!
 //! The CFG is a standard basic-block graph: each block holds an ordered
 //! list of statements, each statement records variable uses (observed
@@ -312,6 +313,66 @@ pub fn liveness(func: &FunctionGraph) -> Vec<BlockLiveness> {
             live_out: outs[b.id].clone(),
         })
         .collect()
+}
+
+/// One use-def chain: a definition and the uses it may reach.
+///
+/// This is the def→uses direction complementary to
+/// [`ReachingDefinition`] (use→defs). Derived from
+/// [`reaching_definitions`]; definitions that reach no use are
+/// omitted (dead-store analysis covers them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDefChain {
+    /// Function the chain belongs to.
+    pub function: String,
+    /// The definition site.
+    pub definition: Definition,
+    /// Uses this definition may reach, sorted by position.
+    pub uses: Vec<VariableUse>,
+}
+
+/// Run use-def chain extraction over a function CFG.
+///
+/// Inverts [`reaching_definitions`]: for every definition, collects
+/// the uses it may reach. Chains are sorted by definition position;
+/// uses within a chain are sorted by position. Only definitions
+/// reaching at least one use are returned.
+pub fn use_def_chains(func: &FunctionGraph) -> Vec<UseDefChain> {
+    // Index every definition in the function by DefId.
+    let mut defs: HashMap<DefId, Definition> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                defs.insert(def.id, def.clone());
+            }
+        }
+    }
+
+    let mut uses_by_def: HashMap<DefId, Vec<VariableUse>> = HashMap::new();
+    for r in reaching_definitions(func) {
+        for d in &r.reaching {
+            uses_by_def.entry(d.id).or_default().push(VariableUse {
+                variable: r.variable.clone(),
+                pos: r.use_pos,
+            });
+        }
+    }
+
+    let mut chains: Vec<UseDefChain> = uses_by_def
+        .into_iter()
+        .filter_map(|(id, mut uses)| {
+            let definition = defs.get(&id)?.clone();
+            uses.sort_by_key(|u| (u.pos.row, u.pos.col));
+            uses.dedup();
+            Some(UseDefChain {
+                function: func.name.clone(),
+                definition,
+                uses,
+            })
+        })
+        .collect();
+    chains.sort_by_key(|c| (c.definition.pos.row, c.definition.pos.col));
+    chains
 }
 
 /// A dead store: a definition whose value is never used.
@@ -856,5 +917,97 @@ mod tests {
             ],
         };
         assert!(dead_stores(&func).is_empty());
+    }
+
+    /// Straight-line: each definition reaches the uses after it until
+    /// the next definition of the same variable.
+    #[test]
+    fn use_def_chains_straight_line() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                    stmt(vec![], vec![def(2, "x", 2)]),
+                    stmt(vec![use_("x", 3), use_("x", 4)], vec![]),
+                    stmt(vec![], vec![def(3, "y", 5)]), // dead: no uses
+                ],
+                successors: vec![],
+            }],
+        };
+        let chains = use_def_chains(&func);
+        // def 3 (y) reaches no use and is omitted.
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].definition.id, DefId(1));
+        assert_eq!(chains[0].uses.len(), 1);
+        assert_eq!(chains[0].uses[0].pos, pos(1));
+        assert_eq!(chains[1].definition.id, DefId(2));
+        assert_eq!(chains[1].uses.len(), 2);
+        assert_eq!(chains[1].uses[0].pos, pos(3));
+        assert_eq!(chains[1].uses[1].pos, pos(4));
+    }
+
+    /// A definition reaching uses on multiple paths collects them all.
+    #[test]
+    fn use_def_chains_across_branches() {
+        // 0 def x -> 1,2 ; 1,2 -> 3 use x ; 2 also redefines x -> 3
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(2, "x", 2)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let chains = use_def_chains(&func);
+        // def 1 reaches the use via block 1; def 2 via block 2.
+        assert_eq!(chains.len(), 2);
+        assert!(chains.iter().all(|c| c.uses.len() == 1));
+        assert_eq!(chains[0].definition.id, DefId(1));
+        assert_eq!(chains[1].definition.id, DefId(2));
+    }
+
+    /// Uses within a chain are sorted by position.
+    #[test]
+    fn use_def_chains_uses_sorted() {
+        // Two uses of x in one statement, emitted out of order.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 2), use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let chains = use_def_chains(&func);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].uses.len(), 2);
+        assert_eq!(chains[0].uses[0].pos, pos(1));
+        assert_eq!(chains[0].uses[1].pos, pos(2));
     }
 }

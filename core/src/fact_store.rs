@@ -92,6 +92,21 @@ pub enum Fact {
         live_out: Vec<String>,
         provenance: Provenance,
     },
+    /// A use-def chain result: a definition and the uses it may reach.
+    UseDefChain {
+        /// Analysis that produced this fact (e.g., "use-def-chains").
+        analysis: String,
+        /// Function containing the definition.
+        function: String,
+        /// Variable being defined.
+        variable: String,
+        /// Position of the definition (zero-based row/col).
+        def_row: usize,
+        def_col: usize,
+        /// Uses this definition may reach.
+        uses: Vec<DefSite>,
+        provenance: Provenance,
+    },
     /// A dead-store analysis result: a definition whose value is never
     /// used on any path before being overwritten or going out of scope.
     DeadStore {
@@ -266,6 +281,33 @@ impl FactStore {
                     "block": block,
                     "live_in": live_in,
                     "live_out": live_out
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::UseDefChain {
+                analysis,
+                function,
+                variable,
+                def_row,
+                def_col,
+                uses,
+                provenance,
+            } => (
+                "use_def_chain",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "definition": {
+                        "variable": variable,
+                        "row": def_row,
+                        "col": def_col
+                    },
+                    "uses": uses.iter().map(|u| serde_json::json!({
+                        "variable": u.variable,
+                        "row": u.row,
+                        "col": u.col
+                    })).collect::<Vec<_>>()
                 })
                 .to_string(),
                 provenance,
@@ -524,6 +566,42 @@ impl FactStore {
                     block: value["block"].as_u64().ok_or("missing block")? as usize,
                     live_in: vars("live_in")?,
                     live_out: vars("live_out")?,
+                    provenance,
+                })
+            }
+            "use_def_chain" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse use_def_chain fact: {}", e))?;
+                let site = |v: &serde_json::Value| -> Result<DefSite, String> {
+                    Ok(DefSite {
+                        variable: v["variable"]
+                            .as_str()
+                            .ok_or("site missing variable")?
+                            .to_string(),
+                        row: v["row"].as_u64().ok_or("site missing row")? as usize,
+                        col: v["col"].as_u64().ok_or("site missing col")? as usize,
+                    })
+                };
+                let uses: Vec<DefSite> = value["uses"]
+                    .as_array()
+                    .ok_or("missing uses")?
+                    .iter()
+                    .map(site)
+                    .collect::<Result<_, _>>()?;
+                let definition = site(&value["definition"])?;
+                Ok(Fact::UseDefChain {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: definition.variable,
+                    def_row: definition.row,
+                    def_col: definition.col,
+                    uses,
                     provenance,
                 })
             }
@@ -805,6 +883,65 @@ mod tests {
                 assert_eq!(p.producer, "concept-engine");
             }
             _ => panic!("expected concept_classification fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_use_def_chain_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "use-def-chains".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+
+        store
+            .insert(&Fact::UseDefChain {
+                analysis: "use-def-chains".to_string(),
+                function: "transform_record".to_string(),
+                variable: "record".to_string(),
+                def_row: 9,
+                def_col: 4,
+                uses: vec![
+                    DefSite {
+                        variable: "record".to_string(),
+                        row: 12,
+                        col: 20,
+                    },
+                    DefSite {
+                        variable: "record".to_string(),
+                        row: 15,
+                        col: 8,
+                    },
+                ],
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("use_def_chain").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::UseDefChain {
+                analysis,
+                function,
+                variable,
+                def_row,
+                def_col,
+                uses,
+                provenance: p,
+            } => {
+                assert_eq!(analysis, "use-def-chains");
+                assert_eq!(function, "transform_record");
+                assert_eq!(variable, "record");
+                assert_eq!(*def_row, 9);
+                assert_eq!(*def_col, 4);
+                assert_eq!(uses.len(), 2);
+                assert_eq!(uses[0].row, 12);
+                assert_eq!(uses[1].row, 15);
+                assert_eq!(p.producer, "use-def-chains");
+            }
+            _ => panic!("expected use_def_chain fact"),
         }
     }
 
