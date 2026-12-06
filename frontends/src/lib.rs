@@ -4,6 +4,7 @@
 //! `docs/architecture/frontend-model.md`. Results declare their supported
 //! tier so "parsed" is never confused with "semantically understood".
 
+pub mod c;
 pub mod callgraph;
 pub mod go;
 pub mod go_project;

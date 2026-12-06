@@ -18,13 +18,13 @@ consecutively.
 
 ## Startup procedure
 
-1. Read `AGENTS.md`, then `docs/project-status.md`,
-   `docs/development/implementation-roadmap.md`, and
+1. Read `AGENTS.md`, `CONTRIBUTING.md`, `docs/project-status.md`,
+   `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, and
    `docs/risks-and-unknowns.md`.
 2. Check `.devin/skills/` for a skill matching your task and invoke it if present.
-3. Select work: follow the implementation roadmap phases in order. Within a
-   phase, take the first item not yet done. Choose the smallest useful increment
-   that satisfies the item's deliverables.
+3. Select work from the roadmap's Status annotations: Phase 1 is complete, so
+   start with the earliest incomplete Phase 2 item. For "Started" items, continue
+   the smallest unfinished increment rather than restarting the item.
 
 ## Autonomy rules
 
@@ -72,8 +72,9 @@ half-finished work to save tokens:
 1. Briefly plan the increment (use the planning template mentally; don't create
    planning docs for routine tasks).
 2. Implement it.
-3. Write and run tests plus verification steps per `docs/development/testing.md`
-   and `CONTRIBUTING.md` (build, clippy, fmt once the toolchain exists).
+3. Write and run tests plus the CI verification suite: `cargo build --workspace --all-targets`,
+   `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+   `cargo fmt --all -- --check` (see `CONTRIBUTING.md` and `docs/development/testing.md`).
 4. Commit each increment locally with a focused conventional commit message.
 5. Update affected docs before moving to the next item.
 6. At a coherent boundary (completed roadmap item, phase milestone, or long
@@ -85,7 +86,7 @@ half-finished work to save tokens:
 
 Stop only when one of these is true:
 
-- Every roadmap item through the current phase is complete.
+- Every actionable roadmap item through the current phase is complete or explicitly deferred.
 - You are blocked by something only the user can provide (credentials, external
   accounts, paid services, approval for destructive actions).
 - Further work would be speculative scope creep beyond the documented plan.
@@ -106,13 +107,13 @@ remains.
 
 - [`handoff-template.md`](handoff-template.md) — end-of-task summary format
 - [`implementation-roadmap.md`](implementation-roadmap.md) — the task queue this prompt works from
+- [`../repository-map.md`](../repository-map.md) — subsystem/file atlas for navigation
 - [`agent-skills.md`](agent-skills.md) — plan for `.devin/skills/` the prompt references
 - [`../AGENTS.md`](../AGENTS.md) — always-on agent rules
 
 ## Evidence basis
 
-Created 2026-12-06 from the project's documentation structure and agent-workflow
-conventions. No implementation exists yet.
+Created 2026-12-06 from the project's documentation structure and agent-workflow conventions. The repository now contains the Phase 1 vertical slice and early Phase 2 increments.
 
 ## Last updated
 

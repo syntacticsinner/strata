@@ -2,36 +2,36 @@
 
 This document provides an atlas of the repository's directories and subsystems. As the repository grows, this will serve as a navigable index to important files and their roles.
 
-**Current status:** Early implementation. The Rust workspace, CI, and the repository scanner exist; everything else in the intended structure below is still proposed.
+**Current status:** Phase 1 vertical slice complete and Phase 2 expansion underway. The Rust workspace, CI, scanner, build-model parsers, fact store, graph/data-flow libraries, Rust/Python/Go/C frontends, call graphs, concepts/query, semantic diff, version detection, variants, and `strata.toml` config exist; deeper tiers, additional languages, and most proposed subsystems remain future work.
 
 ## Implemented subsystems
 
 ### `core/` — strata-core (library)
 
 - **Purpose:** Core platform: file/project models, durable identifiers, graph and query services, diagnostics, incremental analysis
-- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/cargo.rs` (Cargo.toml-subset manifest parser: targets, dependencies, features), `src/cmake.rs` (CMakeLists.txt-subset parser: targets, variables, custom commands), `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser), `src/versions.rs` (declared language/toolchain version detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, and dead-store engines), `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query), `src/semantic_model.rs` (canonical cross-language semantic model), `src/variant.rs` (canonical configuration-variant type), `src/config.rs` (per-project `strata.toml` discovery/parsing), `src/diff.rs` (semantic snapshots and entity-level diff)
+- **Current contents:** `src/lib.rs` (crate root), `src/scan.rs` (repository scanning and language detection), `src/build.rs` (Makefile-subset build-model parser, generated-artifact detection), `src/cargo.rs` (Cargo.toml-subset manifest parser: targets, dependencies, features), `src/cmake.rs` (CMakeLists.txt-subset parser: targets, variables, custom commands), `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser), `src/versions.rs` (declared language/toolchain version detection), `src/fact_store.rs` (SQLite fact store with provenance), `src/graph.rs` (directed graph + traversal), `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, dead-store, and use-def-chain engines), `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query), `src/semantic_model.rs` (canonical cross-language semantic model), `src/variant.rs` (canonical configuration-variant type), `src/config.rs` (per-project `strata.toml` discovery/parsing), `src/diff.rs` (semantic snapshots and entity-level diff)
 - **Key symbols:** `scan::{scan_repository, scan_repository_filtered, Repository, FileEntry, Language, detect_language}`; `config::{ProjectConfig, ConfigError, CONFIG_FILE_NAME}`; `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`; `cargo::{parse_cargo_toml, CargoModel, CargoTarget, TargetKind, Dependency, DepKind, DepSource}`; `fact_store::{FactStore, Fact, Provenance, DefSite, ExportedFact}`; `cfgexpr::{CfgPredicate, parse_cfg_expr, variant_from_expr}`; `variant::Variant`; `graph::Graph`; `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, BlockLiveness, DeadStore, UseDefChain, reaching_definitions, liveness, dead_stores, use_def_chains}`; `concepts::{ConceptDefinition, EntityProfile, EntityLocation, SourceRange, Predicate, Classification, Verdict, QueryFilter, QueryHit, evaluate, classify, query, builtin_definitions}`; `semantic_model::SemanticFile`; `diff::{SemanticSnapshot, SemanticDiff, SymbolRecord, TargetRecord, ArtifactRecord, ClassificationRecord, Change, ChangeKind, DiffSummary, diff_snapshots}`
 - **Tests:** unit tests in each module (including tests against the fixture Makefile)
-- **Maturity:** Partial — file inventory, Makefile-subset build model, fact store, graph library, and one data-flow analysis; other build systems and richer analyses not started
+- **Maturity:** Partial — file inventory, Makefile/Cargo/CMake build models, fact store, graph library, four data-flow analyses, concepts/query, semantic diff, versions, variants, and project config; other build systems, graph indexes, caching, and richer analyses not started
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md), [`decisions/sample-project.md`](decisions/sample-project.md)
 
 ### `frontends/` — strata-frontends (library)
 
 - **Purpose:** Language frontends implementing the tiered model in [`architecture/frontend-model.md`](architecture/frontend-model.md)
-- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol/call-site types), `src/rust.rs` (per-file parse + symbols + call-site extraction), `src/rust/cfg.rs` (Rust function-body → CFG lowering for data-flow analyses), `src/project.rs` (crate module tree + `use` resolution), `src/callgraph.rs` (crate-level call-graph extraction and resolution), `src/python.rs` (Python per-file parse + symbols + imports + call-site extraction), `src/python/cfg.rs` (Python function-body → CFG lowering for data-flow analyses), `src/python_project.rs` (Python module discovery, import bindings, call-graph extraction), `src/go.rs` (Go per-file parse + symbols + imports + call-site extraction), `src/go/cfg.rs` (Go function-body → CFG lowering for data-flow analyses), `src/go_project.rs` (Go module/package discovery via `go.mod`, import bindings, call-graph extraction)
-- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment, Callee, CallSite, FunctionCalls}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `cfg_predicates_for`, `call_sites`, `has_error`, `to_sexp`); `rust::cfg::{function_graphs, function_graphs_with_variants, CFG_ASSUMPTIONS}`; `project::RustProject` (`load`, `resolve_use`, `module_of`, `call_graph`), `project::Resolution`; `callgraph::{CallGraph, CallEdge}`; `python::PythonFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `has_error`), `python::PyImport`; `python_project::PythonProject` (`load`, `module_of`, `bindings`, `call_graph`), `python_project::Binding`; `go::GoFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `package_name`, `has_error`), `go::GoImport`; `go::cfg::{function_graphs, GO_CFG_ASSUMPTIONS}`; `go_project::GoProject` (`load`, `call_graph`)
-- **Tier coverage:** Rust — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Python — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (`PythonProject` module map + import/relative-import resolution + call graph; no type info); Go — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (`GoProject` go.mod module mapping + import bindings + call graph; no type info), CFG lowering for data-flow analyses (`go::cfg`); Tier 4+ not implemented
-- **Dependencies:** `strata-core` (CFG/data-flow types), `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python`, `tree-sitter-go`
-- **Tests:** unit tests in `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `frontends/src/callgraph.rs`, `frontends/src/python.rs`, `frontends/src/python_project.rs`, `frontends/src/go.rs`, `frontends/src/go/cfg.rs`, and `frontends/src/go_project.rs` against the fixture, synthetic sources, and tempdir projects
+- **Current contents:** `src/lib.rs`, `src/model.rs` (shared tier/range/symbol/call-site types), `src/c.rs` (C per-file parse + symbols + imports + call-site extraction), `src/rust.rs` (per-file parse + symbols + call-site extraction), `src/rust/cfg.rs` (Rust function-body → CFG lowering for data-flow analyses), `src/project.rs` (crate module tree + `use` resolution), `src/callgraph.rs` (crate-level call-graph extraction and resolution), `src/python.rs` (Python per-file parse + symbols + imports + call-site extraction), `src/python/cfg.rs` (Python function-body → CFG lowering for data-flow analyses), `src/python_project.rs` (Python module discovery, import bindings, call-graph extraction), `src/go.rs` (Go per-file parse + symbols + imports + call-site extraction), `src/go/cfg.rs` (Go function-body → CFG lowering for data-flow analyses), `src/go_project.rs` (Go module/package discovery via `go.mod`, import bindings, call-graph extraction)
+- **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment, Callee, CallSite, FunctionCalls}`; `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `cfg_predicates_for`, `call_sites`, `has_error`, `to_sexp`); `rust::cfg::{function_graphs, function_graphs_with_variants, CFG_ASSUMPTIONS}`; `project::RustProject` (`load`, `resolve_use`, `module_of`, `call_graph`), `project::Resolution`; `callgraph::{CallGraph, CallEdge}`; `python::PythonFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `semantic_model`, `has_error`); `python::cfg::{function_graphs, PYTHON_CFG_ASSUMPTIONS}`; `python_project::PythonProject` (`load`, `module_of`, `bindings`, `call_graph`), `python_project::Binding`; `go::GoFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `package_name`, `semantic_model`, `has_error`); `c::CFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `semantic_model`, `has_error`); `go::cfg::{function_graphs, GO_CFG_ASSUMPTIONS}`; `go_project::GoProject` (`load`, `call_graph`)
+- **Tier coverage:** Rust — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (crate module tree, `use`-path resolution; no type info or build variants); Python — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (`PythonProject` module map + import/relative-import resolution + call graph; no type info); Go — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (symbol declarations, imports), Tier 3-lite (`GoProject` go.mod module mapping + import bindings + call graph; no type info), CFG lowering for data-flow analyses (`go::cfg`); C — Tier 1 (tree-sitter syntax, error recovery, comments), Tier 2 (function/prototype symbols incl. pointer-returning declarators, function-pointer declarators as variables, struct/union/enum tags, typedefs, `#define` macros, enum constants, file-scope variables, `#include` imports, per-function call sites; no project/header resolution, type info, or CFG lowering); Tier 4+ not implemented
+- **Dependencies:** `strata-core` (CFG/data-flow types), `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python`, `tree-sitter-go`, `tree-sitter-c`
+- **Tests:** unit tests in `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `frontends/src/callgraph.rs`, `frontends/src/python.rs`, `frontends/src/python_project.rs`, `frontends/src/go.rs`, `frontends/src/go/cfg.rs`, `frontends/src/go_project.rs`, and `frontends/src/c.rs` against the fixture, synthetic sources, and tempdir projects
 - **Maturity:** Partial
 - **Related docs:** [`architecture/frontend-model.md`](architecture/frontend-model.md), [`architecture/analysis-engines.md`](architecture/analysis-engines.md)
 
 ### `cli/` — strata-cli (binary `strata`)
 
 - **Purpose:** Command-line interface for Strata — lib (`strata_cli`, orchestration modules) + thin binary (`strata`)
-- **Current contents:** `src/lib.rs` (exposes `calls`, `concepts`, `diff`, `facts` modules for integration tests), `src/main.rs` — argument parsing shell; `config <dir>` (show discovered `strata.toml`), `strata scan` honoring `scan.extra_excludes` and `--variant`-less commands defaulting to `analysis.default_variant`; `src/calls.rs` — call-graph reporting and `call_edge` fact persistence for `strata calls` (Rust crates, Python projects, and Go packages); `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python call-graph evidence) and classification reporting for `strata concepts`/`strata query`; `src/diff.rs` — `SemanticSnapshot` builder and diff reporting for `strata diff`; `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`; `tests/integration.rs` — end-to-end pipeline tests; `scan <path>`, `build <makefile> [--set K=V]`, `cargo <manifest.toml>` (Cargo build model), `generated <makefile>`, `symbols <file.rs|file.py|file.go>`, `dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]` (data-flow analyses over Rust, Python, or Go CFGs, optionally persisted to a fact store), `calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME]` (Rust crate, Python project, or Go package call graph, optionally persisted; callers-of traversal query), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `versions <dir> [--db <path>]` (declared language/toolchain version detection, optionally persisted as `language_version` facts), `diff <dir-a> <dir-b>` (semantic diff between revisions), `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores), and `version` subcommands
+- **Current contents:** `src/lib.rs` (exposes `calls`, `concepts`, `diff`, `facts` modules for integration tests), `src/main.rs` — argument parsing shell; `config <dir>` (show discovered `strata.toml`), `strata scan` honoring `scan.extra_excludes` and `--variant`-less commands defaulting to `analysis.default_variant`; `src/calls.rs` — call-graph reporting and `call_edge` fact persistence for `strata calls` (Rust crates, Python projects, and Go packages); `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python/Go call-graph evidence) and classification reporting for `strata concepts`/`strata query`; `src/diff.rs` — `SemanticSnapshot` builder and diff reporting for `strata diff`; `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`; `tests/integration.rs` — end-to-end pipeline tests; `scan <path>`, `build <makefile> [--set K=V]`, `cargo <manifest.toml>` (Cargo build model), `generated <makefile>`, `symbols <file.rs|file.py|file.go|file.c|file.h>`, `dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]` (data-flow analyses over Rust, Python, or Go CFGs, optionally persisted to a fact store), `calls <crate-root.rs|script.py|file.go> [--db <path>] [--callers-of NAME]` (Rust crate, Python project, or Go package call graph, optionally persisted; callers-of traversal query), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `versions <dir> [--db <path>]` (declared language/toolchain version detection, optionally persisted as `language_version` facts), `diff <dir-a> <dir-b>` (semantic diff between revisions), `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores), and `version` subcommands
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
-- **Maturity:** Skeleton
+- **Maturity:** Partial
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)
 
 ### `tests/fixtures/vertical-slice/`
@@ -50,6 +50,11 @@ This document provides an atlas of the repository's directories and subsystems. 
 - **Purpose:** Small Go module exercising the Go frontend and call graph — `go.mod` module mapping, a `main` package calling into `internal/transform` via an import binding, a struct method, and stdlib calls that stay unresolved
 - **Maturity:** Implemented
 
+### `tests/fixtures/c-sample/`
+
+- **Purpose:** Small C project exercising the C frontend — `src/main.c` entry point with `#include`s and a static helper, `src/transform.c` with a pointer-returning transform function, `include/transform.h` with include guards, a struct tag, and a prototype
+- **Maturity:** Implemented
+
 ### `tests/fixtures/vertical-slice-r2/`
 
 - **Purpose:** Pinned second revision of the vertical-slice fixture for semantic-diff tests (roadmap 1.10)
@@ -63,7 +68,7 @@ This document provides an atlas of the repository's directories and subsystems. 
 
 ## Intended structure
 
-When implementation begins, the repository is expected to contain:
+The repository currently contains the following layout; labels indicate implementation status rather than whether the directory is planned.
 
 ```
 strata/
@@ -80,15 +85,15 @@ strata/
 │   ├── research/          # Research notes
 │   ├── glossary.md        # Terminology
 │   └── risks-and-unknowns.md  # Risks and open questions
-├── core/                  # Rust core platform (proposed)
-├── frontends/             # Language frontends (Rust Tier 1-2 implemented)
+├── core/                  # Rust core platform (partial)
+├── frontends/             # Language frontends (Rust/Python/Go/C partial)
 ├── analysis/              # Analysis engines (proposed)
 ├── storage/               # Storage clients and adapters (proposed)
-├── concepts/              # Concept definitions (proposed)
-├── cli/                   # Command-line interface (skeleton implemented)
+├── concepts/              # Concept definitions (proposed; builtins live in core::concepts)
+├── cli/                   # Command-line interface (partial)
 ├── language-server/       # LSP implementation (proposed)
 ├── plugins/               # Plugin system and plugins (proposed)
-├── tests/                 # Test suites and fixtures (proposed)
+├── tests/                 # Test suites and fixtures (partial)
 ├── corpus/                # Real-project test corpus (proposed)
 └── tools/                 # Utility tools and scripts (proposed)
 ```
@@ -129,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-06 (C frontend: `frontends::c`, `strata symbols <file.c|file.h>`, C semantic models in concepts/diff)
 2026-12-06 (Rust call graph: `frontends::callgraph`, `rust::RustFile::call_sites`, `cli::calls`, `strata calls`, `call_edge` facts)
 2026-12-06 (Python call graph: `frontends::python_project`, `python::PythonFile::{imports,call_sites}`, `strata calls <script.py>`)
 2026-12-06 (Python call evidence in concept profiles: `cli::concepts::python_call_evidence`)

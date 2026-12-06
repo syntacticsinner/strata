@@ -1,6 +1,6 @@
 # Architecture Overview
 
-This document describes the intended architecture of Strata. All architecture described here is **proposed**, not implemented.
+This document describes the intended architecture of Strata. The technical blueprint proposes this direction; parts of it are implemented, and unmarked sections remain proposed.
 
 ## High-level vision
 
@@ -149,7 +149,7 @@ The following questions remain open and should be resolved during implementation
 
 ## Evidence basis
 
-This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store, graph library, Rust/Python/Go frontends); most of this document remains proposed.
+This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store, graph library, Rust/Python/Go/C frontends); most of this document remains proposed.
 
 ## Last updated
 

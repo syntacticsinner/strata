@@ -1,6 +1,6 @@
 # Decision: Library + CLI Workspace, Commit Cargo.lock
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-06
 
 ## Context and forces
@@ -46,8 +46,7 @@ CLI binaries**:
 
 ## Evidence basis
 
-Decision made during pre-implementation review on 2026-12-06. No implementation
-exists yet; revisit if the workspace structure proves awkward.
+Decision made during pre-implementation review on 2026-12-06 and implemented as the Cargo workspace containing `strata-core`, `strata-frontends`, and `strata-cli`.
 
 ## Last updated
 

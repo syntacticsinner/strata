@@ -1,6 +1,6 @@
 # Audit Template
 
-This document provides a template for conducting audits. All is **proposed**, not implemented.
+This document provides a template for conducting audits. It is audit-process guidance.
 
 ## Audit template
 
@@ -282,7 +282,7 @@ Updated in findings-index.md; issues created in tracker
 
 ## Evidence basis
 
-This template is based on software audit best practices. No audits have been performed yet.
+This template is based on software audit best practices. One audit has been recorded; use `findings-index.md` for current finding status.
 
 ## Last updated
 

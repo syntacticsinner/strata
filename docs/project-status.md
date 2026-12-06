@@ -4,9 +4,9 @@ Current state of the Strata repository as of 2026-12-06.
 
 ## Summary
 
-**Status:** Phase 1 vertical slice complete — all roadmap items 1.1–1.11 done; Phase 2 expansion underway (Rust, Python, and Go call graphs and data-flow analyses, Cargo.toml/CMakeLists.txt parsing, a Go frontend, and the canonical cross-language semantic model implemented)
+**Status:** Phase 1 vertical slice complete — all roadmap items 1.1–1.11 done; Phase 2 expansion underway (Rust, Python, Go, and C frontends, call graphs and data-flow analyses, Cargo.toml/CMakeLists.txt parsing, language/toolchain version detection, fact export/import, the canonical cross-language semantic model, configuration variants, and `strata.toml` project configuration implemented)
 
-The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The Phase 1 vertical slice is complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, data-flow analyses over Rust and Python CFGs (reaching definitions, liveness, dead-store detection, use-def chains), and an executable concept system are implemented. Phase 2 has added Rust, Python, and Go call graphs, Rust+Python+Go data-flow analyses, Cargo.toml and CMakeLists.txt parsing, language/toolchain version detection, fact export/import, the canonical language semantic model (`core::semantic_model`) that all frontends lower into, and a variant dimension tagging facts by configuration with exact and constraint-satisfaction queries (`core::variant`). All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
+The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The Phase 1 vertical slice is complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, data-flow analyses over Rust and Python CFGs (reaching definitions, liveness, dead-store detection, use-def chains), and an executable concept system are implemented. Phase 2 has added Rust, Python, Go, and C frontends, Rust+Python+Go call graphs and data-flow analyses, Cargo.toml and CMakeLists.txt parsing, language/toolchain version detection, fact export/import, the canonical language semantic model (`core::semantic_model`) that all frontends lower into, and a variant dimension tagging facts by configuration with exact and constraint-satisfaction queries (`core::variant`). All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
 
 ## What exists today
 
@@ -24,11 +24,11 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - Research on real-world corpus projects (flagship open-source repos per ecosystem for the testing corpus: Linux, Firefox/Thunderbird, Kubernetes, VS Code, Proton repos, etc., with sizes and build systems) completed — [`research/real-world-corpus-projects.md`](research/real-world-corpus-projects.md)
 - Rust toolchain (Cargo workspace) and GitHub Actions CI
 - Repository scanner (`strata-core::scan`) with language detection
-- CLI skeleton (`strata scan <path>`, `strata version`)
+- CLI with repository scanning, build-model commands, symbols, data-flow analyses, call graphs, concepts/query, semantic diff, version detection, fact export/import, project config display, and version reporting
 
 ## What is implemented
 
-- **Cargo workspace:** `core/` (strata-core library) and `cli/` (strata-cli binary), edition 2021, Apache-2.0
+- **Cargo workspace:** `core/` (strata-core library), `frontends/` (strata-frontends library), and `cli/` (strata-cli library plus `strata` binary), edition 2021, Apache-2.0
 - **Repository scanning:** recursive file discovery with extension-based language detection, deterministic ordering, skips `.git`/`target`/`node_modules`, honors per-directory `.gitignore`/`.ignore` files (deeper and `.ignore` take precedence, `!` whitelists apply) plus `strata.toml` `[scan] extra_excludes` gitignore-style patterns, exposed via `strata scan`
 - **Makefile build-model parsing:** `core::build` parses a documented Makefile subset into targets, prerequisites, recipes, and variables with `$(VAR)` expansion and configuration overrides (`strata build <makefile> --set K=V`)
 - **Cargo manifest parsing:** `core::cargo` parses a documented Cargo.toml subset into package metadata, workspace members, targets (explicit tables + auto-discovery with `auto*` flags), dependencies (normal/dev/build, target-specific, optional, path/git/workspace sources — `workspace = true` specs resolve one level against the nearest `[workspace.dependencies]`/`[workspace.package]`, marked `workspace_inherited`), and features plus target `required-features` gating; exposed via `strata cargo <manifest>`
@@ -37,25 +37,26 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - **Source and generated-artifact mappings:** `core::build` detects generated files from recipes (output redirection patterns), tracks generator identity, inputs, configuration variables, and line-based range mappings; exposed via `strata generated <makefile>`
 - **Typed fact store with provenance:** `core::fact_store` provides SQLite-backed storage for typed facts (files, symbols, build targets, generated artifacts, data-flow results, call edges, concept classifications, language/toolchain versions) with provenance tracking (source, producer, configuration, assumptions); basic insertion and query APIs implemented; `export_facts`/`import_facts` provide lossless row-level portability, exposed via `strata export`/`strata import`
 - **Call/dependency graph:** `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path); `core::build` extracts dependency graphs from Makefile targets; `frontends::callgraph` builds a Rust call graph — `RustFile::call_sites` extracts call expressions per function and `RustProject::call_graph` resolves them via the module tree and `use` imports (unresolved sites recorded, not guessed); exposed via `strata calls <crate-root.rs> [--db] [--callers-of]` with `call_edge` fact persistence. `frontends::python_project::PythonProject` provides the Python equivalent: `PythonFile::imports`/`call_sites` extract structured imports and per-function calls, the project discovers `.py` files under the script's directory as a dotted module map, and `PythonProject::call_graph` resolves `import`/`from`-imports (incl. relative imports), same-file functions, `self.`/`cls.` methods, `Class.method`, and module-attribute calls; exposed via `strata calls <script.py>` with `call_edge` facts under a `python-call-graph` producer. `frontends::go_project::GoProject` provides the Go equivalent: nearest-`go.mod` module mapping, transitive import following, and a call graph resolving same-package functions, `pkg.F()` import bindings, and `Type.M()`/`pkg.Type.M()` method expressions; exposed via `strata calls <file.go>` with `call_edge` facts under a `go-call-graph` producer. Go symbols, doc comments, `package main` entry-point detection, and resolved call edges feed concept-classification `calls`/`called_by` profile evidence alongside Rust and Python
-- **Data-flow analysis (reaching definitions + liveness):** `core::dataflow` provides a language-agnostic per-function CFG (`FunctionGraph`), a reaching-definitions engine, liveness producing per-block live variable sets, dead-store detection (a definition whose value is never used on any path, derived from may-liveness), and use-def chains (def→uses inversion of reaching definitions); `frontends::rust::cfg` lowers Rust function bodies (incl. `impl` methods) and `frontends::python::cfg` lowers Python `function_definition`s (incl. methods and nested functions) to CFGs, each with a documented supported subset; results stored as `reaching_definition`/`liveness`/`dead_store`/`use_def_chain` facts with provenance and exposed via `strata dataflow <file.rs|file.py> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]`
+- **Data-flow analysis (reaching definitions, liveness, dead stores, use-def chains):** `core::dataflow` provides a language-agnostic per-function CFG (`FunctionGraph`), a reaching-definitions engine, may-liveness producing per-block live variable sets, dead-store detection (a definition whose value is never used on any path, derived from may-liveness), and use-def chains (def→uses inversion of reaching definitions); `frontends::rust::cfg` lowers Rust function bodies (incl. `impl` methods), `frontends::python::cfg` lowers Python `function_definition`s (incl. methods and nested functions), and `frontends::go::cfg` lowers Go function/method bodies to CFGs, each over a documented supported subset; results are stored as `reaching_definition`/`liveness`/`dead_store`/`use_def_chain` facts with provenance and exposed via `strata dataflow <file.rs|file.py|file.go> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]`
 - **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md)); `tests/fixtures/vertical-slice-r2/` is a pinned second revision for semantic-diff tests
 - **Rust frontend (Tier 1–3-lite):** `strata-frontends::rust` parses Rust via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges; `strata-frontends::project` (`RustProject`) builds the crate module tree from `mod` declarations and resolves `use` paths (`crate::`/`self::`/`super::`, globs, braced groups) to files and symbols, tracking unresolved (e.g. generated) modules
 - **Python frontend (Tier 1–3-lite):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges, structured `imports()`, and per-function `call_sites()` with class/nesting containers; `strata-frontends::python_project` (`PythonProject`) discovers `.py` modules under a script's directory, resolves `import`/`from`-imports (absolute, aliased, relative), and builds a call graph; `strata-frontends::python::cfg` lowers Python function bodies to CFGs (assignments/walrus/augmented, `if`/`elif`/`else`, `for`/`else`, `while`/`else`, `try`/`except`/`else`/`finally`, `with ... as`, `match`, imports-as-defs, parameters with defaults) for the shared data-flow analyses
 - **Go frontend (Tier 1–2):** `strata-frontends::go` parses Go via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges (package clause, functions, methods with receiver types, struct/interface/type specs, per-name const/var), structured `imports()` (single, grouped, aliased, dot, blank), and per-function/method `call_sites()` (selector calls as `Callee::Method`, func-literal calls attributed to the enclosing function); exposed via `strata symbols <file.go>`; fixture at `tests/fixtures/go-sample/`. `strata-frontends::go_project` (`GoProject`) finds the nearest `go.mod`, maps module imports to directories, follows them transitively, and builds a call graph resolving same-package calls, `pkg.F()` via import bindings, and `Type.M()`/`pkg.Type.M()` method expressions; exposed via `strata calls <file.go>` (`call_edge` facts, `go-call-graph` producer); Go symbols and call edges also feed concept classification. `strata-frontends::go::cfg` lowers Go function/method bodies to CFGs — `:=`/`=`/op-assign/`++`/`--`, sends, `if`/`else if`/`else` with initializers, all `for` forms (3-clause, condition, infinite, `range`), `switch`/type-switch/`select`, `go`/`defer`, `break`/`continue`, `var`/`const` specs, receivers and parameters as entry defs — so all four shared data-flow analyses (reaching definitions, liveness, dead stores, use-def chains) run on `.go` via `strata dataflow <file.go>` with `GO_CFG_ASSUMPTIONS` provenance
-- **Canonical language semantic model:** `core::semantic_model` defines the semantic fabric's language semantic model — `SemanticFile` aggregates symbols, normalized `Import`s (module path, member names, relative-import level, wildcard, alias, range), call sites, comments, and derived `file_doc`/`symbol_docs`. All three frontends lower into it via `semantic_model()`; `frontends::model` re-exports the shared types (`Symbol`, `TextRange`, `Comment`, `Callee`, `CallSite`, `FunctionCalls`) and provides `range_of`. Rust `use` trees expand to single paths lowered as `from <prefix> import <last segment>`; `PyImport`/`GoImport` are replaced by the canonical `Import`. `strata concepts` builds `EntityProfile`s and `strata diff` builds snapshots exclusively from `SemanticFile` (diff now includes Go symbols). Decision: [`decisions/canonical-semantic-model.md`](decisions/canonical-semantic-model.md)
+- **C frontend (Tier 1–2):** `strata-frontends::c` parses C via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges (functions incl. pointer-returning declarators like `int *f(void)`, function-pointer declarators like `int (*fp)(int)` classified as variables, named struct/union/enum definitions, typedefs with kind inference, `#define` macros, enum constants, file-scope variables; declarations inside `#if`/`#ifdef` chains count as file-scope), structured `imports()` for `#include` directives, and per-function `call_sites()` (identifier callees as `Callee::Path`, `a.b`/`a->b` selector callees as `Callee::Method`); exposed via `strata symbols <file.c|file.h>`; fixture at `tests/fixtures/c-sample/`; C `SemanticFile`s feed concept classification and semantic diff. `#include_next`, preprocessor conditionals, and cross-file/header resolution are not modeled
+- **Canonical language semantic model:** `core::semantic_model` defines the semantic fabric's language semantic model — `SemanticFile` aggregates symbols, normalized `Import`s (module path, member names, relative-import level, wildcard, alias, range), call sites, comments, and derived `file_doc`/`symbol_docs`. All four frontends lower into it via `semantic_model()`; `frontends::model` re-exports the shared types (`Symbol`, `TextRange`, `Comment`, `Callee`, `CallSite`, `FunctionCalls`) and provides `range_of`. Rust `use` trees expand to single paths lowered as `from <prefix> import <last segment>`; `PyImport`/`GoImport` are replaced by the canonical `Import`. `strata concepts` builds `EntityProfile`s and `strata diff` builds snapshots exclusively from `SemanticFile` (diff now includes Go symbols). Decision: [`decisions/canonical-semantic-model.md`](decisions/canonical-semantic-model.md)
 - **Variant dimension:** `core::variant` defines a canonical configuration variant — optional `platform`, `build_type`, `features` set, and named `versions` — with deterministic canonical-string encoding, `allows` constraint-satisfaction, and `agnostic()` (holds everywhere). `FactStore` stores facts tagged by variant (`insert_with_variant`; `variant` column with automatic migration for pre-existing stores), filters via `query_by_type_for_variant` (exact canonical match; legacy NULL rows match agnostic), supports `query_by_type_for_configuration` (constraint satisfaction via `Variant::allows`; legacy NULL rows treated as agnostic), validates/normalizes variants on `import_facts`, exposes `fact_types()` for discovery, and preserves variants losslessly through `export_facts`/`import_facts` and `strata export`/`strata import`. The `--variant <canonical-json>` flag on `strata versions`/`dataflow`/`calls`/`concepts` tags stored facts with a user-supplied variant; `core::cfgexpr` parses Rust/Cargo `cfg(...)` predicates, `Variant::merge` conjoins variants, and `strata dataflow <file.rs>` merges `--variant` with each function's `#[cfg]` gates (including enclosing items, `cfg_attr`-applied `cfg`s — the `cfg_attr` guard is not modeled — and inner `#![cfg]` attributes on enclosing modules/crate roots). Build-configuration derivation and other producers remain follow-up work. Decision: [`decisions/variant-dimension.md`](decisions/variant-dimension.md)
 - **Per-project configuration (`strata.toml`):** `core::config` discovers the nearest `strata.toml` by upward search (stops at VCS root), parses schema v1 (`[scan] extra_excludes` gitignore-style patterns via the `ignore` crate, `[analysis] default_variant`, `root` marker; unknown keys warn), and `scan_repository_filtered` applies exclusions in `strata scan`, `concepts`, `query`, and `diff`. `strata config <dir>` prints the discovered config; `analysis.default_variant` is the default fact-tagging variant when `--variant` is absent; config path + content fingerprint are recorded in fact provenance across producers. Decision: [`decisions/per-project-config-file.md`](decisions/per-project-config-file.md)
-- **`strata symbols <file>`:** prints symbols for `.rs`, `.py`, and `.go` files
+- **`strata symbols <file>`:** prints symbols for `.rs`, `.py`, `.go`, `.c`, and `.h` files
 - **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
-- **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, a built-in `data-transformer` concept (v3, with `Calls`/`CalledBy` supporting evidence from resolved Rust and Python call-graph edges), and `query` for concept-to-code navigation (`EntityLocation` → `file:lines` + evidence chain); `strata concepts <dir> [--db <path>]` builds profiles from scan + canonical `SemanticFile`s + Makefile build model + Rust call graphs and persists `concept_classification` facts; `strata query <dir>` drills from a concept to source locations
+- **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, a built-in `data-transformer` concept (v3, with `Calls`/`CalledBy` supporting evidence from resolved Rust, Python, and Go call-graph edges), and `query` for concept-to-code navigation (`EntityLocation` → `file:lines` + evidence chain); `strata concepts <dir> [--db <path>]` builds profiles from scan + canonical `SemanticFile`s + Makefile build model + Rust/Python/Go call graphs and persists `concept_classification` facts; `strata query <dir>` drills from a concept to source locations
 - **Semantic diff:** `core::diff` compares `SemanticSnapshot`s (symbol signatures, build targets, generated artifacts, concept classifications) between two revisions; `strata diff <dir-a> <dir-b>` reports added/removed/modified entities; `Symbol.signature` (normalized params + return type) added to both frontends
 - **Test suite (Phase 1 complete):** co-located unit tests in every module plus `cli/tests/integration.rs` end-to-end pipeline tests; `cli` split into lib (`strata_cli`) + thin binary for testability; CI runs `cargo test` on every PR
 
-Everything else described below remains proposed.
+Everything not listed above remains proposed unless a partial increment is noted in the relevant architecture or roadmap document.
 
-## What is proposed
+## What is proposed or only partially implemented
 
-The technical blueprint proposes a comprehensive software-understanding platform with the following major components:
+The technical blueprint proposes a comprehensive software-understanding platform with the following major components. Several now have partial implementations described above; the remainder is still proposed.
 
 ### Core platform (proposed)
 - Rust-based orchestration, file and project models, durable identifiers
@@ -79,16 +80,16 @@ The technical blueprint proposes a comprehensive software-understanding platform
 - Concept model (roles, responsibilities, protocols, architecture)
 - Historical model (changes to structure, facts, concepts over time)
 
-### Storage and query (proposed)
+### Storage and query (partially implemented, mostly proposed)
 - Immutable, content-addressed artifacts for parser outputs
-- Relational store for normalized entities, configurations, diagnostics
+- Relational store for normalized entities, configurations, diagnostics (SQLite fact store exists; broader relational model proposed)
 - Graph indexes for reachability and dependency traversal
 - Columnar or analytics storage for aggregate metrics
 - Search index for identifiers and symbol lookup
 - Object store for large raw artifacts
 
-### Analysis engines (proposed)
-- Control-flow and data-flow analysis
+### Analysis engines (partially implemented, mostly proposed)
+- Control-flow and data-flow analysis (implemented for documented Rust/Python/Go CFG subsets)
 - Abstract interpretation
 - Context and path sensitivity
 - Symbolic execution and constraint solving
@@ -97,8 +98,8 @@ The technical blueprint proposes a comprehensive software-understanding platform
 - Statistical ranking
 - Analysis orchestration with typed passes
 
-### Higher-level concepts (proposed)
-- Executable concept definitions with evidence requirements
+### Higher-level concepts (partially implemented, mostly proposed)
+- Executable concept definitions with evidence requirements (one built-in concept implemented)
 - Explainable inference with supporting and counterevidence
 - Multiple roles and contexts for entities
 - Evolvable concept definitions with test suites
@@ -115,8 +116,8 @@ The technical blueprint proposes a comprehensive software-understanding platform
 - Quantitative summaries
 - Multiple presentation modes (CLI, editor, graph explorer, APIs)
 
-### Tool interfaces (proposed)
-- CLI for indexing, analysis, baseline comparisons
+### Tool interfaces (partially implemented, mostly proposed)
+- CLI for indexing, analysis, baseline comparisons (implemented for the current command set)
 - Language server and editor integration
 - Graph and query explorer
 - APIs and plugin SDK
@@ -127,7 +128,7 @@ The technical blueprint proposes a comprehensive software-understanding platform
 - Deterministic outputs
 - Graceful failure handling
 
-### Testing infrastructure (proposed)
+### Testing infrastructure (partially implemented, mostly proposed)
 - Frontend test suites per language
 - Analysis tests with positive/negative/ambiguous cases
 - Differential testing against compilers
@@ -154,30 +155,19 @@ The following areas require investigation during implementation:
 ## Known gaps
 
 1. **Build-model coverage is a Makefile + Cargo.toml + CMakeLists.txt subset:** No other build systems yet; unsupported Make constructs (`include`, conditionals, pattern rules) are rejected; Cargo parsing resolves workspace inheritance one level deep (dependency sources/features/optional and `package.version`; members/exclude verification, `package.workspace` rename keys, and other inherited package fields like `edition`/`license` remain unmodeled) and ignores patches and profiles; CMake parsing does not evaluate configure-time conditionals, generator expressions, or `include()`/`add_subdirectory()`
-2. **Language frontends are early:** Rust frontend covers Tier 1–3-lite (no type information or build-variant awareness); Python covers Tier 1–2 only
+2. **Language frontends are early:** Rust, Python, and Go cover Tier 1–3-lite for the implemented resolution subsets and C covers Tier 1–2 (no type information or build-variant-aware semantics for any language); all other languages remain unimplemented
 3. **Fact store is minimal:** SQLite-based storage with basic fact types and queries; no graph indexes, no content-addressed caching, no schema evolution, no incremental invalidation
-4. **Call graph coverage is syntax-directed:** Rust call graph resolves same-file functions, `use` imports, `crate::`/`self::`/`super::` paths, `Type::method`, `self.method`, `use ... as` function aliases, and crate-module `use m::*` globs (visibility unchecked); external crates, other receivers, module aliases, and macro invocations are unresolved. The Python call graph resolves project-local modules via `import`/`from`-imports (incl. relative imports and aliases), same-file functions, `self.`/`cls.` methods, `Class.method`, and `module.function` paths; stdlib/external modules, star imports, dynamic imports, class constructors, arbitrary receivers, and calls in class bodies are unresolved (the script's directory is treated as one module namespace — a `sys.path` approximation). Concept classification consumes resolved call edges from both languages via `calls`/`called_by` profile fields, and the builtin uses both `Calls` and `CalledBy` predicates (v3)
-5. **Data-flow analyses are narrow:** Reaching definitions, block-granularity liveness, dead-store detection, and use-def chains work on Rust and Python, each over a documented CFG subset (Rust: no closures, `?` edges, labeled jumps, destructuring assignment, format-string captures; Python: lambdas/nested scopes/decorators skipped, `try`/`except` approximated, `match` pattern bindings unmodeled, comprehension targets not defs); variable identity is by name only; liveness/dead-store results are block- and statement-granularity (no per-expression live sets); Rust enum-variant constructor calls and Python type annotations are counted as variable uses by the frontends; dead stores are reported only when dead on every path (may-liveness)
+4. **Call graph coverage is syntax-directed:** Rust call graph resolves same-file functions, `use` imports, `crate::`/`self::`/`super::` paths, `Type::method`, `self.method`, `use ... as` function aliases, and crate-module `use m::*` globs (visibility unchecked); external crates, other receivers, module aliases, and macro invocations are unresolved. The Python call graph resolves project-local modules via `import`/`from`-imports (incl. relative imports and aliases), same-file functions, `self.`/`cls.` methods, `Class.method`, and `module.function` paths; stdlib/external modules, star imports, dynamic imports, class constructors, arbitrary receivers, and calls in class bodies are unresolved (the script's directory is treated as one module namespace — a `sys.path` approximation). The Go call graph resolves same-package functions, `pkg.F()` import bindings, and `Type.M()`/`pkg.Type.M()` method expressions; stdlib/external imports, variable method calls, dot/blank imports, function values, builtins, and conversions remain unresolved. Concept classification consumes resolved call edges from all three languages via `calls`/`called_by` profile fields, and the builtin uses both `Calls` and `CalledBy` predicates (v3)
+5. **Data-flow analyses are narrow:** Reaching definitions, block-granularity may-liveness, dead-store detection, and use-def chains work on Rust, Python, and Go, each over a documented CFG subset (Rust: no closures, `?` edges, labeled jumps, destructuring assignment, format-string captures; Python: lambdas/nested scopes/decorators skipped, `try`/`except` approximated, `match` pattern bindings unmodeled, comprehension targets not defs; Go: func literals separate, type expressions unmodeled, `select`/`switch` approximations, `goto`/labeled jumps unmodeled); variable identity is by name only; liveness/dead-store results are block- and statement-granularity (no per-expression live sets); Rust enum-variant constructor calls, Python type annotations, and Go type expressions are counted as variable uses by the frontends where applicable; dead stores are reported only when dead on every path (may-liveness)
 6. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
 7. **No release automation:** Research completed, implementation deferred until first release
-8. **Concept system is minimal:** One built-in concept (`data-transformer` v2) evaluated over file and function entities; role evidence is name/doc keyword heuristics, Makefile stage mentions, and resolved call-graph edges (Rust and Python) via `calls`/`called_by` profile fields feeding `Calls`/`CalledBy` predicates (unresolved calls are not used by the builtin); definitions are in-code rather than versioned data files; no concept relationships, human confirmation, or discovery
-9. **Semantic diff is entity-level:** Compares symbol signatures, build targets, generated artifacts, and concept classifications; function bodies, intra-file structure, and symbols from languages without a frontend are not modeled (Rust, Python, and Go symbols are extracted via the canonical semantic model)
-10. **No audit history:** No audits have been performed (nothing substantial to audit yet)
+8. **Concept system is minimal:** One built-in concept (`data-transformer` v3) evaluated over file and function entities; role evidence is name/doc keyword heuristics, Makefile stage mentions, and resolved call-graph edges (Rust, Python, and Go) via `calls`/`called_by` profile fields feeding `Calls`/`CalledBy` predicates (unresolved calls are not used by the builtin); definitions are in-code rather than versioned data files; no concept relationships, human confirmation, or discovery
+9. **Semantic diff is entity-level:** Compares symbol signatures, build targets, generated artifacts, and concept classifications; function bodies, intra-file structure, and symbols from languages without a frontend are not modeled (Rust, Python, Go, and C symbols are extracted via the canonical semantic model)
+10. **Audit coverage is still early:** One targeted scaling/architecture review exists (`docs/audits/2026-12-06-scaling-architecture-review.md`); no repository-baseline, release-readiness, or longitudinal audit has been performed
 
 ## Next priorities
 
-The technical blueprint recommends starting with a vertical slice through one complex project:
-
-1. Establish basic project structure (language-specific build files, directory layout)
-2. Implement repository and build discovery for a sample project
-3. Implement two language frontends at different semantic depths
-4. Implement source and generated-artifact mappings
-5. Implement a typed fact store with provenance
-6. Implement a call/dependency graph and one data-flow analysis
-7. Implement a workflow-level concept definition
-8. Implement a query from high-level concept to supporting code
-9. Implement version-to-version semantic comparison
-10. Create a test suite with positive, negative, and ambiguous cases
+The original Phase 1 vertical-slice sequence is complete. Current priorities are the Phase 2 increments in [`development/implementation-roadmap.md`](development/implementation-roadmap.md): deepen Rust/Python/Go semantics and add languages, expand data-flow and other analyses, improve storage/query capabilities, extend build-system coverage, and build out CLI/tooling and the semantic fabric.
 
 See [`development/implementation-roadmap.md`](development/implementation-roadmap.md) for a detailed breakdown.
 
@@ -191,10 +181,7 @@ See [`development/implementation-roadmap.md`](development/implementation-roadmap
 
 ## Evidence basis
 
-This status document is based on:
-- Direct inspection of the repository (empty directory structure)
-- Review of the accompanying technical blueprint
-- No execution of project commands (none exist)
+This status document is based on direct inspection of the Cargo workspace, CLI, core/frontend modules, fixtures, CI configuration, and documentation on 2026-12-06.
 
 ## Last updated
 

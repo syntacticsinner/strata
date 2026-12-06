@@ -9,7 +9,7 @@ This directory contains detailed documentation for the Strata project. For a qui
 - [`../README.md`](../README.md) — Project overview and quick start
 - [`../AGENTS.md`](../AGENTS.md) — Concise instructions for AI agents
 - [`project-status.md`](project-status.md) — Current state, maturity, and known gaps
-- [`repository-map.md`](repository-map.md) — Directory and subsystem atlas (when populated)
+- [`repository-map.md`](repository-map.md) — Directory and subsystem atlas
 
 ### Architecture
 
@@ -36,6 +36,12 @@ This directory contains detailed documentation for the Strata project. For a qui
 - [`decisions/core-platform-language.md`](decisions/core-platform-language.md) — Decision to use Rust for the core platform
 - [`decisions/no-universal-ir.md`](decisions/no-universal-ir.md) — Decision to use multiple representations instead of a single universal IR
 - [`decisions/evidence-first.md`](decisions/evidence-first.md) — Decision to make evidence, provenance, and uncertainty first-class
+- [`decisions/canonical-semantic-model.md`](decisions/canonical-semantic-model.md) — Canonical language semantic model schema
+- [`decisions/variant-dimension.md`](decisions/variant-dimension.md) — Variant/configuration dimension for facts
+- [`decisions/branching-strategy.md`](decisions/branching-strategy.md) — Branching strategy and git workflow
+- [`decisions/project-type.md`](decisions/project-type.md) — Project type and Cargo workspace layout
+- [`decisions/sample-project.md`](decisions/sample-project.md) — Sample project for the Phase 1 vertical slice
+- [`decisions/per-project-config-file.md`](decisions/per-project-config-file.md) — Per-project `strata.toml` configuration
 
 ### Audits
 
@@ -44,7 +50,7 @@ This directory contains detailed documentation for the Strata project. For a qui
 - [`audits/audit-types.md`](audits/audit-types.md) — Audit types and their purposes
 - [`audits/audit-template.md`](audits/audit-template.md) — Template for conducting audits
 - [`audits/finding-format.md`](audits/finding-format.md) — Format for recording findings
-- [`audits/findings-index.md`](audits/findings-index.md) — Tracked findings (when populated)
+- [`audits/findings-index.md`](audits/findings-index.md) — Tracked findings and resolution status
 
 ### Research
 
@@ -81,4 +87,4 @@ Documentation should be updated when:
 
 ## Last verified
 
-This documentation structure was created on 2026-12-06 for a greenfield repository. No implementation exists yet.
+This documentation structure was created on 2026-12-06. The repository now contains the Phase 1 vertical slice and early Phase 2 increments; use [`project-status.md`](project-status.md) for the current implementation state.

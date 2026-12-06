@@ -16,6 +16,7 @@ use strata_core::dataflow::reaching_definitions;
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language};
 use strata_core::variant::Variant;
+use strata_frontends::c::CFile;
 use strata_frontends::model::SymbolKind;
 use strata_frontends::rust::{cfg::function_graphs, RustFile};
 
@@ -192,6 +193,33 @@ fn call_graph_resolves_fixture_edges() {
         f,
         Fact::CallEdge { callee: Some(c), .. } if c.ends_with("format_name")
     )));
+}
+
+#[test]
+fn c_frontend_fixture_end_to_end() {
+    let root = fixture("c-sample");
+
+    // Scan: .c and .h files are inventoried as C.
+    let repo = scan::scan_repository(&root).unwrap();
+    assert_eq!(repo.files_with_language(Language::C).count(), 3);
+
+    // Symbols: functions, a struct tag, macros, and a prototype.
+    let main = CFile::parse(&root.join("src/main.c")).unwrap();
+    let symbols = main.symbols();
+    let main_fn = symbols
+        .iter()
+        .find(|s| s.kind == SymbolKind::Function && s.name == "main")
+        .expect("main function");
+    assert_eq!(main_fn.signature, "int (void)");
+
+    // Concepts/diff consume the canonical semantic model for C files.
+    let classifications = concepts::classify_repository(&root).unwrap();
+    assert!(classifications
+        .iter()
+        .any(|c| c.entity.id == "function:src/main.c::main"));
+    assert!(classifications
+        .iter()
+        .any(|c| c.entity.id == "function:src/transform.c::transform_record"));
 }
 
 #[test]

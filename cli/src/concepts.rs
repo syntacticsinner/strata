@@ -29,6 +29,7 @@ use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
 use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
 use strata_core::variant::Variant;
+use strata_frontends::c::CFile;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
@@ -469,6 +470,7 @@ pub(crate) fn semantic_file_for(abs: &Path, language: Language) -> Option<Semant
         Language::Rust => RustFile::parse(abs).ok().map(|f| f.semantic_model()),
         Language::Python => PythonFile::parse(abs).ok().map(|f| f.semantic_model()),
         Language::Go => GoFile::parse(abs).ok().map(|f| f.semantic_model()),
+        Language::C => CFile::parse(abs).ok().map(|f| f.semantic_model()),
         _ => None,
     }
 }
@@ -488,6 +490,9 @@ fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool 
                     .iter()
                     .any(|s| s.kind == SymbolKind::Function && s.name == "main")
         }
+        Language::C => symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         _ => false,
     }
 }

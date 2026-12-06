@@ -1,6 +1,6 @@
 # Development Lifecycle
 
-This document describes the development lifecycle for working on Strata. All is **proposed**, not implemented.
+This document describes the development lifecycle for working on Strata. It is process guidance; implementation state is tracked in `project-status.md`.
 
 ## Overview
 
@@ -166,7 +166,7 @@ After completing a task:
 
 ## Evidence basis
 
-This document is based on software development best practices and the accompanying technical blueprint. No implementation exists to verify these processes.
+This document is based on software development best practices and the accompanying technical blueprint. It is process guidance; the repository now contains the Phase 1 vertical slice and early Phase 2 increments.
 
 ## Last updated
 

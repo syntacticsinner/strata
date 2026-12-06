@@ -1,6 +1,6 @@
 # Storage and Query Architecture
 
-This document describes the storage and query architecture. All is **proposed**, not implemented.
+This document describes the storage and query architecture. A minimal SQLite-backed fact store is implemented; the broader storage layers and query APIs remain **proposed**.
 
 ## Overview
 
@@ -147,6 +147,8 @@ The user should see one coherent project model, not a collection of unrelated ba
 - Transparent routing to appropriate physical storage
 - Consistency guarantees across storage layers
 - Schema management and evolution
+
+**Current implementation (partial):** `core::fact_store::FactStore` provides a SQLite-backed store for typed facts with provenance and variant tags, plus insertion, type queries, exact/configuration-aware variant queries, `fact_types`, and lossless JSON export/import. It does not yet provide the full logical-store routing, graph indexes, content-addressed artifacts, search index, or schema-evolution machinery described below.
 
 ## Query APIs
 
@@ -304,7 +306,7 @@ Support different update scopes:
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. No implementation exists.
+This document is based on the accompanying technical blueprint plus the current `core::fact_store` implementation. The broader storage and query architecture remains proposed.
 
 ## Last updated
 

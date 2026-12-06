@@ -147,7 +147,7 @@ Add other representations as needed for specific use cases.
 
 ## Evidence basis
 
-This decision is based on the technical blueprint's recommendation and general knowledge of universal IR challenges in compiler design. No implementation exists to validate this choice.
+This decision is based on the technical blueprint's recommendation and is partially validated by the canonical `core::semantic_model`, shared CFG/data-flow model, and multiple connected fact representations.
 
 ## Last updated
 

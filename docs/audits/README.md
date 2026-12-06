@@ -140,7 +140,7 @@ See [`finding-format.md`](finding-format.md) for the detailed format.
 
 ## Evidence basis
 
-This audit program is based on software quality best practices and the technical blueprint's recommendations. No audits have been performed yet (repository is empty).
+This audit program is based on software quality best practices and the technical blueprint's recommendations. One targeted architecture review has been recorded in `2026-12-06-scaling-architecture-review.md`; broader audits remain future work.
 
 ## Last updated
 

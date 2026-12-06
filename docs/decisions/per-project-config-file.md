@@ -123,8 +123,9 @@ ignore files above the scan root, are not yet consulted.
   in analyzed repos produce warnings users must learn to read.
 - `strata.toml` inside an analyzed repo is itself scanned as a TOML file
   (harmless, but visible in inventories).
-- Gitignore-style matching without full git semantics (no `.gitignore`
-  file discovery yet, no per-directory pattern files).
+- Gitignore-style matching without full git semantics (global gitignore,
+  `.git/info/exclude`, and ignore files above the scan root are not yet
+  consulted; per-directory `.gitignore`/`.ignore` files are honored).
 
 ### Trade-offs
 

@@ -1,6 +1,6 @@
 # Implementation Planning
 
-This document provides a template for planning implementation tasks. All is **proposed**, not implemented.
+This document provides a template for planning implementation tasks. It is process guidance; implementation state is tracked in `project-status.md`.
 
 ## Planning template
 
@@ -218,7 +218,7 @@ Use Tree-sitter for syntax parsing (Tier 1), then build a simple name resolver f
 
 ## Evidence basis
 
-This document is based on software development best practices. No implementation exists to verify this template.
+This document is based on software development best practices. It is a planning template; implementation state is tracked in `project-status.md` and the roadmap.
 
 ## Last updated
 

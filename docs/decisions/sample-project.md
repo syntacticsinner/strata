@@ -129,7 +129,8 @@ versioned in-repo so semantic-diff tests (item 1.10) can pin two revisions.
 ## Evidence basis
 
 This decision is based on the roadmap's Phase 1 requirements and the open
-unknown in `risks-and-unknowns.md`. No implementation exists yet.
+unknown in `risks-and-unknowns.md`. Implemented as `tests/fixtures/vertical-slice/`
+with the pinned second revision `tests/fixtures/vertical-slice-r2/`.
 
 ## Last updated
 

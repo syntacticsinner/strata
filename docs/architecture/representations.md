@@ -1,6 +1,6 @@
 # Representations
 
-This document describes the multiple representations that Strata will use. All are **proposed**, not implemented.
+This document describes the multiple representations that Strata will use. Unless a section notes partial implementation, the design is **proposed**, not implemented.
 
 ## Overview
 
@@ -67,7 +67,7 @@ Strata uses multiple connected representations rather than a single universal in
 - Compiler integrations should emit normalized facts into this model
 - Different languages may have different semantic depth
 
-**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, and derived documentation. All three frontends (Rust, Python, Go) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md). Types, visibility, overloads, macros, and generics remain unmodeled.
+**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, and derived documentation. All four frontends (Rust, Python, Go, C) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md). Types, visibility, overloads, macros, and generics remain unmodeled.
 
 ### Control-flow model
 
@@ -93,6 +93,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Feeds data-flow analysis
 - Used by concept model for workflow understanding
 - Annotated with source locations from source model
+
+**Current implementation (partial):** `core::dataflow::FunctionGraph` is a language-agnostic per-function CFG; `frontends::rust::cfg`, `frontends::python::cfg`, and `frontends::go::cfg` lower documented function-body subsets into it. Interprocedural flow, exceptions as first-class edges, and richer control-flow queries remain proposed.
 
 **Implementation notes:**
 - May use SSA (Static Single Assignment) internally for analysis
@@ -121,6 +123,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Built from control-flow model and language semantic model
 - Used by concept model for data-centric concepts
 - Supports analysis engines like abstract interpretation
+
+**Current implementation (partial):** `core::dataflow` implements reaching definitions, may-liveness, dead-store detection, and use-def chains over the shared CFG for documented Rust, Python, and Go subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
 
 **Implementation notes:**
 - Precision varies by analysis (flow-insensitive vs. flow-sensitive)
@@ -181,6 +185,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Connects to workflow model for build steps
 - Informs language semantic model (compiler options affect semantics)
 
+**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::cargo` and `core::cmake` parse documented Cargo.toml and CMakeLists.txt subsets. Other build systems and configure-time evaluation remain proposed.
+
 **Implementation notes:**
 - Build systems (CMake, Make, shell scripts) are treated as languages with their own frontends
 - May not be able to evaluate all build scripts statically
@@ -237,6 +243,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Provides human-meaningful labels over technical structures
 - Can be manually curated or automatically inferred
 
+**Current implementation (partial):** `core::concepts` provides executable definitions, explainable classifications, one built-in `data-transformer` concept, and concept-to-code query; `strata concepts`/`strata query` persist and navigate `concept_classification` facts. Concept relationships, discovery, and human confirmation remain proposed.
+
 **Implementation notes:**
 - Concept definitions should be executable and testable
 - Inference should be explainable with supporting and counterevidence
@@ -264,6 +272,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Applies semantic diff to all other models
 - Tracks identity across revisions where possible
 - Informs concept model about stability
+
+**Current implementation (partial):** `core::diff` compares `SemanticSnapshot`s (symbols, build targets, generated artifacts, concept classifications), and `strata diff` builds those snapshots from the canonical semantic model. Broader historical tracking and identity matching remain proposed.
 
 **Implementation notes:**
 - Identity matching across revisions is inherently approximate
@@ -313,7 +323,7 @@ The fabric allows climbing up from code to concepts and drilling down from conce
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. No implementation exists.
+This document is based on the accompanying technical blueprint plus the current implementation: canonical language semantic model, CFG/data-flow subset, Makefile/Cargo/CMake build models, concept classifications/query, and semantic diff. Most other representations remain proposed.
 
 ## Last updated
 

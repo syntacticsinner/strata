@@ -41,13 +41,13 @@ Each decision record should contain:
 
 | Decision | Status | Date | Topic |
 |----------|--------|------|-------|
-| [`core-platform-language.md`](core-platform-language.md) | Proposed | 2026-12-06 | Use Rust for the core platform |
+| [`core-platform-language.md`](core-platform-language.md) | Accepted | 2026-12-06 | Use Rust for the core platform |
 | [`no-universal-ir.md`](no-universal-ir.md) | Accepted | 2026-12-06 | Use multiple representations instead of a universal IR |
 | [`canonical-semantic-model.md`](canonical-semantic-model.md) | Accepted | 2026-12-06 | Canonical language semantic model schema in `core` |
-| [`variant-dimension.md`](variant-dimension.md) | Accepted | 2026-12-07 | Variant/configuration dimension for the fact store |
+| [`variant-dimension.md`](variant-dimension.md) | Accepted | 2026-12-06 | Variant/configuration dimension for the fact store |
 | [`evidence-first.md`](evidence-first.md) | Proposed | 2026-12-06 | Make evidence, provenance, and uncertainty first-class |
 | [`branching-strategy.md`](branching-strategy.md) | Accepted | 2026-12-06 | Branching strategy and git workflow |
-| [`project-type.md`](project-type.md) | Accepted | 2026-12-06 | Project type and licensing |
+| [`project-type.md`](project-type.md) | Accepted | 2026-12-06 | Project type and Cargo workspace layout |
 | [`sample-project.md`](sample-project.md) | Accepted | 2026-12-06 | Sample project for the Phase 1 vertical slice |
 | [`per-project-config-file.md`](per-project-config-file.md) | Accepted | 2026-12-06 | Per-project `strata.toml` configuration file |
 
@@ -88,7 +88,7 @@ Do not retroactively claim that an undocumented choice was formally accepted. If
 
 ## Evidence basis
 
-The initial decision records in this directory are based on the technical blueprint. They are marked as "Proposed" because they have not been formally accepted through implementation and review.
+Decision records are based on the technical blueprint and subsequent implementation. Statuses distinguish accepted direction from proposals that remain unimplemented.
 
 ## Last updated
 
