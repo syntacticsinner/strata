@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use crate::callgraph::{CallEdge, CallGraph};
 use crate::model::{Callee, SymbolKind};
-use crate::python::{PyImport, PythonFile};
+use crate::python::PythonFile;
 
 /// A name bound by an import statement in one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,39 +129,41 @@ impl PythonProject {
             None => return out,
         };
         for import in py_file.imports() {
-            match import {
-                PyImport::Import { module, alias } => {
-                    if let Some(a) = alias {
-                        out.insert(a, Binding::Module(module));
-                    } else if let Some(top) = module.split('.').next() {
-                        out.insert(top.to_string(), Binding::Module(top.to_string()));
-                    }
+            if import.wildcard {
+                continue;
+            }
+            if import.names.is_empty() && import.level == 0 {
+                // Plain `import a.b [as x]`: binds the alias or the first
+                // dotted segment to the module.
+                if let Some(a) = &import.alias {
+                    out.insert(a.clone(), Binding::Module(import.module.clone()));
+                } else if let Some(top) = import.module.split('.').next() {
+                    out.insert(top.to_string(), Binding::Module(top.to_string()));
                 }
-                PyImport::From {
-                    level,
-                    module,
-                    names,
-                    wildcard,
-                } => {
-                    if wildcard {
-                        continue;
+                continue;
+            }
+            // `from <dots><module> import ...`: an empty module with a
+            // nonzero level is a bare relative import (`from . import x`).
+            let module = if import.module.is_empty() {
+                None
+            } else {
+                Some(import.module.as_str())
+            };
+            let Some(base) = self.resolve_from_base(file, import.level, module) else {
+                continue;
+            };
+            for n in &import.names {
+                let candidate = join_module(&base, &n.name);
+                let binding = if self.modules.contains_key(&candidate) {
+                    Binding::Module(candidate)
+                } else {
+                    Binding::Symbol {
+                        module: base.clone(),
+                        name: n.name.clone(),
                     }
-                    let Some(base) = self.resolve_from_base(file, level, module.as_deref()) else {
-                        continue;
-                    };
-                    for (orig, bound) in names {
-                        let candidate = join_module(&base, &orig);
-                        let binding = if self.modules.contains_key(&candidate) {
-                            Binding::Module(candidate)
-                        } else {
-                            Binding::Symbol {
-                                module: base.clone(),
-                                name: orig,
-                            }
-                        };
-                        out.insert(bound, binding);
-                    }
-                }
+                };
+                let bound = n.alias.clone().unwrap_or_else(|| n.name.clone());
+                out.insert(bound, binding);
             }
         }
         out

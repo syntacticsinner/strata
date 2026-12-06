@@ -248,7 +248,7 @@ fn parent_module(module: &str) -> String {
 
 /// Split a trailing `as <ident>` alias off a single use path
 /// (`crate::a::b as c` -> (`crate::a::b`, `Some("c")`)).
-fn split_use_alias(path: &str) -> (&str, Option<String>) {
+pub(crate) fn split_use_alias(path: &str) -> (&str, Option<String>) {
     let trimmed = path.trim();
     if let Some(pos) = trimmed.rfind(" as ") {
         let alias = trimmed[pos + 4..].trim();

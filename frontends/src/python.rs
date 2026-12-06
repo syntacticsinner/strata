@@ -12,11 +12,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::scan::Language;
+use strata_core::semantic_model::{attached_docs, file_doc_text};
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
-    range_of, CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange,
-    Tier,
+    range_of, CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, Position,
+    SemanticFile, Symbol, SymbolKind, TextRange, Tier,
 };
 
 pub mod cfg;
@@ -100,14 +102,15 @@ impl PythonFile {
         out
     }
 
-    /// All import statements in the file, in source order (Tier 2).
+    /// All import statements in the file, in source order (Tier 2),
+    /// lowered to the canonical [`Import`] form.
     ///
     /// Covers `import a.b [as x]`, `from a.b import c [as d]`, and
     /// relative `from . import x` / `from ..pkg import y` forms.
-    /// `from __future__ import ...` is reported as a `From` import of
+    /// `from __future__ import ...` is reported as an import of
     /// `__future__`. Dynamic imports are not expressions in the grammar
     /// and are not covered.
-    pub fn imports(&self) -> Vec<PyImport> {
+    pub fn imports(&self) -> Vec<Import> {
         let mut out = Vec::new();
         let mut stack = vec![self.tree.root_node()];
         while let Some(node) = stack.pop() {
@@ -122,11 +125,13 @@ impl PythonFile {
                     out.push(from_import(&node, &self.source));
                 }
                 "future_import_statement" => {
-                    out.push(PyImport::From {
-                        level: 0,
-                        module: Some("__future__".to_string()),
+                    out.push(Import {
+                        module: "__future__".to_string(),
+                        alias: None,
                         names: from_names(&node, &self.source),
+                        level: 0,
                         wildcard: false,
+                        range: range_of(&node),
                     });
                 }
                 _ => {}
@@ -138,6 +143,31 @@ impl PythonFile {
         }
         out.reverse();
         out
+    }
+
+    /// Lower this file into the canonical [`SemanticFile`] semantic model:
+    /// symbols, imports, call sites, comments, and derived documentation.
+    pub fn semantic_model(&self) -> SemanticFile {
+        let symbols = self.symbols();
+        let comments = self.comments();
+        let symbol_docs = attached_docs(&symbols, &comments);
+        let mut file_doc = file_doc_text(&comments, is_doc_comment);
+        if let Some(module_doc) = python_module_docstring(&self.source) {
+            file_doc = if file_doc.is_empty() {
+                module_doc
+            } else {
+                format!("{module_doc}\n{file_doc}")
+            };
+        }
+        SemanticFile {
+            language: Language::Python,
+            symbols,
+            imports: self.imports(),
+            calls: self.call_sites(),
+            comments,
+            file_doc,
+            symbol_docs,
+        }
     }
 
     /// Call expressions grouped by enclosing `function_definition`.
@@ -158,33 +188,40 @@ impl PythonFile {
     }
 }
 
-/// One import statement binding, normalized across `import` and
-/// `from ... import` forms.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PyImport {
-    /// `import a.b` or `import a.b as x`. `alias` is the `as` name when
-    /// present; without it the bound name is the first dotted segment.
-    Import {
-        module: String,
-        alias: Option<String>,
-    },
-    /// `from <dots><module> import n1, n2 as m2`.
-    ///
-    /// `level` is the number of leading dots (0 = absolute import);
-    /// `module` is the dotted module after the dots (`None` for bare
-    /// `from . import x`). `names` holds `(original, bound)` pairs where
-    /// `bound` is the alias when present. `wildcard` marks `import *`.
-    From {
-        level: usize,
-        module: Option<String>,
-        names: Vec<(String, String)>,
-        wildcard: bool,
-    },
+/// Whether a comment is a Python doc comment. All `#` comments count —
+/// Python has no doc-comment marker distinction (docstrings are string
+/// expressions, handled separately via [`python_module_docstring`]).
+fn is_doc_comment(text: &str) -> bool {
+    text.starts_with('#')
 }
 
-/// Build a [`PyImport::Import`] from one `name` child of an
-/// `import_statement` (`dotted_name` or `aliased_import`).
-fn import_entry(node: &Node, source: &str) -> PyImport {
+/// Extract a Python module docstring (`"""..."""` or `'''...'''`) appearing
+/// before the first statement. Heuristic: first triple-quoted block in the
+/// file. Returns `None` when absent.
+fn python_module_docstring(source: &str) -> Option<String> {
+    // Find the earliest triple-quote of either kind.
+    let dq = source.find("\"\"\"");
+    let sq = source.find("'''");
+    let (start, delim) = match (dq, sq) {
+        (Some(d), Some(s)) if d <= s => (d, "\"\"\""),
+        (Some(_), Some(_)) => (sq.unwrap(), "'''"),
+        (Some(d), None) => (d, "\"\"\""),
+        (None, Some(s)) => (s, "'''"),
+        (None, None) => return None,
+    };
+    let rest = &source[start + delim.len()..];
+    let end = rest.find(delim)?;
+    let doc = rest[..end].trim();
+    if doc.is_empty() {
+        None
+    } else {
+        Some(doc.to_string())
+    }
+}
+
+/// Build an [`Import`] from one `name` child of an `import_statement`
+/// (`dotted_name` or `aliased_import`): `import a.b [as x]`.
+fn import_entry(node: &Node, source: &str) -> Import {
     if node.kind() == "aliased_import" {
         let module = node
             .child_by_field_name("name")
@@ -193,49 +230,55 @@ fn import_entry(node: &Node, source: &str) -> PyImport {
         let alias = node
             .child_by_field_name("alias")
             .map(|n| node_text(&n, source).to_string());
-        PyImport::Import { module, alias }
+        Import {
+            module,
+            alias,
+            names: Vec::new(),
+            level: 0,
+            wildcard: false,
+            range: range_of(node),
+        }
     } else {
-        PyImport::Import {
+        Import {
             module: dotted_text(node, source),
             alias: None,
+            names: Vec::new(),
+            level: 0,
+            wildcard: false,
+            range: range_of(node),
         }
     }
 }
 
-/// Build a [`PyImport::From`] from an `import_from_statement` node.
-fn from_import(node: &Node, source: &str) -> PyImport {
+/// Build an [`Import`] from an `import_from_statement` node:
+/// `from <dots><module> import n1, n2 as m2`.
+fn from_import(node: &Node, source: &str) -> Import {
     let module_name = node.child_by_field_name("module_name");
     let (level, module) = match module_name {
         Some(m) if m.kind() == "relative_import" => {
             let text = node_text(&m, source);
             let level = text.chars().take_while(|c| *c == '.').count();
-            let rest = text[level..].trim();
-            (
-                level,
-                if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest.to_string())
-                },
-            )
+            (level, text[level..].trim().to_string())
         }
-        Some(m) => (0, Some(dotted_text(&m, source))),
-        None => (0, None),
+        Some(m) => (0, dotted_text(&m, source)),
+        None => (0, String::new()),
     };
     let wildcard = node
         .children(&mut node.walk())
         .any(|c| c.kind() == "wildcard_import");
-    PyImport::From {
-        level,
+    Import {
         module,
+        alias: None,
         names: from_names(node, source),
+        level,
         wildcard,
+        range: range_of(node),
     }
 }
 
-/// `(original, bound)` name pairs from the `name` fields of an import
-/// statement (`dotted_name` or `aliased_import` children).
-fn from_names(node: &Node, source: &str) -> Vec<(String, String)> {
+/// Imported member names from the `name` fields of an import statement
+/// (`dotted_name` or `aliased_import` children).
+fn from_names(node: &Node, source: &str) -> Vec<ImportedName> {
     let mut out = Vec::new();
     let mut cursor = node.walk();
     for name in node.children_by_field_name("name", &mut cursor) {
@@ -244,14 +287,15 @@ fn from_names(node: &Node, source: &str) -> Vec<(String, String)> {
                 .child_by_field_name("name")
                 .map(|n| dotted_text(&n, source))
                 .unwrap_or_default();
-            let bound = name
+            let alias = name
                 .child_by_field_name("alias")
-                .map(|n| node_text(&n, source).to_string())
-                .unwrap_or_else(|| orig.clone());
-            out.push((orig, bound));
+                .map(|n| node_text(&n, source).to_string());
+            out.push(ImportedName { name: orig, alias });
         } else {
-            let text = dotted_text(&name, source);
-            out.push((text.clone(), text));
+            out.push(ImportedName {
+                name: dotted_text(&name, source),
+                alias: None,
+            });
         }
     }
     out
@@ -555,65 +599,86 @@ mod tests {
         assert!(names.contains(&"top"));
     }
 
+    /// Project an [`Import`] to a comparable tuple, ignoring `range`.
+    fn import_view(i: &Import) -> (String, Option<String>, usize, bool, Vec<(String, Option<String>)>) {
+        (
+            i.module.clone(),
+            i.alias.clone(),
+            i.level,
+            i.wildcard,
+            i.names
+                .iter()
+                .map(|n| (n.name.clone(), n.alias.clone()))
+                .collect(),
+        )
+    }
+
     #[test]
     fn extracts_structured_imports() {
         let src = "import json\nimport os.path as p\nfrom a.b import c, d as e\nfrom . import x\nfrom ..pkg import y\nfrom .mod import z\n";
         let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
         let imports = f.imports();
+        let view: Vec<_> = imports.iter().map(import_view).collect();
         assert_eq!(
-            imports,
+            view,
             vec![
-                PyImport::Import {
-                    module: "json".to_string(),
-                    alias: None
-                },
-                PyImport::Import {
-                    module: "os.path".to_string(),
-                    alias: Some("p".to_string())
-                },
-                PyImport::From {
-                    level: 0,
-                    module: Some("a.b".to_string()),
-                    names: vec![
-                        ("c".to_string(), "c".to_string()),
-                        ("d".to_string(), "e".to_string())
-                    ],
-                    wildcard: false
-                },
-                PyImport::From {
-                    level: 1,
-                    module: None,
-                    names: vec![("x".to_string(), "x".to_string())],
-                    wildcard: false
-                },
-                PyImport::From {
-                    level: 2,
-                    module: Some("pkg".to_string()),
-                    names: vec![("y".to_string(), "y".to_string())],
-                    wildcard: false
-                },
-                PyImport::From {
-                    level: 1,
-                    module: Some("mod".to_string()),
-                    names: vec![("z".to_string(), "z".to_string())],
-                    wildcard: false
-                },
+                ("json".to_string(), None, 0, false, vec![]),
+                (
+                    "os.path".to_string(),
+                    Some("p".to_string()),
+                    0,
+                    false,
+                    vec![]
+                ),
+                (
+                    "a.b".to_string(),
+                    None,
+                    0,
+                    false,
+                    vec![
+                        ("c".to_string(), None),
+                        ("d".to_string(), Some("e".to_string()))
+                    ]
+                ),
+                ("".to_string(), None, 1, false, vec![("x".to_string(), None)]),
+                ("pkg".to_string(), None, 2, false, vec![("y".to_string(), None)]),
+                ("mod".to_string(), None, 1, false, vec![("z".to_string(), None)]),
             ]
         );
+        // Every import carries a source range.
+        assert!(imports.iter().all(|i| i.range.end_byte > i.range.start_byte));
     }
 
     #[test]
     fn detects_wildcard_import() {
         let f = PythonFile::parse_str(PathBuf::from("t.py"), "from helpers import *\n".to_string());
+        let view: Vec<_> = f.imports().iter().map(import_view).collect();
         assert_eq!(
-            f.imports(),
-            vec![PyImport::From {
-                level: 0,
-                module: Some("helpers".to_string()),
-                names: vec![],
-                wildcard: true
-            }]
+            view,
+            vec![(
+                "helpers".to_string(),
+                None,
+                0,
+                true,
+                vec![]
+            )]
         );
+    }
+
+    #[test]
+    fn semantic_model_collects_file_semantics() {
+        let src = "\"\"\"Module docs.\"\"\"\n# trailing note\nimport os\n\ndef f():\n    os.getcwd()\n";
+        let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
+        let model = f.semantic_model();
+        assert_eq!(model.language, Language::Python);
+        // `import os` is a Use symbol; `f` is the function.
+        assert_eq!(model.symbols.len(), 2);
+        assert_eq!(model.imports.len(), 1);
+        assert_eq!(model.calls.len(), 1);
+        assert_eq!(model.file_doc, "Module docs.\ntrailing note");
+        assert_eq!(model.symbol_docs.len(), model.symbols.len());
+        let f_idx = model.symbols.iter().position(|s| s.name == "f").unwrap();
+        assert_eq!(model.symbol_docs[f_idx], None);
     }
 
     #[test]

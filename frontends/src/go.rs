@@ -26,11 +26,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::scan::Language;
+use strata_core::semantic_model::{attached_docs, file_doc_text};
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
-    range_of, CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange,
-    Tier,
+    range_of, CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, Position,
+    SemanticFile, Symbol, SymbolKind, TextRange, Tier,
 };
 
 pub mod cfg;
@@ -136,13 +138,14 @@ impl GoFile {
         out
     }
 
-    /// All import specs in the file, in source order (Tier 2).
+    /// All import specs in the file, in source order (Tier 2), lowered
+    /// to the canonical [`Import`] form.
     ///
     /// Covers `import "path"`, grouped `import ( ... )`, renamed
     /// (`f "path"`), dot (`. "path"`), and blank (`_ "path"`) imports.
-    /// `path` is the unquoted import path; `alias` is the local name
+    /// `module` is the unquoted import path; `alias` is the local name
     /// when one is written (including `.` and `_`).
-    pub fn imports(&self) -> Vec<GoImport> {
+    pub fn imports(&self) -> Vec<Import> {
         let mut out = Vec::new();
         let mut stack = vec![self.tree.root_node()];
         while let Some(node) = stack.pop() {
@@ -156,6 +159,24 @@ impl GoFile {
         }
         out.reverse();
         out
+    }
+
+    /// Lower this file into the canonical [`SemanticFile`] semantic model:
+    /// symbols, imports, call sites, comments, and derived documentation.
+    pub fn semantic_model(&self) -> SemanticFile {
+        let symbols = self.symbols();
+        let comments = self.comments();
+        let symbol_docs = attached_docs(&symbols, &comments);
+        let file_doc = file_doc_text(&comments, is_doc_comment);
+        SemanticFile {
+            language: Language::Go,
+            symbols,
+            imports: self.imports(),
+            calls: self.call_sites(),
+            comments,
+            file_doc,
+            symbol_docs,
+        }
     }
 
     /// Call expressions grouped by enclosing `function_declaration` or
@@ -210,17 +231,13 @@ impl GoFile {
     }
 }
 
-/// One import spec binding, normalized across single and grouped forms.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoImport {
-    /// Unquoted import path (e.g. `fmt`, `example.com/mod/pkg`).
-    pub path: String,
-    /// Local binding when written: a rename, `.`, or `_`.
-    pub alias: Option<String>,
+/// Whether a comment is a Go doc comment (`//` or `/* ... */`).
+fn is_doc_comment(text: &str) -> bool {
+    text.starts_with("//") || text.starts_with("/*")
 }
 
-/// Extract an [`GoImport`] from an `import_spec` node.
-fn go_import(node: &Node, source: &str) -> GoImport {
+/// Extract an [`Import`] from an `import_spec` node.
+fn go_import(node: &Node, source: &str) -> Import {
     let path = node
         .child_by_field_name("path")
         .map(|n| unquote(node_text(&n, source)))
@@ -228,7 +245,14 @@ fn go_import(node: &Node, source: &str) -> GoImport {
     let alias = node
         .child_by_field_name("name")
         .map(|n| node_text(&n, source).to_string());
-    GoImport { path, alias }
+    Import {
+        module: path,
+        alias,
+        names: Vec::new(),
+        level: 0,
+        wildcard: false,
+        range: range_of(node),
+    }
 }
 
 /// Strip surrounding quotes from an import path literal.
@@ -535,26 +559,43 @@ mod tests {
         let src = "package p\n\nimport \"fmt\"\nimport (\n\tf \"example.com/x\"\n\t. \"example.com/y\"\n\t_ \"example.com/z\"\n)\n";
         let f = GoFile::parse_str(PathBuf::from("t.go"), src.to_string());
         let imports = f.imports();
+        let view: Vec<_> = imports
+            .iter()
+            .map(|i| (i.module.clone(), i.alias.clone()))
+            .collect();
         assert_eq!(
-            imports,
+            view,
             vec![
-                GoImport {
-                    path: "fmt".to_string(),
-                    alias: None
-                },
-                GoImport {
-                    path: "example.com/x".to_string(),
-                    alias: Some("f".to_string())
-                },
-                GoImport {
-                    path: "example.com/y".to_string(),
-                    alias: Some(".".to_string())
-                },
-                GoImport {
-                    path: "example.com/z".to_string(),
-                    alias: Some("_".to_string())
-                },
+                ("fmt".to_string(), None),
+                ("example.com/x".to_string(), Some("f".to_string())),
+                ("example.com/y".to_string(), Some(".".to_string())),
+                ("example.com/z".to_string(), Some("_".to_string())),
             ]
+        );
+        assert!(imports.iter().all(|i| i.range.end_byte > i.range.start_byte));
+    }
+
+    #[test]
+    fn semantic_model_collects_file_semantics() {
+        let src = "// Package docs.\npackage p\n\nimport \"fmt\"\n\n// Greet prints a greeting.\nfunc Greet() {\n\tfmt.Println(\"hi\")\n}\n";
+        let f = GoFile::parse_str(PathBuf::from("t.go"), src.to_string());
+        let model = f.semantic_model();
+        assert_eq!(model.language, Language::Go);
+        assert!(model.symbols.iter().any(|s| s.name == "Greet"));
+        assert_eq!(model.imports.len(), 1);
+        // file_doc collects every doc comment in the file.
+        assert_eq!(
+            model.file_doc,
+            "Package docs.\nGreet prints a greeting."
+        );
+        let greet_idx = model
+            .symbols
+            .iter()
+            .position(|s| s.name == "Greet")
+            .unwrap();
+        assert_eq!(
+            model.symbol_docs[greet_idx].as_deref(),
+            Some("Greet prints a greeting.")
         );
     }
 
