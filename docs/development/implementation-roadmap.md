@@ -30,6 +30,9 @@ The technical blueprint recommends starting with a complete vertical slice throu
 - Configure Rust toolchain installation
 - Configure build caching
 - Set up build, test, clippy, and fmt checks
+- Scope triggers to conserve Actions minutes: run on `pull_request` and pushes
+  to `main` only (not every branch push), add a `concurrency` group with
+  `cancel-in-progress`, and `paths-ignore` docs-only changes
 - Configure branch protection rules
 
 **Deliverables:**

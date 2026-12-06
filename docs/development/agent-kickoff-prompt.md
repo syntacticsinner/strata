@@ -47,6 +47,10 @@ consecutively.
 - You are authorized to merge your own PRs once CI checks pass (or immediately
   if no CI is configured yet). Merge, then start the next task from a fresh
   branch off updated `main`. Do not push directly to `main`.
+- Conserve shared resources: do NOT open a PR per task. Accumulate related
+  increments on one feature branch and open a PR only at a coherent boundary —
+  a completed roadmap item, a phase milestone, or when your context is getting
+  long. Local commits per increment are fine and encouraged.
 
 ## Token economy
 
@@ -70,10 +74,12 @@ half-finished work to save tokens:
 2. Implement it.
 3. Write and run tests plus verification steps per `docs/development/testing.md`
    and `CONTRIBUTING.md` (build, clippy, fmt once the toolchain exists).
-4. Commit focused changes with a conventional commit message, push the branch,
-   and open a PR. Merge it once checks pass (or immediately if no CI exists),
-   then continue from updated `main`.
+4. Commit each increment locally with a focused conventional commit message.
 5. Update affected docs before moving to the next item.
+6. At a coherent boundary (completed roadmap item, phase milestone, or long
+   context), push the branch and open ONE PR covering the batch. Merge it once
+   checks pass (or immediately if no CI exists), then continue from updated
+   `main` on a fresh branch.
 
 ## When to stop
 
