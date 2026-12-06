@@ -21,6 +21,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::graph::Graph;
+
 /// How a Make variable's value is evaluated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
@@ -269,6 +271,30 @@ impl BuildModel {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Extract a dependency graph from the build model.
+    ///
+    /// Nodes are target names, and edges represent the "depends on"
+    /// relationship (target depends on its prerequisites).
+    pub fn dependency_graph(&self, overrides: &BTreeMap<String, String>) -> Graph {
+        let mut graph = Graph::new();
+
+        for target in self.targets.keys() {
+            graph.add_node(target.clone());
+        }
+
+        for target in self.targets.keys() {
+            let prereqs = self.expanded_prerequisites(target, overrides);
+            for prereq in prereqs {
+                // Only add edges if the prerequisite is also a target in the graph.
+                if self.targets.contains_key(&prereq) {
+                    graph.add_edge(target.clone(), prereq);
+                }
+            }
+        }
+
+        graph
     }
 
     /// Detect generated artifacts by analyzing build recipes.
@@ -729,5 +755,16 @@ mod tests {
             assert_eq!(*out_line, i);
             assert_eq!(*in_line, i);
         }
+
+        // Dependency graph extraction.
+        let dep_graph = m.dependency_graph(&BTreeMap::new());
+        assert!(dep_graph.contains_node("all"));
+        assert!(dep_graph.contains_node("build"));
+        assert!(dep_graph.contains_node("codegen"));
+        assert!(dep_graph.has_edge("all", "report"));
+        assert!(dep_graph.has_edge("report", "transform"));
+        assert!(dep_graph.has_edge("transform", "build"));
+        assert!(dep_graph.has_edge("build", "codegen"));
+        assert!(dep_graph.has_edge("codegen", "app/src/gen.rs"));
     }
 }

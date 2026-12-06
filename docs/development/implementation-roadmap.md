@@ -144,6 +144,8 @@ Choose a sample project that has:
 - Dependency graph for the sample project
 - Graph traversal queries (e.g., "find all callers of this function")
 
+**Status:** Partially complete — `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path). Dependency graph extraction from build model is implemented. Call graph extraction from Rust frontend (requires function call analysis in the frontend) is deferred to Phase 2.
+
 ### 1.7 Data-flow analysis (one)
 - Implement a simple data-flow analysis (e.g., reaching definitions)
 - Apply it to the sample project

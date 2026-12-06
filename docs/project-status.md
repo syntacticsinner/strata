@@ -30,6 +30,7 @@ The repository now contains a buildable Rust workspace (`core/`, `cli/`), a repo
 - **Makefile build-model parsing:** `core::build` parses a documented Makefile subset into targets, prerequisites, recipes, and variables with `$(VAR)` expansion and configuration overrides (`strata build <makefile> --set K=V`)
 - **Source and generated-artifact mappings:** `core::build` detects generated files from recipes (output redirection patterns), tracks generator identity, inputs, configuration variables, and line-based range mappings; exposed via `strata generated <makefile>`
 - **Typed fact store with provenance:** `core::fact_store` provides SQLite-backed storage for typed facts (files, symbols, build targets, generated artifacts) with provenance tracking (source, producer, configuration, assumptions); basic insertion and query APIs implemented
+- **Call/dependency graph:** `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path); `core::build` extracts dependency graphs from Makefile targets; call graph extraction from Rust frontend deferred to Phase 2
 - **Vertical-slice fixture:** `tests/fixtures/vertical-slice/` — Rust + Python project with Makefile build, codegen step, and cross-language workflow (decision: [`decisions/sample-project.md`](decisions/sample-project.md))
 - **Rust frontend (Tier 1–3-lite):** `strata-frontends::rust` parses Rust via tree-sitter — syntax tree, error recovery, comments, symbol declarations with source ranges; `strata-frontends::project` (`RustProject`) builds the crate module tree from `mod` declarations and resolves `use` paths (`crate::`/`self::`/`super::`, globs, braced groups) to files and symbols, tracking unresolved (e.g. generated) modules
 - **Python frontend (Tier 1–2):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, and function/class/import declarations
@@ -141,9 +142,10 @@ The following areas require investigation during implementation:
 1. **Build-model coverage is a Makefile subset:** No Cargo.toml/CMake/etc. parsing yet; unsupported Make constructs (`include`, conditionals, pattern rules) are rejected
 2. **Language frontends are early:** Rust frontend covers Tier 1–3-lite (no type information or build-variant awareness); Python covers Tier 1–2 only
 3. **Fact store is minimal:** SQLite-based storage with basic fact types and queries; no graph indexes, no content-addressed caching, no schema evolution, no incremental invalidation
-4. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
-5. **No release automation:** Research completed, implementation deferred until first release
-6. **No audit history:** No audits have been performed (nothing substantial to audit yet)
+4. **Call graph extraction is incomplete:** Dependency graph from build model is implemented; call graph extraction from Rust frontend (requires function call analysis) is deferred to Phase 2
+5. **Generated-artifact mappings are basic:** Range mappings are line-based heuristics; no support for more complex generators or runtime-verified mappings
+6. **No release automation:** Research completed, implementation deferred until first release
+7. **No audit history:** No audits have been performed (nothing substantial to audit yet)
 
 ## Next priorities
 
