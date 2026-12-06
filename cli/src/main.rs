@@ -432,6 +432,13 @@ fn main() -> ExitCode {
                                 settings.iter().map(|(k, v)| format!("{k}={v}")).collect();
                             println!("  {name}: {}", flat.join(", "));
                         }
+                        for (name, overrides) in &model.profile_overrides {
+                            for (spec, settings) in overrides {
+                                let flat: Vec<String> =
+                                    settings.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                                println!("  {name} override {spec}: {}", flat.join(", "));
+                            }
+                        }
                     }
                     ExitCode::SUCCESS
                 }

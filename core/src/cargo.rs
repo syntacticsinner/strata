@@ -155,9 +155,13 @@ pub struct CargoModel {
     /// `[patch.<registry>]` entries, sorted by (registry, name).
     pub patches: Vec<Patch>,
     /// `[profile.<name>]` build profiles: setting name -> scalar value
-    /// rendered as a string. Nested `package.*`/`build-override` tables
-    /// are not modeled.
+    /// rendered as a string.
     pub profiles: BTreeMap<String, BTreeMap<String, String>>,
+    /// `[profile.<name>.package.<spec>]` and
+    /// `[profile.<name>.build-override]` overrides: profile name ->
+    /// override key (`package:<spec>` or `build-override`) -> scalar
+    /// settings.
+    pub profile_overrides: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl CargoModel {
@@ -440,24 +444,51 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
         .patches
         .sort_by(|a, b| (&a.registry, &a.name).cmp(&(&b.registry, &b.name)));
 
-    // `[profile.<name>]` tables: scalar settings only (opt-level,
-    // debug, lto, codegen-units, panic, ...). `package.*` override
-    // tables contain nested tables and are skipped.
+    // `[profile.<name>]` tables: scalar settings plus `package.<spec>`
+    // and `build-override` override subtables (opt-level, debug, lto,
+    // codegen-units, panic, ...).
     if let Some(profiles) = table.get("profile").and_then(|v| v.as_table()) {
         for (name, settings) in profiles {
             if let Some(t) = settings.as_table() {
                 let mut map = BTreeMap::new();
+                let mut overrides: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
                 for (k, v) in t {
-                    if let Some(s) = scalar_string(v) {
+                    if k == "package" {
+                        if let Some(pkgs) = v.as_table() {
+                            for (spec, psettings) in pkgs {
+                                if let Some(m) = scalar_settings(psettings) {
+                                    overrides.insert(format!("package:{spec}"), m);
+                                }
+                            }
+                        }
+                    } else if k == "build-override" {
+                        if let Some(m) = scalar_settings(v) {
+                            overrides.insert("build-override".to_string(), m);
+                        }
+                    } else if let Some(s) = scalar_string(v) {
                         map.insert(k.clone(), s);
                     }
                 }
                 model.profiles.insert(name.clone(), map);
+                if !overrides.is_empty() {
+                    model.profile_overrides.insert(name.clone(), overrides);
+                }
             }
         }
     }
 
     model
+}
+
+/// Collect scalar settings from a TOML table; `None` when `v` is not a
+/// table or contains no scalar entries.
+fn scalar_settings(v: &toml::Value) -> Option<BTreeMap<String, String>> {
+    let t = v.as_table()?;
+    let map: BTreeMap<String, String> = t
+        .iter()
+        .filter_map(|(k, v)| scalar_string(v).map(|s| (k.clone(), s)))
+        .collect();
+    (!map.is_empty()).then_some(map)
 }
 
 /// Render a scalar TOML value as a string; tables and arrays return
@@ -1391,6 +1422,12 @@ panic = "abort"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.serde]
+debug = false
+
+[profile.release.build-override]
+opt-level = 3
 "#,
         )
         .unwrap();
@@ -1399,11 +1436,28 @@ opt-level = 2
         let dev = &model.profiles["dev"];
         assert_eq!(dev.get("opt-level").map(String::as_str), Some("0"));
         assert_eq!(dev.get("debug").map(String::as_str), Some("true"));
-        // The package."*" override table is nested and skipped.
+        // Override tables are modeled separately, not as profile scalars.
         assert!(!dev.contains_key("package"));
         let release = &model.profiles["release"];
         assert_eq!(release.get("lto").map(String::as_str), Some("fat"));
         assert_eq!(release.get("codegen-units").map(String::as_str), Some("1"));
+
+        let dev_over = &model.profile_overrides["dev"];
+        assert_eq!(
+            dev_over["package:*"].get("opt-level").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            dev_over["package:serde"].get("debug").map(String::as_str),
+            Some("false")
+        );
+        let rel_over = &model.profile_overrides["release"];
+        assert_eq!(
+            rel_over["build-override"]
+                .get("opt-level")
+                .map(String::as_str),
+            Some("3")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
