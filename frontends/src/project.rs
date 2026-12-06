@@ -264,7 +264,7 @@ fn split_use_alias(path: &str) -> (&str, Option<String>) {
 
 /// Split a use tree into single paths, expanding one level of `{a, b}`.
 /// Nested braces are flattened recursively.
-fn split_use_paths(path: &str) -> Vec<String> {
+pub(crate) fn split_use_paths(path: &str) -> Vec<String> {
     let path = path.trim();
     if let Some(open) = path.find('{') {
         let close = path.rfind('}').unwrap_or(path.len());

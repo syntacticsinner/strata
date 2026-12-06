@@ -16,9 +16,10 @@
 //!   calling file and `name` is one of its methods.
 //! - `self.name(...)`: resolves to a method of the caller's own impl
 //!   type in the same file.
-//! - `use path as alias` function imports resolve under their alias.
-//! - Everything else — external crates (`io::stdin()`), receivers other
-//!   than `self`, glob imports, module aliases, and macro invocations —
+//! - `use path as alias` function imports resolve under their alias;
+//!   `use module::*` glob imports bind the module's free functions.
+//! - Everything else — external crates (`io::stdin()`, `use std::io::*`),
+//!   receivers other than `self`, module aliases, and macro invocations —
 //!   is recorded as an unresolved call site.
 //!
 //! Function entities are named `name` for free functions and
@@ -134,18 +135,25 @@ impl RustProject {
                 if sym.kind != SymbolKind::Use {
                     continue;
                 }
-                for r in self.resolve_use(path, &sym.name) {
-                    if r.symbol_kind == Some(SymbolKind::Function) {
-                        if let Some(name) = &r.symbol {
-                            // `use path as alias` binds the alias; `as _`
-                            // imports are unnameable and skipped.
-                            let local = match &r.alias {
-                                Some(a) if a == "_" => continue,
-                                Some(a) => a.clone(),
-                                None => name.clone(),
-                            };
-                            if let Some(entity) = function_entity(&self.files, &r.file, name) {
-                                map.insert(local, (r.file.clone(), entity));
+                for single in crate::project::split_use_paths(&sym.name) {
+                    let single = single.trim();
+                    if let Some(base) = single.strip_suffix("::*") {
+                        self.import_glob(path, base, &mut map);
+                        continue;
+                    }
+                    for r in self.resolve_use(path, single) {
+                        if r.symbol_kind == Some(SymbolKind::Function) {
+                            if let Some(name) = &r.symbol {
+                                // `use path as alias` binds the alias; `as _`
+                                // imports are unnameable and skipped.
+                                let local = match &r.alias {
+                                    Some(a) if a == "_" => continue,
+                                    Some(a) => a.clone(),
+                                    None => name.clone(),
+                                };
+                                if let Some(entity) = function_entity(&self.files, &r.file, name) {
+                                    map.insert(local, (r.file.clone(), entity));
+                                }
                             }
                         }
                     }
@@ -249,6 +257,33 @@ impl RustProject {
             }
         }
         None
+    }
+
+    /// Import every free function of a glob-imported module
+    /// (`use a::*`) into the call graph's import map under its own name.
+    /// Visibility is not checked — resolution is syntax-directed.
+    fn import_glob(
+        &self,
+        from_file: &Path,
+        base: &str,
+        map: &mut BTreeMap<String, (PathBuf, String)>,
+    ) {
+        for r in self.resolve_use(from_file, base) {
+            // External/unresolved paths resolve back to the importing
+            // file; only real module files contribute functions, and a
+            // path ending in a symbol cannot be globbed.
+            if r.file == from_file || r.symbol.is_some() {
+                continue;
+            }
+            let Some(rust_file) = self.files.get(&r.file) else {
+                continue;
+            };
+            for f in file_functions(rust_file) {
+                if f.impl_type.is_none() {
+                    map.insert(f.name.clone(), (r.file.clone(), f.entity.clone()));
+                }
+            }
+        }
     }
 
     /// Resolve `self.name(...)` to a method of the caller's impl type.
@@ -481,6 +516,32 @@ fn caller() { make(); }
         // Same-file `f2()` still resolves directly.
         let e = edge(&graph, "lib.rs::caller", "f2");
         assert!(e.callee.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolves_glob_imports() {
+        let dir = std::env::temp_dir().join(format!("strata-cg-glob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.rs"), "pub fn f() {}\nfn hidden() {}\n").unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "mod m;\nuse crate::m::*;\nfn caller() { f(); hidden(); missing(); }\n",
+        )
+        .unwrap();
+        let project = RustProject::load(&dir.join("lib.rs")).unwrap();
+        let graph = project.call_graph();
+
+        // `f()` resolves through the glob import (visibility unchecked).
+        let e = edge(&graph, "lib.rs::caller", "f");
+        assert!(e.callee.as_deref().unwrap().ends_with("m.rs::f"));
+        // `hidden()` also resolves — syntax-directed, no visibility check.
+        let e = edge(&graph, "lib.rs::caller", "hidden");
+        assert!(e.callee.is_some());
+        // `missing()` stays unresolved.
+        let e = edge(&graph, "lib.rs::caller", "missing");
+        assert_eq!(e.callee, None);
 
         std::fs::remove_dir_all(&dir).ok();
     }
