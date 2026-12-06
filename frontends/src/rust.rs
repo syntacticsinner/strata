@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
-    CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange, Tier,
+    range_of, CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange,
+    Tier,
 };
 
 pub mod cfg;
@@ -117,7 +118,7 @@ impl RustFile {
         while let Some(node) = stack.pop() {
             if matches!(node.kind(), "line_comment" | "block_comment") {
                 out.push(Comment {
-                    range: TextRange::of(&node),
+                    range: range_of(&node),
                     text: node_text(&node, &self.source).to_string(),
                 });
             }
@@ -166,7 +167,7 @@ impl RustFile {
                 FunctionCalls {
                     name,
                     container: None,
-                    range: TextRange::of(&func),
+                    range: range_of(&func),
                     calls,
                 }
             })
@@ -183,7 +184,7 @@ fn collect_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
         if let Some(callee) = callee_for(&node, source) {
             out.push(CallSite {
                 callee,
-                range: TextRange::of(&node),
+                range: range_of(&node),
             });
         }
     }
@@ -316,7 +317,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     Some(Symbol {
         name,
         kind,
-        range: TextRange::of(node),
+        range: range_of(node),
         detail,
         signature,
     })

@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
-    CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange, Tier,
+    range_of, CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange,
+    Tier,
 };
 
 pub mod cfg;
@@ -122,7 +123,7 @@ impl GoFile {
         while let Some(node) = stack.pop() {
             if node.kind() == "comment" {
                 out.push(Comment {
-                    range: TextRange::of(&node),
+                    range: range_of(&node),
                     text: node_text(&node, &self.source).to_string(),
                 });
             }
@@ -201,7 +202,7 @@ impl GoFile {
                 FunctionCalls {
                     name,
                     container,
-                    range: TextRange::of(&func),
+                    range: range_of(&func),
                     calls,
                 }
             })
@@ -270,7 +271,7 @@ fn collect_go_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
         if let Some(callee) = go_callee_for(&node, source) {
             out.push(CallSite {
                 callee,
-                range: TextRange::of(&node),
+                range: range_of(&node),
             });
         }
     }
@@ -348,7 +349,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 out.push(Symbol {
                     name: name_text,
                     kind,
-                    range: TextRange::of(&name),
+                    range: range_of(&name),
                     detail: String::new(),
                     signature: String::new(),
                 });
@@ -366,7 +367,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 out.push(Symbol {
                     name,
                     kind: SymbolKind::Module,
-                    range: TextRange::of(node),
+                    range: range_of(node),
                     detail: String::new(),
                     signature: String::new(),
                 });
@@ -390,7 +391,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             out.push(Symbol {
                 name: text.clone(),
                 kind: SymbolKind::Use,
-                range: TextRange::of(node),
+                range: range_of(node),
                 detail: text,
                 signature: String::new(),
             });
@@ -418,7 +419,7 @@ fn func_symbol(node: &Node, source: &str) -> Option<Symbol> {
     Some(Symbol {
         name,
         kind: SymbolKind::Function,
-        range: TextRange::of(node),
+        range: range_of(node),
         detail,
         signature,
     })
@@ -457,7 +458,7 @@ fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
     Some(Symbol {
         name,
         kind,
-        range: TextRange::of(node),
+        range: range_of(node),
         detail,
         signature: String::new(),
     })
