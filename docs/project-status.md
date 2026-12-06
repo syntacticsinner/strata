@@ -16,6 +16,7 @@ This repository has no product code, tests, or build configuration yet. However,
 - Git repository structure (.gitignore, GitHub templates)
 - Branching strategy and git workflow documented
 - GitHub CLI (gh) integration guidance documented
+- Apache-2.0 LICENSE and CONTRIBUTING.md for human contributors
 - Research on CI/CD and release automation completed
 
 ## What is implemented
