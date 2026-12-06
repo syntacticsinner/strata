@@ -1,0 +1,422 @@
+//! C project-level (Tier 3-lite) resolution: translation-unit clusters
+//! via `#include "..."` resolution and call-graph extraction.
+//!
+//! [`CProject::load`] takes an entry `.c`/`.h` file. The project scope
+//! is the entry file's directory `.c` files — the "link cluster",
+//! mirroring Go's one-package-per-directory convention — plus every
+//! file reachable through quoted `#include` directives, transitively.
+//!
+//! # Documented resolution subset
+//!
+//! - `#include "path"` resolves relative to the including file's
+//!   directory, then each ancestor directory, then each ancestor
+//!   `include`/`includes` directory (this is what lets
+//!   `src/foo.c` find `include/foo.h` without build-system knowledge).
+//!   `#include <...>` system headers are never resolved.
+//! - `#include_next` and preprocessor conditionals are not modeled; all
+//!   branches parse unconditionally.
+//! - Bare `f()` calls resolve to a same-file function *definition*,
+//!   else to a function defined in a loaded file when the name is
+//!   declared (prototype or definition) somewhere in the caller's
+//!   include closure. Candidates inside the caller's closure are
+//!   preferred; remaining ambiguity is left unresolved rather than
+//!   guessed.
+//! - `s.f()`/`p->f()` receiver calls, function pointers, and
+//!   parenthesized callees are unresolved (no type information).
+//! - Linkage is not modeled: `static` functions may resolve across
+//!   translation units, and a header's definitions are shared by all
+//!   includers rather than duplicated per TU.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::c::CFile;
+use crate::callgraph::{CallEdge, CallGraph};
+use crate::model::{Callee, SymbolKind};
+
+/// A loaded C project: the link-cluster `.c` files plus the transitive
+/// quoted-include closure.
+pub struct CProject {
+    /// Entry file the project was loaded from (canonicalized).
+    pub root: PathBuf,
+    /// Directory of the entry file — the link-cluster scope.
+    pub dir: PathBuf,
+    /// All loaded files keyed by canonicalized absolute path.
+    pub files: BTreeMap<PathBuf, CFile>,
+}
+
+impl CProject {
+    /// Load a C project from an entry `.c`/`.h` file. The entry's
+    /// directory contributes its `.c` files as the link cluster; quoted
+    /// includes are followed transitively from every seed.
+    pub fn load(entry: &Path) -> io::Result<Self> {
+        let entry = entry.canonicalize()?;
+        let dir = entry
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        // Link cluster: sibling .c files; the entry itself is always
+        // included (it may be a .h or live outside the .c set).
+        let mut seeds: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                let is_c = path
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x == "c");
+                if is_c && path.is_file() {
+                    seeds.insert(path.canonicalize().unwrap_or(path));
+                }
+            }
+        }
+        seeds.insert(entry.clone());
+
+        // Breadth-first include closure over quoted includes only.
+        let mut files: BTreeMap<PathBuf, CFile> = BTreeMap::new();
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut queue: VecDeque<PathBuf> = seeds.into_iter().collect();
+        while let Some(path) = queue.pop_front() {
+            if !visited.insert(path.clone()) {
+                continue;
+            }
+            let cfile = CFile::parse(&path)?;
+            for inc in cfile.include_directives() {
+                if !inc.quoted {
+                    continue;
+                }
+                if let Some(target) = resolve_include(&inc.path, &path) {
+                    if !visited.contains(&target) {
+                        queue.push_back(target);
+                    }
+                }
+            }
+            files.insert(path, cfile);
+        }
+
+        Ok(CProject {
+            root: entry,
+            dir,
+            files,
+        })
+    }
+
+    /// Build the project call graph: resolve every call site in every
+    /// loaded file against same-file definitions, include-closure
+    /// declarations, and link-cluster definitions.
+    pub fn call_graph(&self) -> CallGraph {
+        let mut graph = CallGraph::default();
+
+        // Function definitions per file and per name across the project.
+        let mut file_defs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut defs_by_name: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+        for (path, file) in &self.files {
+            let mut names = BTreeSet::new();
+            for sym in file.symbols() {
+                if sym.kind != SymbolKind::Function || sym.detail == "prototype" {
+                    continue;
+                }
+                names.insert(sym.name.clone());
+                defs_by_name
+                    .entry(sym.name.clone())
+                    .or_default()
+                    .insert(path.clone());
+                graph.functions.insert(entity_id(path, &sym.name));
+            }
+            file_defs.insert(path.clone(), names);
+        }
+
+        // Per-file include closure and the function names declared
+        // (prototype or definition) anywhere in it.
+        let mut closures: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut declared: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        for path in self.files.keys() {
+            let closure = self.include_closure(path);
+            let mut names = BTreeSet::new();
+            for member in &closure {
+                if let Some(f) = self.files.get(member) {
+                    for sym in f.symbols() {
+                        if sym.kind == SymbolKind::Function {
+                            names.insert(sym.name.clone());
+                        }
+                    }
+                }
+            }
+            declared.insert(path.clone(), names);
+            closures.insert(path.clone(), closure);
+        }
+
+        for (path, file) in &self.files {
+            for fc in file.call_sites() {
+                if fc.name == "<anonymous>" {
+                    continue;
+                }
+                let caller_id = entity_id(path, &fc.name);
+                for site in &fc.calls {
+                    let callee_text = match &site.callee {
+                        Callee::Path(p) => p.clone(),
+                        Callee::Method { receiver, name } => {
+                            format!("{receiver}.{name}")
+                        }
+                    };
+                    let resolved = match &site.callee {
+                        Callee::Path(p) if is_identifier(p) => self.resolve_bare(
+                            path,
+                            p,
+                            &file_defs,
+                            &defs_by_name,
+                            &declared,
+                            &closures,
+                        ),
+                        _ => None,
+                    };
+                    // Only `Callee::Path` identifier callees resolve, so
+                    // the entity name is the callee text itself.
+                    let (callee, callee_file) = match resolved {
+                        Some(file) => (Some(entity_id(&file, &callee_text)), Some(file)),
+                        None => (None, None),
+                    };
+                    graph.edges.push(CallEdge {
+                        caller: caller_id.clone(),
+                        caller_file: path.clone(),
+                        callee_text,
+                        callee,
+                        callee_file,
+                        row: site.range.start_row,
+                        col: site.range.start_col,
+                    });
+                }
+            }
+        }
+        graph
+    }
+
+    /// Resolve a bare `name(...)` call for `caller_file`:
+    ///
+    /// 1. A definition in the caller's own file wins.
+    /// 2. Otherwise the name must be declared (prototype or definition)
+    ///    in the caller's include closure, and resolve to a unique
+    ///    loaded definition — preferring definitions inside the
+    ///    closure, then requiring a single project-wide candidate.
+    ///    Anything else is unresolved.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_bare(
+        &self,
+        caller_file: &Path,
+        name: &str,
+        file_defs: &BTreeMap<PathBuf, BTreeSet<String>>,
+        defs_by_name: &BTreeMap<String, BTreeSet<PathBuf>>,
+        declared: &BTreeMap<PathBuf, BTreeSet<String>>,
+        closures: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    ) -> Option<PathBuf> {
+        if file_defs
+            .get(caller_file)
+            .is_some_and(|defs| defs.contains(name))
+        {
+            return Some(caller_file.to_path_buf());
+        }
+        if !declared
+            .get(caller_file)
+            .is_some_and(|names| names.contains(name))
+        {
+            return None;
+        }
+        let candidates = defs_by_name.get(name)?;
+        let closure = closures.get(caller_file);
+        let in_closure: Vec<&PathBuf> = candidates
+            .iter()
+            .filter(|f| closure.is_some_and(|c| c.contains(*f)))
+            .collect();
+        if in_closure.len() == 1 {
+            return Some((*in_closure[0]).clone());
+        }
+        if candidates.len() == 1 {
+            return Some(candidates.iter().next().unwrap().clone());
+        }
+        None
+    }
+
+    /// The transitive quoted-include closure of `file`, including the
+    /// file itself. Only files loaded into the project are returned.
+    fn include_closure(&self, file: &Path) -> BTreeSet<PathBuf> {
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Ok(canon) = file.canonicalize() {
+            seen.insert(canon.clone());
+            queue.push_back(canon);
+        }
+        while let Some(path) = queue.pop_front() {
+            let Some(cfile) = self.files.get(&path) else {
+                continue;
+            };
+            for inc in cfile.include_directives() {
+                if !inc.quoted {
+                    continue;
+                }
+                if let Some(target) = resolve_include(&inc.path, &path) {
+                    if seen.insert(target.clone()) {
+                        queue.push_back(target);
+                    }
+                }
+            }
+        }
+        seen
+    }
+}
+
+fn entity_id(file: &Path, entity: &str) -> String {
+    format!("{}::{}", file.display(), entity)
+}
+
+/// Whether `text` is a plain C identifier — the only `Path` callees
+/// eligible for bare-name resolution.
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Resolve a quoted `#include` path: the including file's directory,
+/// then each ancestor directory, then each ancestor `include`/
+/// `includes` directory. Returns the canonicalized file, or `None`.
+fn resolve_include(path: &str, from_file: &Path) -> Option<PathBuf> {
+    let rel = Path::new(path);
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let from_dir = from_file.parent()?;
+    let mut candidates = vec![from_dir.join(rel)];
+    for anc in from_dir.ancestors().skip(1) {
+        candidates.push(anc.join(rel));
+        for sub in ["include", "includes"] {
+            candidates.push(anc.join(sub).join(rel));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|c| c.is_file())
+        .map(|c| c.canonicalize().unwrap_or(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn fixture(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .join(rel)
+    }
+
+    fn edge<'a>(graph: &'a CallGraph, caller_suffix: &str, callee_text: &str) -> &'a CallEdge {
+        graph
+            .edges
+            .iter()
+            .find(|e| e.caller.ends_with(caller_suffix) && e.callee_text == callee_text)
+            .unwrap_or_else(|| panic!("no edge {caller_suffix} -> {callee_text}"))
+    }
+
+    #[test]
+    fn loads_link_cluster_and_include_closure() {
+        let project = CProject::load(&fixture("src/main.c")).unwrap();
+        // Both sibling .c files plus the header reached via the
+        // ancestor `include/` fallback.
+        assert_eq!(project.files.len(), 3);
+        assert!(project
+            .files
+            .contains_key(&fixture("src/main.c").canonicalize().unwrap()));
+        assert!(project
+            .files
+            .contains_key(&fixture("src/transform.c").canonicalize().unwrap()));
+        assert!(project
+            .files
+            .contains_key(&fixture("include/transform.h").canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn resolves_cross_translation_unit_call_via_header() {
+        let project = CProject::load(&fixture("src/main.c")).unwrap();
+        let graph = project.call_graph();
+        // `transform_record` is declared by transform.h (in main.c's
+        // include closure) and defined in transform.c.
+        let e = edge(&graph, "main.c::main", "transform_record");
+        assert!(e
+            .callee
+            .as_deref()
+            .unwrap()
+            .ends_with("transform.c::transform_record"));
+    }
+
+    #[test]
+    fn resolves_same_file_static_call() {
+        let project = CProject::load(&fixture("src/main.c")).unwrap();
+        let graph = project.call_graph();
+        let e = edge(&graph, "main.c::main", "helper");
+        assert!(e.callee.as_deref().unwrap().ends_with("main.c::helper"));
+    }
+
+    #[test]
+    fn records_unresolved_libc_and_receiver_calls() {
+        let project = CProject::load(&fixture("src/main.c")).unwrap();
+        let graph = project.call_graph();
+        // `<stdio.h>` is an angle include: never resolved, so `printf`
+        // stays unresolved.
+        let e = edge(&graph, "main.c::main", "printf");
+        assert_eq!(e.callee, None);
+    }
+
+    #[test]
+    fn ambiguous_definitions_stay_unresolved() {
+        let dir = std::env::temp_dir().join(format!("strata-cproj-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.c"), "int dup(void) { return 1; }\n").unwrap();
+        std::fs::write(dir.join("b.c"), "int dup(void) { return 2; }\n").unwrap();
+        std::fs::write(
+            dir.join("c.c"),
+            "#include \"h.h\"\nint caller(void) { return dup(); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("h.h"), "int dup(void);\n").unwrap();
+
+        let project = CProject::load(&dir.join("c.c")).unwrap();
+        let graph = project.call_graph();
+        let e = edge(&graph, "c.c::caller", "dup");
+        // Two candidate definitions outside the caller's closure:
+        // ambiguous, so unresolved rather than guessed.
+        assert_eq!(e.callee, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn undeclared_and_function_pointer_calls_unresolved() {
+        let dir = std::env::temp_dir().join(format!("strata-cproj-fp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.c"),
+            "int apply(int (*fp)(int), int x) { return fp(x); }\nint caller(void) { return apply(0, 0) + missing(); }\n",
+        )
+        .unwrap();
+
+        let project = CProject::load(&dir.join("lib.c")).unwrap();
+        let graph = project.call_graph();
+        // `apply` resolves same-file; `fp(x)` is a parenthesized callee
+        // and `missing` is undeclared — both unresolved.
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.callee_text == "fp" && e.callee.is_none()));
+        let e = edge(&graph, "lib.c::caller", "missing");
+        assert_eq!(e.callee, None);
+        let e = edge(&graph, "lib.c::caller", "apply");
+        assert!(e.callee.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

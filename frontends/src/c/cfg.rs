@@ -1,0 +1,1018 @@
+//! Control-flow graph extraction for C function bodies.
+//!
+//! Lowers each `function_definition` into a
+//! `strata_core::dataflow::FunctionGraph` for data-flow analyses such
+//! as reaching definitions and dead-store detection — the C
+//! counterpart of `rust::cfg`, `python::cfg`, and `go::cfg`.
+//!
+//! # Supported subset
+//!
+//! - Declarations: local `declaration`s (one statement per declarator)
+//!   — bound names are definitions, initializer expressions are uses;
+//!   function-prototype declarators and `typedef`s bind nothing
+//! - Assignments: `=` and op-assign (`+=`, `-=`, ...) via
+//!   `assignment_expression`'s `operator` field, `++`/`--` via
+//!   `update_expression`
+//! - Control flow: `if`/`else if`/`else` (`else_clause`), `for`
+//!   (init/condition/update, incl. `for(;;)`), `while`, `do`/`while`,
+//!   `switch` with `case_statement`s (fallthrough modeled; `default` is
+//!   a `case_statement` without a value), `break`/`continue`,
+//!   `return`, `goto`/labels (labels ignored, goto not modeled)
+//! - Preprocessor conditionals inside bodies (`#if`/`#ifdef`/`#else`/
+//!   `#elif`) are descended into unconditionally — all branches parse
+//! - Function parameters (incl. pointer/array declarators) are
+//!   entry-block definitions
+//!
+//! # Known limitations (recorded as analysis assumptions)
+//!
+//! - Nested `function_definition`s (GNU C extension) are separate
+//!   scopes: they get their own graph and are skipped inside the
+//!   enclosing body
+//! - Type expressions (cast types, `sizeof(type)`, declaration
+//!   specifiers) are not modeled as uses; `sizeof(expr)` operands are
+//! - Ternary (`?:`), `&&`/`||`, and comma expressions are evaluated
+//!   straight-line — no short-circuit branching
+//! - `switch` case values are evaluated in the head block; statements
+//!   before the first `case` run in the head; `case` ranges
+//!   (`case 1 ... 3`) are not specially modeled
+//! - `goto`, labels, `longjmp`/`setjmp`, `alloca`, variable-length
+//!   arrays, and statement expressions are not modeled
+//! - Assignments nested inside expressions (e.g. `while ((c = get())
+//!   != EOF)`) contribute uses only, not definitions
+//! - Variable identity is by name only (see `core::dataflow`)
+
+use strata_core::dataflow::{
+    BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
+};
+use tree_sitter::Node;
+
+use super::{declarator_name, function_declarator_for, node_text, CFile};
+
+/// Assumptions under which CFGs (and therefore data-flow results) are
+/// produced. Attach these to fact-store provenance.
+pub const C_CFG_ASSUMPTIONS: &[&str] = &[
+    "nested function definitions are separate scopes and are not part of the enclosing function",
+    "type expressions are not modeled as uses",
+    "ternary, logical, and comma expressions are evaluated straight-line",
+    "switch case values are evaluated in the head block; statements before the first case run in the head",
+    "goto and labels are not modeled; jumps bind to the innermost breakable/loop",
+    "preprocessor conditionals inside bodies are descended into unconditionally",
+    "assignments nested inside expressions contribute uses only, not definitions",
+    "variable identity is by name only",
+];
+
+/// Extract a CFG for every function definition in the file, in source
+/// order. The graph `name` is the bare declared name.
+pub fn function_graphs(file: &CFile) -> Vec<FunctionGraph> {
+    let mut graphs = Vec::new();
+    let mut stack = vec![file.tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_definition" {
+            graphs.push(build_function(&file.source, node));
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    graphs.reverse();
+    graphs
+}
+
+fn pos_of(node: &Node) -> SourcePos {
+    let p = node.start_position();
+    SourcePos {
+        row: p.row,
+        col: p.column,
+    }
+}
+
+fn build_function(source: &str, func: Node) -> FunctionGraph {
+    let declarator = func.child_by_field_name("declarator");
+    let name_node = declarator.and_then(|d| declarator_name(&d));
+    let name = name_node
+        .map(|n| node_text(&n, source).to_string())
+        .unwrap_or_else(|| "<anonymous>".to_string());
+
+    let mut b = CfgBuilder::new(source);
+    let entry = b.new_block();
+    b.current = Some(entry);
+
+    // Function parameters are entry definitions; type expressions are
+    // not modeled as uses. The `parameters` field lives on the inner
+    // `function_declarator`, which `function_declarator_for` finds even
+    // when pointer/array declarators wrap it (`const char *f(int x)`).
+    if let Some(fd) = name_node.and_then(|n| function_declarator_for(&n)) {
+        if let Some(params) = fd.child_by_field_name("parameters") {
+            b.param_defs(params);
+        }
+    }
+
+    if let Some(body) = func.child_by_field_name("body") {
+        b.gen_seq(body);
+    }
+
+    FunctionGraph {
+        name,
+        entry,
+        blocks: b.blocks,
+    }
+}
+
+/// Break target for the innermost breakable construct (loop or
+/// switch).
+struct BreakCtx {
+    target: usize,
+}
+
+/// Continue target for the innermost loop.
+struct LoopCtx {
+    continue_target: usize,
+}
+
+struct CfgBuilder<'a> {
+    source: &'a str,
+    blocks: Vec<BasicBlock>,
+    /// Fallthrough block; `None` means the current path is dead
+    /// (ended by `return`/`break`/`continue`/`goto`).
+    current: Option<usize>,
+    next_def: usize,
+    break_stack: Vec<BreakCtx>,
+    loop_stack: Vec<LoopCtx>,
+}
+
+impl<'a> CfgBuilder<'a> {
+    fn new(source: &'a str) -> Self {
+        CfgBuilder {
+            source,
+            blocks: Vec::new(),
+            current: None,
+            next_def: 0,
+            break_stack: Vec::new(),
+            loop_stack: Vec::new(),
+        }
+    }
+
+    fn new_block(&mut self) -> usize {
+        let id = self.blocks.len();
+        self.blocks.push(BasicBlock {
+            id,
+            statements: Vec::new(),
+            successors: Vec::new(),
+        });
+        id
+    }
+
+    fn def(&mut self, variable: &str, pos: SourcePos) -> Definition {
+        let id = self.next_def;
+        self.next_def += 1;
+        Definition {
+            id: DefId(id),
+            variable: variable.to_string(),
+            pos,
+        }
+    }
+
+    /// Append a statement to the current block, if the path is live.
+    fn emit(&mut self, stmt: Statement) {
+        if let Some(c) = self.current {
+            self.blocks[c].statements.push(stmt);
+        }
+    }
+
+    fn edge(&mut self, from: usize, to: usize) {
+        self.blocks[from].successors.push(to);
+    }
+
+    /// Process all named children of a block-like node in order.
+    fn gen_seq(&mut self, container: Node) {
+        let mut cursor = container.walk();
+        for child in container.named_children(&mut cursor) {
+            if !is_statement_kind(child.kind()) {
+                continue;
+            }
+            self.gen_node(child);
+            if self.current.is_none() {
+                // Dead fallthrough: remaining statements are unreachable.
+                break;
+            }
+        }
+    }
+
+    fn gen_node(&mut self, node: Node) {
+        match node.kind() {
+            "compound_statement" | "declaration_list" => self.gen_seq(node),
+            "expression_statement" => {
+                let mut cursor = node.walk();
+                let expr = node.named_children(&mut cursor).next();
+                if let Some(expr) = expr {
+                    self.gen_expression(expr);
+                }
+            }
+            "declaration" => self.gen_declaration(node),
+            "return_statement" => {
+                self.emit_expr_stmt(node);
+                self.current = None;
+            }
+            "if_statement" => self.gen_if(node),
+            "for_statement" => self.gen_for(node),
+            "while_statement" => self.gen_while(node),
+            "do_statement" => self.gen_do_while(node),
+            "switch_statement" => self.gen_switch(node),
+            "break_statement" | "continue_statement" => self.gen_jump(node),
+            "case_statement" => self.gen_case(node),
+            "labeled_statement" | "attributed_statement" => self.gen_seq(node),
+            "else_clause" => self.gen_seq(node),
+            // `goto`, `goto_statement` labels, empty `;`, local
+            // `typedef`s, nested `function_definition`s (separate
+            // scope), preprocessor directives/defs, and attribute
+            // specifiers have no data-flow effect in this subset.
+            "goto_statement"
+            | "type_definition"
+            | "function_definition"
+            | "preproc_call"
+            | "preproc_def"
+            | "preproc_function_def"
+            | "preproc_include"
+            | "preproc_directive"
+            | "attribute_declaration"
+            | "attribute_specifier"
+            | "comment" => {}
+            // Preprocessor conditionals: descend into every branch's
+            // statements unconditionally (all branches parse). The
+            // `#if`/`#elif` condition expressions are not statement
+            // kinds, so `gen_seq` skips them.
+            "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef"
+            | "preproc_else" => self.gen_seq(node),
+            _ => self.gen_expression(node),
+        }
+    }
+
+    /// Generate an expression position: assignments and updates bind
+    /// definitions; everything else contributes uses. `comma_expression`
+    /// recurses so `a = 1, b++` binds both.
+    fn gen_expression(&mut self, node: Node) {
+        match node.kind() {
+            "assignment_expression" => self.gen_assignment(node),
+            "update_expression" => self.gen_update(node),
+            "comma_expression" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.gen_expression(left);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    self.gen_expression(right);
+                }
+            }
+            _ => self.emit_expr_stmt(node),
+        }
+    }
+
+    /// `lhs = rhs` / `lhs op= rhs`: RHS uses, then the target — an
+    /// identifier is a definition (also a use for op-assign); other
+    /// target shapes (`*p`, `s.f`, `a[i]`) evaluate as uses.
+    fn gen_assignment(&mut self, node: Node) {
+        let reads_target = node
+            .child_by_field_name("operator")
+            .is_some_and(|op| node_text(&op, self.source) != "=");
+
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
+        if let Some(right) = node.child_by_field_name("right") {
+            uses.extend(self.node_uses(right));
+        }
+        if let Some(left) = node.child_by_field_name("left") {
+            let (u, d) = self.assign_target_parts(left, reads_target);
+            uses.extend(u);
+            defs.extend(d);
+        }
+        self.emit(Statement { uses, defs });
+    }
+
+    /// `++x` / `x--`: the argument is read and written when it is a
+    /// plain identifier; other operand shapes contribute uses only.
+    fn gen_update(&mut self, node: Node) {
+        let Some(arg) = node.child_by_field_name("argument") else {
+            return;
+        };
+        let (uses, defs) = self.assign_target_parts(arg, true);
+        if !uses.is_empty() || !defs.is_empty() {
+            self.emit(Statement { uses, defs });
+        }
+    }
+
+    /// Uses and definitions for one assignment/update target.
+    /// Identifiers are definitions (also a use when the target is
+    /// read first); other shapes evaluate as uses.
+    fn assign_target_parts(
+        &mut self,
+        node: Node,
+        reads_target: bool,
+    ) -> (Vec<VariableUse>, Vec<Definition>) {
+        if node.kind() == "identifier" {
+            let name = node_text(&node, self.source).to_string();
+            let pos = pos_of(&node);
+            let uses = if reads_target {
+                vec![VariableUse {
+                    variable: name.clone(),
+                    pos,
+                }]
+            } else {
+                Vec::new()
+            };
+            (uses, vec![self.def(&name, pos)])
+        } else {
+            (self.node_uses(node), Vec::new())
+        }
+    }
+
+    /// Emit uses (+ defs for declarations handled elsewhere) of an
+    /// expression-ish node into the current block.
+    fn emit_expr_stmt(&mut self, node: Node) {
+        let uses = self.node_uses(node);
+        if uses.is_empty() {
+            return;
+        }
+        self.emit(Statement { uses, defs: vec![] });
+    }
+
+    /// `if (cond) stmt [else stmt]` — the condition's
+    /// `parenthesized_expression` contributes uses; `else if` nests as
+    /// an `if_statement` inside `else_clause`.
+    fn gen_if(&mut self, node: Node) {
+        if self.current.is_none() {
+            return;
+        }
+
+        if let Some(cond) = node.child_by_field_name("condition") {
+            let uses = self.node_uses(cond);
+            if !uses.is_empty() {
+                self.emit(Statement { uses, defs: vec![] });
+            }
+        }
+        let Some(c) = self.current else { return };
+
+        let join = self.new_block();
+        let then_b = self.new_block();
+        self.edge(c, then_b);
+
+        let alternative = node.child_by_field_name("alternative");
+        let else_b = alternative.map(|_| self.new_block());
+        let false_target = else_b.unwrap_or(join);
+        self.edge(c, false_target);
+
+        self.current = Some(then_b);
+        if let Some(cons) = node.child_by_field_name("consequence") {
+            self.gen_node(cons);
+        }
+        if let Some(t) = self.current.take() {
+            self.edge(t, join);
+        }
+
+        if let (Some(eb), Some(alt)) = (else_b, alternative) {
+            self.current = Some(eb);
+            // `else_clause` wraps the alternative statement; descend.
+            self.gen_node(alt);
+            if let Some(t) = self.current.take() {
+                self.edge(t, join);
+            }
+        }
+        self.current = Some(join);
+    }
+
+    /// `for (init; cond; update) stmt` in all its forms, including
+    /// `for(;;)` and declaration initializers.
+    fn gen_for(&mut self, node: Node) {
+        let Some(c) = self.current else { return };
+
+        if let Some(init) = node.child_by_field_name("initializer") {
+            if init.kind() == "declaration" {
+                self.gen_node(init);
+            } else {
+                self.gen_expression(init);
+            }
+            if self.current.is_none() {
+                return;
+            }
+        }
+        let c = self.current.unwrap_or(c);
+
+        let done = self.new_block();
+        let cond_b = self.new_block();
+        let body_b = self.new_block();
+        let update_b = node.child_by_field_name("update").map(|_| self.new_block());
+        let continue_target = update_b.unwrap_or(cond_b);
+
+        self.edge(c, cond_b);
+        self.current = Some(cond_b);
+        if let Some(cond) = node.child_by_field_name("condition") {
+            let uses = self.node_uses(cond);
+            if !uses.is_empty() {
+                self.emit(Statement { uses, defs: vec![] });
+            }
+            self.edge(cond_b, body_b);
+            self.edge(cond_b, done);
+        } else {
+            // Infinite loop: only `break` reaches `done`.
+            self.edge(cond_b, body_b);
+        }
+
+        self.current = Some(body_b);
+        self.break_stack.push(BreakCtx { target: done });
+        self.loop_stack.push(LoopCtx { continue_target });
+        if let Some(body) = node.child_by_field_name("body") {
+            self.gen_node(body);
+        }
+        self.break_stack.pop();
+        self.loop_stack.pop();
+        if let Some(t) = self.current.take() {
+            self.edge(t, continue_target);
+        }
+
+        if let (Some(ub), Some(update)) = (update_b, node.child_by_field_name("update")) {
+            self.current = Some(ub);
+            self.gen_expression(update);
+            // The update always runs at the end of an iteration that
+            // reaches it; simple statements cannot kill the path.
+            self.edge(ub, cond_b);
+        }
+        self.current = Some(done);
+    }
+
+    /// `while (cond) stmt`: condition block branches to body or exit;
+    /// body end loops back to the condition.
+    fn gen_while(&mut self, node: Node) {
+        let Some(c) = self.current else { return };
+
+        let done = self.new_block();
+        let cond_b = self.new_block();
+        let body_b = self.new_block();
+
+        self.edge(c, cond_b);
+        self.current = Some(cond_b);
+        if let Some(cond) = node.child_by_field_name("condition") {
+            let uses = self.node_uses(cond);
+            if !uses.is_empty() {
+                self.emit(Statement { uses, defs: vec![] });
+            }
+        }
+        self.edge(cond_b, body_b);
+        self.edge(cond_b, done);
+
+        self.current = Some(body_b);
+        self.break_stack.push(BreakCtx { target: done });
+        self.loop_stack.push(LoopCtx {
+            continue_target: cond_b,
+        });
+        if let Some(body) = node.child_by_field_name("body") {
+            self.gen_node(body);
+        }
+        self.break_stack.pop();
+        self.loop_stack.pop();
+        if let Some(t) = self.current.take() {
+            self.edge(t, cond_b);
+        }
+        self.current = Some(done);
+    }
+
+    /// `do stmt while (cond)`: body runs first, then the condition
+    /// decides between looping back and exiting.
+    fn gen_do_while(&mut self, node: Node) {
+        let Some(c) = self.current else { return };
+
+        let done = self.new_block();
+        let body_b = self.new_block();
+        let cond_b = self.new_block();
+
+        self.edge(c, body_b);
+        self.current = Some(body_b);
+        self.break_stack.push(BreakCtx { target: done });
+        self.loop_stack.push(LoopCtx {
+            continue_target: cond_b,
+        });
+        if let Some(body) = node.child_by_field_name("body") {
+            self.gen_node(body);
+        }
+        self.break_stack.pop();
+        self.loop_stack.pop();
+        if let Some(t) = self.current.take() {
+            self.edge(t, cond_b);
+        }
+
+        self.current = Some(cond_b);
+        if let Some(cond) = node.child_by_field_name("condition") {
+            let uses = self.node_uses(cond);
+            if !uses.is_empty() {
+                self.emit(Statement { uses, defs: vec![] });
+            }
+        }
+        self.edge(cond_b, body_b);
+        self.edge(cond_b, done);
+        self.current = Some(done);
+    }
+
+    /// `switch (cond) { case v: ... default: ... }`.
+    ///
+    /// Approximation: the head block holds the condition uses; every
+    /// `case_statement` gets a block reachable from the head; a case
+    /// body that falls through edges into the next case block (C
+    /// fallthrough), while `break`/`return` kill the path naturally.
+    /// `default` is a `case_statement` without a `value` field.
+    fn gen_switch(&mut self, node: Node) {
+        let Some(c) = self.current else { return };
+
+        let join = self.new_block();
+        let head = self.new_block();
+        self.edge(c, head);
+        self.current = Some(head);
+
+        if let Some(cond) = node.child_by_field_name("condition") {
+            let uses = self.node_uses(cond);
+            if !uses.is_empty() {
+                self.emit(Statement { uses, defs: vec![] });
+            }
+        }
+
+        // Case value expressions are evaluated in the head block — an
+        // approximation of C's sequential matching. Non-case
+        // statements before the first case run in the head too.
+        let mut cases = Vec::new();
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut cursor = body.walk();
+            for child in body.named_children(&mut cursor) {
+                if child.kind() == "case_statement" {
+                    if let Some(value) = child.child_by_field_name("value") {
+                        let uses = self.node_uses(value);
+                        if !uses.is_empty() {
+                            self.emit(Statement { uses, defs: vec![] });
+                        }
+                    }
+                    cases.push(child);
+                } else if is_statement_kind(child.kind()) {
+                    self.gen_node(child);
+                    if self.current.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Case blocks chain for fallthrough: each surviving case end
+        // edges into the next case's block.
+        let case_blocks: Vec<usize> = cases.iter().map(|_| self.new_block()).collect();
+        for &cb in &case_blocks {
+            self.edge(head, cb);
+        }
+        self.break_stack.push(BreakCtx { target: join });
+        for (i, case) in cases.iter().enumerate() {
+            self.current = Some(case_blocks[i]);
+            self.gen_case(*case);
+            if let Some(t) = self.current.take() {
+                // Fallthrough into the next case, or out of the switch
+                // when this is the last case.
+                let next = case_blocks.get(i + 1).copied().unwrap_or(join);
+                self.edge(t, next);
+            }
+        }
+        self.break_stack.pop();
+        self.edge(head, join); // no case matched
+        self.current = Some(join);
+    }
+
+    /// Generate one `case_statement`'s statements (its children are
+    /// statements directly — there is no statement_list wrapper).
+    fn gen_case(&mut self, case: Node) {
+        let value = case.child_by_field_name("value");
+        let mut cursor = case.walk();
+        for child in case.named_children(&mut cursor) {
+            if Some(child) == value || !is_statement_kind(child.kind()) {
+                continue;
+            }
+            self.gen_node(child);
+            if self.current.is_none() {
+                break;
+            }
+        }
+    }
+
+    /// `break` / `continue`: edge to the innermost breakable/loop
+    /// target, then the fallthrough path dies. Labels are ignored.
+    fn gen_jump(&mut self, node: Node) {
+        if let Some(c) = self.current {
+            let target = if node.kind() == "break_statement" {
+                self.break_stack.last().map(|b| b.target)
+            } else {
+                self.loop_stack.last().map(|l| l.continue_target)
+            };
+            if let Some(t) = target {
+                self.edge(c, t);
+            }
+        }
+        self.current = None;
+    }
+
+    /// Local `declaration`: each declarator emits its own statement —
+    /// initializer uses then the bound name as a definition. Function
+    /// prototypes (`int g();`) and `typedef`s bind no variable.
+    fn gen_declaration(&mut self, node: Node) {
+        let mut cursor = node.walk();
+        for declarator in node.children_by_field_name("declarator", &mut cursor) {
+            self.gen_declarator(declarator);
+            if self.current.is_none() {
+                break;
+            }
+        }
+    }
+
+    /// One declarator of a local declaration: uses from the
+    /// `init_declarator` value, a definition for the declared name.
+    fn gen_declarator(&mut self, declarator: Node) {
+        // Skip function prototypes: the declarator denotes a function,
+        // not a variable.
+        if let Some(name_node) = declarator_name(&declarator) {
+            if function_declarator_for(&name_node).is_some() {
+                return;
+            }
+        }
+        let Some(name_node) = declarator_name(&declarator) else {
+            return;
+        };
+        let name = node_text(&name_node, self.source).to_string();
+        if name.is_empty() {
+            return;
+        }
+
+        let mut uses = Vec::new();
+        if declarator.kind() == "init_declarator" {
+            if let Some(value) = declarator.child_by_field_name("value") {
+                uses = self.node_uses(value);
+            }
+        }
+        let pos = pos_of(&name_node);
+        let def = self.def(&name, pos);
+        self.emit(Statement {
+            uses,
+            defs: vec![def],
+        });
+    }
+
+    /// Definitions for one `parameter_list`: every declarator's name is
+    /// a definition; type expressions are not uses.
+    fn param_defs(&mut self, params: Node) {
+        let mut cursor = params.walk();
+        for decl in params.named_children(&mut cursor) {
+            if decl.kind() != "parameter_declaration" {
+                continue;
+            }
+            let Some(declarator) = decl.child_by_field_name("declarator") else {
+                continue;
+            };
+            let Some(name_node) = declarator_name(&declarator) else {
+                continue;
+            };
+            // Function-pointer parameters (`int (*cb)(int)`) name a
+            // variable, not a function — declarator_name already
+            // resolves through the parenthesized declarator.
+            let name = node_text(&name_node, self.source).to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let def = self.def(&name, pos_of(&name_node));
+            self.emit(Statement {
+                uses: vec![],
+                defs: vec![def],
+            });
+        }
+    }
+
+    /// Variable uses in an expression subtree. Only `identifier` nodes
+    /// count: type names (`type_identifier`/`primitive_type`),
+    /// `field_identifier`s, `statement_identifier` labels, and
+    /// declaration specifiers use distinct node kinds and are skipped.
+    fn node_uses(&self, node: Node) -> Vec<VariableUse> {
+        let mut out = Vec::new();
+        collect_uses(node, self.source, &mut out);
+        out
+    }
+}
+
+/// Node kinds that can appear as statements (or statement containers)
+/// inside a compound statement, `if`/`for`/`while` bodies, `case`
+/// bodies, and preprocessor branches.
+fn is_statement_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "compound_statement"
+            | "declaration_list"
+            | "expression_statement"
+            | "declaration"
+            | "return_statement"
+            | "if_statement"
+            | "for_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "break_statement"
+            | "continue_statement"
+            | "case_statement"
+            | "labeled_statement"
+            | "attributed_statement"
+            | "else_clause"
+            | "preproc_if"
+            | "preproc_ifdef"
+            | "preproc_elif"
+            | "preproc_elifdef"
+            | "preproc_else"
+    )
+}
+
+/// Collect variable-use positions from an expression subtree.
+fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+    if node.kind() == "identifier" {
+        out.push(VariableUse {
+            variable: node_text(&node, source).to_string(),
+            pos: pos_of(&node),
+        });
+        return;
+    }
+    // Type-descriptor subtrees (`cast_expression` types,
+    // `sizeof(type)`, declaration specifiers) never contain plain
+    // `identifier` uses worth modeling; `statement_identifier` and
+    // `field_identifier` are distinct kinds and are skipped by the
+    // `identifier` match above.
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_uses(child, source, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use strata_core::dataflow::{dead_stores, liveness, reaching_definitions};
+
+    fn fixture(rel: &str) -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .join(rel)
+    }
+
+    fn parse_str(src: &str) -> CFile {
+        CFile::parse_str(PathBuf::from("t.c"), src.to_string())
+    }
+
+    fn graph_for<'a>(graphs: &'a [FunctionGraph], name: &str) -> &'a FunctionGraph {
+        graphs
+            .iter()
+            .find(|g| g.name == name)
+            .unwrap_or_else(|| panic!("no function named {name}"))
+    }
+
+    fn all_uses(g: &FunctionGraph) -> Vec<&str> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect()
+    }
+
+    fn all_defs(g: &FunctionGraph) -> Vec<&str> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn extracts_graphs_for_fixture_functions() {
+        let f = CFile::parse(&fixture("src/transform.c")).unwrap();
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 1);
+        assert_eq!(graphs[0].name, "transform_record");
+        for b in &graphs[0].blocks {
+            for &s in &b.successors {
+                assert!(s < graphs[0].blocks.len());
+            }
+        }
+    }
+
+    #[test]
+    fn params_become_entry_defs() {
+        let src = "int add(int a, int *p, char *s[]) { return a; }\nconst char *dup(const char *s) { return s; }\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "add");
+        let defs = all_defs(g);
+        for v in ["a", "p", "s"] {
+            assert!(defs.contains(&v), "missing param def {v}");
+        }
+        // Pointer-returning declarator: params still bind (regression —
+        // `parameters` lives on the inner function_declarator).
+        let g = graph_for(&graphs, "dup");
+        assert!(all_defs(g).contains(&"s"));
+    }
+
+    #[test]
+    fn declarations_assignments_and_updates() {
+        let src = r#"
+int f(int x) {
+    int a = x + 1, *p = &a;
+    a = 2;
+    a += p != 0;
+    a++;
+    --a;
+    return a;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        for v in ["a", "p"] {
+            assert!(defs.contains(&v), "missing def {v}");
+        }
+        let uses = all_uses(g);
+        assert!(uses.contains(&"x"));
+        assert!(uses.contains(&"a")); // &a initializer and a += / a++
+        assert!(uses.contains(&"p")); // p != 0
+    }
+
+    #[test]
+    fn function_prototype_declaration_binds_nothing() {
+        let src = "int f(void) { int g(void); int x = 1; return x; }\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        assert!(defs.contains(&"x"));
+        assert!(!defs.contains(&"g"));
+    }
+
+    #[test]
+    fn if_else_produces_join_block() {
+        let src = r#"
+int f(int x) {
+    int a = 0;
+    if (x > 0) { a = 1; } else if (x < 0) { a = -1; } else { a = 2; }
+    return a;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let results = reaching_definitions(g);
+        assert!(!results.is_empty());
+        let cond_uses: Vec<_> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter())
+            .filter(|u| u.variable == "x")
+            .collect();
+        assert!(cond_uses.len() >= 2); // x > 0 and x < 0
+    }
+
+    #[test]
+    fn for_while_do_loops_have_back_edges() {
+        let src = r#"
+int f(int n) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) { sum += i; }
+    while (sum > 100) { sum--; }
+    do { sum++; } while (sum < 0);
+    return sum;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        for v in ["sum", "i"] {
+            assert!(defs.contains(&v), "missing def {v}");
+        }
+        assert!(g
+            .blocks
+            .iter()
+            .any(|b| { b.successors.iter().any(|&s| s <= b.id) }));
+        assert!(!reaching_definitions(g).is_empty());
+    }
+
+    #[test]
+    fn switch_models_fallthrough_and_default() {
+        let src = r#"
+int f(int x) {
+    int a = 0;
+    switch (x) {
+    case 1:
+        a = 10;
+    case 2:
+    default:
+        a += 1;
+        break;
+    }
+    return a;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // case 1 falls through into the default body: `a += 1` is
+        // reachable from the `a = 10` assignment's block.
+        let results = reaching_definitions(g);
+        assert!(!results.is_empty());
+        let uses = all_uses(g);
+        assert!(uses.contains(&"x")); // switch condition and case values
+    }
+
+    #[test]
+    fn break_and_continue_target_loops() {
+        let src = r#"
+int f(int n) {
+    int i = 0;
+    while (1) {
+        if (i >= n) { break; }
+        i++;
+        continue;
+    }
+    return i;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let sinks: Vec<_> = g
+            .blocks
+            .iter()
+            .filter(|b| b.successors.is_empty())
+            .collect();
+        assert!(!sinks.is_empty());
+        assert!(g
+            .blocks
+            .iter()
+            .any(|b| { b.successors.iter().any(|&s| s < b.id) }));
+    }
+
+    #[test]
+    fn goto_and_labels_are_ignored() {
+        let src = r#"
+int f(int x) {
+    if (x) { goto done; }
+    x = 1;
+done:
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `goto` does not jump: the fallthrough after `if` still runs.
+        assert!(!reaching_definitions(g).is_empty());
+    }
+
+    #[test]
+    fn preproc_conditionals_descend_unconditionally() {
+        let src = r#"
+int f(int x) {
+#ifdef FOO
+    x = 1;
+#else
+    x = 2;
+#endif
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        assert_eq!(defs.iter().filter(|&&d| d == "x").count(), 3); // param + 2 branches
+    }
+
+    #[test]
+    fn dead_stores_and_liveness_on_c_cfg() {
+        let src = "int f(void) {\n    int a = 1;\n    int b = 2;\n    return b;\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let stores = dead_stores(g);
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].variable, "a");
+        assert!(!liveness(g).is_empty());
+    }
+
+    #[test]
+    fn nested_function_gets_own_graph() {
+        let src =
+            "int outer(int x) {\n    int inner(int y) { return y + 1; }\n    return inner(x);\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        // The outer body skips the nested definition; `inner(x)` is a
+        // use of `inner` and `x`.
+        let outer = graph_for(&graphs, "outer");
+        let uses = all_uses(outer);
+        assert!(uses.contains(&"inner"));
+        assert!(uses.contains(&"x"));
+    }
+}

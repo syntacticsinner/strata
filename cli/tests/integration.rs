@@ -269,3 +269,50 @@ fn go_call_graph_resolves_fixture_edges() {
         graph.edges.len()
     );
 }
+
+#[test]
+fn c_call_graph_resolves_fixture_edges() {
+    use strata_cli::calls;
+
+    let entry = fixture("c-sample/src/main.c");
+    let graph = calls::build_call_graph(&entry).unwrap();
+
+    // Positive: `transform_record` resolves across translation units —
+    // declared by transform.h (in main.c's include closure) and defined
+    // in the sibling transform.c of the link cluster.
+    let resolved: Vec<_> = graph.resolved().collect();
+    assert!(resolved.iter().any(|e| {
+        e.caller.ends_with("main.c::main")
+            && e.callee_text == "transform_record"
+            && e.callee
+                .as_deref()
+                .unwrap()
+                .ends_with("transform.c::transform_record")
+    }));
+    // Same-file static call resolves too.
+    assert!(resolved.iter().any(|e| {
+        e.callee_text == "helper" && e.callee.as_deref().unwrap().ends_with("main.c::helper")
+    }));
+
+    // Negative: `<stdio.h>` is an angle include, so libc calls stay
+    // unresolved rather than being guessed.
+    assert!(graph.unresolved().any(|e| e.callee_text == "printf"));
+    assert!(graph.unresolved().any(|e| e.callee_text == "puts"));
+
+    // Persistence under the c-call-graph producer.
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    calls::store_call_edges(
+        &store,
+        &entry,
+        &graph,
+        "c-call-graph",
+        calls::C_CALL_GRAPH_ASSUMPTIONS,
+        &Variant::agnostic(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        store.query_by_type("call_edge").unwrap().len(),
+        graph.edges.len()
+    );
+}

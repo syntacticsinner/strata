@@ -2,9 +2,9 @@
 //!
 //! Tier 1 (syntax parsing via tree-sitter) and Tier 2 (local semantics:
 //! function/type/macro/variable declarations, `#include` imports,
-//! comments) are implemented. Cross-file resolution (headers, translation
-//! units) is not yet implemented; results declare their tier per
-//! `docs/architecture/frontend-model.md`.
+//! comments) are implemented. Cross-file resolution lives in
+//! [`crate::c_project`] (Tier 3-lite link clusters and call graphs);
+//! results declare their tier per `docs/architecture/frontend-model.md`.
 //!
 //! # Documented subset
 //!
@@ -42,6 +42,8 @@ pub use crate::model::{
     range_of, CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, Position,
     SemanticFile, Symbol, SymbolKind, TextRange, Tier,
 };
+
+pub mod cfg;
 
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
@@ -117,6 +119,25 @@ impl CFile {
         while let Some(node) = stack.pop() {
             if node.kind() == "preproc_include" {
                 out.push(c_import(&node, &self.source));
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// All `#include` directives in the file, in source order, with the
+    /// `"..."`/`<...>` spelling preserved. Project-level resolution uses
+    /// this to follow quoted includes only.
+    pub fn include_directives(&self) -> Vec<IncludeDirective> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "preproc_include" {
+                out.push(c_include_directive(&node, &self.source));
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -225,6 +246,29 @@ fn c_import(node: &Node, source: &str) -> Import {
         names: Vec::new(),
         level: 0,
         wildcard: false,
+        range: range_of(node),
+    }
+}
+
+/// One `#include` directive: the unquoted header path plus whether it
+/// was written `"..."` (quoted) or `<...>` (angle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludeDirective {
+    pub path: String,
+    pub quoted: bool,
+    pub range: TextRange,
+}
+
+/// Extract an [`IncludeDirective`] from a `preproc_include` node.
+fn c_include_directive(node: &Node, source: &str) -> IncludeDirective {
+    let raw = node
+        .child_by_field_name("path")
+        .map(|n| node_text(&n, source))
+        .unwrap_or("");
+    let quoted = raw.trim_start().starts_with('"');
+    IncludeDirective {
+        path: unquote(raw),
+        quoted,
         range: range_of(node),
     }
 }
