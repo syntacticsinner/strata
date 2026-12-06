@@ -3,7 +3,9 @@
 //! For `.rs` paths, loads a Rust crate from its root (`lib.rs`/`main.rs`)
 //! via `strata_frontends::project::RustProject`. For `.py` paths, loads a
 //! Python project from the script's directory via
-//! `strata_frontends::python_project::PythonProject`. Prints edges,
+//! `strata_frontends::python_project::PythonProject`. For `.go` paths,
+//! loads the module containing the file via
+//! `strata_frontends::go_project::GoProject`. Prints edges,
 //! optionally stores them as `call_edge` facts, and supports
 //! `--callers-of` traversal queries.
 
@@ -11,6 +13,7 @@ use std::path::Path;
 
 use strata_core::fact_store::{Fact, FactStore, Provenance};
 use strata_frontends::callgraph::CallGraph;
+use strata_frontends::go_project::GoProject;
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
 
@@ -35,12 +38,22 @@ pub const PYTHON_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "calls in class bodies outside methods are not recorded",
 ];
 
-/// Load a crate or Python project and build its call graph.
+/// Assumptions attached to stored Go call-edge facts.
+pub const GO_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
+    "syntax-directed resolution, not type-checked",
+    "each directory is treated as a single package",
+    "stdlib and external module imports are not resolved",
+    "method calls on variables are unresolved (no type information)",
+    "dot and blank imports bind no callable name",
+    "function values, builtins, and conversions are unresolved",
+];
+
+/// Load a crate, Go package, or Python project and build its call graph.
 pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
-    if root.extension().and_then(|e| e.to_str()) == Some("py") {
-        PythonProject::load(root).map(|p| p.call_graph())
-    } else {
-        RustProject::load(root).map(|p| p.call_graph())
+    match root.extension().and_then(|e| e.to_str()) {
+        Some("py") => PythonProject::load(root).map(|p| p.call_graph()),
+        Some("go") => GoProject::load(root).map(|p| p.call_graph()),
+        _ => RustProject::load(root).map(|p| p.call_graph()),
     }
 }
 

@@ -99,6 +99,20 @@ impl GoFile {
         out
     }
 
+    /// The declared package name from the `package` clause, if present.
+    pub fn package_name(&self) -> Option<String> {
+        let root = self.tree.root_node();
+        let mut cursor = root.walk();
+        let clause = root
+            .children(&mut cursor)
+            .find(|c| c.kind() == "package_clause")?;
+        let mut c2 = clause.walk();
+        let ident = clause
+            .children(&mut c2)
+            .find(|c| c.kind() == "package_identifier");
+        ident.map(|n| node_text(&n, &self.source).to_string())
+    }
+
     /// All comments in the file, in source order (Tier 1).
     pub fn comments(&self) -> Vec<Comment> {
         let mut out = Vec::new();
