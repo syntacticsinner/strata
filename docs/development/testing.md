@@ -4,9 +4,9 @@ This document describes testing expectations and strategies for Strata. Mostly *
 
 ## Current state (2026-12-06, roadmap 1.11)
 
-- **Unit tests:** co-located `#[cfg(test)]` modules in every crate — scanner, Makefile parser, generated artifacts, fact store, graph, dataflow, concept engine, semantic diff, both frontends
-- **Integration tests:** `cli/tests/integration.rs` runs the Phase 1 pipeline end-to-end against `tests/fixtures/vertical-slice/` (scan → build → symbols → dataflow → concepts → query → diff → fact store) with positive, negative, and ambiguous cases
-- **Fixture revisions:** `vertical-slice/` and pinned `vertical-slice-r2/` for diff tests
+- **Unit tests:** co-located `#[cfg(test)]` modules in every crate — scanner, Makefile/Cargo/CMake parsers, generated artifacts, fact store, graph, dataflow, concept engine, semantic diff, versions/variants/config, and the Rust/Python/Go frontends
+- **Integration tests:** `cli/tests/integration.rs` runs the Phase 1 pipeline and early Phase 2 call-graph coverage end-to-end against `tests/fixtures/vertical-slice/` and `tests/fixtures/go-sample/` (scan → build → symbols → dataflow → calls → concepts → query → diff → fact store) with positive, negative, and ambiguous cases
+- **Fixture revisions:** `vertical-slice/` and pinned `vertical-slice-r2/` for diff tests; `cargo-sample/` and `go-sample/` cover manifest/module parsing and call graphs
 - **CI:** `cargo test` runs in `.github/workflows/ci.yml` on PRs and pushes to `main`
 - **Coverage:** no coverage tooling wired yet. `cargo llvm-cov` or `cargo tarpaulin` are the intended reporters; deferred to conserve CI minutes. Run locally with e.g. `cargo llvm-cov --workspace`
 - **Not yet:** differential tests vs. compilers, metamorphic tests, real-project corpus, per-concept versioned test suites
@@ -368,7 +368,7 @@ For performance-critical components:
 
 ## Evidence basis
 
-This document is based on software testing best practices and the technical blueprint's testing recommendations. No implementation exists to verify these strategies.
+This document is based on software testing best practices and the technical blueprint's testing recommendations. A first unit/integration suite exists; differential, metamorphic, and corpus strategies remain proposed.
 
 ## Last updated
 

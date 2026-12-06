@@ -7,11 +7,11 @@ This document describes the concept system for representing higher-level roles, 
 `core::concepts` implements the core of this design:
 
 - `ConceptDefinition`: `applies_to` entity kinds, `required` / `supporting` / `counterevidence` predicate lists, `min_supporting` threshold, `source_links`, and recorded `assumptions`
-- `Predicate`: executable checks over `EntityProfile` (kind, language, name/doc/source substring, symbol kinds, build-stage membership and dependency position, generated/entry-point flags, `Any` combinators)
+- `Predicate`: executable checks over `EntityProfile` (kind, language, name/doc/source substring, symbol kinds, build-stage membership and dependency position, generated/entry-point flags, `Calls`/`CalledBy` call-graph evidence, `Any` combinators)
 - `evaluate` / `classify`: deterministic evaluation producing `Classification`s with `match` / `candidate` / `rejected` verdicts and full evidence (matched, absent, and counterevidence items)
-- `builtin_definitions()`: the `data-transformer` v1 concept
+- `builtin_definitions()`: the `data-transformer` v3 concept
 - `EntityLocation`/`SourceRange` on profiles plus `query`/`QueryFilter`: concept-to-code navigation returning classifications joined with source locations and evidence
-- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>]` and `strata query <dir>` commands
+- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>]` and `strata query <dir>` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go call-graph evidence
 
 Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery, versioned/evolvable definition storage with migration tests, and module/class entity coverage.
 

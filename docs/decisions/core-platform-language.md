@@ -1,6 +1,6 @@
 # Decision: Use Rust for the Core Platform
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-06
 
 ## Context and forces
@@ -153,7 +153,7 @@ When implementing:
 
 ## Evidence basis
 
-This decision is based on the technical blueprint's recommendation and general knowledge of Rust's strengths for systems programming. No implementation exists to validate this choice.
+This decision is based on the technical blueprint's recommendation and is now validated by the Rust workspace (`core/`, `frontends/`, `cli/`).
 
 ## Last updated
 

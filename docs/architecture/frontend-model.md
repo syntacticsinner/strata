@@ -1,10 +1,12 @@
 # Frontend Model
 
-This document describes the language frontend architecture. All is **proposed**, not implemented.
+This document describes the language frontend architecture. The tier model is implemented for Rust, Python, and Go; deeper tiers and compiler integrations remain **proposed**.
 
 ## Overview
 
 Strata's frontends are responsible for extracting facts from source code and build systems. A key insight is that broad language coverage and deep language understanding are different goals. The architecture supports both through a tiered model.
+
+**Current implementation:** `strata-frontends` implements tree-sitter frontends for Rust, Python, and Go. Each exposes Tier 1 syntax/comment extraction, Tier 2 symbol/import/call-site extraction, and lowers into `core::semantic_model::SemanticFile`. Rust, Python, and Go also have documented Tier 3-lite project/call-graph resolution and CFG lowering for the shared data-flow analyses. Type information, build-variant-aware semantics, and Tier 4+ remain proposed.
 
 ## Tiered frontend model
 

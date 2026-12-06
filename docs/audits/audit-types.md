@@ -1,6 +1,6 @@
 # Audit Types
 
-This document describes the different types of audits and their purposes. All is **proposed**, not implemented.
+This document describes the different types of audits and their purposes. It is audit-process guidance.
 
 ## Overview
 
@@ -442,7 +442,7 @@ Consider:
 
 ## Evidence basis
 
-This document is based on software quality best practices. No audits have been performed yet.
+This document is based on software quality best practices. One architecture review has been recorded; other audit types remain available for future work.
 
 ## Last updated
 

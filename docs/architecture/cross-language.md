@@ -1,6 +1,6 @@
 # Cross-Language Workflow and Boundary Modeling
 
-This document describes how Strata models workflows that span multiple languages and tools. All is **proposed**, not implemented.
+This document describes how Strata models workflows that span multiple languages and tools. The boundary/workflow model is **proposed**; adjacent implemented pieces (build models, generated-artifact mappings, and cross-language concept evidence) do not yet implement this document's full boundary vocabulary.
 
 ## Overview
 
@@ -171,7 +171,7 @@ These workflows help understand how source code becomes running systems.
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. No implementation exists.
+This document is based on the accompanying technical blueprint. Adjacent implemented pieces include Makefile/Cargo/CMake build models, generated-artifact mappings, cross-language call graphs, and concept evidence; the full boundary/workflow model remains proposed.
 
 ## Last updated
 

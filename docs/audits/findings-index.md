@@ -1,6 +1,6 @@
 # Findings Index
 
-This document tracks audit findings and their resolution status. All is **proposed**, not implemented.
+This document tracks audit findings and their resolution status. Finding status reflects the current implementation state.
 
 ## Overview
 
@@ -14,18 +14,18 @@ This index provides a centralized view of all audit findings, their status, and 
 
 | ID | Finding | Affected Area | Type | Impact | Likelihood | Status | Follow-up |
 |----|---------|---------------|------|--------|------------|--------|-----------|
-| F1 | No platform/variant model; conditional compilation parsed unconditionally | core, frontends | Risk | High | Certain (as analyses deepen) | Open | Add `Variant`/`Config` dimension to core; tag facts by variant |
-| F2 | Convergence debt: no canonical semantic-model schema; per-frontend extraction duplicated | frontends, cli, core::concepts | Risk | High | Certain at language #4 | Open | Extract shared semantic-model types into core before next frontend |
-| F3 | No language/tool version awareness (edition, requires-python, cmake_minimum_required unused) | core, frontends | Gap | Medium | Certain | Open | Record versions as facts; model differences as capability facts under variant model |
+| F1 | Variant model exists, but conditional compilation is still parsed unconditionally outside Rust CFG-derived data-flow facts; build-configuration variants remain underived | core, frontends | Risk | High | Certain (as analyses deepen) | In progress | Extend variant derivation to remaining producers and build configuration |
+| F2 | Canonical semantic-model schema implemented; language-specific resolution remains in project layers by design | frontends, cli, core::concepts | Risk | High | Certain at language #4 | Resolved | Keep new consumers on `SemanticFile`; revisit if frontend-specific shapes leak back |
+| F3 | Language/tool version detection exists; capability facts and version-gated semantic checks remain unimplemented | core, frontends | Gap | Medium | Certain | In progress | Record versions as facts (done); add capability facts under the variant model |
 
 *Source: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md)*
 
 ## Summary statistics
 
 **Total findings:** 3
-**Open:** 3
-**In progress:** 0
-**Resolved:** 0
+**Open:** 0
+**In progress:** 2
+**Resolved:** 1
 **Wontfix:** 0
 **Deferred:** 0
 
@@ -39,8 +39,8 @@ This index provides a centralized view of all audit findings, their status, and 
 
 **By impact:**
 - Critical: 0
-- High: 0
-- Medium: 0
+- High: 2
+- Medium: 1
 - Low: 0
 
 ## Adding findings
@@ -79,7 +79,7 @@ Findings should be prioritized by:
 
 | Audit | Type | Scale | Date | Findings | Auditor |
 |-------|------|-------|------|----------|---------|
-| No audits conducted yet | — | — | — | 0 | — |
+| 2026-12-06-scaling-architecture-review.md | Architecture review | Lightweight | 2026-12-06 | 3 | Devin |
 
 ## Example entry
 
@@ -98,7 +98,7 @@ Once audits are conducted, entries will look like:
 
 ## Evidence basis
 
-No findings have been recorded yet (repository is empty, no audits conducted).
+Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version/capability semantics are only partially implemented.
 
 ## Last updated
 

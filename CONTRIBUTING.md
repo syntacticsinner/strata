@@ -16,7 +16,7 @@ Thank you for your interest in contributing to Strata! This document provides gu
 
 ### Prerequisites
 
-- Rust 1.75.0 or later
+- Rust 1.82.0 or later (the workspace uses APIs stabilized after 1.75)
 - Git
 - GitHub CLI (gh) — optional but recommended
 - An IDE or editor with Rust support (VS Code, IntelliJ IDEA, etc.)
@@ -67,22 +67,21 @@ cargo fmt
 
 ```
 strata/
-├── core/              # Core platform (Rust)
-├── frontends/         # Language frontends
-├── analysis/          # Analysis engines
-├── storage/           # Storage clients
-├── concepts/          # Concept definitions
-├── cli/               # Command-line interface
-├── language-server/   # LSP implementation
-├── plugins/           # Plugin system
-├── tests/             # Test suites
-├── corpus/            # Test corpus
+├── core/              # strata-core library (partial implementation)
+├── frontends/         # strata-frontends library: Rust/Python/Go (partial)
+├── cli/               # strata-cli library + `strata` binary (partial)
+├── tests/             # Fixtures and integration tests
 ├── docs/              # Documentation
+├── .github/           # CI workflows
+├── Cargo.toml         # Workspace manifest
+├── Cargo.lock         # Locked dependency versions
 ├── AGENTS.md          # Instructions for AI agents
 ├── CONTRIBUTING.md    # This file
 ├── LICENSE            # Apache-2.0 license
 └── README.md          # Project overview
 ```
+
+Planned subsystems such as `analysis/`, `storage/`, `concepts/`, `language-server/`, `plugins/`, `corpus/`, and `tools/` are documented in [`docs/repository-map.md`](docs/repository-map.md) but do not exist yet.
 
 ## Development Workflow
 

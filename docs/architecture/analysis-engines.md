@@ -10,7 +10,7 @@ Different bug classes and software concepts require different reasoning techniqu
 
 ### Control-flow and data-flow analysis
 
-**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and reaching-definitions, may-liveness (block granularity), dead-store detection, and use-def chains engines; `frontends::rust::cfg` and `frontends::python::cfg` lower Rust and Python function bodies to CFGs over documented subsets (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`). Variable identity is by name only. Available expressions, interprocedural analysis, and other languages remain proposed.
+**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and reaching-definitions, may-liveness (block granularity), dead-store detection, and use-def chains engines; `frontends::rust::cfg`, `frontends::python::cfg`, and `frontends::go::cfg` lower documented Rust, Python, and Go function-body subsets to CFGs (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`/`GO_CFG_ASSUMPTIONS`). Variable identity is by name only. Available expressions, interprocedural analysis, and other languages remain proposed.
 
 **Purpose:** Build control-flow graphs and track how values flow through the program.
 
@@ -208,7 +208,7 @@ Test not only whether the expected warning appears, but also whether its evidenc
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint, plus the reaching-definitions increment noted above (implemented 2026-12-06).
+This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for Rust, Python, and Go (reaching definitions, liveness, dead stores, and use-def chains).
 
 ## Last updated
 

@@ -1,6 +1,6 @@
 # Audit Scales
 
-This document describes when to use each audit scale. All is **proposed**, not implemented.
+This document describes when to use each audit scale. It is audit-process guidance.
 
 ## Overview
 
@@ -291,7 +291,7 @@ Scales can be combined:
 
 ## Evidence basis
 
-This document is based on software quality best practices. No audits have been performed yet.
+This document is based on software quality best practices. One lightweight architecture review has been recorded; other scales remain available for future work.
 
 ## Last updated
 

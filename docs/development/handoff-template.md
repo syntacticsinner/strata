@@ -1,6 +1,6 @@
 # Handoff Template
 
-This document provides a template for handing off work to the next agent or contributor. All is **proposed**, not implemented.
+This document provides a template for handing off work to the next agent or contributor. It is process guidance; implementation state is tracked in `project-status.md`.
 
 ## Overview
 
@@ -312,7 +312,7 @@ feature/python-frontend-tier-1-2
 
 ## Evidence basis
 
-This document is based on collaboration best practices. No implementation exists to verify this template.
+This document is based on collaboration best practices. It is a handoff template; implementation state is tracked in `project-status.md`.
 
 ## Last updated
 

@@ -1,6 +1,6 @@
 # Glossary
 
-This document defines project-specific terminology used in Strata. All is **proposed**, not implemented.
+This document defines project-specific terminology used in Strata. Terms describe both implemented and proposed concepts; `project-status.md` distinguishes current implementation state.
 
 ## Overview
 
@@ -161,7 +161,7 @@ When adding a term to this glossary:
 
 ## Evidence basis
 
-This glossary is based on the technical blueprint and standard terminology in the field. No implementation exists to verify usage.
+This glossary is based on the technical blueprint and standard terminology in the field. Implemented terms are reflected in `project-status.md` and the architecture docs.
 
 ## Last updated
 

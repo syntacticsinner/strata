@@ -1,6 +1,6 @@
 # Finding Format
 
-This document describes the format for recording audit findings. All is **proposed**, not implemented.
+This document describes the format for recording audit findings. It is audit-process guidance.
 
 ## Finding format
 

@@ -1,6 +1,6 @@
 # Risks and Unknowns
 
-This document tracks material risks and unresolved questions for Strata. All is **proposed**, not implemented.
+This document tracks material risks and unresolved questions for Strata. Risks and unknowns remain open until evidence or implementation resolves them.
 
 ## Overview
 
@@ -299,7 +299,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 
 ## Evidence basis
 
-This document is based on the technical blueprint and general risk assessment for complex software projects. No implementation exists to validate these risks and unknowns.
+This document is based on the technical blueprint and general risk assessment for complex software projects. Implementation progress is tracked in `project-status.md` and the roadmap.
 
 ## Last updated
 

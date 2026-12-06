@@ -203,7 +203,7 @@ Define clear certainty categories:
 
 ## Evidence basis
 
-This decision is based on the technical blueprint's recommendation and general knowledge of static analysis limitations. No implementation exists to validate this choice.
+This decision is based on the technical blueprint's recommendation and general knowledge of static analysis limitations. Provenance and explainable evidence are partially implemented in `core::fact_store`, `core::concepts`, and CLI outputs; full uncertainty/derivation machinery remains proposed.
 
 ## Last updated
 

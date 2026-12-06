@@ -2,7 +2,7 @@
 
 A software-understanding platform designed to build, query, compare, and explain models of projects at every level—from source syntax to higher-level concepts and workflows.
 
-**Status:** Greenfield project. This repository is empty and awaiting implementation.
+**Status:** Phase 1 vertical slice complete; Phase 2 expansion is underway.
 
 ## What this project aims to be
 
@@ -46,9 +46,17 @@ Key characteristics:
 
 ## Current state
 
-This repository is empty. No code, tests, build configuration, or dependencies have been created yet.
+The repository contains a Cargo workspace with `strata-core`, `strata-frontends`, and `strata-cli`, plus CI, fixtures, and the documentation foundation. Implemented today: repository scanning, Makefile/Cargo/CMake build-model parsing, generated-artifact detection, a SQLite fact store with provenance and JSON export/import, graph and data-flow analyses, Rust/Python/Go frontends, call graphs, concept classification and query, semantic diff, language/toolchain version detection, configuration variants, and `strata.toml` project configuration.
 
-All technical direction is currently in the proposed state, based on the accompanying technical blueprint. The first implementation task is to create a vertical slice through one complex project, as described in the technical blueprint section 19.
+All broader technical direction remains in the proposed state, based on the accompanying technical blueprint.
+
+Try the CLI with:
+
+```bash
+cargo run -p strata-cli -- version
+cargo run -p strata-cli -- scan .
+cargo run -p strata-cli -- symbols path/to/file.rs
+```
 
 ## Technical direction (proposed)
 
@@ -65,21 +73,9 @@ The technical blueprint recommends:
 
 See [`docs/architecture/`](docs/architecture/) for detailed architectural guidance.
 
-## Next steps for implementation
+## Next steps
 
-The technical blueprint recommends starting with a complete vertical slice through one complex project:
-
-1. Repository and build discovery
-2. Two language frontends at different semantic depths
-3. Source and generated-artifact mappings
-4. A typed fact store with provenance
-5. A call/dependency graph and one data-flow analysis
-6. A workflow-level concept definition
-7. A query that starts from the high-level concept and drills down to supporting code
-8. A version-to-version semantic comparison
-9. A test suite containing positive, negative, and ambiguous cases
-
-See [`docs/development/implementation-roadmap.md`](docs/development/implementation-roadmap.md) for a detailed breakdown.
+The Phase 1 vertical slice is complete. Current work follows the Phase 2 roadmap in [`docs/development/implementation-roadmap.md`](docs/development/implementation-roadmap.md): deepen language frontends and analyses, improve storage and build-system coverage, and build out tooling.
 
 ## License
 

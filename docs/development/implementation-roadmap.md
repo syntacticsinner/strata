@@ -1,6 +1,6 @@
 # Implementation Roadmap
 
-This document suggests a sequence for implementing Strata. All is **proposed**, not implemented.
+This document is the living implementation roadmap. Item statuses below record the current implementation state; unmarked future phases remain proposed.
 
 ## Overview
 
@@ -23,7 +23,7 @@ The technical blueprint recommends starting with a complete vertical slice throu
 - GitHub templates in place
 - Branching strategy documented
 
-**Status:** Complete — Cargo workspace (`core/`, `cli/`) builds and tests pass
+**Status:** Complete — Cargo workspace (`core/`, `frontends/`, `cli/`) builds and tests run in CI
 
 ### 0.2 CI/CD foundation
 - Set up basic CI (GitHub Actions)
@@ -89,7 +89,7 @@ Choose a sample project that has:
 - Test suite with positive, negative, and ambiguous cases
 - Integration with the build model
 
-**Status:** In progress — Rust frontend implements Tier 1 (tree-sitter parse, comments, error recovery), Tier 2 (symbol declarations, imports, impl self-types), and Tier 3-lite (`RustProject`: crate module tree from `mod` declarations, `use`-path resolution to files/symbols, unresolved-module tracking for generated code). Full Tier 3 (type information, build-variant awareness) remains.
+**Status:** Complete for the Phase 1 increment — Rust frontend implements Tier 1 (tree-sitter parse, comments, error recovery), Tier 2 (symbol declarations, imports, impl self-types), and Tier 3-lite (`RustProject`: crate module tree from `mod` declarations, `use`-path resolution to files/symbols, unresolved-module tracking for generated code). Full type-aware Tier 3 remains Phase 2 work.
 
 ### 1.3 Second language frontend (Tier 1-2)
 - Choose a different language (e.g., Python or JavaScript)
@@ -102,7 +102,7 @@ Choose a sample project that has:
 - Test suite
 - Integration with the build model
 
-**Status:** In progress — Python frontend (`strata-frontends::python`) implements Tier 1 (tree-sitter parse, comments, error recovery) and Tier 2 (function/class/import declarations) with tests against the fixture. Build-model integration and deeper semantics remain.
+**Status:** Complete for the Phase 1 increment — Python frontend (`strata-frontends::python`) now also has Tier 3-lite project/call-graph resolution and CFG lowering; build-model integration is consumed by `strata concepts`/`diff`, while deeper type semantics remain.
 
 ### 1.4 Source and generated-artifact mappings
 - Track which files are source vs. generated
@@ -144,7 +144,7 @@ Choose a sample project that has:
 - Dependency graph for the sample project
 - Graph traversal queries (e.g., "find all callers of this function")
 
-**Status:** Complete — `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path). Dependency graph extraction from the build model is implemented. The Rust call graph is implemented (Phase 2 increment): `rust::RustFile::call_sites` extracts call expressions per function, and `frontends::callgraph` (`RustProject::call_graph`) resolves them against the crate module tree and `use` imports into `CallGraph`/`CallEdge` values (resolved and unresolved sites). Exposed via `strata calls <crate-root.rs> [--db <path>] [--callers-of NAME]`; edges persist as `call_edge` facts. Limitations: resolution is syntax-directed (same-file functions, `use` imports, `crate::`/`self::`/`super::` paths, `Type::method`, `self.method`, `use ... as` function aliases, and crate-module `use m::*` globs (visibility unchecked; added post-completion); external crates, other receivers, module aliases, and macro invocations are recorded as unresolved. Python call graphs and call-graph evidence in concept classification remain future work.
+**Status:** Complete — `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path). Dependency graph extraction from the build model is implemented. The Rust call graph is implemented (Phase 2 increment): `rust::RustFile::call_sites` extracts call expressions per function, and `frontends::callgraph` (`RustProject::call_graph`) resolves them against the crate module tree and `use` imports into `CallGraph`/`CallEdge` values (resolved and unresolved sites). Exposed via `strata calls <crate-root.rs> [--db <path>] [--callers-of NAME]`; edges persist as `call_edge` facts. Limitations: resolution is syntax-directed (same-file functions, `use` imports, `crate::`/`self::`/`super::` paths, `Type::method`, `self.method`, `use ... as` function aliases, and crate-module `use m::*` globs (visibility unchecked; added post-completion); external crates, other receivers, module aliases, and macro invocations are recorded as unresolved. Python call graphs and call-graph evidence in concept classification were added in later Phase 2 increments.
 
 ### 1.7 Data-flow analysis (one)
 - Implement a simple data-flow analysis (e.g., reaching definitions)
@@ -156,7 +156,7 @@ Choose a sample project that has:
 - Results stored with provenance
 - Test suite
 
-**Status:** Complete — `core::dataflow` provides a language-agnostic per-function CFG (`FunctionGraph`) and a reaching-definitions engine. `frontends::rust::cfg` lowers Rust `function_item`s (free functions and `impl` methods) to CFGs, supporting `let`/destructuring, assignments, `if`/`else if`/`else`, `if let`/`while let`, `match` with guards, `for`/`while`/`loop`, `break`/`continue`, and `return`; documented limitations are exposed as `CFG_ASSUMPTIONS` and attached to fact provenance. Results are stored via `Fact::ReachingDefinition` (fact type `reaching_definition`) and exposed through `strata dataflow <file.rs> [--db <path>]`. Variable identity is by name only; liveness, use-def chains, and other languages are deferred.
+**Status:** Complete — `core::dataflow` provides a language-agnostic per-function CFG (`FunctionGraph`) and a reaching-definitions engine. `frontends::rust::cfg` lowers Rust `function_item`s (free functions and `impl` methods) to CFGs, supporting `let`/destructuring, assignments, `if`/`else if`/`else`, `if let`/`while let`, `match` with guards, `for`/`while`/`loop`, `break`/`continue`, and `return`; documented limitations are exposed as `CFG_ASSUMPTIONS` and attached to fact provenance. Results are stored via `Fact::ReachingDefinition` (fact type `reaching_definition`) and exposed through `strata dataflow <file.rs> [--db <path>]`. Variable identity is by name only; liveness, dead stores, use-def chains, and Python/Go CFGs were added in later Phase 2 increments.
 
 ### 1.8 Workflow-level concept definition
 - Define a simple concept (e.g., "request handler" or "data transformer")
@@ -170,7 +170,7 @@ Choose a sample project that has:
 - Evidence explanation for each classification
 - Test suite for the concept
 
-**Status:** Complete — `core::concepts` provides `ConceptDefinition` (applies-to kinds, required/supporting/counterevidence predicates, `min_supporting` threshold), `Predicate` evaluation over language-agnostic `EntityProfile`s, and `Verdict` (match/candidate/rejected) with full evidence reporting (matched, absent, and counterevidence). The built-in `data-transformer` concept is applied by `strata concepts <dir> [--db <path>]`, which builds profiles from the scanner, Rust/Python frontends, and Makefile build model (build-stage evidence via recipe mentions + dependency-graph closures). Classifications persist as `concept_classification` facts. On the fixture: `transform_record`, `lib.rs`, `report.py`, and `report.py::main` match; `format_name`/`format.rs` are candidates; glue and data files are rejected. Limitations: role signals are name/doc keywords plus Makefile stage mentions and resolved call-graph edges from Rust and Python (`Calls`/`CalledBy` supporting predicates, `calls`/`called_by` profile fields), stage evidence covers Makefile mentions only, function entities are file+function kinds only, and concept definitions are in-code rather than versioned data files.
+**Status:** Complete — `core::concepts` provides `ConceptDefinition` (applies-to kinds, required/supporting/counterevidence predicates, `min_supporting` threshold), `Predicate` evaluation over language-agnostic `EntityProfile`s, and `Verdict` (match/candidate/rejected) with full evidence reporting (matched, absent, and counterevidence). The built-in `data-transformer` concept is applied by `strata concepts <dir> [--db <path>]`, which builds profiles from the scanner, Rust/Python/Go frontends, canonical semantic models, and Makefile build model (build-stage evidence via recipe mentions + dependency-graph closures). Classifications persist as `concept_classification` facts. On the fixture: `transform_record`, `lib.rs`, `report.py`, and `report.py::main` match; `format_name`/`format.rs` are candidates; glue and data files are rejected. Limitations: role signals are name/doc keywords plus Makefile stage mentions and resolved call-graph edges from Rust, Python, and Go (`Calls`/`CalledBy` supporting predicates, `calls`/`called_by` profile fields), stage evidence covers Makefile mentions only, function entities are file+function kinds only, and concept definitions are in-code rather than versioned data files.
 
 ### 1.9 Query from concept to code
 - Implement a query that starts from a concept and drills down to supporting code
@@ -194,7 +194,7 @@ Choose a sample project that has:
 - Comparison of sample project at two revisions
 - Test cases
 
-**Status:** Complete — `Symbol` now carries a whitespace-normalized `signature` (parameters + return type for Rust/Python functions; detail for impl/use), and `core::diff` provides `SemanticSnapshot` (symbols, build targets with expanded prerequisites/recipes, generated artifacts, concept classifications) plus `diff_snapshots` reporting added/removed/modified entities. `strata diff <dir-a> <dir-b>` prints entity-level changes. The pinned second revision `tests/fixtures/vertical-slice-r2/` demonstrates the capability: added `transform_records`/`summarize` symbols and their classifications, modified `format_name`/`main` signatures, and modified `transform`/`report` target recipes — with no text-diff noise. Limitations: function bodies are not part of the semantic model (body-only changes are invisible), symbol identity is `(file, kind, name)`, and only Rust/Python symbols are extracted.
+**Status:** Complete — `Symbol` now carries a whitespace-normalized `signature` (parameters + return type for supported function symbols), and `core::diff` provides `SemanticSnapshot` (symbols, build targets with expanded prerequisites/recipes, generated artifacts, concept classifications) plus `diff_snapshots` reporting added/removed/modified entities. `strata diff <dir-a> <dir-b>` prints entity-level changes. The pinned second revision `tests/fixtures/vertical-slice-r2/` demonstrates the capability: added `transform_records`/`summarize` symbols and their classifications, modified `format_name`/`main` signatures, and modified `transform`/`report` target recipes — with no text-diff noise. Limitations: function bodies are not part of the semantic model (body-only changes are invisible), symbol identity is `(file, kind, name)`, and Rust, Python, and Go symbols are extracted.
 
 ### 1.11 Test suite
 - Create positive examples (cases that should work)
@@ -323,7 +323,7 @@ After the vertical slice works for one project:
 
 ## Evidence basis
 
-This roadmap is based on the technical blueprint's recommendation for a vertical slice. No implementation exists to validate this sequence.
+This roadmap is based on the technical blueprint's recommendation for a vertical slice and is updated as increments land; Phase 1 is complete and Phase 2 is underway.
 
 ## Last updated
 

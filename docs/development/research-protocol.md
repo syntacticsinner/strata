@@ -1,6 +1,6 @@
 # Research Protocol
 
-This document describes how to conduct and record research for Strata. All is **proposed**, not implemented.
+This document describes how to conduct and record research for Strata. It is process guidance; research notes record evidence for decisions.
 
 ## Overview
 
@@ -252,7 +252,7 @@ Research is for external facts that could change. Documentation is for project-s
 
 ## Evidence basis
 
-This document is based on knowledge management best practices. No implementation exists to verify this protocol.
+This document is based on knowledge management best practices. It is a research protocol; implementation state is tracked separately in `project-status.md`.
 
 ## Last updated
 

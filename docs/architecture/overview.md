@@ -1,6 +1,6 @@
 # Architecture Overview
 
-This document describes the intended architecture of Strata. All architecture described here is **proposed**, not implemented.
+This document describes the intended architecture of Strata. The technical blueprint proposes this direction; parts of it are implemented, and unmarked sections remain proposed.
 
 ## High-level vision
 
