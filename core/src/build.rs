@@ -710,7 +710,7 @@ mod tests {
         let gen_artifact = m
             .generated_artifacts
             .iter()
-            .find(|a| a.output_path == PathBuf::from("app/src/gen.rs"))
+            .find(|a| a.output_path.as_path() == Path::new("app/src/gen.rs"))
             .expect("should detect app/src/gen.rs as generated");
         assert_eq!(gen_artifact.generator, "sed");
         assert!(gen_artifact
