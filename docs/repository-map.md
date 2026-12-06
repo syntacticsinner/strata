@@ -28,8 +28,8 @@ This document provides an atlas of the repository's directories and subsystems. 
 
 ### `cli/` — strata-cli (binary `strata`)
 
-- **Purpose:** Command-line interface for Strata
-- **Current contents:** `src/main.rs` — argument parsing; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `diff <dir-a> <dir-b>` (semantic diff between revisions), and `version` subcommands
+- **Purpose:** Command-line interface for Strata — lib (`strata_cli`, orchestration modules) + thin binary (`strata`)
+- **Current contents:** `src/lib.rs` (exposes `concepts`, `diff` modules for integration tests), `src/main.rs` — argument parsing shell; `src/concepts.rs` — entity-profile extraction (scan + frontends + build model) and classification reporting for `strata concepts`/`strata query`; `src/diff.rs` — `SemanticSnapshot` builder and diff reporting for `strata diff`; `tests/integration.rs` — end-to-end Phase 1 pipeline tests; `scan <path>`, `build <makefile> [--set K=V]`, `generated <makefile>`, `symbols <file>`, `dataflow <file.rs> [--db <path>]` (reaching-definitions, optionally persisted to a fact store), `concepts <dir> [--db <path>]` (concept classification, optionally persisted), `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]` (concept-to-code navigation with evidence chain), `diff <dir-a> <dir-b>` (semantic diff between revisions), and `version` subcommands
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
 - **Maturity:** Skeleton
 - **Related docs:** [`architecture/overview.md`](architecture/overview.md) (tool interfaces, proposed)

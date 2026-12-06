@@ -4,7 +4,7 @@ Current state of the Strata repository as of 2026-12-06.
 
 ## Summary
 
-**Status:** Early implementation — Rust workspace and CI exist; Phase 1 vertical slice in progress
+**Status:** Phase 1 vertical slice complete — all roadmap items 1.1–1.11 done; Phase 2 expansion next
 
 The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation. The Phase 1 vertical slice is nearly complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, a first data-flow analysis (reaching definitions over Rust CFGs), and an executable concept system (one built-in concept with explainable classification) are implemented. All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
 
@@ -39,6 +39,7 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
 - **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, a built-in `data-transformer` concept, and `query` for concept-to-code navigation (`EntityLocation` → `file:lines` + evidence chain); `strata concepts <dir> [--db <path>]` builds profiles from scan + frontends + Makefile build model and persists `concept_classification` facts; `strata query <dir>` drills from a concept to source locations
 - **Semantic diff:** `core::diff` compares `SemanticSnapshot`s (symbol signatures, build targets, generated artifacts, concept classifications) between two revisions; `strata diff <dir-a> <dir-b>` reports added/removed/modified entities; `Symbol.signature` (normalized params + return type) added to both frontends
+- **Test suite (Phase 1 complete):** co-located unit tests in every module plus `cli/tests/integration.rs` end-to-end pipeline tests; `cli` split into lib (`strata_cli`) + thin binary for testability; CI runs `cargo test` on every PR
 
 Everything else described below remains proposed.
 

@@ -1,0 +1,147 @@
+//! Integration tests for the Phase 1 vertical slice (roadmap 1.11).
+//!
+//! These exercise real components end-to-end against
+//! `tests/fixtures/vertical-slice/` — no mocks — covering the pipeline:
+//! scan -> build model -> generated artifacts -> symbols -> dataflow ->
+//! concept classification -> concept-to-code query -> semantic diff ->
+//! fact store. Positive, negative, and ambiguous cases are asserted where
+//! the fixture provides them (see `docs/development/testing.md`).
+
+use std::path::{Path, PathBuf};
+
+use strata_cli::{concepts, diff};
+use strata_core::build;
+use strata_core::concepts::{QueryFilter, Verdict};
+use strata_core::dataflow::reaching_definitions;
+use strata_core::fact_store::{Fact, FactStore};
+use strata_core::scan::{self, Language};
+use strata_frontends::model::SymbolKind;
+use strata_frontends::rust::{cfg::function_graphs, RustFile};
+
+fn fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures")
+        .join(rel)
+}
+
+fn vs() -> PathBuf {
+    fixture("vertical-slice")
+}
+
+#[test]
+fn vertical_slice_pipeline_end_to_end() {
+    // 1. Repository scan: two languages inventoried.
+    let repo = scan::scan_repository(&vs()).unwrap();
+    assert!(repo.files_with_language(Language::Rust).count() >= 3);
+    assert!(repo
+        .files_with_language(Language::Python)
+        .any(|f| f.path == "scripts/report.py"));
+
+    // 2. Build model: Makefile parses into the expected stage targets.
+    let model = build::parse_makefile(&vs().join("Makefile")).unwrap();
+    for target in ["codegen", "build", "transform", "report"] {
+        assert!(
+            model.targets.contains_key(target),
+            "missing target {target}"
+        );
+    }
+
+    // 3. Generated artifacts: codegen produces app/src/gen.rs via sed.
+    assert!(model
+        .generated_artifacts
+        .iter()
+        .any(|a| a.output_path == Path::new("app/src/gen.rs")));
+
+    // 4. Frontend symbols with signatures.
+    let lib = RustFile::parse(&vs().join("app/src/lib.rs")).unwrap();
+    let transform = lib
+        .symbols()
+        .into_iter()
+        .find(|s| s.name == "transform_record")
+        .expect("transform_record symbol");
+    assert_eq!(transform.kind, SymbolKind::Function);
+    assert_eq!(transform.signature, "(line: &str) -> Option<String>");
+
+    // 5. Data-flow: reaching definitions exist for the transform function.
+    let graphs = function_graphs(&lib);
+    let results: Vec<_> = graphs.iter().flat_map(reaching_definitions).collect();
+    assert!(!results.is_empty(), "expected reaching-definition results");
+
+    // 6. Concepts: classification produces all three verdicts.
+    let classifications = concepts::classify_repository(&vs()).unwrap();
+    let verdicts: Vec<Verdict> = classifications.iter().map(|c| c.verdict).collect();
+    assert!(verdicts.contains(&Verdict::Match));
+    assert!(verdicts.contains(&Verdict::Candidate));
+    assert!(verdicts.contains(&Verdict::Rejected));
+
+    // 7. Query: concept -> source location navigation.
+    let hits = concepts::query_repository(
+        &vs(),
+        &QueryFilter {
+            concept: Some("data-transformer".to_string()),
+            verdict: Some(Verdict::Match),
+            entity_kind: Some("function".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .iter()
+        .all(|h| h.location.as_ref().unwrap().file.ends_with(".rs")
+            || h.location.as_ref().unwrap().file.ends_with(".py")));
+
+    // 8. Semantic diff against the pinned second revision.
+    let diff = diff::diff_directories(&vs(), &fixture("vertical-slice-r2")).unwrap();
+    assert!(diff.summary.added > 0);
+    assert!(diff.summary.modified > 0);
+    assert!(diff
+        .changes
+        .iter()
+        .any(|c| c.id.contains("transform_records")));
+}
+
+#[test]
+fn concept_verdicts_cover_positive_negative_and_ambiguous() {
+    let classifications = concepts::classify_repository(&vs()).unwrap();
+    let by_id = |id: &str| {
+        classifications
+            .iter()
+            .find(|c| c.entity.id == id)
+            .unwrap_or_else(|| panic!("missing classification for {id}"))
+    };
+
+    // Positive: the pipeline transformer is a confident match.
+    assert_eq!(
+        by_id("function:app/src/lib.rs::transform_record").verdict,
+        Verdict::Match
+    );
+    // Negative: the binary entry point is glue, not a transformer.
+    assert_eq!(
+        by_id("function:app/src/main.rs::main").verdict,
+        Verdict::Rejected
+    );
+    // Ambiguous: a formatting helper has the role signal but no pipeline
+    // or IO evidence — the definition's uncertainty is surfaced honestly.
+    assert_eq!(
+        by_id("function:app/src/format.rs::format_name").verdict,
+        Verdict::Candidate
+    );
+}
+
+#[test]
+fn fact_store_persists_pipeline_outputs() {
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+
+    // Persist real classifications from the fixture.
+    let classifications = concepts::classify_repository(&vs()).unwrap();
+    assert!(!classifications.is_empty());
+    concepts::store_classifications(&store, &classifications).unwrap();
+    let stored = store.query_by_type("concept_classification").unwrap();
+    assert_eq!(stored.len(), classifications.len());
+    assert!(stored.iter().all(|f| matches!(
+        f,
+        Fact::ConceptClassification { verdict, .. } if verdict == "match"
+            || verdict == "candidate"
+            || verdict == "rejected"
+    )));
+}

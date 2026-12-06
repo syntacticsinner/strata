@@ -1,0 +1,8 @@
+//! Strata CLI orchestration library.
+//!
+//! The `strata` binary (`src/main.rs`) is a thin argument-parsing shell over
+//! these modules so the same pipelines can be exercised by integration
+//! tests in `tests/`.
+
+pub mod concepts;
+pub mod diff;
