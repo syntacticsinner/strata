@@ -257,7 +257,7 @@ After the vertical slice works for one project:
 - Record declared language/tool versions (Cargo `edition`/`rust-version`, `requires-python`, go.mod `go` directive, `cmake_minimum_required`, toolchain files) as facts; model version differences as capability facts
 - Make `EntityProfile`/concept predicates consume the canonical semantic model rather than per-frontend shapes
 
-**Status:** Started — `no-universal-ir` promoted to Accepted; `core::versions` detects declared language/toolchain versions (Cargo `edition`/`rust-version`, `rust-toolchain[.toml]`, go.mod `go`/`toolchain`, pyproject `requires-python`/Poetry python, `.python-version`, `cmake_minimum_required`, `.nvmrc`/`.node-version`) via `strata versions <dir>`. Remaining: canonical semantic-model schema, `Variant` dimension, version facts persistence, `EntityProfile` migration. See `docs/audits/2026-12-06-scaling-architecture-review.md` (findings F1–F3).
+**Status:** Started — `no-universal-ir` promoted to Accepted; `core::versions` detects declared language/toolchain versions (Cargo `edition`/`rust-version`, `rust-toolchain[.toml]`, go.mod `go`/`toolchain`, pyproject `requires-python`/Poetry python, `.python-version`, `cmake_minimum_required`, `.nvmrc`/`.node-version`) via `strata versions <dir> [--db <path>]`, persisting `language_version` facts. Remaining: canonical semantic-model schema, `Variant` dimension, `EntityProfile` migration. See `docs/audits/2026-12-06-scaling-architecture-review.md` (findings F1–F3).
 
 ## Phase 3: Editor integration and UI
 
