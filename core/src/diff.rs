@@ -83,6 +83,14 @@ impl ConfigRecord {
             .display()
             .to_string();
         let mut lines = [
+            format!(
+                "global: {}",
+                config
+                    .global_source
+                    .as_ref()
+                    .map(|(p, fp)| format!("{}@{:016x}", p.display(), fp))
+                    .unwrap_or_else(|| "-".to_string())
+            ),
             format!("schema_version: {}", config.schema_version),
             format!("root_marker: {}", config.root_marker),
             format!(

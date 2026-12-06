@@ -77,8 +77,19 @@ Define an optional `strata.toml` project configuration file:
     `diff` is skipped when either revision's config disables it.
 - **Robustness:** unknown keys at every level produce warnings, not
   errors (forward compatibility). Type errors on known keys are errors.
-- **Precedence:** CLI flags > project `strata.toml` > (future)
-  user-global defaults. Project-committed config is authoritative for
+- **User-global defaults:** an optional user-global `strata.toml`
+  (`$STRATA_CONFIG`, else `$XDG_CONFIG_HOME/strata/` or
+  `~/.config/strata/`) is loaded by `ProjectConfig::load_global` and
+  layered beneath the project config during discovery. Only
+  `[analysis] enabled` and `[analysis] default_variant` are inherited,
+  and only when the project file leaves them unset; `scan.*` and `root`
+  are project-only and produce warnings when set globally. When no
+  project config exists, the global file alone still produces an
+  effective config (rooted at the scan start) so engine gating and
+  provenance apply. The applied global path + fingerprint are recorded
+  in `ProjectConfig::global_source` and fact provenance.
+- **Precedence:** CLI flags > project `strata.toml` > user-global
+  defaults. Project-committed config is authoritative for
   correctness — the clangd user-over-project inversion is rejected
   because Strata's output feeds provenance and diffing, not personal
   editing preferences.
@@ -93,9 +104,11 @@ Define an optional `strata.toml` project configuration file:
   enabled` gates the analysis commands listed above.
 
 Explicitly out of scope for v1 (reserved, warn-if-unknown today):
-user-global config (`~/.config/strata/`), per-directory nested
-configs, config-defined concepts/plugins, and per-concept selection
-within the `concepts` engine.
+per-directory nested configs, config-defined concepts/plugins, and
+per-concept selection within the `concepts` engine. Global `scan.*`
+exclusions are deferred: gitignore patterns anchor relative to the
+config file's directory, which has no meaningful project-relative
+global root.
 
 ## Alternatives considered
 
