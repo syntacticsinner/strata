@@ -27,6 +27,7 @@ use strata_core::concepts::{
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
 use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
+use strata_core::variant::Variant;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
@@ -647,22 +648,27 @@ pub fn print_query_results(results: &[QueryResult], show_source: bool) {
     }
 }
 
-/// Store classifications as facts in the given fact store.
+/// Store classifications as facts in the given fact store, tagged with
+/// `variant`.
 pub fn store_classifications(
     store: &FactStore,
     classifications: &[Classification],
+    variant: &Variant,
 ) -> Result<(), rusqlite::Error> {
     for c in classifications {
-        store.insert(&Fact::ConceptClassification {
-            concept: c.concept.clone(),
-            concept_version: c.concept_version,
-            entity_kind: c.entity.kind.as_str().to_string(),
-            entity_id: c.entity.id.clone(),
-            entity_name: c.entity.name.clone(),
-            verdict: c.verdict.as_str().to_string(),
-            evidence: evidence_json(c),
-            provenance: c.provenance.clone(),
-        })?;
+        store.insert_with_variant(
+            &Fact::ConceptClassification {
+                concept: c.concept.clone(),
+                concept_version: c.concept_version,
+                entity_kind: c.entity.kind.as_str().to_string(),
+                entity_id: c.entity.id.clone(),
+                entity_name: c.entity.name.clone(),
+                verdict: c.verdict.as_str().to_string(),
+                evidence: evidence_json(c),
+                provenance: c.provenance.clone(),
+            },
+            variant,
+        )?;
     }
     Ok(())
 }

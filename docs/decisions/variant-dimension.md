@@ -60,8 +60,8 @@ satisfiability query is wired into `FactStore` yet.
   per variant; export/import stays lossless; migration is automatic.
 - Negative: `query_by_type_for_variant` matches exact canonical variants
   only — partial/subset queries ("any linux build") are not yet supported;
-  producers do not yet populate non-agnostic variants (no extraction path
-  derives a `Variant` from a target platform yet).
+  variants are populated via the `--variant` CLI flag rather than derived
+  automatically from `#[cfg]` attributes or build configuration.
 - Trade-off: variant equality is string equality; semantic subset matching
   is deferred until a consumer needs it.
 

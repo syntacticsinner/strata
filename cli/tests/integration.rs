@@ -15,6 +15,7 @@ use strata_core::concepts::{QueryFilter, Verdict};
 use strata_core::dataflow::reaching_definitions;
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language};
+use strata_core::variant::Variant;
 use strata_frontends::model::SymbolKind;
 use strata_frontends::rust::{cfg::function_graphs, RustFile};
 
@@ -135,7 +136,7 @@ fn fact_store_persists_pipeline_outputs() {
     // Persist real classifications from the fixture.
     let classifications = concepts::classify_repository(&vs()).unwrap();
     assert!(!classifications.is_empty());
-    concepts::store_classifications(&store, &classifications).unwrap();
+    concepts::store_classifications(&store, &classifications, &Variant::agnostic()).unwrap();
     let stored = store.query_by_type("concept_classification").unwrap();
     assert_eq!(stored.len(), classifications.len());
     assert!(stored.iter().all(|f| matches!(
@@ -181,6 +182,7 @@ fn call_graph_resolves_fixture_edges() {
         &graph,
         "rust-call-graph",
         calls::CALL_GRAPH_ASSUMPTIONS,
+        &Variant::agnostic(),
     )
     .unwrap();
     let facts = store.query_by_type("call_edge").unwrap();
@@ -229,6 +231,7 @@ fn go_call_graph_resolves_fixture_edges() {
         &graph,
         "go-call-graph",
         calls::GO_CALL_GRAPH_ASSUMPTIONS,
+        &Variant::agnostic(),
     )
     .unwrap();
     assert_eq!(

@@ -497,6 +497,22 @@ impl FactStore {
         for fact in facts {
             let assumptions_json =
                 serde_json::to_string(&fact.provenance.assumptions).unwrap_or_default();
+            // Validate and normalize the variant: reject malformed
+            // canonical strings rather than storing them verbatim.
+            let variant = match &fact.variant {
+                Some(s) => Variant::from_canonical_string(s)
+                    .map(|v| v.to_canonical_string())
+                    .ok_or_else(|| {
+                        rusqlite::Error::ToSqlConversionFailure(
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("invalid variant: {s}"),
+                            )
+                            .into(),
+                        )
+                    })?,
+                None => Variant::agnostic().to_canonical_string(),
+            };
             self.conn.execute(
                 "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -507,7 +523,7 @@ impl FactStore {
                     fact.provenance.producer,
                     fact.provenance.configuration,
                     assumptions_json,
-                    fact.variant.clone().unwrap_or_else(|| Variant::agnostic().to_canonical_string()),
+                    variant,
                     created_at,
                 ],
             )?;
@@ -516,8 +532,28 @@ impl FactStore {
         Ok(count)
     }
 
+    /// List the distinct fact types present in the store.
+    ///
+    /// [`FactStore::query_by_type`] can only deserialize fact types this
+    /// build knows; use this to discover what is stored and
+    /// [`FactStore::export_facts`] to access rows verbatim (including types
+    /// written by newer producers).
+    pub fn fact_types(&self) -> SqliteResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT fact_type FROM facts ORDER BY fact_type")?;
+        let types = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<SqliteResult<Vec<String>>>()?;
+        Ok(types)
+    }
+
     /// Query facts by type, regardless of the variant they were extracted
     /// under.
+    ///
+    /// Returns an error for fact types this build does not know how to
+    /// deserialize; use [`FactStore::fact_types`] to discover stored types
+    /// and [`FactStore::export_facts`] for verbatim access.
     pub fn query_by_type(&self, fact_type: &str) -> SqliteResult<Vec<Fact>> {
         self.query_facts(fact_type, None)
     }
@@ -1409,6 +1445,70 @@ mod tests {
             1
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fact_types_lists_distinct_types() {
+        let store = temp_store();
+        assert!(store.fact_types().unwrap().is_empty());
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-frontend".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        store
+            .insert(&Fact::File {
+                path: "a.rs".to_string(),
+                language: "Rust".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::File {
+                path: "b.rs".to_string(),
+                language: "Rust".to_string(),
+                provenance,
+            })
+            .unwrap();
+        assert_eq!(store.fact_types().unwrap(), vec!["file".to_string()]);
+    }
+
+    #[test]
+    fn import_rejects_malformed_variant() {
+        let store = temp_store();
+        let bad = ExportedFact {
+            fact_type: "file".to_string(),
+            data: r#"{"path":"a.rs","language":"Rust"}"#.to_string(),
+            variant: Some("not json".to_string()),
+            provenance: Provenance {
+                source: "s".to_string(),
+                producer: "p".to_string(),
+                configuration: None,
+                assumptions: vec![],
+            },
+        };
+        assert!(store.import_facts(&[bad]).is_err());
+        assert!(store.fact_types().unwrap().is_empty());
+
+        // A valid canonical string is normalized on import.
+        let good = ExportedFact {
+            fact_type: "file".to_string(),
+            data: r#"{"path":"a.rs","language":"Rust"}"#.to_string(),
+            variant: Some(r#"{"features":["b","a"],"platform":"linux"}"#.to_string()),
+            provenance: Provenance {
+                source: "s".to_string(),
+                producer: "p".to_string(),
+                configuration: None,
+                assumptions: vec![],
+            },
+        };
+        store.import_facts(&[good]).unwrap();
+        let exported = store.export_facts().unwrap();
+        assert_eq!(
+            exported[0].variant.as_deref(),
+            Some(r#"{"features":["a","b"],"platform":"linux"}"#)
+        );
     }
 
     #[test]
