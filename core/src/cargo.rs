@@ -4,8 +4,8 @@
 //! [`CargoModel`]: package metadata, workspace members, targets
 //! (lib/bins/examples/tests/benches — explicit tables plus Cargo's
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
-//! optional, path/git/workspace sources), features, and target
-//! `required-features` gating.
+//! optional, path/git/workspace sources), features, target
+//! `required-features` gating, and `[patch.<registry>]` overrides.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
@@ -109,6 +109,17 @@ pub struct Dependency {
     pub workspace_inherited: bool,
 }
 
+/// A `[patch.<registry>]` entry overriding where a dependency resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patch {
+    /// Registry being patched (`crates-io` or a registry URL).
+    pub registry: String,
+    /// Crate name being patched (the table key).
+    pub name: String,
+    /// Replacement source.
+    pub source: DepSource,
+}
+
 /// Parsed Cargo manifest.
 #[derive(Debug, Clone, Default)]
 pub struct CargoModel {
@@ -126,6 +137,8 @@ pub struct CargoModel {
     pub dependencies: Vec<Dependency>,
     /// `[features]` table: feature name -> enabled features/deps.
     pub features: BTreeMap<String, Vec<String>>,
+    /// `[patch.<registry>]` entries, sorted by (registry, name).
+    pub patches: Vec<Patch>,
 }
 
 impl CargoModel {
@@ -374,6 +387,27 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
             model.features.insert(name.clone(), list);
         }
     }
+
+    // `[patch.<registry>]` tables: dep specs parsed with the same rules
+    // as `[dependencies]` (kind is meaningless for patches).
+    if let Some(patch) = table.get("patch").and_then(|v| v.as_table()) {
+        for (registry, deps) in patch {
+            if let Some(deps) = deps.as_table() {
+                let mut parsed = Vec::new();
+                collect_deps(deps, DepKind::Normal, None, &mut parsed);
+                for d in parsed {
+                    model.patches.push(Patch {
+                        registry: registry.clone(),
+                        name: d.name,
+                        source: d.source,
+                    });
+                }
+            }
+        }
+    }
+    model
+        .patches
+        .sort_by(|a, b| (&a.registry, &a.name).cmp(&(&b.registry, &b.name)));
 
     model
 }
@@ -945,6 +979,60 @@ rust-version.workspace = true
         let model = parse_cargo_toml(&sub.join("Cargo.toml")).unwrap();
         assert!(model.package_edition.is_none());
         assert!(model.package_rust_version.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_patch_tables() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-patch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "patched"
+version = "0.1.0"
+
+[patch.crates-io]
+serde = { path = "../serde" }
+uuid = "1.4"
+
+[patch."https://github.com/rust-lang/crates.io-index"]
+anyhow = { git = "https://example.com/anyhow", rev = "abc123" }
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.patches.len(), 3);
+        let serde = model
+            .patches
+            .iter()
+            .find(|p| p.name == "serde")
+            .expect("serde patch");
+        assert_eq!(serde.registry, "crates-io");
+        assert_eq!(serde.source, DepSource::Path("../serde".to_string()));
+        let uuid = model
+            .patches
+            .iter()
+            .find(|p| p.name == "uuid")
+            .expect("uuid patch");
+        assert_eq!(uuid.source, DepSource::Registry("1.4".to_string()));
+        let anyhow = model
+            .patches
+            .iter()
+            .find(|p| p.name == "anyhow")
+            .expect("anyhow patch");
+        assert_eq!(
+            anyhow.registry,
+            "https://github.com/rust-lang/crates.io-index"
+        );
+        assert_eq!(
+            anyhow.source,
+            DepSource::Git {
+                url: "https://example.com/anyhow".to_string(),
+                detail: "rev=abc123".to_string(),
+            }
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

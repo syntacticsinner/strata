@@ -397,6 +397,17 @@ fn main() -> ExitCode {
                     for (name, vals) in &model.features {
                         println!("  {name} = {}", vals.join(", "));
                     }
+                    if !model.patches.is_empty() {
+                        println!("{} patches", model.patches.len());
+                        for p in &model.patches {
+                            println!(
+                                "  {:<12} {:<20} -> {}",
+                                p.registry,
+                                p.name,
+                                source_desc(&p.source)
+                            );
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
