@@ -1,0 +1,81 @@
+# Decision: Variant Dimension for the Fact Store
+
+**Status:** Accepted
+**Date:** 2026-12-07
+
+## Context and forces
+
+The 2026-12-06 scaling audit (finding F1) identified that Strata had no model
+for configuration variants: facts produced under one platform, feature set,
+build type, or toolchain version could not be distinguished from facts
+produced under another. `Provenance.configuration` exists but records only a
+per-invocation Makefile-style override string — it is provenance metadata,
+not a queryable dimension. The audit warned this is cheap to add now and
+expensive once fact volume grows.
+
+## Decision
+
+Define a canonical `Variant` type in `strata_core::variant` and tag every
+stored fact with the variant it was extracted under:
+
+- `Variant` is a set of optional constraints: `platform`, `build_type`,
+  `features` (sorted set), and `versions` (named tool/language versions).
+  `Variant::agnostic()` constrains nothing and holds under every
+  configuration.
+- Variants serialize to a canonical JSON string (sorted keys, empty
+  dimensions omitted), making equality and storage comparisons cheap and
+  deterministic. `to_canonical_string`/`from_canonical_string` round-trip.
+- The `facts` table gains a `variant TEXT` column, populated by
+  `insert_with_variant`; `insert` tags facts as agnostic. Existing stores
+  are migrated via `PRAGMA table_info` + `ALTER TABLE`.
+- Queries: `query_by_type` returns all facts regardless of variant;
+  `query_by_type_for_variant` filters by canonical variant string. Rows
+  predating the column (NULL) match the agnostic variant only.
+- `ExportedFact`/`export_facts`/`import_facts` and the CLI's
+  `strata export`/`strata import` JSON carry the variant field, so
+  export/import remains lossless. Older exports without the field import
+  as agnostic.
+
+Variant matching in the store is deliberately *equality on canonical
+strings* — `Variant::allows` expresses the intended constraint-satisfaction
+semantics (a fact tagged `V` holds under configuration `C` when every
+constraint in `V` is satisfied by `C`) for future consumers, but no
+satisfiability query is wired into `FactStore` yet.
+
+## Alternatives considered
+
+- **Reuse `Provenance.configuration`:** rejected — it is free-form
+  per-invocation metadata (e.g., `PROFILE=debug`), not a structured,
+  comparable dimension, and mixing the two would corrupt provenance.
+- **Enumerate variant combinations as separate fact types or databases:**
+  rejected — combinatorial explosion; the audit explicitly recommended
+  tagging instead.
+- **Variant as a JSON column inside `data`:** rejected — filtering would
+  require JSON extraction per row and variant would be entangled with the
+  fact payload rather than being store-level metadata.
+
+## Consequences and trade-offs
+
+- Positive: facts can be partitioned by configuration without schema churn
+  per variant; export/import stays lossless; migration is automatic.
+- Negative: `query_by_type_for_variant` matches exact canonical variants
+  only — partial/subset queries ("any linux build") are not yet supported;
+  producers do not yet populate non-agnostic variants (no extraction path
+  derives a `Variant` from a target platform yet).
+- Trade-off: variant equality is string equality; semantic subset matching
+  is deferred until a consumer needs it.
+
+## Evidence or research links
+
+- Audit: `docs/audits/2026-12-06-scaling-architecture-review.md` (F1)
+- Code: `core/src/variant.rs`, `core/src/fact_store.rs`, `cli/src/facts.rs`
+
+## Assumptions and conditions
+
+- Assumes variant identity is fully described by the four dimensions;
+  new dimensions can be added to `Variant` with a schema-compatible
+  canonical-string change.
+- Revisit if consumers need satisfiability queries (variant A's facts
+  usable under variant B) or if variant cardinality makes the `variant`
+  column a selectivity problem — an index on `variant` is the likely next
+  step.
