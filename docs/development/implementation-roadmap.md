@@ -117,6 +117,8 @@ Choose a sample project that has:
 - Tracks generation metadata for the sample project
 - Mappings from generated to source where possible
 
+**Status:** Complete — `core::build` detects generated files from output redirection patterns in recipes, tracks generator (e.g., `sed`), inputs, configuration variables, and line-based range mappings. Exposed via `strata generated <makefile>`. Mappings are heuristic-based (line-to-line for simple generators); more sophisticated mappings deferred to Phase 2.
+
 ### 1.5 Typed fact store with provenance
 - Design the fact schema (entities, relationships, provenance)
 - Implement storage layer (start with SQLite or similar for simplicity)
