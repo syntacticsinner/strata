@@ -599,18 +599,30 @@ mod tests {
         assert!(names.contains(&"top"));
     }
 
-    /// Project an [`Import`] to a comparable tuple, ignoring `range`.
-    fn import_view(i: &Import) -> (String, Option<String>, usize, bool, Vec<(String, Option<String>)>) {
-        (
-            i.module.clone(),
-            i.alias.clone(),
-            i.level,
-            i.wildcard,
-            i.names
-                .iter()
-                .map(|n| (n.name.clone(), n.alias.clone()))
-                .collect(),
-        )
+    /// Projection of an [`Import`] for assertions, ignoring `range`.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ImportView {
+        module: String,
+        alias: Option<String>,
+        level: usize,
+        wildcard: bool,
+        names: Vec<(String, Option<String>)>,
+    }
+
+    impl From<&Import> for ImportView {
+        fn from(i: &Import) -> Self {
+            ImportView {
+                module: i.module.clone(),
+                alias: i.alias.clone(),
+                level: i.level,
+                wildcard: i.wildcard,
+                names: i
+                    .names
+                    .iter()
+                    .map(|n| (n.name.clone(), n.alias.clone()))
+                    .collect(),
+            }
+        }
     }
 
     #[test]
@@ -618,56 +630,83 @@ mod tests {
         let src = "import json\nimport os.path as p\nfrom a.b import c, d as e\nfrom . import x\nfrom ..pkg import y\nfrom .mod import z\n";
         let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
         let imports = f.imports();
-        let view: Vec<_> = imports.iter().map(import_view).collect();
+        let view: Vec<ImportView> = imports.iter().map(ImportView::from).collect();
         assert_eq!(
             view,
             vec![
-                ("json".to_string(), None, 0, false, vec![]),
-                (
-                    "os.path".to_string(),
-                    Some("p".to_string()),
-                    0,
-                    false,
-                    vec![]
-                ),
-                (
-                    "a.b".to_string(),
-                    None,
-                    0,
-                    false,
-                    vec![
+                ImportView {
+                    module: "json".to_string(),
+                    alias: None,
+                    level: 0,
+                    wildcard: false,
+                    names: vec![]
+                },
+                ImportView {
+                    module: "os.path".to_string(),
+                    alias: Some("p".to_string()),
+                    level: 0,
+                    wildcard: false,
+                    names: vec![]
+                },
+                ImportView {
+                    module: "a.b".to_string(),
+                    alias: None,
+                    level: 0,
+                    wildcard: false,
+                    names: vec![
                         ("c".to_string(), None),
                         ("d".to_string(), Some("e".to_string()))
                     ]
-                ),
-                ("".to_string(), None, 1, false, vec![("x".to_string(), None)]),
-                ("pkg".to_string(), None, 2, false, vec![("y".to_string(), None)]),
-                ("mod".to_string(), None, 1, false, vec![("z".to_string(), None)]),
+                },
+                ImportView {
+                    module: "".to_string(),
+                    alias: None,
+                    level: 1,
+                    wildcard: false,
+                    names: vec![("x".to_string(), None)]
+                },
+                ImportView {
+                    module: "pkg".to_string(),
+                    alias: None,
+                    level: 2,
+                    wildcard: false,
+                    names: vec![("y".to_string(), None)]
+                },
+                ImportView {
+                    module: "mod".to_string(),
+                    alias: None,
+                    level: 1,
+                    wildcard: false,
+                    names: vec![("z".to_string(), None)]
+                },
             ]
         );
         // Every import carries a source range.
-        assert!(imports.iter().all(|i| i.range.end_byte > i.range.start_byte));
+        assert!(imports
+            .iter()
+            .all(|i| i.range.end_byte > i.range.start_byte));
     }
 
     #[test]
     fn detects_wildcard_import() {
         let f = PythonFile::parse_str(PathBuf::from("t.py"), "from helpers import *\n".to_string());
-        let view: Vec<_> = f.imports().iter().map(import_view).collect();
+        let view: Vec<ImportView> = f.imports().iter().map(ImportView::from).collect();
         assert_eq!(
             view,
-            vec![(
-                "helpers".to_string(),
-                None,
-                0,
-                true,
-                vec![]
-            )]
+            vec![ImportView {
+                module: "helpers".to_string(),
+                alias: None,
+                level: 0,
+                wildcard: true,
+                names: vec![]
+            }]
         );
     }
 
     #[test]
     fn semantic_model_collects_file_semantics() {
-        let src = "\"\"\"Module docs.\"\"\"\n# trailing note\nimport os\n\ndef f():\n    os.getcwd()\n";
+        let src =
+            "\"\"\"Module docs.\"\"\"\n# trailing note\nimport os\n\ndef f():\n    os.getcwd()\n";
         let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
         let model = f.semantic_model();
         assert_eq!(model.language, Language::Python);

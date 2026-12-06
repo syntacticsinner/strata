@@ -26,10 +26,10 @@ use strata_core::concepts::{
 };
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
+use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
-use strata_frontends::model::{Comment, Symbol, SymbolKind};
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
 use strata_frontends::{python::PythonFile, rust::RustFile};
@@ -290,8 +290,9 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
         let rel = file.path.clone();
         let source = fs::read_to_string(&abs).unwrap_or_default();
 
-        let (symbols, comments) = parse_file_symbols(&abs, file.language);
-        let file_doc = file_doc(&rel, file.language, &comments, &source);
+        let sf = semantic_file_for(&abs, file.language)
+            .unwrap_or_else(|| SemanticFile::empty(file.language));
+        let file_doc = sf.file_doc.clone();
         let generated = ctx
             .build
             .as_ref()
@@ -301,7 +302,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                     .any(|a| path_to_string(&a.output_path) == rel)
             })
             .unwrap_or(false);
-        let entry_point = is_entry_point(file.language, &symbols, &source);
+        let entry_point = is_entry_point(file.language, &sf.symbols, &source);
         let (stages, depends_on, required_by) = stage_evidence(ctx, &rel);
         let file_ev = file_calls.get(&rel);
 
@@ -314,7 +315,11 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             language: Some(file.language.name().to_string()),
             doc: file_doc.clone(),
             source: source.clone(),
-            symbol_kinds: symbols.iter().map(|s| s.kind.name().to_string()).collect(),
+            symbol_kinds: sf
+                .symbols
+                .iter()
+                .map(|s| s.kind.name().to_string())
+                .collect(),
             stages: stages.clone(),
             depends_on: depends_on.clone(),
             required_by: required_by.clone(),
@@ -334,7 +339,12 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
 
         // Function entities for parsed languages.
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        for sym in symbols.iter().filter(|s| s.kind == SymbolKind::Function) {
+        for (sym_idx, sym) in sf
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == SymbolKind::Function)
+        {
             let base_id = format!("function:{rel}::{}", sym.name);
             let count = seen.entry(base_id.clone()).or_insert(0);
             *count += 1;
@@ -344,7 +354,12 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 format!("{base_id}#{}", sym.range.start_row)
             };
 
-            let fn_doc = function_doc(&comments, sym).unwrap_or_else(|| file_doc.clone());
+            let fn_doc = sf
+                .symbol_docs
+                .get(sym_idx)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| file_doc.clone());
             let fn_source = source
                 .get(sym.range.start_byte..sym.range.end_byte)
                 .unwrap_or("")
@@ -426,120 +441,15 @@ fn stage_evidence(ctx: &ProjectContext, rel_path: &str) -> (Vec<String>, Vec<Str
     )
 }
 
-/// Parse a file with the matching frontend; returns (symbols, comments).
-/// Unsupported languages yield empty results.
-pub(crate) fn parse_file_symbols(abs: &Path, language: Language) -> (Vec<Symbol>, Vec<Comment>) {
+/// Lower a file into the canonical [`SemanticFile`] via its language
+/// frontend. Unsupported languages and parse failures yield `None`;
+/// callers substitute [`SemanticFile::empty`].
+pub(crate) fn semantic_file_for(abs: &Path, language: Language) -> Option<SemanticFile> {
     match language {
-        Language::Rust => match RustFile::parse(abs) {
-            Ok(f) => (f.symbols(), f.comments()),
-            Err(_) => (Vec::new(), Vec::new()),
-        },
-        Language::Python => match PythonFile::parse(abs) {
-            Ok(f) => (f.symbols(), f.comments()),
-            Err(_) => (Vec::new(), Vec::new()),
-        },
-        Language::Go => match GoFile::parse(abs) {
-            Ok(f) => (f.symbols(), f.comments()),
-            Err(_) => (Vec::new(), Vec::new()),
-        },
-        _ => (Vec::new(), Vec::new()),
-    }
-}
-
-/// Documentation text for a file entity: doc comments plus, for Python, a
-/// module docstring extracted by a small heuristic.
-fn file_doc(rel: &str, language: Language, comments: &[Comment], source: &str) -> String {
-    let mut parts: Vec<String> = comments
-        .iter()
-        .filter(|c| is_doc_comment(language, &c.text))
-        .map(|c| strip_comment_markers(&c.text))
-        .collect();
-    if language == Language::Python {
-        if let Some(doc) = python_module_docstring(source) {
-            parts.insert(0, doc);
-        }
-    }
-    let _ = rel;
-    parts.join("\n")
-}
-
-/// Whether a comment is documentation-style for the language.
-fn is_doc_comment(language: Language, text: &str) -> bool {
-    match language {
-        Language::Rust => text.starts_with("///") || text.starts_with("//!"),
-        Language::Python => text.starts_with('#'),
-        Language::Go => text.starts_with("//") || text.starts_with("/*"),
-        _ => false,
-    }
-}
-
-/// Strip leading comment markers for readable evidence text.
-fn strip_comment_markers(text: &str) -> String {
-    text.trim()
-        .trim_start_matches(['#', '/', '!'])
-        .trim()
-        .to_string()
-}
-
-/// Documentation comments immediately preceding a symbol: the contiguous
-/// block of doc comments ending on the line above the symbol's start.
-fn function_doc(comments: &[Comment], sym: &Symbol) -> Option<String> {
-    let start_row = sym.range.start_row;
-    let mut selected: Vec<&Comment> = Vec::new();
-    // Walk upward collecting contiguous comment lines directly above.
-    let mut expected_end = start_row;
-    let mut candidates: Vec<&Comment> = comments
-        .iter()
-        .filter(|c| c.range.end_row < start_row)
-        .collect();
-    candidates.sort_by_key(|c| c.range.end_row);
-    for c in candidates.iter().rev() {
-        // A comment contributes if it ends on the line just above the
-        // current block (allowing the symbol's own line as the anchor).
-        if c.range.end_row + 1 == expected_end {
-            selected.push(c);
-            expected_end = c.range.start_row;
-        } else if c.range.end_row + 1 > expected_end {
-            // Comment ends inside/below the expected window; skip.
-            continue;
-        } else {
-            break;
-        }
-    }
-    if selected.is_empty() {
-        return None;
-    }
-    selected.reverse();
-    Some(
-        selected
-            .iter()
-            .map(|c| strip_comment_markers(&c.text))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
-/// Extract a Python module docstring (`"""..."""` or `'''...'''`) appearing
-/// before the first statement. Heuristic: first triple-quoted block in the
-/// file. Returns `None` when absent.
-fn python_module_docstring(source: &str) -> Option<String> {
-    // Find the earliest triple-quote of either kind.
-    let dq = source.find("\"\"\"");
-    let sq = source.find("'''");
-    let (start, delim) = match (dq, sq) {
-        (Some(d), Some(s)) if d <= s => (d, "\"\"\""),
-        (Some(_), Some(_)) => (sq.unwrap(), "'''"),
-        (Some(d), None) => (d, "\"\"\""),
-        (None, Some(s)) => (s, "'''"),
-        (None, None) => return None,
-    };
-    let rest = &source[start + delim.len()..];
-    let end = rest.find(delim)?;
-    let doc = rest[..end].trim();
-    if doc.is_empty() {
-        None
-    } else {
-        Some(doc.to_string())
+        Language::Rust => RustFile::parse(abs).ok().map(|f| f.semantic_model()),
+        Language::Python => PythonFile::parse(abs).ok().map(|f| f.semantic_model()),
+        Language::Go => GoFile::parse(abs).ok().map(|f| f.semantic_model()),
+        _ => None,
     }
 }
 

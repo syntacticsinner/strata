@@ -572,7 +572,9 @@ mod tests {
                 ("example.com/z".to_string(), Some("_".to_string())),
             ]
         );
-        assert!(imports.iter().all(|i| i.range.end_byte > i.range.start_byte));
+        assert!(imports
+            .iter()
+            .all(|i| i.range.end_byte > i.range.start_byte));
     }
 
     #[test]
@@ -584,10 +586,7 @@ mod tests {
         assert!(model.symbols.iter().any(|s| s.name == "Greet"));
         assert_eq!(model.imports.len(), 1);
         // file_doc collects every doc comment in the file.
-        assert_eq!(
-            model.file_doc,
-            "Package docs.\nGreet prints a greeting."
-        );
+        assert_eq!(model.file_doc, "Package docs.\nGreet prints a greeting.");
         let greet_idx = model
             .symbols
             .iter()

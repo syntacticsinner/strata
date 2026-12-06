@@ -253,7 +253,10 @@ pub fn file_doc_text(comments: &[Comment], is_doc: impl Fn(&str) -> bool) -> Str
 /// Returns one entry per symbol, aligned by index; `None` when no doc
 /// block is attached.
 pub fn attached_docs(symbols: &[Symbol], comments: &[Comment]) -> Vec<Option<String>> {
-    symbols.iter().map(|sym| attached_doc(sym, comments)).collect()
+    symbols
+        .iter()
+        .map(|sym| attached_doc(sym, comments))
+        .collect()
 }
 
 /// The contiguous comment block immediately above `sym`, if any.
@@ -372,9 +375,7 @@ mod tests {
             comment(1, 1, "// plain"),
             comment(2, 2, "//! doc two"),
         ];
-        let doc = file_doc_text(&comments, |t| {
-            t.starts_with("///") || t.starts_with("//!")
-        });
+        let doc = file_doc_text(&comments, |t| t.starts_with("///") || t.starts_with("//!"));
         assert_eq!(doc, "doc one\ndoc two");
     }
 

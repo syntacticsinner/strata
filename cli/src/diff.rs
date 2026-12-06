@@ -12,8 +12,9 @@
 //!   changes are detected.
 //! - Symbol identity is `(file, kind, name)`; same-named symbols of the
 //!   same kind in one file merge.
-//! - Only Rust and Python symbols are extracted; other languages contribute
-//!   file-level entities only through build/concept records.
+//! - Symbol extraction covers the implemented frontends (Rust, Python,
+//!   Go); other languages contribute file-level entities only through
+//!   build/concept records.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -24,22 +25,20 @@ use strata_core::diff::{
     ArtifactRecord, ClassificationRecord, SemanticDiff, SemanticSnapshot, SymbolRecord,
     TargetRecord,
 };
-use strata_core::scan::Language;
 
-use crate::concepts::{build_profiles, load_context, parse_file_symbols};
+use crate::concepts::{build_profiles, load_context, semantic_file_for};
 
 /// Build a semantic snapshot of the repository at `root`.
 pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
     let ctx = load_context(root)?;
     let mut snap = SemanticSnapshot::default();
 
-    // Symbols from parsed Rust/Python files.
+    // Symbols from files the language frontends can parse.
     for file in &ctx.repo.files {
-        if !matches!(file.language, Language::Rust | Language::Python) {
+        let Some(sf) = semantic_file_for(&file.absolute_path, file.language) else {
             continue;
-        }
-        let (symbols, _) = parse_file_symbols(&file.absolute_path, file.language);
-        for sym in symbols {
+        };
+        for sym in sf.symbols {
             snap.symbols.push(SymbolRecord {
                 id: format!("{}::{}:{}", file.path, sym.kind.name(), sym.name),
                 name: sym.name,

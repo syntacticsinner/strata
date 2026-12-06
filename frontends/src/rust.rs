@@ -555,7 +555,12 @@ use single;
                     vec![("b".to_string(), Some("c".to_string()))]
                 ),
                 ("x::y".to_string(), None, true, vec![]),
-                ("".to_string(), None, false, vec![("single".to_string(), None)]),
+                (
+                    "".to_string(),
+                    None,
+                    false,
+                    vec![("single".to_string(), None)]
+                ),
             ]
         );
     }
@@ -565,10 +570,7 @@ use single;
         let f = RustFile::parse(&fixture("app/src/lib.rs")).unwrap();
         let model = f.semantic_model();
         assert_eq!(model.language, Language::Rust);
-        assert!(model
-            .symbols
-            .iter()
-            .any(|s| s.name == "transform_record"));
+        assert!(model.symbols.iter().any(|s| s.name == "transform_record"));
         assert!(!model.comments.is_empty());
         assert_eq!(model.symbol_docs.len(), model.symbols.len());
     }
