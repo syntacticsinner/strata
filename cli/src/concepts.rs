@@ -27,6 +27,8 @@ use strata_core::concepts::{
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
 use strata_frontends::callgraph::CallGraph;
+use strata_frontends::go::GoFile;
+use strata_frontends::go_project::GoProject;
 use strata_frontends::model::{Comment, Symbol, SymbolKind};
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
@@ -186,6 +188,44 @@ fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), Call
     out
 }
 
+/// Build call-graph evidence for Go files. Each directory containing
+/// `.go` files seeds one [`GoProject`] from a member file; the project
+/// loader follows module imports, so overlapping seeds merge into the
+/// same evidence sets.
+fn go_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
+
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in &ctx.repo.files {
+        if file.language == Language::Go {
+            if let Some(parent) = file.absolute_path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let entry = ctx
+            .repo
+            .files
+            .iter()
+            .filter(|f| f.language == Language::Go)
+            .map(|f| f.absolute_path.clone())
+            .find(|p| p.parent() == Some(dir.as_path()));
+        let Some(entry) = entry else { continue };
+        let Ok(project) = GoProject::load(&entry) else {
+            continue;
+        };
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
 /// Merge Python call evidence into the Rust map, unioning call sets.
 fn merge_call_evidence(
     into: &mut BTreeMap<(String, String), CallEvidence>,
@@ -234,6 +274,7 @@ fn collect_call_evidence(
 pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
     let mut call_evidence = rust_call_evidence(ctx);
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
+    merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
@@ -397,6 +438,10 @@ pub(crate) fn parse_file_symbols(abs: &Path, language: Language) -> (Vec<Symbol>
             Ok(f) => (f.symbols(), f.comments()),
             Err(_) => (Vec::new(), Vec::new()),
         },
+        Language::Go => match GoFile::parse(abs) {
+            Ok(f) => (f.symbols(), f.comments()),
+            Err(_) => (Vec::new(), Vec::new()),
+        },
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -423,6 +468,7 @@ fn is_doc_comment(language: Language, text: &str) -> bool {
     match language {
         Language::Rust => text.starts_with("///") || text.starts_with("//!"),
         Language::Python => text.starts_with('#'),
+        Language::Go => text.starts_with("//") || text.starts_with("/*"),
         _ => false,
     }
 }
@@ -504,6 +550,14 @@ fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool 
             .iter()
             .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         Language::Python => source.contains("__main__"),
+        Language::Go => {
+            symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::Module && s.name == "main")
+                && symbols
+                    .iter()
+                    .any(|s| s.kind == SymbolKind::Function && s.name == "main")
+        }
         _ => false,
     }
 }
@@ -898,6 +952,36 @@ mod tests {
         assert!(main_file.calls.iter().any(|c| c == "fmt"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn go_call_evidence_reaches_profiles() {
+        // go-sample: main.go calls transform.TransformRecord via an
+        // import binding; fmt.Println stays unresolved.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/go-sample");
+        let ctx = load_context(&dir).unwrap();
+        let profiles = build_profiles(&ctx);
+
+        let main = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:main.go::main")
+            .expect("main profile");
+        assert!(main.calls.iter().any(|c| c == "TransformRecord"));
+        assert!(main.calls.iter().any(|c| c == "helper"));
+        assert!(!main.calls.iter().any(|c| c == "Println"));
+
+        let transform = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:internal/transform/transform.go::TransformRecord")
+            .expect("TransformRecord profile");
+        assert!(transform.called_by.iter().any(|c| c == "main"));
+
+        // File-level aggregation picks up member evidence.
+        let main_file = profiles
+            .iter()
+            .find(|p| p.entity.id == "file:main.go")
+            .unwrap();
+        assert!(main_file.calls.iter().any(|c| c == "TransformRecord"));
     }
 
     #[test]
