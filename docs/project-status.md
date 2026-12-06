@@ -28,6 +28,7 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - **Cargo workspace:** `core/` (strata-core library) and `cli/` (strata-cli binary), edition 2021, Apache-2.0
 - **Repository scanning:** recursive file discovery with extension-based language detection, deterministic ordering, skips `.git`/`target`/`node_modules`, exposed via `strata scan`
 - **Makefile build-model parsing:** `core::build` parses a documented Makefile subset into targets, prerequisites, recipes, and variables with `$(VAR)` expansion and configuration overrides (`strata build <makefile> --set K=V`)
+- **Cargo manifest parsing:** `core::cargo` parses a documented Cargo.toml subset into package metadata, workspace members, targets (explicit tables + auto-discovery with `auto*` flags), dependencies (normal/dev/build, target-specific, optional, path/git/workspace sources), and features; exposed via `strata cargo <manifest>`
 - **Source and generated-artifact mappings:** `core::build` detects generated files from recipes (output redirection patterns), tracks generator identity, inputs, configuration variables, and line-based range mappings; exposed via `strata generated <makefile>`
 - **Typed fact store with provenance:** `core::fact_store` provides SQLite-backed storage for typed facts (files, symbols, build targets, generated artifacts) with provenance tracking (source, producer, configuration, assumptions); basic insertion and query APIs implemented
 - **Call/dependency graph:** `core::graph` provides directed graph representation with traversal queries (neighbors, reachability, shortest path); `core::build` extracts dependency graphs from Makefile targets; `frontends::callgraph` builds a Rust call graph — `RustFile::call_sites` extracts call expressions per function and `RustProject::call_graph` resolves them via the module tree and `use` imports (unresolved sites recorded, not guessed); exposed via `strata calls <crate-root.rs> [--db] [--callers-of]` with `call_edge` fact persistence. Python call graphs and call-graph consumption by concept classification are deferred
@@ -143,7 +144,7 @@ The following areas require investigation during implementation:
 
 ## Known gaps
 
-1. **Build-model coverage is a Makefile subset:** No Cargo.toml/CMake/etc. parsing yet; unsupported Make constructs (`include`, conditionals, pattern rules) are rejected
+1. **Build-model coverage is a Makefile + Cargo.toml subset:** No CMake/etc. parsing yet; unsupported Make constructs (`include`, conditionals, pattern rules) are rejected; Cargo parsing ignores patches, profiles, workspace inheritance details, and target `required-features`
 2. **Language frontends are early:** Rust frontend covers Tier 1–3-lite (no type information or build-variant awareness); Python covers Tier 1–2 only
 3. **Fact store is minimal:** SQLite-based storage with basic fact types and queries; no graph indexes, no content-addressed caching, no schema evolution, no incremental invalidation
 4. **Call graph coverage is Rust-only and syntax-directed:** Rust call graph resolves same-file functions, `use` imports, `crate::`/`self::`/`super::` paths, `Type::method`, and `self.method`; external crates, other receivers, glob imports, aliases, and macro invocations are unresolved. No Python call graph; concept classification does not yet consume call-graph evidence
