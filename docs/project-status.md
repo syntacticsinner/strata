@@ -37,7 +37,7 @@ The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `
 - **Python frontend (Tier 1–2):** `strata-frontends::python` parses Python via tree-sitter — syntax tree, error recovery, comments, and function/class/import declarations
 - **`strata symbols <file>`:** prints symbols for `.rs` and `.py` files
 - **CI:** `.github/workflows/ci.yml` runs build, test, clippy (`-D warnings`), and fmt on PRs and pushes to `main`
-- **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, and a built-in `data-transformer` concept; `strata concepts <dir> [--db <path>]` builds profiles from scan + frontends + Makefile build model and persists `concept_classification` facts
+- **Concept system (first increment):** `core::concepts` provides executable `ConceptDefinition`s (required/supporting/counterevidence predicates over `EntityProfile`s), explainable `Classification`s with match/candidate/rejected verdicts, a built-in `data-transformer` concept, and `query` for concept-to-code navigation (`EntityLocation` → `file:lines` + evidence chain); `strata concepts <dir> [--db <path>]` builds profiles from scan + frontends + Makefile build model and persists `concept_classification` facts; `strata query <dir>` drills from a concept to source locations
 
 Everything else described below remains proposed.
 

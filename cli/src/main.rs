@@ -25,6 +25,8 @@ fn usage() -> ! {
     eprintln!("                           run reaching-definitions on a Rust file");
     eprintln!("  concepts <dir> [--db <path>]");
     eprintln!("                           classify repository entities against built-in concepts");
+    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
+    eprintln!("                           navigate from a concept classification to source code");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -338,6 +340,49 @@ fn main() -> ExitCode {
             }
             concepts::print_classifications(&classifications);
             ExitCode::SUCCESS
+        }
+        Some("query") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut filter = strata_core::concepts::QueryFilter::default();
+            let mut show_source = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--concept" => match args.next() {
+                        Some(v) => filter.concept = Some(v),
+                        None => usage(),
+                    },
+                    "--verdict" => match args.next().as_deref() {
+                        Some("match") => {
+                            filter.verdict = Some(strata_core::concepts::Verdict::Match)
+                        }
+                        Some("candidate") => {
+                            filter.verdict = Some(strata_core::concepts::Verdict::Candidate)
+                        }
+                        Some("rejected") => {
+                            filter.verdict = Some(strata_core::concepts::Verdict::Rejected)
+                        }
+                        _ => usage(),
+                    },
+                    "--kind" => match args.next() {
+                        Some(v) => filter.entity_kind = Some(v),
+                        None => usage(),
+                    },
+                    "--show-source" => show_source = true,
+                    _ => usage(),
+                }
+            }
+            match concepts::query_repository(Path::new(&path), &filter) {
+                Ok(results) => {
+                    concepts::print_query_results(&results, show_source);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error querying {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some("version") => {
             println!("strata {}", env!("CARGO_PKG_VERSION"));

@@ -49,6 +49,34 @@ pub struct EntityRef {
     pub name: String,
 }
 
+/// A source range within a file (zero-based rows/columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceRange {
+    pub start_row: usize,
+    pub start_col: usize,
+    pub end_row: usize,
+    pub end_col: usize,
+}
+
+/// Where an entity lives in source, for concept-to-code navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityLocation {
+    /// Repo-relative file path (`/` separators).
+    pub file: String,
+    /// `None` for whole-file entities.
+    pub range: Option<SourceRange>,
+}
+
+impl EntityLocation {
+    /// Compact display form, e.g. `app/src/lib.rs:9-17` or `app/src/lib.rs`.
+    pub fn display(&self) -> String {
+        match self.range {
+            Some(r) => format!("{}:{}-{}", self.file, r.start_row + 1, r.end_row + 1),
+            None => self.file.clone(),
+        }
+    }
+}
+
 /// Evidence-bearing view of an entity, populated by the caller.
 ///
 /// All matching predicates are substring checks; callers should normalize
@@ -81,6 +109,9 @@ pub struct EntityProfile {
     /// Whether the entity is a pipeline entry point (e.g. `fn main`,
     /// `if __name__ == "__main__"`).
     pub entry_point: bool,
+    /// Source location for navigation from a concept classification down
+    /// to code. `None` when the caller cannot locate the entity.
+    pub location: Option<EntityLocation>,
 }
 
 impl EntityProfile {
@@ -248,6 +279,7 @@ pub struct EvidenceItem {
 }
 
 /// The result of applying a [`ConceptDefinition`] to an [`EntityProfile`].
+#[derive(Debug, Clone)]
 pub struct Classification {
     pub entity: EntityRef,
     pub concept: String,
@@ -410,6 +442,61 @@ pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<C
         out[i].alternatives = alts;
     }
     out
+}
+
+/// Filters for concept-to-code queries.
+#[derive(Debug, Clone, Default)]
+pub struct QueryFilter {
+    /// Only classifications of this concept.
+    pub concept: Option<String>,
+    /// Only classifications with this verdict.
+    pub verdict: Option<Verdict>,
+    /// Only classifications of entities with this kind.
+    pub entity_kind: Option<String>,
+}
+
+/// A query result: a classification joined with its entity's location and
+/// source text (for optional display).
+pub struct QueryHit<'a> {
+    pub classification: &'a Classification,
+    pub location: Option<&'a EntityLocation>,
+    /// The entity's source text as captured in its profile.
+    pub source: &'a str,
+}
+
+/// Query classifications, joining each with its entity profile for
+/// navigation. Profiles are matched to classifications by entity id.
+///
+/// This is the read side of the concept-to-code direction described in
+/// `docs/architecture/concepts.md` ("Show me all adapters"): results carry
+/// the evidence chain plus a source location.
+pub fn query<'a>(
+    classifications: &'a [Classification],
+    profiles: &'a [EntityProfile],
+    filter: &QueryFilter,
+) -> Vec<QueryHit<'a>> {
+    classifications
+        .iter()
+        .filter(|c| {
+            filter
+                .concept
+                .as_ref()
+                .is_none_or(|name| &c.concept == name)
+                && filter.verdict.is_none_or(|v| c.verdict == v)
+                && filter
+                    .entity_kind
+                    .as_ref()
+                    .is_none_or(|k| c.entity.kind.as_str() == k)
+        })
+        .map(|c| {
+            let profile = profiles.iter().find(|p| p.entity.id == c.entity.id);
+            QueryHit {
+                classification: c,
+                location: profile.and_then(|p| p.location.as_ref()),
+                source: profile.map(|p| p.source.as_str()).unwrap_or(""),
+            }
+        })
+        .collect()
 }
 
 /// The built-in concept catalog for the vertical slice.
@@ -613,6 +700,55 @@ mod tests {
         assert!(Predicate::StageDependsOn("transform").evaluate(&p).0);
         assert!(Predicate::StageRequiredBy("all").evaluate(&p).0);
         assert!(!Predicate::StageDependsOn("codegen").evaluate(&p).0);
+    }
+
+    #[test]
+    fn query_filters_and_joins_locations() {
+        let mut p = transformer_profile();
+        p.location = Some(EntityLocation {
+            file: "app/src/lib.rs".to_string(),
+            range: Some(SourceRange {
+                start_row: 8,
+                start_col: 0,
+                end_row: 16,
+                end_col: 1,
+            }),
+        });
+        let defs = builtin_definitions();
+        let profiles = [p];
+        let cs = classify(&defs, &profiles);
+        assert_eq!(cs.len(), 1);
+
+        // No filter: one hit with location and source.
+        let hits = query(&cs, &profiles, &QueryFilter::default());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].location.as_ref().unwrap().display(),
+            "app/src/lib.rs:9-17"
+        );
+        assert!(hits[0].source.contains("split_once"));
+
+        // Verdict filter excludes non-matches.
+        let hits = query(
+            &cs,
+            &profiles,
+            &QueryFilter {
+                verdict: Some(Verdict::Rejected),
+                ..Default::default()
+            },
+        );
+        assert!(hits.is_empty());
+
+        // Kind filter.
+        let hits = query(
+            &cs,
+            &profiles,
+            &QueryFilter {
+                entity_kind: Some("file".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(hits.is_empty());
     }
 
     #[test]

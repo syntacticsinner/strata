@@ -10,7 +10,8 @@ This document describes the concept system for representing higher-level roles, 
 - `Predicate`: executable checks over `EntityProfile` (kind, language, name/doc/source substring, symbol kinds, build-stage membership and dependency position, generated/entry-point flags, `Any` combinators)
 - `evaluate` / `classify`: deterministic evaluation producing `Classification`s with `match` / `candidate` / `rejected` verdicts and full evidence (matched, absent, and counterevidence items)
 - `builtin_definitions()`: the `data-transformer` v1 concept
-- Persistence via `concept_classification` facts and the `strata concepts <dir> [--db <path>]` command
+- `EntityLocation`/`SourceRange` on profiles plus `query`/`QueryFilter`: concept-to-code navigation returning classifications joined with source locations and evidence
+- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>]` and `strata query <dir>` commands
 
 Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery, versioned/evolvable definition storage with migration tests, and module/class entity coverage.
 
