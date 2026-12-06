@@ -225,6 +225,8 @@ After the vertical slice works for one project:
 - Implement abstract interpretation
 - Add context sensitivity options
 
+**Status:** Started — `core::dataflow` now provides three analyses over the Rust CFG subset: reaching definitions, may-liveness (block granularity), and dead-store detection (`dead_stores`, derived from liveness; reports only stores dead on every path). All persist as `reaching_definition`/`liveness`/`dead_store` facts via `strata dataflow --analysis`. Use-def chains, available expressions, abstract interpretation, context sensitivity, and non-Rust languages remain.
+
 ### 2.3 Improved storage
 - Move from SQLite to production-grade storage if needed
 - Add graph indexes

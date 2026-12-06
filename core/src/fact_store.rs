@@ -92,6 +92,20 @@ pub enum Fact {
         live_out: Vec<String>,
         provenance: Provenance,
     },
+    /// A dead-store analysis result: a definition whose value is never
+    /// used on any path before being overwritten or going out of scope.
+    DeadStore {
+        /// Analysis that produced this fact (e.g., "dead-stores").
+        analysis: String,
+        /// Function containing the definition.
+        function: String,
+        /// Variable being defined.
+        variable: String,
+        /// Position of the dead definition (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A call-graph edge: one call site and its resolution.
     CallEdge {
         /// Caller entity id (`{file}::{fn}` or `{file}::{Type}::{method}`).
@@ -252,6 +266,24 @@ impl FactStore {
                     "block": block,
                     "live_in": live_in,
                     "live_out": live_out
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::DeadStore {
+                analysis,
+                function,
+                variable,
+                row,
+                col,
+                provenance,
+            } => (
+                "dead_store",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "position": { "row": row, "col": col }
                 })
                 .to_string(),
                 provenance,
@@ -492,6 +524,31 @@ impl FactStore {
                     block: value["block"].as_u64().ok_or("missing block")? as usize,
                     live_in: vars("live_in")?,
                     live_out: vars("live_out")?,
+                    provenance,
+                })
+            }
+            "dead_store" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse dead_store fact: {}", e))?;
+                Ok(Fact::DeadStore {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
                     provenance,
                 })
             }
@@ -748,6 +805,49 @@ mod tests {
                 assert_eq!(p.producer, "concept-engine");
             }
             _ => panic!("expected concept_classification fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_dead_store_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "dead-stores".to_string(),
+            configuration: None,
+            assumptions: vec!["may-liveness over CFG subset".to_string()],
+        };
+
+        store
+            .insert(&Fact::DeadStore {
+                analysis: "dead-stores".to_string(),
+                function: "transform_record".to_string(),
+                variable: "tmp".to_string(),
+                row: 14,
+                col: 8,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("dead_store").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::DeadStore {
+                analysis,
+                function,
+                variable,
+                row,
+                col,
+                provenance: p,
+            } => {
+                assert_eq!(analysis, "dead-stores");
+                assert_eq!(function, "transform_record");
+                assert_eq!(variable, "tmp");
+                assert_eq!(*row, 14);
+                assert_eq!(*col, 8);
+                assert_eq!(p.producer, "dead-stores");
+            }
+            _ => panic!("expected dead_store fact"),
         }
     }
 
