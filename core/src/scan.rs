@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::Gitignore;
+use ignore::Match;
 
 /// Programming or file language detected from a file's extension.
 ///
@@ -136,11 +137,48 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".svn", ".hg"];
 /// Maximum directory depth to traverse, guarding against pathological trees.
 const MAX_DEPTH: usize = 64;
 
+/// Ignore files honored in each directory, in precedence order (later
+/// entries override earlier ones at the same depth).
+const IGNORE_FILE_NAMES: &[&str] = &[".gitignore", ".ignore"];
+
+/// Load the `.gitignore`/`.ignore` matchers for `dir`, appended to
+/// `parent`'s chain. Unreadable or malformed files are skipped — a broken
+/// ignore file must not fail the scan.
+fn dir_matchers(dir: &Path, parent: &[Gitignore]) -> Vec<Gitignore> {
+    let mut matchers = parent.to_vec();
+    for name in IGNORE_FILE_NAMES {
+        let path = dir.join(name);
+        if path.is_file() {
+            let (matcher, _) = Gitignore::new(&path);
+            matchers.push(matcher);
+        }
+    }
+    matchers
+}
+
+/// Whether `path` is ignored by the matcher chain, checked deepest-first
+/// so nearer ignore files override shallower ones and `!` whitelists can
+/// re-include files (but not files under an ignored directory, which is
+/// never descended into — the same rule git applies).
+fn ignored_by(matchers: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    for matcher in matchers.iter().rev() {
+        match matcher.matched(path, is_dir) {
+            Match::Ignore(_) => return true,
+            Match::Whitelist(_) => return false,
+            Match::None => {}
+        }
+    }
+    false
+}
+
 /// Scan a repository rooted at `root`, returning all regular files found.
 ///
 /// Paths in the result are relative to `root` with `/` separators, sorted
 /// lexicographically for deterministic output. Symlinks are not followed.
-/// Returns an error if `root` does not exist or cannot be read.
+/// `.gitignore` and `.ignore` files are honored at every level of the
+/// tree (deeper files and `.ignore` take precedence; `!` whitelists apply
+/// except beneath ignored directories). Ignore files above `root` are not
+/// consulted. Returns an error if `root` does not exist or cannot be read.
 pub fn scan_repository(root: &Path) -> io::Result<Repository> {
     scan_repository_inner(root, None)
 }
@@ -160,12 +198,15 @@ pub fn scan_repository_filtered(
 fn scan_repository_inner(root: &Path, excludes: Option<&Gitignore>) -> io::Result<Repository> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
-    let mut stack = vec![(root.clone(), 0usize)];
+    // Each stack entry carries the ignore-matcher chain for its directory:
+    // ancestor `.gitignore`/`.ignore` files plus this directory's own.
+    let mut stack = vec![(root.clone(), 0usize, Vec::new())];
 
-    while let Some((dir, depth)) = stack.pop() {
+    while let Some((dir, depth, matchers)) = stack.pop() {
         if depth > MAX_DEPTH {
             continue;
         }
+        let dir_matchers = dir_matchers(&dir, &matchers);
         let entries = fs::read_dir(&dir)?;
         let mut subdirs = Vec::new();
         for entry in entries {
@@ -176,15 +217,20 @@ fn scan_repository_inner(root: &Path, excludes: Option<&Gitignore>) -> io::Resul
             let absolute_path = entry.path();
             let is_dir = file_type.is_dir();
 
+            // Project-config exclusions are additive-only: they can exclude
+            // but never re-include what ignore files exclude.
             if let Some(excludes) = excludes {
                 if excludes.matched(&absolute_path, is_dir).is_ignore() {
                     continue;
                 }
             }
+            if ignored_by(&dir_matchers, &absolute_path, is_dir) {
+                continue;
+            }
 
             if is_dir {
                 if !SKIP_DIRS.contains(&name_str.as_ref()) {
-                    subdirs.push(entry.path());
+                    subdirs.push((entry.path(), dir_matchers.clone()));
                 }
             } else if file_type.is_file() {
                 let relative = absolute_path
@@ -203,9 +249,9 @@ fn scan_repository_inner(root: &Path, excludes: Option<&Gitignore>) -> io::Resul
             // Symlinks and other special file types are ignored.
         }
         // Push in reverse so traversal order is deterministic.
-        subdirs.sort();
-        for subdir in subdirs.into_iter().rev() {
-            stack.push((subdir, depth + 1));
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (subdir, sub_matchers) in subdirs.into_iter().rev() {
+            stack.push((subdir, depth + 1, sub_matchers));
         }
     }
 
@@ -307,6 +353,42 @@ mod tests {
         let repo = scan_repository_filtered(&root, Some(&excludes)).unwrap();
         let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/main.rs"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn honors_gitignore_and_ignore_files() {
+        let root = temp_dir("gitignore");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(root.join("ignored-dir")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\nignored-dir/\n").unwrap();
+        fs::write(root.join(".ignore"), "src/nested/\n").unwrap();
+        fs::write(root.join("keep.rs"), "x").unwrap();
+        fs::write(root.join("debug.log"), "x").unwrap();
+        fs::write(root.join("ignored-dir/x.rs"), "x").unwrap();
+        fs::write(root.join("src/nested/deep.rs"), "x").unwrap();
+        fs::write(root.join("src/top.rs"), "x").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![".gitignore", ".ignore", "keep.rs", "src/top.rs"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gitignore_whitelist_reincludes_within_same_dir() {
+        let root = temp_dir("whitelist");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".gitignore"), "*.rs\n!keep.rs\n").unwrap();
+        fs::write(root.join("src/drop.rs"), "x").unwrap();
+        fs::write(root.join("src/keep.rs"), "x").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec![".gitignore", "src/keep.rs"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
