@@ -208,7 +208,18 @@ fn main() -> ExitCode {
                     }
                     println!("{} targets", model.targets.len());
                     for t in &model.targets {
-                        println!("  {:<8} {:<20} {}", t.kind.name(), t.name, t.path.display());
+                        let req = if t.required_features.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  [requires {}]", t.required_features.join(", "))
+                        };
+                        println!(
+                            "  {:<8} {:<20} {}{}",
+                            t.kind.name(),
+                            t.name,
+                            t.path.display(),
+                            req
+                        );
                     }
                     let normal = model.dependencies_of(cargo::DepKind::Normal).count();
                     let dev = model.dependencies_of(cargo::DepKind::Dev).count();
