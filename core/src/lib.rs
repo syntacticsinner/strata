@@ -14,4 +14,5 @@ pub mod fact_store;
 pub mod graph;
 pub mod scan;
 pub mod semantic_model;
+pub mod variant;
 pub mod versions;

@@ -12,6 +12,8 @@
 use rusqlite::{params, Connection, Result as SqliteResult};
 use std::path::Path;
 
+use crate::variant::Variant;
+
 /// Provenance information for a fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provenance {
@@ -174,6 +176,9 @@ pub struct ExportedFact {
     pub fact_type: String,
     /// JSON-encoded fact payload, exactly as stored.
     pub data: String,
+    /// Canonical variant string the fact was extracted under
+    /// (`"{}"` for variant-agnostic). `None` on legacy exports.
+    pub variant: Option<String>,
     pub provenance: Provenance,
 }
 
@@ -202,10 +207,21 @@ impl FactStore {
                 producer TEXT NOT NULL,
                 configuration TEXT,
                 assumptions TEXT,
+                variant TEXT,
                 created_at INTEGER NOT NULL
             )",
             [],
         )?;
+        // Migrate stores created before the variant column existed.
+        let columns: Vec<String> = self
+            .conn
+            .prepare("PRAGMA table_info(facts)")?
+            .query_map([], |row| row.get(1))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        if !columns.iter().any(|c| c == "variant") {
+            self.conn
+                .execute("ALTER TABLE facts ADD COLUMN variant TEXT", [])?;
+        }
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_fact_type ON facts(fact_type)",
             [],
@@ -215,8 +231,14 @@ impl FactStore {
         Ok(())
     }
 
-    /// Insert a fact into the store.
+    /// Insert a fact into the store under the agnostic variant.
     pub fn insert(&self, fact: &Fact) -> SqliteResult<i64> {
+        self.insert_with_variant(fact, &Variant::agnostic())
+    }
+
+    /// Insert a fact into the store tagged with the configuration
+    /// [`Variant`] it was extracted under.
+    pub fn insert_with_variant(&self, fact: &Fact, variant: &Variant) -> SqliteResult<i64> {
         let (fact_type, data, provenance) = match fact {
             Fact::File {
                 path,
@@ -419,11 +441,12 @@ impl FactStore {
         };
 
         let assumptions_json = serde_json::to_string(&provenance.assumptions).unwrap_or_default();
+        let variant = variant.to_canonical_string();
         let created_at = chrono::Utc::now().timestamp();
 
         self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 fact_type,
                 data,
@@ -431,6 +454,7 @@ impl FactStore {
                 provenance.producer,
                 provenance.configuration,
                 assumptions_json,
+                variant,
                 created_at,
             ],
         )?;
@@ -441,7 +465,7 @@ impl FactStore {
     /// Export every stored fact, ordered by insertion id.
     pub fn export_facts(&self) -> SqliteResult<Vec<ExportedFact>> {
         let mut stmt = self.conn.prepare(
-            "SELECT fact_type, data, source, producer, configuration, assumptions
+            "SELECT fact_type, data, source, producer, configuration, assumptions, variant
              FROM facts ORDER BY id",
         )?;
         let rows = stmt
@@ -452,6 +476,7 @@ impl FactStore {
                 Ok(ExportedFact {
                     fact_type: row.get(0)?,
                     data: row.get(1)?,
+                    variant: row.get(6)?,
                     provenance: Provenance {
                         source: row.get(2)?,
                         producer: row.get(3)?,
@@ -473,8 +498,8 @@ impl FactStore {
             let assumptions_json =
                 serde_json::to_string(&fact.provenance.assumptions).unwrap_or_default();
             self.conn.execute(
-                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     fact.fact_type,
                     fact.data,
@@ -482,6 +507,7 @@ impl FactStore {
                     fact.provenance.producer,
                     fact.provenance.configuration,
                     assumptions_json,
+                    fact.variant.clone().unwrap_or_else(|| Variant::agnostic().to_canonical_string()),
                     created_at,
                 ],
             )?;
@@ -490,15 +516,38 @@ impl FactStore {
         Ok(count)
     }
 
-    /// Query facts by type.
+    /// Query facts by type, regardless of the variant they were extracted
+    /// under.
     pub fn query_by_type(&self, fact_type: &str) -> SqliteResult<Vec<Fact>> {
+        self.query_facts(fact_type, None)
+    }
+
+    /// Query facts of a type extracted under the given [`Variant`].
+    ///
+    /// Matching is by canonical variant string. Facts stored before the
+    /// variant column existed have no variant tag and match only
+    /// [`Variant::agnostic`]; callers wanting all rows should use
+    /// [`FactStore::query_by_type`].
+    pub fn query_by_type_for_variant(
+        &self,
+        fact_type: &str,
+        variant: &Variant,
+    ) -> SqliteResult<Vec<Fact>> {
+        self.query_facts(fact_type, Some(&variant.to_canonical_string()))
+    }
+
+    fn query_facts(&self, fact_type: &str, variant: Option<&str>) -> SqliteResult<Vec<Fact>> {
         let mut stmt = self.conn.prepare(
             "SELECT data, source, producer, configuration, assumptions
-             FROM facts WHERE fact_type = ?1",
+             FROM facts
+             WHERE fact_type = ?1
+               AND (?2 IS NULL OR variant = ?2
+                    OR (variant IS NULL AND ?2 = ?3))",
         )?;
 
+        let agnostic = Variant::agnostic().to_canonical_string();
         let facts = stmt
-            .query_map([fact_type], |row| {
+            .query_map(params![fact_type, variant, agnostic], |row| {
                 let data: String = row.get(0)?;
                 let source: String = row.get(1)?;
                 let producer: String = row.get(2)?;
@@ -1255,5 +1304,153 @@ mod tests {
             Fact::CallEdge { callee, .. } => assert_eq!(*callee, None),
             _ => panic!("expected call_edge fact"),
         }
+    }
+
+    #[test]
+    fn tags_and_queries_facts_by_variant() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-frontend".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        let linux = Variant::platform("x86_64-unknown-linux-gnu").with_feature("serde");
+        let windows = Variant::platform("x86_64-pc-windows-msvc");
+
+        for variant in [&linux, &windows] {
+            store
+                .insert_with_variant(
+                    &Fact::Symbol {
+                        id: format!("{}::f", variant.to_canonical_string()),
+                        name: "f".to_string(),
+                        kind: "function".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        provenance: provenance.clone(),
+                    },
+                    variant,
+                )
+                .unwrap();
+        }
+        store
+            .insert(&Fact::Symbol {
+                id: "agnostic::g".to_string(),
+                name: "g".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(store.query_by_type("symbol").unwrap().len(), 3);
+        assert_eq!(
+            store
+                .query_by_type_for_variant("symbol", &linux)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_by_type_for_variant("symbol", &windows)
+                .unwrap()
+                .len(),
+            1
+        );
+        // The agnostic query matches only the agnostic row: the
+        // platform-constrained rows are stored under their own variants.
+        assert_eq!(
+            store
+                .query_by_type_for_variant("symbol", &Variant::agnostic())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn migrates_stores_without_variant_column() {
+        // Simulate a store created before the variant column existed.
+        let path = std::env::temp_dir().join(format!("strata-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_type TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    configuration TEXT,
+                    assumptions TEXT,
+                    created_at INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, created_at)
+                 VALUES ('file', '{\"path\":\"a.rs\",\"language\":\"Rust\"}', 'scan', 'strata scan', NULL, '[]', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = FactStore::open(&path).unwrap();
+        // Legacy rows have no variant tag: the unfiltered query sees them,
+        // and the agnostic variant query matches them.
+        assert_eq!(store.query_by_type("file").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .query_by_type_for_variant("file", &Variant::agnostic())
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_import_preserves_variant() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-frontend".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        let variant = Variant::platform("linux").with_build_type("release");
+        store
+            .insert_with_variant(
+                &Fact::File {
+                    path: "src/lib.rs".to_string(),
+                    language: "Rust".to_string(),
+                    provenance,
+                },
+                &variant,
+            )
+            .unwrap();
+
+        let exported = store.export_facts().unwrap();
+        assert_eq!(
+            exported[0].variant.as_deref(),
+            Some(variant.to_canonical_string().as_str())
+        );
+
+        let dst = temp_store();
+        dst.import_facts(&exported).unwrap();
+        assert_eq!(
+            dst.query_by_type_for_variant("file", &variant)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            dst.query_by_type_for_variant("file", &Variant::agnostic())
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

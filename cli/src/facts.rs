@@ -26,6 +26,7 @@ fn exported_to_json(fact: &ExportedFact) -> serde_json::Value {
         "producer": fact.provenance.producer,
         "configuration": fact.provenance.configuration,
         "assumptions": fact.provenance.assumptions,
+        "variant": fact.variant,
     })
 }
 
@@ -70,9 +71,16 @@ fn json_to_exported(value: &serde_json::Value) -> Result<ExportedFact, String> {
                 .collect()
         })
         .unwrap_or_default();
+    // `variant` is absent in exports predating the variant column.
+    let variant = match &value["variant"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => return Err("invalid 'variant'".to_string()),
+    };
     Ok(ExportedFact {
         fact_type,
         data,
+        variant,
         provenance: Provenance {
             source: str_field("source")?,
             producer: str_field("producer")?,
