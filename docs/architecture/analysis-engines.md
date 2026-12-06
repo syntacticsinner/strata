@@ -10,7 +10,7 @@ Different bug classes and software concepts require different reasoning techniqu
 
 ### Control-flow and data-flow analysis
 
-**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and reaching-definitions, may-liveness (block granularity), and dead-store detection engines; `frontends::rust::cfg` and `frontends::python::cfg` lower Rust and Python function bodies to CFGs over documented subsets (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`). Variable identity is by name only. Use-def chains, interprocedural analysis, and other languages remain proposed.
+**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and reaching-definitions, may-liveness (block granularity), dead-store detection, and use-def chains engines; `frontends::rust::cfg` and `frontends::python::cfg` lower Rust and Python function bodies to CFGs over documented subsets (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`). Variable identity is by name only. Available expressions, interprocedural analysis, and other languages remain proposed.
 
 **Purpose:** Build control-flow graphs and track how values flow through the program.
 

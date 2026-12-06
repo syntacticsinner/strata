@@ -3,7 +3,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use strata_core::dataflow::{dead_stores, liveness, reaching_definitions};
+use strata_core::dataflow::{dead_stores, liveness, reaching_definitions, use_def_chains};
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::{build, cargo, scan};
 use strata_frontends::model::{Symbol, SymbolKind};
@@ -26,7 +26,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs>       parse a Rust file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores]"
+        "  dataflow <file.rs|file.py> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains]"
     );
     eprintln!("                           run a data-flow analysis on a Rust file");
     eprintln!("  calls <crate-root.rs|script.py> [--db <path>] [--callers-of NAME]");
@@ -306,6 +306,7 @@ fn main() -> ExitCode {
                         }
                         Some("liveness") => analysis = "liveness".to_string(),
                         Some("dead-stores") => analysis = "dead-stores".to_string(),
+                        Some("use-def-chains") => analysis = "use-def-chains".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
@@ -372,7 +373,58 @@ fn main() -> ExitCode {
                 assumptions,
             };
 
-            if analysis == "dead-stores" {
+            if analysis == "use-def-chains" {
+                let mut total = 0usize;
+                for graph in &graphs {
+                    let chains = use_def_chains(graph);
+                    if chains.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for c in &chains {
+                        total += 1;
+                        println!(
+                            "  def '{}' at {}:{} -> {} use(s)",
+                            c.definition.variable,
+                            c.definition.pos.row + 1,
+                            c.definition.pos.col,
+                            c.uses.len()
+                        );
+                        for u in &c.uses {
+                            println!(
+                                "    <- use '{}' at {}:{}",
+                                u.variable,
+                                u.pos.row + 1,
+                                u.pos.col
+                            );
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::UseDefChain {
+                                analysis: analysis.clone(),
+                                function: c.function.clone(),
+                                variable: c.definition.variable.clone(),
+                                def_row: c.definition.pos.row,
+                                def_col: c.definition.pos.col,
+                                uses: c
+                                    .uses
+                                    .iter()
+                                    .map(|u| DefSite {
+                                        variable: u.variable.clone(),
+                                        row: u.pos.row,
+                                        col: u.pos.col,
+                                    })
+                                    .collect(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Err(e) = s.insert(&fact) {
+                                eprintln!("error storing fact: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
+                println!("{} use-def chains", total);
+            } else if analysis == "dead-stores" {
                 let mut total = 0usize;
                 for graph in &graphs {
                     let stores = dead_stores(graph);
