@@ -13,7 +13,7 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::python::cfg::{
     function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
 };
-use strata_frontends::rust::cfg::{function_graphs, CFG_ASSUMPTIONS};
+use strata_frontends::rust::cfg::{function_graphs_with_variants, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
 use strata_cli::{calls, concepts, diff, facts};
@@ -472,7 +472,7 @@ fn main() -> ExitCode {
             }
             let path = Path::new(&path);
             let ext = path.extension().and_then(|e| e.to_str());
-            let (graphs, assumptions): (_, Vec<String>) = match ext {
+            let (graphs, assumptions) = match ext {
                 Some("rs") => {
                     let file = match RustFile::parse(path) {
                         Ok(f) => f,
@@ -485,7 +485,7 @@ fn main() -> ExitCode {
                         eprintln!("warning: {} contains syntax errors", path.display());
                     }
                     (
-                        function_graphs(&file),
+                        function_graphs_with_variants(&file),
                         CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                     )
                 }
@@ -501,7 +501,10 @@ fn main() -> ExitCode {
                         eprintln!("warning: {} contains syntax errors", path.display());
                     }
                     (
-                        python_function_graphs(&file),
+                        python_function_graphs(&file)
+                            .into_iter()
+                            .map(|graph| (graph, Variant::agnostic()))
+                            .collect(),
                         PYTHON_CFG_ASSUMPTIONS
                             .iter()
                             .map(|s| s.to_string())
@@ -520,7 +523,10 @@ fn main() -> ExitCode {
                         eprintln!("warning: {} contains syntax errors", path.display());
                     }
                     (
-                        go_function_graphs(&file),
+                        go_function_graphs(&file)
+                            .into_iter()
+                            .map(|graph| (graph, Variant::agnostic()))
+                            .collect(),
                         GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                     )
                 }
@@ -549,7 +555,8 @@ fn main() -> ExitCode {
 
             if analysis == "use-def-chains" {
                 let mut total = 0usize;
-                for graph in &graphs {
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
                     let chains = use_def_chains(graph);
                     if chains.is_empty() {
                         continue;
@@ -590,9 +597,11 @@ fn main() -> ExitCode {
                                     .collect(),
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                                eprintln!("error storing fact: {e}");
-                                return ExitCode::FAILURE;
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
                             }
                         }
                     }
@@ -600,7 +609,8 @@ fn main() -> ExitCode {
                 println!("{} use-def chains", total);
             } else if analysis == "dead-stores" {
                 let mut total = 0usize;
-                for graph in &graphs {
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
                     let stores = dead_stores(graph);
                     if stores.is_empty() {
                         continue;
@@ -623,9 +633,11 @@ fn main() -> ExitCode {
                                 col: d.pos.col,
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                                eprintln!("error storing fact: {e}");
-                                return ExitCode::FAILURE;
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
                             }
                         }
                     }
@@ -633,7 +645,8 @@ fn main() -> ExitCode {
                 println!("{} dead stores", total);
             } else if analysis == "liveness" {
                 let mut total = 0usize;
-                for graph in &graphs {
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
                     let live_blocks: Vec<_> = liveness(graph)
                         .into_iter()
                         .filter(|b| !b.live_in.is_empty() || !b.live_out.is_empty())
@@ -659,9 +672,11 @@ fn main() -> ExitCode {
                                 live_out: b.live_out.iter().cloned().collect(),
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                                eprintln!("error storing fact: {e}");
-                                return ExitCode::FAILURE;
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
                             }
                         }
                     }
@@ -669,7 +684,8 @@ fn main() -> ExitCode {
                 println!("{} blocks with live variables", total);
             } else {
                 let mut total = 0usize;
-                for graph in &graphs {
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
                     let results = reaching_definitions(graph);
                     if results.is_empty() {
                         continue;
@@ -712,9 +728,11 @@ fn main() -> ExitCode {
                                     .collect(),
                                 provenance: provenance.clone(),
                             };
-                            if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                                eprintln!("error storing fact: {e}");
-                                return ExitCode::FAILURE;
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
                             }
                         }
                     }

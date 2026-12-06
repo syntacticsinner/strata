@@ -1,7 +1,7 @@
 # Decision: Variant Dimension for the Fact Store
 
 **Status:** Accepted
-**Date:** 2026-12-07
+**Date:** 2026-12-06
 
 ## Context and forces
 
@@ -29,18 +29,26 @@ stored fact with the variant it was extracted under:
   `insert_with_variant`; `insert` tags facts as agnostic. Existing stores
   are migrated via `PRAGMA table_info` + `ALTER TABLE`.
 - Queries: `query_by_type` returns all facts regardless of variant;
-  `query_by_type_for_variant` filters by canonical variant string. Rows
-  predating the column (NULL) match the agnostic variant only.
+  `query_by_type_for_variant` filters by canonical variant string;
+  `query_by_type_for_configuration` returns facts whose stored variant
+  constraints are satisfied by a requested configuration via
+  `Variant::allows`. Legacy NULL rows are treated as agnostic and match
+  every configuration query.
+- `Variant::merge` conjoins two constraint sets (union features, merge
+  versions, reject scalar conflicts). `core::cfgexpr` parses Rust/Cargo
+  `cfg(...)` predicates into positive variant constraints; Rust
+  data-flow lowering uses it so `strata dataflow <file.rs> --db` tags
+  each function's facts with the invocation variant merged with that
+  function's `#[cfg]` gates (including enclosing item gates).
 - `ExportedFact`/`export_facts`/`import_facts` and the CLI's
   `strata export`/`strata import` JSON carry the variant field, so
   export/import remains lossless. Older exports without the field import
   as agnostic.
 
-Variant matching in the store is deliberately *equality on canonical
-strings* — `Variant::allows` expresses the intended constraint-satisfaction
-semantics (a fact tagged `V` holds under configuration `C` when every
-constraint in `V` is satisfied by `C`) for future consumers, but no
-satisfiability query is wired into `FactStore` yet.
+Variant matching in the store has two modes: exact canonical-string
+equality for `query_by_type_for_variant`, and constraint satisfaction for
+`query_by_type_for_configuration` (a fact tagged `V` holds under
+configuration `C` when every constraint in `V` is satisfied by `C`).
 
 ## Alternatives considered
 
@@ -59,23 +67,29 @@ satisfiability query is wired into `FactStore` yet.
 - Positive: facts can be partitioned by configuration without schema churn
   per variant; export/import stays lossless; migration is automatic.
 - Negative: `query_by_type_for_variant` matches exact canonical variants
-  only — partial/subset queries ("any linux build") are not yet supported;
-  variants are populated via the `--variant` CLI flag rather than derived
-  automatically from `#[cfg]` attributes or build configuration.
-- Trade-off: variant equality is string equality; semantic subset matching
-  is deferred until a consumer needs it.
+  only, and `query_by_type_for_configuration` still requires a concrete
+  configuration `Variant` — aggregate queries such as "any linux build"
+  across all feature sets are not supported. Automatic derivation is
+  partial: Rust data-flow facts derive `#[cfg]` constraints, while
+  call-graph/concept facts, `cfg_attr`, inner `#![cfg]`, and
+  build-configuration variants still rely on `--variant` or remain
+  agnostic.
+- Trade-off: exact queries are cheap string comparisons, while
+  satisfiability queries scan the requested fact type and parse stored
+  variants in Rust; an index on `variant` is the likely next step if
+  cardinality grows.
 
 ## Evidence or research links
 
 - Audit: `docs/audits/2026-12-06-scaling-architecture-review.md` (F1)
-- Code: `core/src/variant.rs`, `core/src/fact_store.rs`, `cli/src/facts.rs`
+- Code: `core/src/variant.rs`, `core/src/cfgexpr.rs`, `core/src/fact_store.rs`, `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `cli/src/main.rs`
 
 ## Assumptions and conditions
 
 - Assumes variant identity is fully described by the four dimensions;
   new dimensions can be added to `Variant` with a schema-compatible
   canonical-string change.
-- Revisit if consumers need satisfiability queries (variant A's facts
-  usable under variant B) or if variant cardinality makes the `variant`
-  column a selectivity problem — an index on `variant` is the likely next
-  step.
+- Revisit if consumers need aggregate variant queries (e.g. all facts for
+  a platform regardless of features) or if variant cardinality makes the
+  `variant` column a selectivity problem — an index on `variant` is the
+  likely next step.
