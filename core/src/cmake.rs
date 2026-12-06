@@ -5,8 +5,9 @@
 //! with `${VAR}` expansion, targets (`add_executable`,
 //! `add_library`, `add_custom_target`), per-target properties
 //! (`target_link_libraries`, `target_include_directories`,
-//! `target_compile_definitions`, `target_sources`), and generated
-//! artifacts (`add_custom_command` OUTPUT/COMMAND/DEPENDS).
+//! `target_compile_definitions`, `target_sources`), generated
+//! artifacts (`add_custom_command` OUTPUT/COMMAND/DEPENDS), and
+//! project-structure references (`include()`, `add_subdirectory()`).
 //!
 //! # Documented subset and approximations
 //!
@@ -19,6 +20,8 @@
 //! - Generator expressions (`$<...>`), lists with `;` separators are
 //!   preserved as single strings; `ENV{...}` references are left
 //!   unexpanded.
+//! - `include()` and `add_subdirectory()` paths are recorded
+//!   `${VAR}`-expanded but not followed; module() files are ignored.
 //! - Unknown commands are ignored.
 
 use std::collections::BTreeMap;
@@ -78,6 +81,11 @@ pub struct CMakeModel {
     /// Targets in declaration order.
     pub targets: Vec<CMakeTarget>,
     pub generated: Vec<CMakeGenerated>,
+    /// `include()` file arguments, `${VAR}`-expanded, in order.
+    pub includes: Vec<String>,
+    /// `add_subdirectory()` directory arguments, `${VAR}`-expanded,
+    /// in order.
+    pub subdirectories: Vec<String>,
 }
 
 impl CMakeModel {
@@ -153,6 +161,8 @@ pub fn parse_cmake_str(path: PathBuf, text: &str) -> Result<CMakeModel, CMakeErr
         variables: BTreeMap::new(),
         targets: Vec::new(),
         generated: Vec::new(),
+        includes: Vec::new(),
+        subdirectories: Vec::new(),
     };
     for cmd in commands(text)? {
         apply_command(&mut model, &cmd.name, &cmd.args);
@@ -330,6 +340,18 @@ fn apply_command(model: &mut CMakeModel, name: &str, args: &[String]) {
                 model.generated.push(g);
             }
         }
+        "include" => {
+            if let Some(f) = args.first() {
+                let expanded = model.expand(f);
+                model.includes.push(expanded);
+            }
+        }
+        "add_subdirectory" => {
+            if let Some(d) = args.first() {
+                let expanded = model.expand(d);
+                model.subdirectories.push(expanded);
+            }
+        }
         _ => {}
     }
 }
@@ -476,9 +498,27 @@ add_custom_command(
     }
 
     #[test]
+    fn records_include_and_subdirectory_refs() {
+        let src = r#"
+set(MOD_DIR cmake)
+include(${MOD_DIR}/helpers.cmake)
+include("optional/thing.cmake" OPTIONAL)
+add_subdirectory(src)
+add_subdirectory(tests EXCLUDE_FROM_ALL)
+"#;
+        let m = parse(src);
+        assert_eq!(
+            m.includes,
+            vec!["cmake/helpers.cmake", "optional/thing.cmake"]
+        );
+        assert_eq!(m.subdirectories, vec!["src", "tests"]);
+    }
+
+    #[test]
     fn ignores_unknown_commands() {
         let m = parse("include(other.cmake)\nadd_executable(a x.c)\nmessage(STATUS hi)\n");
         assert_eq!(m.targets.len(), 1);
+        assert_eq!(m.includes, vec!["other.cmake"]);
     }
 
     #[test]

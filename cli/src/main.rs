@@ -464,6 +464,18 @@ fn main() -> ExitCode {
                     for (name, value) in &model.variables {
                         println!("  var {name} = {value}");
                     }
+                    if !model.includes.is_empty() {
+                        println!("{} includes", model.includes.len());
+                        for i in &model.includes {
+                            println!("  {i}");
+                        }
+                    }
+                    if !model.subdirectories.is_empty() {
+                        println!("{} subdirectories", model.subdirectories.len());
+                        for d in &model.subdirectories {
+                            println!("  {d}");
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
