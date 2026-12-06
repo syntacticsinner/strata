@@ -10,8 +10,9 @@
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
 //! ancestor manifest's `[workspace.dependencies]` (or the manifest's own
-//! `[workspace]` tables for a root package), and `package.version =
-//! { workspace = true }` inherits `[workspace.package].version`.
+//! `[workspace]` tables for a root package), and `package.<field> =
+//! { workspace = true }` inherits `[workspace.package].<field>` for
+//! `version`, `edition`, and `rust-version`.
 //! Membership in `members`/`exclude` is not verified, `package.workspace`
 //! path pointers are honored, member-side `features` union with the
 //! workspace entry's, and workspace `path` dependencies are re-rooted at
@@ -115,6 +116,10 @@ pub struct CargoModel {
     /// `[package]` name and version, when present.
     pub package_name: Option<String>,
     pub package_version: Option<String>,
+    /// `[package] edition` and `rust-version`, when present (literal or
+    /// inherited from `[workspace.package]`).
+    pub package_edition: Option<String>,
+    pub package_rust_version: Option<String>,
     /// `[workspace] members` globs, when present.
     pub workspace_members: Vec<String>,
     pub targets: Vec<CargoTarget>,
@@ -161,6 +166,14 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
             .map(|s| s.to_string());
         model.package_version = pkg
             .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        model.package_edition = pkg
+            .get("edition")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        model.package_rust_version = pkg
+            .get("rust-version")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
     }
@@ -433,23 +446,42 @@ fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
         dep.workspace_inherited = true;
     }
 
-    // `package.version = { workspace = true }` inherits
-    // `[workspace.package].version`.
-    let version_inherited = member
+    // `package.<field> = { workspace = true }` inherits
+    // `[workspace.package].<field>` for the modeled string fields.
+    if model.package_version.is_none() {
+        model.package_version = workspace_package_field(member, ws_table, "version");
+    }
+    if model.package_edition.is_none() {
+        model.package_edition = workspace_package_field(member, ws_table, "edition");
+    }
+    if model.package_rust_version.is_none() {
+        model.package_rust_version = workspace_package_field(member, ws_table, "rust-version");
+    }
+}
+
+/// Resolve `package.<key> = { workspace = true }` in the member manifest
+/// against `[workspace.package].<key>`; returns the inherited string.
+fn workspace_package_field(
+    member: &toml::Value,
+    ws_table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+) -> Option<String> {
+    let inherited = member
         .get("package")
-        .and_then(|p| p.get("version"))
+        .and_then(|p| p.get(key))
         .and_then(|v| v.as_table())
         .and_then(|t| t.get("workspace"))
         .and_then(|v| v.as_bool())
         == Some(true);
-    if version_inherited && model.package_version.is_none() {
-        model.package_version = ws_table
-            .get("package")
-            .and_then(|p| p.as_table())
-            .and_then(|p| p.get("version"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+    if !inherited {
+        return None;
     }
+    ws_table
+        .get("package")
+        .and_then(|p| p.as_table())
+        .and_then(|p| p.get(key))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 /// Locate the manifest whose `[workspace]` tables govern `model`:
@@ -769,6 +801,8 @@ members = ["crates/*"]
 
 [workspace.package]
 version = "9.9.9"
+edition = "2021"
+rust-version = "1.80"
 
 [workspace.dependencies]
 serde = "1.0"
@@ -783,7 +817,8 @@ feat = { version = "1", features = ["a"], optional = true }
 [package]
 name = "app"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
@@ -796,6 +831,8 @@ missing.workspace = true
 
         let model = parse_cargo_toml(&app.join("Cargo.toml")).unwrap();
         assert_eq!(model.package_version.as_deref(), Some("9.9.9"));
+        assert_eq!(model.package_edition.as_deref(), Some("2021"));
+        assert_eq!(model.package_rust_version.as_deref(), Some("1.80"));
 
         let dep = |name: &str| {
             model
@@ -869,6 +906,45 @@ serde.workspace = true
         assert_eq!(serde.source, DepSource::Registry("1.0".to_string()));
         assert!(serde.workspace_inherited);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_literal_and_unresolved_package_fields() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "lit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.package_edition.as_deref(), Some("2024"));
+        assert_eq!(model.package_rust_version.as_deref(), Some("1.85"));
+
+        // `workspace = true` with no [workspace.package] entry stays None.
+        let sub = dir.join("member");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            r#"
+[package]
+name = "member"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&sub.join("Cargo.toml")).unwrap();
+        assert!(model.package_edition.is_none());
+        assert!(model.package_rust_version.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

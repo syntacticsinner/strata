@@ -340,6 +340,12 @@ fn main() -> ExitCode {
                         (Some(n), None) => println!("package {n}"),
                         (None, _) => println!("virtual manifest (no [package])"),
                     }
+                    if let Some(e) = &model.package_edition {
+                        println!("edition {e}");
+                    }
+                    if let Some(r) = &model.package_rust_version {
+                        println!("rust-version {r}");
+                    }
                     if !model.workspace_members.is_empty() {
                         println!("workspace members: {}", model.workspace_members.join(", "));
                     }
