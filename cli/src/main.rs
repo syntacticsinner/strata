@@ -102,6 +102,38 @@ fn discover_config(path: &Path) -> Option<config::ProjectConfig> {
     }
 }
 
+/// Whether `engine` is disabled by the project config's
+/// `[analysis] enabled` list. Prints a notice and returns `true` when
+/// disabled so callers can skip the engine.
+fn engine_disabled(cfg: &Option<config::ProjectConfig>, engine: &str) -> bool {
+    match cfg {
+        Some(c) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `engine_disabled` variant that discovers the config itself, for
+/// commands whose callees perform their own config discovery (and would
+/// otherwise print warnings twice).
+fn engine_disabled_quiet(path: &Path, engine: &str) -> bool {
+    match config::ProjectConfig::discover(path) {
+        Ok(Some(c)) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 fn source_desc(source: &cargo::DepSource) -> String {
     match source {
         cargo::DepSource::Registry(v) => format!("v{v}"),
@@ -217,6 +249,9 @@ fn main() -> ExitCode {
                     if let Some(v) = &c.analysis_default_variant {
                         println!("  analysis.default_variant: {}", v.to_canonical_string());
                     }
+                    if let Some(list) = &c.analysis_enabled {
+                        println!("  analysis.enabled: {}", list.join(", "));
+                    }
                     for w in &c.warnings {
                         println!("  warning: {w}");
                     }
@@ -249,6 +284,10 @@ fn main() -> ExitCode {
                 } else {
                     usage();
                 }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
             }
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
@@ -288,6 +327,10 @@ fn main() -> ExitCode {
             };
             if args.next().is_some() {
                 usage();
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
             }
             match cargo::parse_cargo_toml(Path::new(&path)) {
                 Ok(model) => {
@@ -363,6 +406,10 @@ fn main() -> ExitCode {
             if args.next().is_some() {
                 usage();
             }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
             match cmake::parse_cmake(Path::new(&path)) {
                 Ok(model) => {
                     println!("manifest {}", model.manifest.display());
@@ -428,6 +475,9 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "versions") {
+                return ExitCode::SUCCESS;
+            }
             match versions::detect_versions(Path::new(&path)) {
                 Ok(found) => {
                     println!("{} version declarations", found.len());
@@ -487,6 +537,10 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
                     println!("makefile {}", model.makefile.display());
@@ -587,6 +641,10 @@ fn main() -> ExitCode {
             }
             let path = Path::new(&path);
             let cfg = discover_config(path);
+            let engine = format!("dataflow.{analysis}");
+            if engine_disabled(&cfg, &engine) {
+                return ExitCode::SUCCESS;
+            }
             let ext = path.extension().and_then(|e| e.to_str());
             let (graphs, assumptions) = match ext {
                 Some("rs") => {
@@ -955,6 +1013,9 @@ fn main() -> ExitCode {
             }
             let path = Path::new(&path);
             let cfg = discover_config(path);
+            if engine_disabled(&cfg, "callgraph") {
+                return ExitCode::SUCCESS;
+            }
             let ext = path.extension().and_then(|e| e.to_str());
             let graph = match calls::build_call_graph(path) {
                 Ok(g) => g,
@@ -1019,6 +1080,9 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "concepts") {
+                return ExitCode::SUCCESS;
+            }
             let classifications = match concepts::classify_repository(Path::new(&path)) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1081,6 +1145,9 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
+            if engine_disabled_quiet(Path::new(&path), "concepts") {
+                return ExitCode::SUCCESS;
+            }
             match concepts::query_repository(Path::new(&path), &filter) {
                 Ok(results) => {
                     concepts::print_query_results(&results, show_source);
@@ -1098,6 +1165,11 @@ fn main() -> ExitCode {
             };
             if args.next().is_some() {
                 usage();
+            }
+            if engine_disabled_quiet(Path::new(&a), "diff")
+                || engine_disabled_quiet(Path::new(&b), "diff")
+            {
+                return ExitCode::SUCCESS;
             }
             match diff::diff_directories(Path::new(&a), Path::new(&b)) {
                 Ok(d) => {

@@ -63,6 +63,18 @@ Define an optional `strata.toml` project configuration file:
     `features`, `versions`) parsed into `core::variant::Variant`. Used as
     the fact-tagging variant for `versions`, `dataflow`, `calls`, and
     `concepts` when `--variant` is not passed; `--variant` overrides it.
+  - `[analysis] enabled` — array of engine names forming a whitelist.
+    Known entries: `versions`, `dataflow`, `callgraph`, `concepts`,
+    `diff`, `build-model`, and `dataflow.<analysis>` for each of the five
+    data-flow analyses (`core::dataflow::ANALYSES`). Absent means all
+    engines enabled. A family entry (`dataflow`) enables all of its
+    qualified entries; a qualified entry enables only itself. When an
+    engine is disabled the corresponding commands (`versions`,
+    `dataflow`, `calls`, `concepts`, `query`, `diff`, `build`, `cargo`,
+    `cmake`, `generated`) print a notice and exit successfully without
+    running. Unknown entries produce warnings, not errors. `query` is
+    gated by `concepts` (it runs the same classification pipeline) and
+    `diff` is skipped when either revision's config disables it.
 - **Robustness:** unknown keys at every level produce warnings, not
   errors (forward compatibility). Type errors on known keys are errors.
 - **Precedence:** CLI flags > project `strata.toml` > (future)
@@ -77,12 +89,13 @@ Define an optional `strata.toml` project configuration file:
   four data-flow fact types).
 - **CLI:** `strata scan` and the profile-building commands
   (`concepts`, `query`, `diff`) apply `extra_excludes` automatically;
-  `strata config <dir>` prints the discovered config.
+  `strata config <dir>` prints the discovered config; `[analysis]
+  enabled` gates the analysis commands listed above.
 
 Explicitly out of scope for v1 (reserved, warn-if-unknown today):
-`[analysis] enabled` engine
-selection, user-global config (`~/.config/strata/`), per-directory nested
-configs, and config-defined concepts/plugins.
+user-global config (`~/.config/strata/`), per-directory nested
+configs, config-defined concepts/plugins, and per-concept selection
+within the `concepts` engine.
 
 ## Alternatives considered
 
@@ -181,8 +194,8 @@ ignore files above the scan root, are not yet consulted.
 Format and precedence choices are grounded in the cited research note's
 survey of prior art; the specific schema is new to Strata. Implemented
 2026-12-06 with unit tests covering discovery, VCS-root stop, schema
-validation, warn-on-unknown, gitignore-style matching, and fingerprint
-stability.
+validation, warn-on-unknown, gitignore-style matching, fingerprint
+stability, and `[analysis] enabled` parsing/gating semantics.
 
 ## Last updated
 
