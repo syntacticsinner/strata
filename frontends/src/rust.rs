@@ -11,36 +11,11 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Parser, Tree};
 
-pub use crate::model::{Comment, Position, Symbol, SymbolKind, TextRange, Tier};
+pub use crate::model::{
+    CallSite, Callee, Comment, FunctionCalls, Position, Symbol, SymbolKind, TextRange, Tier,
+};
 
 pub mod cfg;
-
-/// How a call's callee was written at the call site.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Callee {
-    /// `name(...)` or `a::b::name(...)` — a path or plain identifier.
-    Path(String),
-    /// `recv.name(...)` — a field/method call.
-    Method { receiver: String, name: String },
-}
-
-/// One call expression found inside a function body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallSite {
-    pub callee: Callee,
-    /// Source range of the whole call expression.
-    pub range: TextRange,
-}
-
-/// Calls found within one `function_item` (free function or impl method).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FunctionCalls {
-    /// Function name as written (not qualified by impl type).
-    pub name: String,
-    /// Range of the `function_item` node.
-    pub range: TextRange,
-    pub calls: Vec<CallSite>,
-}
 
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
@@ -190,6 +165,7 @@ impl RustFile {
                 }
                 FunctionCalls {
                     name,
+                    container: None,
                     range: TextRange::of(&func),
                     calls,
                 }

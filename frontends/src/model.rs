@@ -108,6 +108,40 @@ pub struct Symbol {
     pub signature: String,
 }
 
+/// How a call's callee was written at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callee {
+    /// `name(...)`, `a::b::name(...)`, or `a.b.c(...)` — a path or plain
+    /// identifier.
+    Path(String),
+    /// `recv.name(...)` — a field/method call.
+    Method { receiver: String, name: String },
+}
+
+/// One call expression found inside a function body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSite {
+    pub callee: Callee,
+    /// Source range of the whole call expression.
+    pub range: TextRange,
+}
+
+/// Calls found within one function (free function, method, or nested
+/// function).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCalls {
+    /// Function name as written (not qualified by class/impl type).
+    pub name: String,
+    /// Enclosing scope qualifier as written (`Class` for a method,
+    /// `Class::method` for a nested function), `None` for free functions.
+    /// Rust leaves this `None`; impl-method qualification is computed by
+    /// the call-graph builder instead.
+    pub container: Option<String>,
+    /// Range of the function definition node.
+    pub range: TextRange,
+    pub calls: Vec<CallSite>,
+}
+
 /// A comment extracted from source (Tier 1 output).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {

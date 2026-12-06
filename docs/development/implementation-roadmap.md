@@ -218,6 +218,8 @@ After the vertical slice works for one project:
 - Improve semantic depth for existing frontends
 - Implement Tier 4+ for selected languages
 
+**Status:** Started — Python frontend deepened to Tier 3-lite: `PythonFile::imports`/`call_sites`, `python_project::PythonProject` (module discovery + import/relative-import resolution), and a Python call graph exposed via `strata calls <script.py>` (`call_edge` facts, `python-call-graph` producer). Shared `Callee`/`CallSite`/`FunctionCalls` types moved to `model.rs`. Tier 4+ (types, build variants) and additional languages remain.
+
 ### 2.2 More analysis engines
 - Add additional data-flow analyses
 - Implement abstract interpretation
