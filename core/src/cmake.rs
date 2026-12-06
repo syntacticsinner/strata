@@ -20,11 +20,18 @@
 //! - Generator expressions (`$<...>`), lists with `;` separators are
 //!   preserved as single strings; `ENV{...}` references are left
 //!   unexpanded.
-//! - `include()` and `add_subdirectory()` paths are recorded
-//!   `${VAR}`-expanded but not followed; module() files are ignored.
+//! - `include()` files that exist on disk (resolved relative to the
+//!   including file's directory) and `add_subdirectory()` directories
+//!   containing a `CMakeLists.txt` are processed recursively; each file
+//!   is processed at most once (cycle guard via canonical paths).
+//!   Includes that don't resolve to a file (e.g. `find_package`
+//!   modules) are recorded but not followed. `module()` files are
+//!   ignored. Directory scopes are not modeled: subdirectory contents
+//!   merge into the parent's variable/target namespace (an
+//!   over-approximation, consistent with `if`/`foreach` handling).
 //! - Unknown commands are ignored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -89,6 +96,19 @@ pub struct CMakeModel {
 }
 
 impl CMakeModel {
+    fn empty(manifest: PathBuf) -> Self {
+        CMakeModel {
+            manifest,
+            min_version: None,
+            project_name: None,
+            variables: BTreeMap::new(),
+            targets: Vec::new(),
+            generated: Vec::new(),
+            includes: Vec::new(),
+            subdirectories: Vec::new(),
+        }
+    }
+
     /// Expand `${VAR}` references in `text` using model variables.
     /// Unknown variables expand to empty. `$ENV{...}` is left as-is.
     pub fn expand(&self, text: &str) -> String {
@@ -146,24 +166,88 @@ impl From<io::Error> for CMakeError {
     }
 }
 
-/// Parse a CMakeLists.txt file.
+/// Parse a CMakeLists.txt file, following `include()` and
+/// `add_subdirectory()` references that resolve on disk.
 pub fn parse_cmake(path: &Path) -> Result<CMakeModel, CMakeError> {
-    let text = fs::read_to_string(path)?;
-    parse_cmake_str(path.to_path_buf(), &text)
+    let mut model = CMakeModel::empty(path.to_path_buf());
+    let mut visited = HashSet::new();
+    process_file(path, &mut model, &mut visited)?;
+    Ok(model)
 }
 
-/// Parse in-memory CMake source.
+/// Process one CMake file's commands into `model`, recursing into
+/// resolvable `include()`/`add_subdirectory()` targets. `visited`
+/// holds canonical paths already processed (each file runs at most
+/// once).
+fn process_file(
+    path: &Path,
+    model: &mut CMakeModel,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), CMakeError> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path)?;
+    let dir = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    for cmd in commands(&text)? {
+        apply_command(model, &cmd.name, &cmd.args);
+        match cmd.name.as_str() {
+            "include" => {
+                if let Some(f) = cmd.args.first() {
+                    follow_include(model, &dir, f, visited)?;
+                }
+            }
+            "add_subdirectory" => {
+                if let Some(d) = cmd.args.first() {
+                    follow_subdirectory(model, &dir, d, visited)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Follow an `include(file)` reference when it resolves to a file
+/// relative to the including file's directory.
+fn follow_include(
+    model: &mut CMakeModel,
+    dir: &Path,
+    arg: &str,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), CMakeError> {
+    let expanded = model.expand(arg);
+    let candidate = dir.join(&expanded);
+    if candidate.is_file() {
+        process_file(&candidate, model, visited)?;
+    }
+    Ok(())
+}
+
+/// Follow an `add_subdirectory(dir)` reference when
+/// `<dir>/CMakeLists.txt` exists.
+fn follow_subdirectory(
+    model: &mut CMakeModel,
+    dir: &Path,
+    arg: &str,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), CMakeError> {
+    let expanded = model.expand(arg);
+    let candidate = dir.join(&expanded).join("CMakeLists.txt");
+    if candidate.is_file() {
+        process_file(&candidate, model, visited)?;
+    }
+    Ok(())
+}
+
+/// Parse in-memory CMake source without following file references
+/// (no filesystem context for resolution).
 pub fn parse_cmake_str(path: PathBuf, text: &str) -> Result<CMakeModel, CMakeError> {
-    let mut model = CMakeModel {
-        manifest: path,
-        min_version: None,
-        project_name: None,
-        variables: BTreeMap::new(),
-        targets: Vec::new(),
-        generated: Vec::new(),
-        includes: Vec::new(),
-        subdirectories: Vec::new(),
-    };
+    let mut model = CMakeModel::empty(path);
     for cmd in commands(text)? {
         apply_command(&mut model, &cmd.name, &cmd.args);
     }
@@ -524,5 +608,77 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
     #[test]
     fn unbalanced_parens_is_error() {
         assert!(parse_cmake_str(PathBuf::from("t"), "project(x\n").is_err());
+    }
+
+    fn temp_project(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strata-cmake-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn follows_include_and_subdirectory_files() {
+        let dir = temp_project("follow");
+        fs::create_dir_all(dir.join("cmake")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(
+            dir.join("cmake/helpers.cmake"),
+            "set(HELPER_VAR yes)\nadd_library(helper src/helper.c)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sub/CMakeLists.txt"),
+            "add_executable(tool src/tool.c)\nset(SUB_VAR 1)\n",
+        )
+        .unwrap();
+        let main = dir.join("CMakeLists.txt");
+        fs::write(
+            &main,
+            "cmake_minimum_required(VERSION 3.20)\nproject(demo)\nset(BASE src)\ninclude(cmake/helpers.cmake)\nadd_subdirectory(sub)\nadd_executable(app ${BASE}/main.c)\n",
+        )
+        .unwrap();
+
+        let m = parse_cmake(&main).unwrap();
+        // Targets and variables from followed files merge into the model.
+        assert!(m.target("app").is_some());
+        assert!(m.target("helper").is_some());
+        assert!(m.target("tool").is_some());
+        assert_eq!(m.variables.get("HELPER_VAR").unwrap(), "yes");
+        assert_eq!(m.variables.get("SUB_VAR").unwrap(), "1");
+        // References are still recorded for reporting.
+        assert_eq!(m.includes, vec!["cmake/helpers.cmake"]);
+        assert_eq!(m.subdirectories, vec!["sub"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn include_cycle_terminates() {
+        let dir = temp_project("cycle");
+        fs::write(dir.join("a.cmake"), "set(A 1)\ninclude(b.cmake)\n").unwrap();
+        fs::write(dir.join("b.cmake"), "set(B 2)\ninclude(a.cmake)\n").unwrap();
+        let main = dir.join("CMakeLists.txt");
+        fs::write(&main, "project(x)\ninclude(a.cmake)\n").unwrap();
+        let m = parse_cmake(&main).unwrap();
+        assert_eq!(m.variables.get("A").unwrap(), "1");
+        assert_eq!(m.variables.get("B").unwrap(), "2");
+        // a.cmake is included once from main and once from b.cmake, but
+        // processed only once.
+        assert_eq!(m.includes.iter().filter(|i| *i == "a.cmake").count(), 2);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unresolvable_include_is_recorded_not_followed() {
+        let dir = temp_project("missing");
+        let main = dir.join("CMakeLists.txt");
+        fs::write(
+            &main,
+            "project(x)\ninclude(FindFoo)\ninclude(no/such/file.cmake)\n",
+        )
+        .unwrap();
+        let m = parse_cmake(&main).unwrap();
+        assert_eq!(m.includes, vec!["FindFoo", "no/such/file.cmake"]);
+        fs::remove_dir_all(&dir).ok();
     }
 }
