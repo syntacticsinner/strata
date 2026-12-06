@@ -351,6 +351,17 @@ fn main() -> ExitCode {
                     }
                     if !model.workspace_members.is_empty() {
                         println!("workspace members: {}", model.workspace_members.join(", "));
+                        if !model.workspace_member_dirs.is_empty() {
+                            let dirs: Vec<String> = model
+                                .workspace_member_dirs
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect();
+                            println!("  resolved: {}", dirs.join(", "));
+                        }
+                        for m in &model.workspace_unmatched_members {
+                            println!("  warning: member '{m}' matched no package directory");
+                        }
                     }
                     println!("{} targets", model.targets.len());
                     for t in &model.targets {

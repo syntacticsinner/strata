@@ -141,6 +141,13 @@ pub struct CargoModel {
     pub package_inherited: BTreeMap<String, String>,
     /// `[workspace] members` globs, when present.
     pub workspace_members: Vec<String>,
+    /// `[workspace] exclude` entries, verbatim.
+    pub workspace_exclude: Vec<String>,
+    /// Member patterns resolved to package directories (contain a
+    /// `Cargo.toml`), as manifest-dir-relative paths, sorted/deduped.
+    pub workspace_member_dirs: Vec<PathBuf>,
+    /// `members` entries that resolved to no package directory.
+    pub workspace_unmatched_members: Vec<String>,
     pub targets: Vec<CargoTarget>,
     pub dependencies: Vec<Dependency>,
     /// `[features]` table: feature name -> enabled features/deps.
@@ -210,6 +217,18 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();
         }
+        if let Some(exclude) = ws.get("exclude").and_then(|v| v.as_array()) {
+            model.workspace_exclude = exclude
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+    }
+    if !model.workspace_members.is_empty() {
+        let (dirs, unmatched) =
+            resolve_workspace_members(dir, &model.workspace_members, &model.workspace_exclude);
+        model.workspace_member_dirs = dirs;
+        model.workspace_unmatched_members = unmatched;
     }
 
     // Cargo auto-discovery flags on [package] (all default true).
@@ -705,6 +724,232 @@ fn collect_deps(
     }
 }
 
+/// Resolve `[workspace] members` globs against the filesystem.
+///
+/// Patterns expand component-wise relative to `base` (`*`/`?`/`[...]`
+/// within a component, `**` spanning directories, `.`/empty components
+/// ignored, `..` rejected). Hidden directories (dot-prefixed) are not
+/// descended into. Matches excluded by `exclude` patterns or lacking a
+/// `Cargo.toml` are not members. Returns (member dirs as base-relative
+/// paths, member patterns matching no package).
+fn resolve_workspace_members(
+    base: &Path,
+    members: &[String],
+    exclude: &[String],
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut unmatched = Vec::new();
+    for pat in members {
+        let found = expand_member_pattern(base, pat, exclude);
+        let packages: Vec<PathBuf> = found
+            .into_iter()
+            .filter(|rel| base.join(rel).join("Cargo.toml").is_file())
+            .collect();
+        if packages.is_empty() {
+            unmatched.push(pat.clone());
+        } else {
+            dirs.extend(packages);
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    (dirs, unmatched)
+}
+
+/// Expand one member pattern to base-relative directory paths.
+fn expand_member_pattern(base: &Path, pattern: &str, exclude: &[String]) -> Vec<PathBuf> {
+    let comps: Vec<&str> = pattern
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let mut out = Vec::new();
+    if comps.is_empty() {
+        // "." or "" refers to the workspace root itself.
+        if !is_excluded_rel(Path::new(""), exclude) {
+            out.push(PathBuf::new());
+        }
+        return out;
+    }
+    descend_members(base, Path::new(""), &comps, 0, exclude, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn descend_members(
+    dir: &Path,
+    rel: &Path,
+    comps: &[&str],
+    idx: usize,
+    exclude: &[String],
+    out: &mut Vec<PathBuf>,
+) {
+    if !rel.as_os_str().is_empty() && is_excluded_rel(rel, exclude) {
+        return;
+    }
+    if idx == comps.len() {
+        out.push(rel.to_path_buf());
+        return;
+    }
+    let comp = comps[idx];
+    if comp == "**" {
+        // `**` matches zero or more directories.
+        descend_members(dir, rel, comps, idx + 1, exclude, out);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if e.path().is_dir() && !name.starts_with('.') {
+                    descend_members(
+                        &e.path(),
+                        &rel.join(name.as_ref()),
+                        comps,
+                        idx,
+                        exclude,
+                        out,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if comp == ".." {
+        return; // member patterns must not escape the workspace root
+    }
+    if is_glob(comp) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if e.path().is_dir() && !name.starts_with('.') && glob_component_match(comp, &name)
+                {
+                    descend_members(
+                        &e.path(),
+                        &rel.join(name.as_ref()),
+                        comps,
+                        idx + 1,
+                        exclude,
+                        out,
+                    );
+                }
+            }
+        }
+    } else {
+        let child = dir.join(comp);
+        if child.is_dir() {
+            descend_members(&child, &rel.join(comp), comps, idx + 1, exclude, out);
+        }
+    }
+}
+
+/// Whether a base-relative member path matches any `exclude` pattern.
+fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    exclude.iter().any(|pat| {
+        let pat = pat.trim_end_matches('/');
+        glob_path_match(pat, &rel_str)
+    })
+}
+
+/// Match a `/`-separated glob pattern against a `/`-separated path.
+/// `**` matches zero or more whole components.
+fn glob_path_match(pat: &str, path: &str) -> bool {
+    let p: Vec<&str> = pat.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    path_components_match(&p, &s)
+}
+
+fn path_components_match(p: &[&str], s: &[&str]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p[0] == "**" {
+        return (0..=s.len()).any(|i| path_components_match(&p[1..], &s[i..]));
+    }
+    !s.is_empty() && glob_component_match(p[0], s[0]) && path_components_match(&p[1..], &s[1..])
+}
+
+/// Whether `comp` contains glob metacharacters.
+fn is_glob(comp: &str) -> bool {
+    comp.contains('*') || comp.contains('?') || comp.contains('[')
+}
+
+/// Match one path component against a glob pattern supporting `*`
+/// (any sequence), `?` (one char), and `[...]` (char class with `!` or
+/// `^` negation and `a-z` ranges).
+fn glob_component_match(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    comp_match(&p, &n)
+}
+
+fn comp_match(p: &[char], n: &[char]) -> bool {
+    if p.is_empty() {
+        return n.is_empty();
+    }
+    match p[0] {
+        '*' => {
+            let mut i = 0;
+            while i < p.len() && p[i] == '*' {
+                i += 1;
+            }
+            (0..=n.len()).any(|k| comp_match(&p[i..], &n[k..]))
+        }
+        '?' => !n.is_empty() && comp_match(&p[1..], &n[1..]),
+        '[' => match parse_char_class(&p[1..]) {
+            Some((matched, rest)) => {
+                !n.is_empty() && class_contains(&matched, n[0]) && comp_match(rest, &n[1..])
+            }
+            None => !n.is_empty() && n[0] == '[' && comp_match(&p[1..], &n[1..]),
+        },
+        c => !n.is_empty() && n[0] == c && comp_match(&p[1..], &n[1..]),
+    }
+}
+
+/// Parse a `[...]` char class starting after the `[`. Returns the class
+/// description and the pattern remainder after `]`, or `None` if
+/// unterminated.
+fn parse_char_class(p: &[char]) -> Option<(CharClass, &[char])> {
+    let mut i = 0;
+    let negated = matches!(p.first(), Some('!') | Some('^'));
+    if negated {
+        i += 1;
+    }
+    // A ']' immediately after '[' or '[!' is a literal member.
+    let mut items = Vec::new();
+    let mut first = true;
+    while i < p.len() {
+        let c = p[i];
+        if c == ']' && !first {
+            return Some((CharClass { negated, items }, &p[i + 1..]));
+        }
+        first = false;
+        if c == '\\' && i + 1 < p.len() {
+            items.push((p[i + 1], p[i + 1]));
+            i += 2;
+            continue;
+        }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            items.push((p[i], p[i + 2]));
+            i += 3;
+        } else {
+            items.push((c, c));
+            i += 1;
+        }
+    }
+    None
+}
+
+struct CharClass {
+    negated: bool,
+    /// Inclusive (lo, hi) ranges.
+    items: Vec<(char, char)>,
+}
+
+fn class_contains(class: &CharClass, c: char) -> bool {
+    let hit = class.items.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+    hit != class.negated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,6 +1405,70 @@ opt-level = 2
         assert_eq!(release.get("lto").map(String::as_str), Some("fat"));
         assert_eq!(release.get("codegen-units").map(String::as_str), Some("1"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verifies_workspace_members_and_exclude() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-members-{}", std::process::id()));
+        for sub in ["crates/app", "crates/lib", "crates/skip", "tools"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        // crates/skip has no Cargo.toml -> not a member.
+        for sub in ["crates/app", "crates/lib", "tools"] {
+            std::fs::write(
+                dir.join(sub).join("Cargo.toml"),
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/*", "tools", "missing"]
+exclude = ["crates/lib"]
+"#,
+        )
+        .unwrap();
+
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.workspace_exclude, vec!["crates/lib"]);
+        assert_eq!(
+            model.workspace_member_dirs,
+            vec![PathBuf::from("crates/app"), PathBuf::from("tools")]
+        );
+        assert_eq!(model.workspace_unmatched_members, vec!["missing"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn member_dot_refers_to_workspace_root() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"root\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.workspace_member_dirs, vec![PathBuf::new()]);
+        assert!(model.workspace_unmatched_members.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_component_matching() {
+        assert!(glob_component_match("*", "anything"));
+        assert!(glob_component_match("crates", "crates"));
+        assert!(!glob_component_match("crates", "crate"));
+        assert!(glob_component_match("a?c", "abc"));
+        assert!(!glob_component_match("a?c", "ac"));
+        assert!(glob_component_match("[a-c]pp", "app"));
+        assert!(!glob_component_match("[!a-c]pp", "app"));
+        assert!(glob_path_match("crates/*", "crates/app"));
+        assert!(!glob_path_match("crates/*", "crates/nested/app"));
+        assert!(glob_path_match("crates/**", "crates/nested/app"));
+        assert!(glob_path_match("**/Cargo.toml", "a/b/Cargo.toml"));
     }
 
     #[test]
