@@ -63,6 +63,18 @@ Define an optional `strata.toml` project configuration file:
     `features`, `versions`) parsed into `core::variant::Variant`. Used as
     the fact-tagging variant for `versions`, `dataflow`, `calls`, and
     `concepts` when `--variant` is not passed; `--variant` overrides it.
+  - `[analysis] enabled` — array of engine names forming a whitelist.
+    Known entries: `versions`, `dataflow`, `callgraph`, `concepts`,
+    `diff`, `build-model`, and `dataflow.<analysis>` for each of the five
+    data-flow analyses (`core::dataflow::ANALYSES`). Absent means all
+    engines enabled. A family entry (`dataflow`) enables all of its
+    qualified entries; a qualified entry enables only itself. When an
+    engine is disabled the corresponding commands (`versions`,
+    `dataflow`, `calls`, `concepts`, `query`, `diff`, `build`, `cargo`,
+    `cmake`, `generated`) print a notice and exit successfully without
+    running. Unknown entries produce warnings, not errors. `query` is
+    gated by `concepts` (it runs the same classification pipeline) and
+    `diff` is skipped when either revision's config disables it.
 - **Robustness:** unknown keys at every level produce warnings, not
   errors (forward compatibility). Type errors on known keys are errors.
 - **Precedence:** CLI flags > project `strata.toml` > (future)
@@ -77,12 +89,13 @@ Define an optional `strata.toml` project configuration file:
   four data-flow fact types).
 - **CLI:** `strata scan` and the profile-building commands
   (`concepts`, `query`, `diff`) apply `extra_excludes` automatically;
-  `strata config <dir>` prints the discovered config.
+  `strata config <dir>` prints the discovered config; `[analysis]
+  enabled` gates the analysis commands listed above.
 
 Explicitly out of scope for v1 (reserved, warn-if-unknown today):
-`[analysis] enabled` engine
-selection, user-global config (`~/.config/strata/`), per-directory nested
-configs, and config-defined concepts/plugins.
+user-global config (`~/.config/strata/`), per-directory nested
+configs, config-defined concepts/plugins, and per-concept selection
+within the `concepts` engine.
 
 ## Alternatives considered
 
@@ -111,8 +124,10 @@ scanner now does too (implemented alongside this decision): per-directory
 `.ignore` taking precedence within a directory and deeper files
 overriding shallower ones. `strata.toml` `extra_excludes` remains
 additive-only on top — it can exclude but never re-include what ignore
-files exclude. Global gitignore and `.git/info/exclude` sources, and
-ignore files above the scan root, are not yet consulted.
+files exclude. Since then the scanner also honors git's global
+`core.excludesFile` and the enclosing repository's `.git/info/exclude`
+(both lower precedence than any `.gitignore`); ignore files above the
+scan root other than those two sources are still not consulted.
 
 ## Consequences and trade-offs
 
@@ -133,9 +148,9 @@ ignore files above the scan root, are not yet consulted.
   in analyzed repos produce warnings users must learn to read.
 - `strata.toml` inside an analyzed repo is itself scanned as a TOML file
   (harmless, but visible in inventories).
-- Gitignore-style matching without full git semantics (global gitignore,
-  `.git/info/exclude`, and ignore files above the scan root are not yet
-  consulted; per-directory `.gitignore`/`.ignore` files are honored).
+- Gitignore-style matching covers git's global `core.excludesFile` and
+  `.git/info/exclude` (lower precedence than `.gitignore`); ignore
+  files above the scan root other than those sources are not consulted.
 
 ### Trade-offs
 
@@ -181,8 +196,8 @@ ignore files above the scan root, are not yet consulted.
 Format and precedence choices are grounded in the cited research note's
 survey of prior art; the specific schema is new to Strata. Implemented
 2026-12-06 with unit tests covering discovery, VCS-root stop, schema
-validation, warn-on-unknown, gitignore-style matching, and fingerprint
-stability.
+validation, warn-on-unknown, gitignore-style matching, fingerprint
+stability, and `[analysis] enabled` parsing/gating semantics.
 
 ## Last updated
 

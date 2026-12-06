@@ -102,6 +102,38 @@ fn discover_config(path: &Path) -> Option<config::ProjectConfig> {
     }
 }
 
+/// Whether `engine` is disabled by the project config's
+/// `[analysis] enabled` list. Prints a notice and returns `true` when
+/// disabled so callers can skip the engine.
+fn engine_disabled(cfg: &Option<config::ProjectConfig>, engine: &str) -> bool {
+    match cfg {
+        Some(c) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `engine_disabled` variant that discovers the config itself, for
+/// commands whose callees perform their own config discovery (and would
+/// otherwise print warnings twice).
+fn engine_disabled_quiet(path: &Path, engine: &str) -> bool {
+    match config::ProjectConfig::discover(path) {
+        Ok(Some(c)) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 fn source_desc(source: &cargo::DepSource) -> String {
     match source {
         cargo::DepSource::Registry(v) => format!("v{v}"),
@@ -217,6 +249,9 @@ fn main() -> ExitCode {
                     if let Some(v) = &c.analysis_default_variant {
                         println!("  analysis.default_variant: {}", v.to_canonical_string());
                     }
+                    if let Some(list) = &c.analysis_enabled {
+                        println!("  analysis.enabled: {}", list.join(", "));
+                    }
                     for w in &c.warnings {
                         println!("  warning: {w}");
                     }
@@ -249,6 +284,10 @@ fn main() -> ExitCode {
                 } else {
                     usage();
                 }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
             }
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
@@ -289,6 +328,10 @@ fn main() -> ExitCode {
             if args.next().is_some() {
                 usage();
             }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
             match cargo::parse_cargo_toml(Path::new(&path)) {
                 Ok(model) => {
                     println!("manifest {}", model.manifest.display());
@@ -297,8 +340,28 @@ fn main() -> ExitCode {
                         (Some(n), None) => println!("package {n}"),
                         (None, _) => println!("virtual manifest (no [package])"),
                     }
+                    if let Some(e) = &model.package_edition {
+                        println!("edition {e}");
+                    }
+                    if let Some(r) = &model.package_rust_version {
+                        println!("rust-version {r}");
+                    }
+                    for (k, v) in &model.package_inherited {
+                        println!("package.{k}: {v} (workspace)");
+                    }
                     if !model.workspace_members.is_empty() {
                         println!("workspace members: {}", model.workspace_members.join(", "));
+                        if !model.workspace_member_dirs.is_empty() {
+                            let dirs: Vec<String> = model
+                                .workspace_member_dirs
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect();
+                            println!("  resolved: {}", dirs.join(", "));
+                        }
+                        for m in &model.workspace_unmatched_members {
+                            println!("  warning: member '{m}' matched no package directory");
+                        }
                     }
                     println!("{} targets", model.targets.len());
                     for t in &model.targets {
@@ -348,6 +411,25 @@ fn main() -> ExitCode {
                     for (name, vals) in &model.features {
                         println!("  {name} = {}", vals.join(", "));
                     }
+                    if !model.patches.is_empty() {
+                        println!("{} patches", model.patches.len());
+                        for p in &model.patches {
+                            println!(
+                                "  {:<12} {:<20} -> {}",
+                                p.registry,
+                                p.name,
+                                source_desc(&p.source)
+                            );
+                        }
+                    }
+                    if !model.profiles.is_empty() {
+                        println!("{} profiles", model.profiles.len());
+                        for (name, settings) in &model.profiles {
+                            let flat: Vec<String> =
+                                settings.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            println!("  {name}: {}", flat.join(", "));
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -362,6 +444,10 @@ fn main() -> ExitCode {
             };
             if args.next().is_some() {
                 usage();
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
             }
             match cmake::parse_cmake(Path::new(&path)) {
                 Ok(model) => {
@@ -400,6 +486,18 @@ fn main() -> ExitCode {
                     for (name, value) in &model.variables {
                         println!("  var {name} = {value}");
                     }
+                    if !model.includes.is_empty() {
+                        println!("{} includes", model.includes.len());
+                        for i in &model.includes {
+                            println!("  {i}");
+                        }
+                    }
+                    if !model.subdirectories.is_empty() {
+                        println!("{} subdirectories", model.subdirectories.len());
+                        for d in &model.subdirectories {
+                            println!("  {d}");
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -428,6 +526,9 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "versions") {
+                return ExitCode::SUCCESS;
+            }
             match versions::detect_versions(Path::new(&path)) {
                 Ok(found) => {
                     println!("{} version declarations", found.len());
@@ -487,6 +588,10 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
                     println!("makefile {}", model.makefile.display());
@@ -587,6 +692,10 @@ fn main() -> ExitCode {
             }
             let path = Path::new(&path);
             let cfg = discover_config(path);
+            let engine = format!("dataflow.{analysis}");
+            if engine_disabled(&cfg, &engine) {
+                return ExitCode::SUCCESS;
+            }
             let ext = path.extension().and_then(|e| e.to_str());
             let (graphs, assumptions) = match ext {
                 Some("rs") => {
@@ -955,6 +1064,9 @@ fn main() -> ExitCode {
             }
             let path = Path::new(&path);
             let cfg = discover_config(path);
+            if engine_disabled(&cfg, "callgraph") {
+                return ExitCode::SUCCESS;
+            }
             let ext = path.extension().and_then(|e| e.to_str());
             let graph = match calls::build_call_graph(path) {
                 Ok(g) => g,
@@ -1019,6 +1131,9 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "concepts") {
+                return ExitCode::SUCCESS;
+            }
             let classifications = match concepts::classify_repository(Path::new(&path)) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1081,6 +1196,9 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
+            if engine_disabled_quiet(Path::new(&path), "concepts") {
+                return ExitCode::SUCCESS;
+            }
             match concepts::query_repository(Path::new(&path), &filter) {
                 Ok(results) => {
                     concepts::print_query_results(&results, show_source);
@@ -1098,6 +1216,11 @@ fn main() -> ExitCode {
             };
             if args.next().is_some() {
                 usage();
+            }
+            if engine_disabled_quiet(Path::new(&a), "diff")
+                || engine_disabled_quiet(Path::new(&b), "diff")
+            {
+                return ExitCode::SUCCESS;
             }
             match diff::diff_directories(Path::new(&a), Path::new(&b)) {
                 Ok(d) => {

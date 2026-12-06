@@ -4,14 +4,18 @@
 //! [`CargoModel`]: package metadata, workspace members, targets
 //! (lib/bins/examples/tests/benches — explicit tables plus Cargo's
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
-//! optional, path/git/workspace sources), features, and target
-//! `required-features` gating.
+//! optional, path/git/workspace sources), features, target
+//! `required-features` gating, `[patch.<registry>]` overrides, and
+//! `[profile.<name>]` scalar settings.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
 //! ancestor manifest's `[workspace.dependencies]` (or the manifest's own
-//! `[workspace]` tables for a root package), and `package.version =
-//! { workspace = true }` inherits `[workspace.package].version`.
+//! `[workspace]` tables for a root package), and `package.<field> =
+//! { workspace = true }` inherits `[workspace.package].<field>` —
+//! `version`, `edition`, and `rust-version` get dedicated fields, and
+//! any other string-valued field lands in
+//! [`CargoModel::package_inherited`].
 //! Membership in `members`/`exclude` is not verified, `package.workspace`
 //! path pointers are honored, member-side `features` union with the
 //! workspace entry's, and workspace `path` dependencies are re-rooted at
@@ -108,6 +112,17 @@ pub struct Dependency {
     pub workspace_inherited: bool,
 }
 
+/// A `[patch.<registry>]` entry overriding where a dependency resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patch {
+    /// Registry being patched (`crates-io` or a registry URL).
+    pub registry: String,
+    /// Crate name being patched (the table key).
+    pub name: String,
+    /// Replacement source.
+    pub source: DepSource,
+}
+
 /// Parsed Cargo manifest.
 #[derive(Debug, Clone, Default)]
 pub struct CargoModel {
@@ -115,12 +130,34 @@ pub struct CargoModel {
     /// `[package]` name and version, when present.
     pub package_name: Option<String>,
     pub package_version: Option<String>,
+    /// `[package] edition` and `rust-version`, when present (literal or
+    /// inherited from `[workspace.package]`).
+    pub package_edition: Option<String>,
+    pub package_rust_version: Option<String>,
+    /// Other `package.<field> = { workspace = true }` fields resolved to
+    /// string values from `[workspace.package]` (e.g. `license`,
+    /// `repository`, `description`). Non-string workspace values are
+    /// not modeled.
+    pub package_inherited: BTreeMap<String, String>,
     /// `[workspace] members` globs, when present.
     pub workspace_members: Vec<String>,
+    /// `[workspace] exclude` entries, verbatim.
+    pub workspace_exclude: Vec<String>,
+    /// Member patterns resolved to package directories (contain a
+    /// `Cargo.toml`), as manifest-dir-relative paths, sorted/deduped.
+    pub workspace_member_dirs: Vec<PathBuf>,
+    /// `members` entries that resolved to no package directory.
+    pub workspace_unmatched_members: Vec<String>,
     pub targets: Vec<CargoTarget>,
     pub dependencies: Vec<Dependency>,
     /// `[features]` table: feature name -> enabled features/deps.
     pub features: BTreeMap<String, Vec<String>>,
+    /// `[patch.<registry>]` entries, sorted by (registry, name).
+    pub patches: Vec<Patch>,
+    /// `[profile.<name>]` build profiles: setting name -> scalar value
+    /// rendered as a string. Nested `package.*`/`build-override` tables
+    /// are not modeled.
+    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl CargoModel {
@@ -163,6 +200,14 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
             .get("version")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        model.package_edition = pkg
+            .get("edition")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        model.package_rust_version = pkg
+            .get("rust-version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
     }
 
     if let Some(ws) = table.get("workspace").and_then(|v| v.as_table()) {
@@ -172,6 +217,18 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();
         }
+        if let Some(exclude) = ws.get("exclude").and_then(|v| v.as_array()) {
+            model.workspace_exclude = exclude
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+    }
+    if !model.workspace_members.is_empty() {
+        let (dirs, unmatched) =
+            resolve_workspace_members(dir, &model.workspace_members, &model.workspace_exclude);
+        model.workspace_member_dirs = dirs;
+        model.workspace_unmatched_members = unmatched;
     }
 
     // Cargo auto-discovery flags on [package] (all default true).
@@ -362,7 +419,57 @@ fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
         }
     }
 
+    // `[patch.<registry>]` tables: dep specs parsed with the same rules
+    // as `[dependencies]` (kind is meaningless for patches).
+    if let Some(patch) = table.get("patch").and_then(|v| v.as_table()) {
+        for (registry, deps) in patch {
+            if let Some(deps) = deps.as_table() {
+                let mut parsed = Vec::new();
+                collect_deps(deps, DepKind::Normal, None, &mut parsed);
+                for d in parsed {
+                    model.patches.push(Patch {
+                        registry: registry.clone(),
+                        name: d.name,
+                        source: d.source,
+                    });
+                }
+            }
+        }
+    }
     model
+        .patches
+        .sort_by(|a, b| (&a.registry, &a.name).cmp(&(&b.registry, &b.name)));
+
+    // `[profile.<name>]` tables: scalar settings only (opt-level,
+    // debug, lto, codegen-units, panic, ...). `package.*` override
+    // tables contain nested tables and are skipped.
+    if let Some(profiles) = table.get("profile").and_then(|v| v.as_table()) {
+        for (name, settings) in profiles {
+            if let Some(t) = settings.as_table() {
+                let mut map = BTreeMap::new();
+                for (k, v) in t {
+                    if let Some(s) = scalar_string(v) {
+                        map.insert(k.clone(), s);
+                    }
+                }
+                model.profiles.insert(name.clone(), map);
+            }
+        }
+    }
+
+    model
+}
+
+/// Render a scalar TOML value as a string; tables and arrays return
+/// `None` (not modeled for profile settings).
+fn scalar_string(v: &toml::Value) -> Option<String> {
+    match v {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        toml::Value::Float(f) => Some(f.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 /// Resolve `workspace = true` specs in `model` against the workspace
@@ -433,23 +540,66 @@ fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
         dep.workspace_inherited = true;
     }
 
-    // `package.version = { workspace = true }` inherits
-    // `[workspace.package].version`.
-    let version_inherited = member
+    // `package.<field> = { workspace = true }` inherits
+    // `[workspace.package].<field>` for the modeled string fields.
+    if model.package_version.is_none() {
+        model.package_version = workspace_package_field(member, ws_table, "version");
+    }
+    if model.package_edition.is_none() {
+        model.package_edition = workspace_package_field(member, ws_table, "edition");
+    }
+    if model.package_rust_version.is_none() {
+        model.package_rust_version = workspace_package_field(member, ws_table, "rust-version");
+    }
+
+    // Any other `package.<field> = { workspace = true }` whose
+    // `[workspace.package]` value is a string is recorded verbatim.
+    if let (Some(pkg), Some(ws_pkg)) = (
+        member.get("package").and_then(|p| p.as_table()),
+        ws_table.get("package").and_then(|p| p.as_table()),
+    ) {
+        for (key, val) in pkg {
+            if matches!(key.as_str(), "version" | "edition" | "rust-version") {
+                continue;
+            }
+            let is_inherited = val
+                .as_table()
+                .and_then(|t| t.get("workspace"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if !is_inherited {
+                continue;
+            }
+            if let Some(s) = ws_pkg.get(key).and_then(|v| v.as_str()) {
+                model.package_inherited.insert(key.clone(), s.to_string());
+            }
+        }
+    }
+}
+
+/// Resolve `package.<key> = { workspace = true }` in the member manifest
+/// against `[workspace.package].<key>`; returns the inherited string.
+fn workspace_package_field(
+    member: &toml::Value,
+    ws_table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+) -> Option<String> {
+    let inherited = member
         .get("package")
-        .and_then(|p| p.get("version"))
+        .and_then(|p| p.get(key))
         .and_then(|v| v.as_table())
         .and_then(|t| t.get("workspace"))
         .and_then(|v| v.as_bool())
         == Some(true);
-    if version_inherited && model.package_version.is_none() {
-        model.package_version = ws_table
-            .get("package")
-            .and_then(|p| p.as_table())
-            .and_then(|p| p.get("version"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+    if !inherited {
+        return None;
     }
+    ws_table
+        .get("package")
+        .and_then(|p| p.as_table())
+        .and_then(|p| p.get(key))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 /// Locate the manifest whose `[workspace]` tables govern `model`:
@@ -572,6 +722,232 @@ fn collect_deps(
             workspace_inherited: false,
         });
     }
+}
+
+/// Resolve `[workspace] members` globs against the filesystem.
+///
+/// Patterns expand component-wise relative to `base` (`*`/`?`/`[...]`
+/// within a component, `**` spanning directories, `.`/empty components
+/// ignored, `..` rejected). Hidden directories (dot-prefixed) are not
+/// descended into. Matches excluded by `exclude` patterns or lacking a
+/// `Cargo.toml` are not members. Returns (member dirs as base-relative
+/// paths, member patterns matching no package).
+fn resolve_workspace_members(
+    base: &Path,
+    members: &[String],
+    exclude: &[String],
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut unmatched = Vec::new();
+    for pat in members {
+        let found = expand_member_pattern(base, pat, exclude);
+        let packages: Vec<PathBuf> = found
+            .into_iter()
+            .filter(|rel| base.join(rel).join("Cargo.toml").is_file())
+            .collect();
+        if packages.is_empty() {
+            unmatched.push(pat.clone());
+        } else {
+            dirs.extend(packages);
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    (dirs, unmatched)
+}
+
+/// Expand one member pattern to base-relative directory paths.
+fn expand_member_pattern(base: &Path, pattern: &str, exclude: &[String]) -> Vec<PathBuf> {
+    let comps: Vec<&str> = pattern
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let mut out = Vec::new();
+    if comps.is_empty() {
+        // "." or "" refers to the workspace root itself.
+        if !is_excluded_rel(Path::new(""), exclude) {
+            out.push(PathBuf::new());
+        }
+        return out;
+    }
+    descend_members(base, Path::new(""), &comps, 0, exclude, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn descend_members(
+    dir: &Path,
+    rel: &Path,
+    comps: &[&str],
+    idx: usize,
+    exclude: &[String],
+    out: &mut Vec<PathBuf>,
+) {
+    if !rel.as_os_str().is_empty() && is_excluded_rel(rel, exclude) {
+        return;
+    }
+    if idx == comps.len() {
+        out.push(rel.to_path_buf());
+        return;
+    }
+    let comp = comps[idx];
+    if comp == "**" {
+        // `**` matches zero or more directories.
+        descend_members(dir, rel, comps, idx + 1, exclude, out);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if e.path().is_dir() && !name.starts_with('.') {
+                    descend_members(
+                        &e.path(),
+                        &rel.join(name.as_ref()),
+                        comps,
+                        idx,
+                        exclude,
+                        out,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if comp == ".." {
+        return; // member patterns must not escape the workspace root
+    }
+    if is_glob(comp) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if e.path().is_dir() && !name.starts_with('.') && glob_component_match(comp, &name)
+                {
+                    descend_members(
+                        &e.path(),
+                        &rel.join(name.as_ref()),
+                        comps,
+                        idx + 1,
+                        exclude,
+                        out,
+                    );
+                }
+            }
+        }
+    } else {
+        let child = dir.join(comp);
+        if child.is_dir() {
+            descend_members(&child, &rel.join(comp), comps, idx + 1, exclude, out);
+        }
+    }
+}
+
+/// Whether a base-relative member path matches any `exclude` pattern.
+fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    exclude.iter().any(|pat| {
+        let pat = pat.trim_end_matches('/');
+        glob_path_match(pat, &rel_str)
+    })
+}
+
+/// Match a `/`-separated glob pattern against a `/`-separated path.
+/// `**` matches zero or more whole components.
+fn glob_path_match(pat: &str, path: &str) -> bool {
+    let p: Vec<&str> = pat.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    path_components_match(&p, &s)
+}
+
+fn path_components_match(p: &[&str], s: &[&str]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p[0] == "**" {
+        return (0..=s.len()).any(|i| path_components_match(&p[1..], &s[i..]));
+    }
+    !s.is_empty() && glob_component_match(p[0], s[0]) && path_components_match(&p[1..], &s[1..])
+}
+
+/// Whether `comp` contains glob metacharacters.
+fn is_glob(comp: &str) -> bool {
+    comp.contains('*') || comp.contains('?') || comp.contains('[')
+}
+
+/// Match one path component against a glob pattern supporting `*`
+/// (any sequence), `?` (one char), and `[...]` (char class with `!` or
+/// `^` negation and `a-z` ranges).
+fn glob_component_match(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    comp_match(&p, &n)
+}
+
+fn comp_match(p: &[char], n: &[char]) -> bool {
+    if p.is_empty() {
+        return n.is_empty();
+    }
+    match p[0] {
+        '*' => {
+            let mut i = 0;
+            while i < p.len() && p[i] == '*' {
+                i += 1;
+            }
+            (0..=n.len()).any(|k| comp_match(&p[i..], &n[k..]))
+        }
+        '?' => !n.is_empty() && comp_match(&p[1..], &n[1..]),
+        '[' => match parse_char_class(&p[1..]) {
+            Some((matched, rest)) => {
+                !n.is_empty() && class_contains(&matched, n[0]) && comp_match(rest, &n[1..])
+            }
+            None => !n.is_empty() && n[0] == '[' && comp_match(&p[1..], &n[1..]),
+        },
+        c => !n.is_empty() && n[0] == c && comp_match(&p[1..], &n[1..]),
+    }
+}
+
+/// Parse a `[...]` char class starting after the `[`. Returns the class
+/// description and the pattern remainder after `]`, or `None` if
+/// unterminated.
+fn parse_char_class(p: &[char]) -> Option<(CharClass, &[char])> {
+    let mut i = 0;
+    let negated = matches!(p.first(), Some('!') | Some('^'));
+    if negated {
+        i += 1;
+    }
+    // A ']' immediately after '[' or '[!' is a literal member.
+    let mut items = Vec::new();
+    let mut first = true;
+    while i < p.len() {
+        let c = p[i];
+        if c == ']' && !first {
+            return Some((CharClass { negated, items }, &p[i + 1..]));
+        }
+        first = false;
+        if c == '\\' && i + 1 < p.len() {
+            items.push((p[i + 1], p[i + 1]));
+            i += 2;
+            continue;
+        }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            items.push((p[i], p[i + 2]));
+            i += 3;
+        } else {
+            items.push((c, c));
+            i += 1;
+        }
+    }
+    None
+}
+
+struct CharClass {
+    negated: bool,
+    /// Inclusive (lo, hi) ranges.
+    items: Vec<(char, char)>,
+}
+
+fn class_contains(class: &CharClass, c: char) -> bool {
+    let hit = class.items.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+    hit != class.negated
 }
 
 #[cfg(test)]
@@ -769,6 +1145,12 @@ members = ["crates/*"]
 
 [workspace.package]
 version = "9.9.9"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "workspace crate"
+keywords = ["a", "b"]
+publish = false
 
 [workspace.dependencies]
 serde = "1.0"
@@ -783,7 +1165,12 @@ feat = { version = "1", features = ["a"], optional = true }
 [package]
 name = "app"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+keywords.workspace = true
+publish.workspace = true
 
 [dependencies]
 serde.workspace = true
@@ -796,6 +1183,23 @@ missing.workspace = true
 
         let model = parse_cargo_toml(&app.join("Cargo.toml")).unwrap();
         assert_eq!(model.package_version.as_deref(), Some("9.9.9"));
+        assert_eq!(model.package_edition.as_deref(), Some("2021"));
+        assert_eq!(model.package_rust_version.as_deref(), Some("1.80"));
+        // String-valued workspace.package fields are inherited verbatim;
+        // non-string values (keywords array, publish bool) are skipped.
+        assert_eq!(
+            model.package_inherited.get("license").map(String::as_str),
+            Some("Apache-2.0")
+        );
+        assert_eq!(
+            model
+                .package_inherited
+                .get("description")
+                .map(String::as_str),
+            Some("workspace crate")
+        );
+        assert!(!model.package_inherited.contains_key("keywords"));
+        assert!(!model.package_inherited.contains_key("publish"));
 
         let dep = |name: &str| {
             model
@@ -870,6 +1274,201 @@ serde.workspace = true
         assert!(serde.workspace_inherited);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_literal_and_unresolved_package_fields() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "lit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.package_edition.as_deref(), Some("2024"));
+        assert_eq!(model.package_rust_version.as_deref(), Some("1.85"));
+
+        // `workspace = true` with no [workspace.package] entry stays None.
+        let sub = dir.join("member");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            r#"
+[package]
+name = "member"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&sub.join("Cargo.toml")).unwrap();
+        assert!(model.package_edition.is_none());
+        assert!(model.package_rust_version.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_patch_tables() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-patch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "patched"
+version = "0.1.0"
+
+[patch.crates-io]
+serde = { path = "../serde" }
+uuid = "1.4"
+
+[patch."https://github.com/rust-lang/crates.io-index"]
+anyhow = { git = "https://example.com/anyhow", rev = "abc123" }
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.patches.len(), 3);
+        let serde = model
+            .patches
+            .iter()
+            .find(|p| p.name == "serde")
+            .expect("serde patch");
+        assert_eq!(serde.registry, "crates-io");
+        assert_eq!(serde.source, DepSource::Path("../serde".to_string()));
+        let uuid = model
+            .patches
+            .iter()
+            .find(|p| p.name == "uuid")
+            .expect("uuid patch");
+        assert_eq!(uuid.source, DepSource::Registry("1.4".to_string()));
+        let anyhow = model
+            .patches
+            .iter()
+            .find(|p| p.name == "anyhow")
+            .expect("anyhow patch");
+        assert_eq!(
+            anyhow.registry,
+            "https://github.com/rust-lang/crates.io-index"
+        );
+        assert_eq!(
+            anyhow.source,
+            DepSource::Git {
+                url: "https://example.com/anyhow".to_string(),
+                detail: "rev=abc123".to_string(),
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_profiles() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-prof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "profs"
+version = "0.1.0"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.profiles.len(), 2);
+        let dev = &model.profiles["dev"];
+        assert_eq!(dev.get("opt-level").map(String::as_str), Some("0"));
+        assert_eq!(dev.get("debug").map(String::as_str), Some("true"));
+        // The package."*" override table is nested and skipped.
+        assert!(!dev.contains_key("package"));
+        let release = &model.profiles["release"];
+        assert_eq!(release.get("lto").map(String::as_str), Some("fat"));
+        assert_eq!(release.get("codegen-units").map(String::as_str), Some("1"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verifies_workspace_members_and_exclude() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-members-{}", std::process::id()));
+        for sub in ["crates/app", "crates/lib", "crates/skip", "tools"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        // crates/skip has no Cargo.toml -> not a member.
+        for sub in ["crates/app", "crates/lib", "tools"] {
+            std::fs::write(
+                dir.join(sub).join("Cargo.toml"),
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/*", "tools", "missing"]
+exclude = ["crates/lib"]
+"#,
+        )
+        .unwrap();
+
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.workspace_exclude, vec!["crates/lib"]);
+        assert_eq!(
+            model.workspace_member_dirs,
+            vec![PathBuf::from("crates/app"), PathBuf::from("tools")]
+        );
+        assert_eq!(model.workspace_unmatched_members, vec!["missing"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn member_dot_refers_to_workspace_root() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"root\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert_eq!(model.workspace_member_dirs, vec![PathBuf::new()]);
+        assert!(model.workspace_unmatched_members.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_component_matching() {
+        assert!(glob_component_match("*", "anything"));
+        assert!(glob_component_match("crates", "crates"));
+        assert!(!glob_component_match("crates", "crate"));
+        assert!(glob_component_match("a?c", "abc"));
+        assert!(!glob_component_match("a?c", "ac"));
+        assert!(glob_component_match("[a-c]pp", "app"));
+        assert!(!glob_component_match("[!a-c]pp", "app"));
+        assert!(glob_path_match("crates/*", "crates/app"));
+        assert!(!glob_path_match("crates/*", "crates/nested/app"));
+        assert!(glob_path_match("crates/**", "crates/nested/app"));
+        assert!(glob_path_match("**/Cargo.toml", "a/b/Cargo.toml"));
     }
 
     #[test]

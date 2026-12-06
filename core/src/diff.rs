@@ -59,6 +59,67 @@ pub struct ClassificationRecord {
     pub verdict: String,
 }
 
+/// The discovered project config (`strata.toml`) at one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigRecord {
+    /// Config file path relative to the scanned root when possible.
+    pub path: String,
+    /// FNV-1a fingerprint of the raw file contents.
+    pub fingerprint: u64,
+    /// Canonical serialization of the modeled config fields (one
+    /// `key: value` per line), so semantic config changes are
+    /// distinguishable from formatting/comment-only edits.
+    pub canonical: String,
+}
+
+impl ConfigRecord {
+    /// Capture the config state for a snapshot. `root` is the scanned
+    /// repository root used to relativize `path`.
+    pub fn capture(config: &crate::config::ProjectConfig, root: &std::path::Path) -> Self {
+        let path = config
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&config.path)
+            .display()
+            .to_string();
+        let mut lines = [
+            format!("schema_version: {}", config.schema_version),
+            format!("root_marker: {}", config.root_marker),
+            format!(
+                "scan.extra_excludes: {}",
+                config.scan_extra_excludes.join(", ")
+            ),
+            format!("scan.include_generated: {}", config.scan_include_generated),
+            format!(
+                "scan.generated_dirs: {}",
+                config.scan_generated_dirs.join(", ")
+            ),
+            format!(
+                "analysis.default_variant: {}",
+                config
+                    .analysis_default_variant
+                    .as_ref()
+                    .map(|v| v.to_canonical_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            format!(
+                "analysis.enabled: {}",
+                config
+                    .analysis_enabled
+                    .as_ref()
+                    .map(|l| l.join(", "))
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+        ];
+        lines.sort();
+        ConfigRecord {
+            path,
+            fingerprint: config.fingerprint(),
+            canonical: lines.join("\n"),
+        }
+    }
+}
+
 /// The semantic content of one project revision.
 #[derive(Debug, Clone, Default)]
 pub struct SemanticSnapshot {
@@ -66,6 +127,8 @@ pub struct SemanticSnapshot {
     pub targets: Vec<TargetRecord>,
     pub artifacts: Vec<ArtifactRecord>,
     pub classifications: Vec<ClassificationRecord>,
+    /// Discovered `strata.toml`, when present.
+    pub config: Option<ConfigRecord>,
 }
 
 /// What kind of change was observed.
@@ -245,6 +308,30 @@ pub fn diff_snapshots(before: &SemanticSnapshot, after: &SemanticSnapshot) -> Se
         &mut changes,
     );
 
+    // Project config: added/removed when discovery differs, modified
+    // when the fingerprint or modeled fields changed.
+    match (&before.config, &after.config) {
+        (Some(b), Some(a)) if b != a => changes.push(Change {
+            kind: ChangeKind::Modified,
+            domain: "project-config",
+            id: a.path.clone(),
+            detail: config_change_detail(b, a),
+        }),
+        (None, Some(a)) => changes.push(Change {
+            kind: ChangeKind::Added,
+            domain: "project-config",
+            id: a.path.clone(),
+            detail: String::new(),
+        }),
+        (Some(b), None) => changes.push(Change {
+            kind: ChangeKind::Removed,
+            domain: "project-config",
+            id: b.path.clone(),
+            detail: String::new(),
+        }),
+        _ => {}
+    }
+
     changes.sort_by(|a, b| {
         a.domain
             .cmp(b.domain)
@@ -306,6 +393,35 @@ fn diff_domain<T: PartialEq>(
             });
         }
     }
+}
+
+/// Human-readable detail for a modified project config: names the
+/// differing modeled fields when the canonical content changed, or
+/// notes a non-semantic (formatting/comment) edit otherwise.
+fn config_change_detail(b: &ConfigRecord, a: &ConfigRecord) -> String {
+    if b.canonical == a.canonical {
+        return format!(
+            "fingerprint {:016x} -> {:016x} (modeled fields unchanged)",
+            b.fingerprint, a.fingerprint
+        );
+    }
+    let b_lines: std::collections::BTreeSet<&str> = b.canonical.lines().collect();
+    let a_lines: std::collections::BTreeSet<&str> = a.canonical.lines().collect();
+    let mut diffs: Vec<String> = b_lines
+        .symmetric_difference(&a_lines)
+        .take(4)
+        .map(|l| l.to_string())
+        .collect();
+    diffs.sort();
+    let mut detail = format!(
+        "fingerprint {:016x} -> {:016x}; ",
+        b.fingerprint, a.fingerprint
+    );
+    detail.push_str(&diffs.join(" | "));
+    if b_lines.symmetric_difference(&a_lines).count() > 4 {
+        detail.push_str(", ...");
+    }
+    detail
 }
 
 /// Truncate long values for readable change details.
@@ -378,6 +494,53 @@ mod tests {
         let diff = diff_snapshots(&snap, &snap);
         assert!(diff.changes.is_empty());
         assert_eq!(diff.summary, DiffSummary::default());
+    }
+
+    #[test]
+    fn detects_project_config_changes() {
+        let cfg = |fp: u64, canon: &str| ConfigRecord {
+            path: "strata.toml".to_string(),
+            fingerprint: fp,
+            canonical: canon.to_string(),
+        };
+        let before = SemanticSnapshot {
+            config: Some(cfg(1, "analysis.enabled: -\nscan.extra_excludes: ")),
+            ..Default::default()
+        };
+        let after = SemanticSnapshot {
+            config: Some(cfg(2, "analysis.enabled: versions\nscan.extra_excludes: ")),
+            ..Default::default()
+        };
+        let diff = diff_snapshots(&before, &after);
+        assert_eq!(diff.summary.modified, 1);
+        let c = &diff.changes[0];
+        assert_eq!(c.domain, "project-config");
+        assert!(c.detail.contains("analysis.enabled"));
+
+        // Added / removed configs.
+        let no_cfg = SemanticSnapshot::default();
+        let diff = diff_snapshots(&no_cfg, &after);
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.domain == "project-config" && c.kind == ChangeKind::Added));
+        let diff = diff_snapshots(&before, &no_cfg);
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.domain == "project-config" && c.kind == ChangeKind::Removed));
+
+        // Fingerprint-only change (comments/formatting) is still reported
+        // but flagged as non-semantic.
+        let fmt_only = SemanticSnapshot {
+            config: Some(cfg(9, "analysis.enabled: versions\nscan.extra_excludes: ")),
+            ..Default::default()
+        };
+        let diff = diff_snapshots(&after, &fmt_only);
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.detail.contains("modeled fields unchanged")));
     }
 
     #[test]

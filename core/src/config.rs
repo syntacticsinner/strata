@@ -2,8 +2,9 @@
 //!
 //! Strata discovers an optional `strata.toml` by walking up from the scan
 //! root (see [`ProjectConfig::discover`]) and applies it to file selection
-//! ([`ProjectConfig::scan_extra_excludes`]) and analysis defaults
-//! ([`ProjectConfig::analysis_default_variant`]). The format and precedence
+//! ([`ProjectConfig::scan_extra_excludes`]), analysis defaults
+//! ([`ProjectConfig::analysis_default_variant`]), and engine selection
+//! ([`ProjectConfig::engine_enabled`]). The format and precedence
 //! rules are documented in `docs/decisions/per-project-config-file.md`.
 //!
 //! # Discovery
@@ -40,6 +41,18 @@ pub const CONFIG_FILE_NAME: &str = "strata.toml";
 
 /// The only `schema_version` this build understands.
 const SUPPORTED_SCHEMA_VERSION: u64 = 1;
+
+/// Engine families valid in `[analysis] enabled`. `dataflow.<name>`
+/// entries (one per [`crate::dataflow::ANALYSES`]) select individual
+/// data-flow analyses.
+const KNOWN_ENGINES: &[&str] = &[
+    "versions",
+    "dataflow",
+    "callgraph",
+    "concepts",
+    "diff",
+    "build-model",
+];
 
 /// Errors loading or parsing a `strata.toml`.
 #[derive(Debug)]
@@ -89,6 +102,10 @@ pub struct ProjectConfig {
     pub scan_generated_dirs: Vec<String>,
     /// `[analysis] default_variant`, already validated.
     pub analysis_default_variant: Option<Variant>,
+    /// `[analysis] enabled` engine whitelist, verbatim. `None` means all
+    /// engines are enabled; `Some` restricts commands to the listed
+    /// engines (see [`ProjectConfig::engine_enabled`]).
+    pub analysis_enabled: Option<Vec<String>>,
     /// Non-fatal problems (unknown keys, etc.) found while parsing.
     pub warnings: Vec<String>,
     /// Compiled gitignore matcher for `scan_extra_excludes`.
@@ -220,17 +237,37 @@ impl ProjectConfig {
         }
 
         let mut analysis_default_variant = None;
+        let mut analysis_enabled = None;
         if let Some(analysis) = table.get("analysis") {
             let analysis = analysis
                 .as_table()
                 .ok_or_else(|| ConfigError::Parse("[analysis] must be a table".into()))?;
             for key in analysis.keys() {
-                if key != "default_variant" {
+                if !matches!(key.as_str(), "default_variant" | "enabled") {
                     warnings.push(format!("unknown [analysis] key '{key}' (ignored)"));
                 }
             }
             if let Some(v) = analysis.get("default_variant") {
                 analysis_default_variant = Some(parse_variant(v, &mut warnings)?);
+            }
+            if let Some(v) = analysis.get("enabled") {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Parse("analysis.enabled must be an array".into())
+                })?;
+                let mut list = Vec::new();
+                for item in arr {
+                    let name = item.as_str().ok_or_else(|| {
+                        ConfigError::Parse("analysis.enabled entries must be strings".into())
+                    })?;
+                    if is_known_engine(name) {
+                        list.push(name.to_string());
+                    } else {
+                        warnings.push(format!(
+                            "unknown engine '{name}' in analysis.enabled (ignored)"
+                        ));
+                    }
+                }
+                analysis_enabled = Some(list);
             }
         }
 
@@ -267,6 +304,7 @@ impl ProjectConfig {
             scan_include_generated,
             scan_generated_dirs,
             analysis_default_variant,
+            analysis_enabled,
             warnings,
             matcher,
             generated_matcher,
@@ -317,6 +355,26 @@ impl ProjectConfig {
         }
     }
 
+    /// Whether the named engine is enabled by `[analysis] enabled`.
+    ///
+    /// `engine` is a family name (`"versions"`, `"callgraph"`,
+    /// `"concepts"`, `"diff"`, `"build-model"`) or a qualified data-flow
+    /// name (`"dataflow.<analysis>"`). A family entry enables all of its
+    /// qualified entries; a qualified entry enables only itself. When
+    /// `analysis.enabled` is absent every engine is enabled.
+    pub fn engine_enabled(&self, engine: &str) -> bool {
+        let Some(list) = &self.analysis_enabled else {
+            return true;
+        };
+        if list.iter().any(|e| e == engine) {
+            return true;
+        }
+        match engine.split_once('.') {
+            Some((family, _)) => list.iter().any(|e| e == family),
+            None => false,
+        }
+    }
+
     /// FNV-1a 64-bit fingerprint of the config file contents. Stable across
     /// runs and platforms; used for provenance, not security.
     pub fn fingerprint(&self) -> u64 {
@@ -331,6 +389,18 @@ impl ProjectConfig {
             self.path.display(),
             self.fingerprint
         )
+    }
+}
+
+/// Whether `name` is a known `[analysis] enabled` engine entry: a family
+/// name, or `dataflow.<analysis>` for a known data-flow analysis.
+fn is_known_engine(name: &str) -> bool {
+    if KNOWN_ENGINES.contains(&name) {
+        return true;
+    }
+    match name.strip_prefix("dataflow.") {
+        Some(analysis) => crate::dataflow::ANALYSES.contains(&analysis),
+        None => false,
     }
 }
 
@@ -607,6 +677,75 @@ default_variant = { platform = "linux", build_type = "debug", features = ["serde
         assert!(cfg.is_excluded(&root.join("vendor/pkg/lib.rs"), false));
         assert!(cfg.is_excluded(&root.join("src/generated/out.rs"), false));
         assert!(!cfg.is_excluded(&root.join("src/keep/lib.rs"), false));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_analysis_enabled_engines() {
+        let root = temp_dir("enabled");
+        write_config(
+            &root,
+            "schema_version = 1\n\n[analysis]\nenabled = [\"versions\", \"dataflow.liveness\", \"concepts\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        let enabled = cfg.analysis_enabled.as_ref().unwrap();
+        assert_eq!(enabled, &vec!["versions", "dataflow.liveness", "concepts"]);
+        assert!(cfg.engine_enabled("versions"));
+        assert!(cfg.engine_enabled("dataflow.liveness"));
+        assert!(!cfg.engine_enabled("dataflow.reaching-definitions"));
+        assert!(!cfg.engine_enabled("callgraph"));
+        assert!(cfg.warnings.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dataflow_family_enables_qualified_analyses() {
+        let root = temp_dir("enabled-family");
+        write_config(
+            &root,
+            "schema_version = 1\n\n[analysis]\nenabled = [\"dataflow\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        for a in crate::dataflow::ANALYSES {
+            assert!(cfg.engine_enabled(&format!("dataflow.{a}")), "{a}");
+        }
+        assert!(!cfg.engine_enabled("versions"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn absent_enabled_means_all_engines() {
+        let root = temp_dir("enabled-absent");
+        write_config(&root, "schema_version = 1\n");
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(cfg.analysis_enabled.is_none());
+        assert!(cfg.engine_enabled("versions"));
+        assert!(cfg.engine_enabled("dataflow.dead-stores"));
+        assert!(cfg.engine_enabled("build-model"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn warns_on_unknown_enabled_engines() {
+        let root = temp_dir("enabled-unknown");
+        write_config(
+            &root,
+            "schema_version = 1\n\n[analysis]\nenabled = [\"bogus\", \"dataflow.nope\", \"versions\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        let enabled = cfg.analysis_enabled.as_ref().unwrap();
+        assert_eq!(enabled, &vec!["versions"]);
+        assert_eq!(cfg.warnings.len(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_enabled_type() {
+        let root = temp_dir("enabled-bad");
+        write_config(&root, "[analysis]\nenabled = \"versions\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        write_config(&root, "[analysis]\nenabled = [1]\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 

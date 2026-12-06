@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ignore::gitignore::Gitignore;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
 
 /// Programming or file language detected from a file's extension.
@@ -145,6 +145,77 @@ const MAX_DEPTH: usize = 64;
 /// entries override earlier ones at the same depth).
 const IGNORE_FILE_NAMES: &[&str] = &[".gitignore", ".ignore"];
 
+/// Matchers for git's global `core.excludesFile` and
+/// `$GIT_DIR/info/exclude`, seeded at the bottom of the ignore chain so
+/// per-directory `.gitignore`/`.ignore` files override them (git
+/// semantics: global < info/exclude < .gitignore). The global matcher
+/// comes from [`Gitignore::global`]; `info/exclude` patterns are
+/// relative to the worktree root, matching git.
+fn vcs_exclude_matchers(root: &Path) -> Vec<Gitignore> {
+    let mut out = Vec::new();
+    let (global, _) = Gitignore::global();
+    out.push(global);
+    if let Some((toplevel, gitdir)) = git_context(root) {
+        let info = common_git_dir(&gitdir).join("info").join("exclude");
+        if let Ok(text) = fs::read_to_string(&info) {
+            let mut builder = GitignoreBuilder::new(&toplevel);
+            for line in text.lines() {
+                let line = line.trim_end();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                // Malformed lines are skipped, not fatal.
+                let _ = builder.add_line(None, line);
+            }
+            if let Ok(matcher) = builder.build() {
+                out.push(matcher);
+            }
+        }
+    }
+    out
+}
+
+/// The `(worktree root, git dir)` for the repository containing `root`,
+/// walking up to the nearest `.git` entry. `.git` may be a directory or
+/// a `gitdir: <path>` file (worktrees/submodules). Returns `None` when
+/// `root` is not inside a git worktree.
+fn git_context(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut dir = root;
+    loop {
+        let dotgit = dir.join(".git");
+        if dotgit.is_dir() {
+            return Some((dir.to_path_buf(), dotgit));
+        }
+        if dotgit.is_file() {
+            if let Ok(text) = fs::read_to_string(&dotgit) {
+                if let Some(rest) = text.trim().strip_prefix("gitdir:") {
+                    let p = rest.trim();
+                    let resolved = if Path::new(p).is_absolute() {
+                        PathBuf::from(p)
+                    } else {
+                        dir.join(p)
+                    };
+                    return Some((dir.to_path_buf(), resolved));
+                }
+            }
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+}
+
+/// The common git dir for `gitdir`, following the `commondir` pointer
+/// used by linked worktrees.
+fn common_git_dir(gitdir: &Path) -> PathBuf {
+    if let Ok(text) = fs::read_to_string(gitdir.join("commondir")) {
+        let rel = text.trim();
+        if !rel.is_empty() {
+            return gitdir.join(rel);
+        }
+    }
+    gitdir.to_path_buf()
+}
+
 /// Load the `.gitignore`/`.ignore` matchers for `dir`, appended to
 /// `parent`'s chain. Unreadable or malformed files are skipped — a broken
 /// ignore file must not fail the scan.
@@ -236,8 +307,11 @@ impl Default for ScanOptions<'_> {
 /// lexicographically for deterministic output. Symlinks are not followed.
 /// `.gitignore` and `.ignore` files are honored at every level of the
 /// tree (deeper files and `.ignore` take precedence; `!` whitelists apply
-/// except beneath ignored directories). Ignore files above `root` are not
-/// consulted. Returns an error if `root` does not exist or cannot be read.
+/// except beneath ignored directories), as are git's global
+/// `core.excludesFile` and the enclosing repository's
+/// `.git/info/exclude` (both lower precedence than any `.gitignore`).
+/// Other ignore files above `root` are not consulted. Returns an error
+/// if `root` does not exist or cannot be read.
 pub fn scan_repository(root: &Path) -> io::Result<Repository> {
     scan_repository_opts(root, &ScanOptions::default())
 }
@@ -267,8 +341,9 @@ fn scan_repository_inner(root: &Path, opts: &ScanOptions<'_>) -> io::Result<Repo
     let root = root.canonicalize()?;
     let mut files = Vec::new();
     // Each stack entry carries the ignore-matcher chain for its directory:
+    // git's global/info-exclude matchers (lowest precedence), then
     // ancestor `.gitignore`/`.ignore` files plus this directory's own.
-    let mut stack = vec![(root.clone(), 0usize, Vec::new())];
+    let mut stack = vec![(root.clone(), 0usize, vcs_exclude_matchers(&root))];
 
     while let Some((dir, depth, matchers)) = stack.pop() {
         if depth > MAX_DEPTH {
@@ -527,6 +602,39 @@ mod tests {
         .unwrap();
         let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/main.rs"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn honors_git_info_exclude() {
+        let root = temp_dir("info-exclude");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "*.gen\nbuild/\n").unwrap();
+        fs::write(root.join("keep.rs"), "x").unwrap();
+        fs::write(root.join("out.gen"), "x").unwrap();
+        fs::write(root.join("build/x.rs"), "x").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["keep.rs"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gitignore_overrides_info_exclude() {
+        let root = temp_dir("info-precedence");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "*.gen\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.gen\n!keep.gen\n").unwrap();
+        fs::write(root.join("keep.gen"), "x").unwrap();
+        fs::write(root.join("drop.gen"), "x").unwrap();
+
+        let repo = scan_repository(&root).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        // .gitignore (higher precedence) excludes both, then re-includes
+        // keep.gen; info/exclude is never consulted for keep.gen.
+        assert_eq!(paths, vec![".gitignore", "keep.gen"]);
         fs::remove_dir_all(&root).unwrap();
     }
 

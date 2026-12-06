@@ -25,6 +25,17 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Names of the data-flow analyses, matching the `--analysis` values of
+/// `strata dataflow` and the `dataflow.<name>` entries allowed in
+/// `[analysis] enabled`.
+pub const ANALYSES: &[&str] = &[
+    "reaching-definitions",
+    "liveness",
+    "dead-stores",
+    "use-def-chains",
+    "available-variables",
+];
+
 /// A source position: zero-based row and column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourcePos {
