@@ -12,7 +12,9 @@
 //!   function-prototype declarators and `typedef`s bind nothing
 //! - Assignments: `=` and op-assign (`+=`, `-=`, ...) via
 //!   `assignment_expression`'s `operator` field, `++`/`--` via
-//!   `update_expression`
+//!   `update_expression`; assignments nested inside expressions
+//!   (conditions, call arguments, initializers) also bind
+//!   definitions
 //! - Control flow: `if`/`else if`/`else` (`else_clause`), `for`
 //!   (init/condition/update, incl. `for(;;)`), `while`, `do`/`while`,
 //!   `switch` with `case_statement`s (fallthrough modeled; `default` is
@@ -41,8 +43,9 @@
 //! - `goto` kills fallthrough; labels in dead code revive the path
 //!   only when targeted by a `goto` (labels inside dead nested
 //!   blocks may over-approximate reachability)
-//! - Assignments nested inside expressions (e.g. `while ((c = get())
-//!   != EOF)`) contribute uses only, not definitions
+//! - Assignments nested inside expressions bind definitions, but
+//!   uses/defs within one expression are flattened into a single
+//!   statement (no intra-expression ordering)
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use std::collections::{HashMap, HashSet};
@@ -64,7 +67,7 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "switch case values are evaluated in the head block; statements before the first case run in the head",
     "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
-    "assignments nested inside expressions contribute uses only, not definitions",
+    "assignments nested inside expressions bind definitions; ordering within one expression is flattened",
     "variable identity is by name only",
 ];
 
@@ -313,7 +316,9 @@ impl<'a> CfgBuilder<'a> {
         let mut uses = Vec::new();
         let mut defs = Vec::new();
         if let Some(right) = node.child_by_field_name("right") {
-            uses.extend(self.node_uses(right));
+            let (u, d) = self.expr_parts(right);
+            uses.extend(u);
+            defs.extend(d);
         }
         if let Some(left) = node.child_by_field_name("left") {
             let (u, d) = self.assign_target_parts(left, reads_target);
@@ -360,14 +365,31 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
-    /// Emit uses (+ defs for declarations handled elsewhere) of an
-    /// expression-ish node into the current block.
+    /// Uses and definitions contributed by an expression subtree.
+    /// Nested `assignment_expression`/`update_expression`/
+    /// `comma_expression` descendants bind their identifier targets
+    /// as definitions (e.g. `while ((c = getc()) != EOF)`), so
+    /// conditions, case values, call arguments, and initializer
+    /// expressions all route through this.
+    fn expr_parts(&mut self, node: Node) -> (Vec<VariableUse>, Vec<Definition>) {
+        let mut uses = Vec::new();
+        let mut bindings = Vec::new();
+        collect_expr_parts(node, self.source, &mut uses, &mut bindings);
+        let defs = bindings
+            .into_iter()
+            .map(|(name, pos)| self.def(&name, pos))
+            .collect();
+        (uses, defs)
+    }
+
+    /// Emit uses and definitions of an expression-ish node into the
+    /// current block.
     fn emit_expr_stmt(&mut self, node: Node) {
-        let uses = self.node_uses(node);
-        if uses.is_empty() {
+        let (uses, defs) = self.expr_parts(node);
+        if uses.is_empty() && defs.is_empty() {
             return;
         }
-        self.emit(Statement { uses, defs: vec![] });
+        self.emit(Statement { uses, defs });
     }
 
     /// `if (cond) stmt [else stmt]` — the condition's
@@ -379,10 +401,7 @@ impl<'a> CfgBuilder<'a> {
         }
 
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_expr_stmt(cond);
         }
         let Some(c) = self.current else { return };
 
@@ -440,10 +459,7 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cond_b);
         self.current = Some(cond_b);
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_expr_stmt(cond);
             self.edge(cond_b, body_b);
             self.edge(cond_b, done);
         } else {
@@ -485,10 +501,7 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cond_b);
         self.current = Some(cond_b);
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_expr_stmt(cond);
         }
         self.edge(cond_b, body_b);
         self.edge(cond_b, done);
@@ -535,10 +548,7 @@ impl<'a> CfgBuilder<'a> {
 
         self.current = Some(cond_b);
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_expr_stmt(cond);
         }
         self.edge(cond_b, body_b);
         self.edge(cond_b, done);
@@ -561,10 +571,7 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(head);
 
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_expr_stmt(cond);
         }
 
         // Case value expressions are evaluated in the head block — an
@@ -576,10 +583,7 @@ impl<'a> CfgBuilder<'a> {
             for child in body.named_children(&mut cursor) {
                 if child.kind() == "case_statement" {
                     if let Some(value) = child.child_by_field_name("value") {
-                        let uses = self.node_uses(value);
-                        if !uses.is_empty() {
-                            self.emit(Statement { uses, defs: vec![] });
-                        }
+                        self.emit_expr_stmt(value);
                     }
                     cases.push(child);
                 } else if is_statement_kind(child.kind()) {
@@ -732,17 +736,17 @@ impl<'a> CfgBuilder<'a> {
         }
 
         let mut uses = Vec::new();
+        let mut defs = Vec::new();
         if declarator.kind() == "init_declarator" {
             if let Some(value) = declarator.child_by_field_name("value") {
-                uses = self.node_uses(value);
+                let (u, d) = self.expr_parts(value);
+                uses = u;
+                defs = d;
             }
         }
         let pos = pos_of(&name_node);
-        let def = self.def(&name, pos);
-        self.emit(Statement {
-            uses,
-            defs: vec![def],
-        });
+        defs.push(self.def(&name, pos));
+        self.emit(Statement { uses, defs });
     }
 
     /// Definitions for one `parameter_list`: every declarator's name is
@@ -855,6 +859,89 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     }
 }
 
+/// Collect uses and identifier-target bindings from an expression
+/// subtree, descending into nested `assignment_expression`,
+/// `update_expression`, and `comma_expression` nodes so assignments
+/// in value position (conditions, call arguments, initializers)
+/// still bind definitions. `bindings` collects `(name, pos)` pairs
+/// for plain-identifier targets; the caller turns them into
+/// [`Definition`]s. Ordering inside the flattened statement is not
+/// modeled — the same approximation as top-level assignments.
+fn collect_expr_parts(
+    node: Node,
+    source: &str,
+    uses: &mut Vec<VariableUse>,
+    bindings: &mut Vec<(String, SourcePos)>,
+) {
+    match node.kind() {
+        "identifier" => {
+            uses.push(VariableUse {
+                variable: node_text(&node, source).to_string(),
+                pos: pos_of(&node),
+            });
+            return;
+        }
+        "assignment_expression" => {
+            let reads_target = node
+                .child_by_field_name("operator")
+                .is_some_and(|op| node_text(&op, source) != "=");
+            if let Some(right) = node.child_by_field_name("right") {
+                collect_expr_parts(right, source, uses, bindings);
+            }
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_target_parts(left, reads_target, source, uses, bindings);
+            }
+            return;
+        }
+        "update_expression" => {
+            if let Some(arg) = node.child_by_field_name("argument") {
+                collect_target_parts(arg, true, source, uses, bindings);
+            }
+            return;
+        }
+        "comma_expression" => {
+            for field in ["left", "right"] {
+                if let Some(part) = node.child_by_field_name(field) {
+                    collect_expr_parts(part, source, uses, bindings);
+                }
+            }
+            return;
+        }
+        "comment" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_expr_parts(child, source, uses, bindings);
+    }
+}
+
+/// Uses and bindings for one assignment/update target inside an
+/// expression: an identifier binds a definition (and is also a use
+/// when the target is read first, e.g. op-assign and `++`/`--`);
+/// other target shapes (`*p`, `s.f`, `a[i]`) evaluate as uses.
+fn collect_target_parts(
+    node: Node,
+    reads_target: bool,
+    source: &str,
+    uses: &mut Vec<VariableUse>,
+    bindings: &mut Vec<(String, SourcePos)>,
+) {
+    if node.kind() == "identifier" {
+        let name = node_text(&node, source).to_string();
+        let pos = pos_of(&node);
+        if reads_target {
+            uses.push(VariableUse {
+                variable: name.clone(),
+                pos,
+            });
+        }
+        bindings.push((name, pos));
+    } else {
+        collect_expr_parts(node, source, uses, bindings);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1033,42 @@ int f(int x) {
         assert!(uses.contains(&"x"));
         assert!(uses.contains(&"a")); // &a initializer and a += / a++
         assert!(uses.contains(&"p")); // p != 0
+    }
+
+    #[test]
+    fn nested_assignment_in_condition_binds_definition() {
+        let src = r#"
+int f(void) {
+    int c = 0;
+    while ((c = getc()) != EOF) {
+        putchar(c);
+    }
+    return c;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `c` is defined by the declaration (row 2) and by the nested
+        // assignment in the while condition (row 3).
+        let c_def_rows: Vec<usize> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .filter(|d| d.variable == "c")
+            .map(|d| d.pos.row)
+            .collect();
+        assert!(c_def_rows.contains(&2), "decl def: {c_def_rows:?}");
+        assert!(c_def_rows.contains(&3), "nested-assign def: {c_def_rows:?}");
+        // The `c` use in `putchar(c)` (row 4) is reached by the
+        // condition's assignment def.
+        let results = reaching_definitions(g);
+        let reach = results
+            .iter()
+            .find(|r| r.variable == "c" && r.use_pos.row == 4)
+            .expect("use of c in putchar(c)");
+        assert!(reach.reaching.iter().any(|d| d.pos.row == 3));
     }
 
     #[test]
