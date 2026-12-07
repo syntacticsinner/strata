@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Rust CFG labeled break/continue: `'a:` loop labels register break/continue targets via `rust::cfg::label_targets`/`register_loop_label`; `break 'a`/`continue 'a` resolve to the enclosing labeled loop with nearest-loop fallback for invalid labels; `label` subtrees no longer leak identifiers as uses)
 2026-12-07 (Go CFG labeled break/continue: `go::cfg` resolves `break L`/`continue L` to the enclosing labeled `for`/`switch`/`select`'s exit/continue blocks via `label_targets`/`pending_label`; invalid label uses fall back to innermost binding)
 2026-12-07 (fact store `idx_producer_source` composite index on `(producer, source)` backing `delete_for_source` invalidation deletes)
 2026-12-07 (concept-classification invalidation: `cli::concepts::store_classifications` takes the repo scope, records it as fact provenance `source` (replacing the concept-name source; the concept name remains in the fact payload), and deletes prior `concept-engine` facts for the scope via `FactStore::delete_for_source`; `core::concepts::PRODUCER` names the producer; `strata concepts --db` now replaces on rerun)
