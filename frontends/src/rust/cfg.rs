@@ -33,8 +33,11 @@
 //!   items lower to their own graphs via the top-level walk and bind
 //!   their names in the enclosing scope (`use` declarations bind no
 //!   modeled definition)
-//! - `?` inside macro token trees is not detected (token trees are
-//!   unparsed, so `?` there is not a `try_expression` node). `?` in
+//! - `?` inside macro token trees is detected as an unparsed `"?"`
+//!   token and splits like a `try_expression` (all token-tree uses
+//!   stay in the pre-split block — uses after the `?` are not
+//!   separated); `?` used as attribute-macro syntax is skipped with
+//!   the attribute. `?` in
 //!   `return`/`break`/`continue` operands splits like anywhere else:
 //!   for `break`/`continue` only the success continuation edges to
 //!   the loop target — the `?` failure exits the function, not the
@@ -79,7 +82,7 @@ use super::{node_text, RustFile};
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
     "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; nested items lower to their own graphs while binding only their names in the enclosing scope (use declarations bind nothing)",
-    "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target); `?` inside macro token trees is not modeled",
+    "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target) and inside macro token trees (detected as unparsed `?` tokens; attribute `?` syntax skipped)",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
@@ -506,7 +509,7 @@ impl<'a> CfgBuilder<'a> {
                     .find(|c| c.kind() == "token_tree")
                     .map(|tt| self.uses_of(tt))
                     .unwrap_or_default();
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit_with_try(uses, vec![], contains_try(expr));
             }
             "closure_expression" | "async_block" => {
                 // Deferred execution contexts: not analyzed as part of
@@ -1180,21 +1183,38 @@ fn label_name(node: Node, source: &str) -> Option<String> {
 }
 
 /// Whether `node`'s subtree contains a `?` operator
-/// (`try_expression`). Subtrees that lower to separate graphs
+/// (`try_expression`). Inside macro token trees the `?` is an
+/// unparsed anonymous token (kind `"?"`), which is also detected —
+/// `foo!(bar()?)` applies `?` to the enclosing function once the
+/// macro expands. Subtrees that lower to separate graphs
 /// (closures, async blocks, nested items) are not descended into:
 /// their `?` returns from their own function, not this one.
+/// Attribute token trees are skipped: `?` there is attribute
+/// syntax, not the try operator.
 fn contains_try(node: Node) -> bool {
     match node.kind() {
-        "try_expression" => return true,
-        "closure_expression" | "async_block" | "label" | "function_item" | "struct_item"
-        | "enum_item" | "union_item" | "trait_item" | "impl_item" | "mod_item"
-        | "use_declaration" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
-            return false
-        }
+        "try_expression" | "?" => return true,
+        "closure_expression"
+        | "async_block"
+        | "label"
+        | "function_item"
+        | "struct_item"
+        | "enum_item"
+        | "union_item"
+        | "trait_item"
+        | "impl_item"
+        | "mod_item"
+        | "use_declaration"
+        | "const_item"
+        | "static_item"
+        | "type_item"
+        | "macro_definition"
+        | "attribute_item"
+        | "inner_attribute_item" => return false,
         _ => {}
     }
     let mut cursor = node.walk();
-    let found = node.named_children(&mut cursor).any(contains_try);
+    let found = node.children(&mut cursor).any(contains_try);
     found
 }
 
@@ -2556,5 +2576,37 @@ fn f() {
                     .any(|s| g.blocks[*s].successors.contains(&post_loop)),
             "continuation should reach the loop exit"
         );
+    }
+
+    #[test]
+    fn try_operator_inside_macro_token_tree_splits() {
+        let src = "fn f() -> Option<i32> {\n    let x = foo!(bar()?);\n    baz(x)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // `?` inside the token tree is an unparsed `"?"` token; it
+        // still splits the path like a parsed `try_expression`.
+        let pre = block_with_use(&g, "bar");
+        assert_eq!(pre.successors.len(), 2);
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1, "expected one exit edge");
+        let cont = pre
+            .successors
+            .iter()
+            .copied()
+            .find(|s| *s != exits[0])
+            .unwrap();
+        let cont_block = &g.blocks[cont];
+        assert!(
+            cont_block
+                .statements
+                .iter()
+                .any(|s| s.defs.iter().any(|d| d.variable == "x")),
+            "x def must land on the success continuation"
+        );
+        assert!(cont_block
+            .statements
+            .iter()
+            .any(|s| s.uses.iter().any(|u| u.variable == "x")));
     }
 }
