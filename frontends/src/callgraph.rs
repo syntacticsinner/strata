@@ -29,6 +29,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use strata_core::variant::Variant;
+
 use crate::model::SymbolKind;
 use crate::project::RustProject;
 use crate::rust::{Callee, RustFile, TextRange};
@@ -48,6 +50,12 @@ pub struct CallEdge {
     /// Call-site position (zero-based row/col of the call expression).
     pub row: usize,
     pub col: usize,
+    /// Configuration constraints under which this edge holds, derived
+    /// from the caller's and (when resolved) callee's file/function
+    /// build constraints. Go edges merge the endpoint files'
+    /// `//go:build`/filename variants; other producers currently leave
+    /// this agnostic (per-function derivation is follow-up work).
+    pub variant: Variant,
 }
 
 impl CallEdge {
@@ -202,6 +210,7 @@ impl RustProject {
                         callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
+                        variant: Variant::agnostic(),
                     });
                 }
             }

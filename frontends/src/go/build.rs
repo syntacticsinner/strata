@@ -272,7 +272,9 @@ fn filename_variant(file: &GoFile) -> Variant {
     variant
 }
 
-fn unsatisfiable() -> Variant {
+/// A [`Variant`] that never holds, used when conjoining constraints
+/// conflicts (e.g. `//go:build windows` in `foo_linux.go`).
+pub fn unsatisfiable() -> Variant {
     Variant::agnostic().with_feature(UNSATISFIABLE)
 }
 

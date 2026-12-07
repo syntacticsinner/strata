@@ -31,6 +31,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::variant::Variant;
+
 use crate::c::CFile;
 use crate::callgraph::{CallEdge, CallGraph};
 use crate::model::{Callee, SymbolKind};
@@ -186,6 +188,7 @@ impl CProject {
                         callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
+                        variant: Variant::agnostic(),
                     });
                 }
             }
