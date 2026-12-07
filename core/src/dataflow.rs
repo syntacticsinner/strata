@@ -5,7 +5,8 @@
 //! - A language-agnostic CFG representation (`FunctionGraph`) that
 //!   frontends produce from function bodies
 //! - Data-flow analyses: `reaching_definitions`, `liveness`,
-//!   `dead_stores`, `use_def_chains`, and `available_variables`
+//!   `dead_stores`, `use_def_chains`, `available_variables`, and
+//!   `available_definitions`
 //!
 //! The CFG is a standard basic-block graph: each block holds an ordered
 //! list of statements, each statement records variable uses (observed
@@ -25,6 +26,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::fact_store::DefSite;
+
 /// Names of the data-flow analyses, matching the `--analysis` values of
 /// `strata dataflow` and the `dataflow.<name>` entries allowed in
 /// `[analysis] enabled`.
@@ -34,6 +37,7 @@ pub const ANALYSES: &[&str] = &[
     "dead-stores",
     "use-def-chains",
     "available-variables",
+    "available-definitions",
 ];
 
 /// A source position: zero-based row and column.
@@ -541,6 +545,119 @@ pub fn available_variables(func: &FunctionGraph) -> Vec<BlockAvailable> {
             block: b.id,
             available_in: ins[b.id].clone(),
             available_out: outs[b.id].clone(),
+        })
+        .collect()
+}
+
+/// Available-definitions results for one basic block: the definition
+/// sites that reach block entry/exit on *every* path (a must-analysis,
+/// the definition-site counterpart of [`available_variables`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockAvailableDefs {
+    /// Index into `FunctionGraph::blocks`.
+    pub block: usize,
+    /// Definitions reaching block entry on every path, sorted by
+    /// position.
+    pub available_in: Vec<DefSite>,
+    /// Definitions reaching block exit on every path, sorted by
+    /// position.
+    pub available_out: Vec<DefSite>,
+}
+
+/// Run available-definitions analysis over a function CFG.
+///
+/// Standard forward must-analysis over definition sites: `in[b]` is the
+/// *intersection* of `out` sets of predecessors (a definition is
+/// available only when every path carries it); `out[b]` keeps incoming
+/// definitions of variables the block does not redefine, plus the
+/// block's own last definition per variable. This is the must-counterpart
+/// of [`reaching_definitions`]: where reaching definitions answers "which
+/// definitions *may* reach a use", available definitions answers "which
+/// definitions reach a point with certainty". `in[entry]` is empty;
+/// unreachable blocks (no predecessors) get the universe of all
+/// definition sites, the standard must-analysis boundary.
+pub fn available_definitions(func: &FunctionGraph) -> Vec<BlockAvailableDefs> {
+    let transfers: Vec<BlockTransfer> = func.blocks.iter().map(block_transfer).collect();
+
+    // def_id -> Definition lookup for result reconstruction.
+    let mut defs_by_id: HashMap<DefId, &Definition> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                defs_by_id.insert(def.id, def);
+            }
+        }
+    }
+    let universe: HashSet<DefId> = defs_by_id.keys().copied().collect();
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    // Must-analyses iterate from the top (universe): intersection can
+    // only shrink sets, so starting empty would under-approximate.
+    let mut ins: Vec<HashSet<DefId>> = vec![universe.clone(); func.blocks.len()];
+    let mut outs: Vec<HashSet<DefId>> = vec![universe.clone(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let new_in = if block.id == func.entry {
+                HashSet::new()
+            } else if preds[block.id].is_empty() {
+                universe.clone()
+            } else {
+                let mut it = preds[block.id].iter();
+                let mut inter = outs[*it.next().unwrap()].clone();
+                for &p in it {
+                    inter = inter.intersection(&outs[p]).copied().collect();
+                }
+                inter
+            };
+            let transfer = &transfers[block.id];
+            let mut new_out: HashSet<DefId> = transfer.gen.keys().copied().collect();
+            for &d in &new_in {
+                let def = defs_by_id[&d];
+                if !transfer.defined_vars.contains(&def.variable) {
+                    new_out.insert(d);
+                }
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    let to_sites = |ids: &HashSet<DefId>| -> Vec<DefSite> {
+        let mut sites: Vec<DefSite> = ids
+            .iter()
+            .map(|id| {
+                let def = defs_by_id[id];
+                DefSite {
+                    variable: def.variable.clone(),
+                    row: def.pos.row,
+                    col: def.pos.col,
+                }
+            })
+            .collect();
+        sites.sort_by_key(|s| (s.row, s.col));
+        sites
+    };
+
+    func.blocks
+        .iter()
+        .map(|b| BlockAvailableDefs {
+            block: b.id,
+            available_in: to_sites(&ins[b.id]),
+            available_out: to_sites(&outs[b.id]),
         })
         .collect()
 }
@@ -1243,5 +1360,157 @@ mod tests {
         let exit = avail.iter().find(|a| a.block == 3).unwrap();
         assert!(exit.available_in.contains("a"));
         assert!(!exit.available_in.contains("b"));
+    }
+
+    /// Straight line: the last definition of x is the only one
+    /// available at block exit; entry is empty.
+    #[test]
+    fn available_defs_straight_line() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![], vec![def(2, "x", 2)]),
+                    stmt(vec![], vec![def(3, "y", 3)]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let avail = available_definitions(&func);
+        assert_eq!(avail.len(), 1);
+        assert!(avail[0].available_in.is_empty());
+        let out = &avail[0].available_out;
+        // Only the last x def and the y def survive; the first x def is
+        // killed by the redefinition within the block.
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|s| s.variable == "x" && s.row == 2));
+        assert!(out.iter().any(|s| s.variable == "y" && s.row == 3));
+    }
+
+    /// Diamond where both branches define x differently: no single x
+    /// definition reaches the join on every path, so x defs are absent
+    /// from available_in — the must-counterpart of reaching definitions.
+    #[test]
+    fn available_defs_requires_same_def_on_all_paths() {
+        // 0 -> 1 (defs x@1), 2 (defs x@2); 1,2 -> 3
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 1)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(2, "x", 2)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let avail = available_definitions(&func);
+        let join = avail.iter().find(|a| a.block == 3).unwrap();
+        assert!(join.available_in.is_empty());
+        assert!(join.available_out.is_empty());
+    }
+
+    /// A definition dominating a branch survives to the join: def before
+    /// the diamond is available inside it on every path.
+    #[test]
+    fn available_defs_dominating_def_survives() {
+        // 0 defs x@0 -> 1,2 ; 1 redefs x@1 -> 3 ; 2 -> 3
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(2, "x", 1)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let avail = available_definitions(&func);
+        // Block 1: incoming x@0 is killed by its own redefinition.
+        let b1 = avail.iter().find(|a| a.block == 1).unwrap();
+        assert_eq!(b1.available_in.len(), 1);
+        assert_eq!(b1.available_in[0].row, 0);
+        assert_eq!(b1.available_out.len(), 1);
+        assert_eq!(b1.available_out[0].row, 1);
+        // Block 3 join: path via 1 carries x@1, path via 2 carries x@0 —
+        // no x definition is on every path.
+        let join = avail.iter().find(|a| a.block == 3).unwrap();
+        assert!(join.available_in.is_empty());
+    }
+
+    /// Loop: a def before the loop is available at the header on every
+    /// path; a def only inside the body is not (the entry path lacks it).
+    #[test]
+    fn available_defs_across_loop() {
+        // 0 defs a@0 -> 1 head; 1 -> 2 body (defs b@2), 3 exit; 2 -> 1
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "a", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![2, 3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(2, "b", 2)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let avail = available_definitions(&func);
+        let head = avail.iter().find(|a| a.block == 1).unwrap();
+        assert_eq!(head.available_in.len(), 1);
+        assert_eq!(head.available_in[0].variable, "a");
+        let exit = avail.iter().find(|a| a.block == 3).unwrap();
+        // Exit is reachable only via head; a is available, b is not
+        // (the zero-iteration path never defines it).
+        assert_eq!(exit.available_in.len(), 1);
+        assert_eq!(exit.available_in[0].variable, "a");
     }
 }
