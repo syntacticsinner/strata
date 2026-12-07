@@ -33,9 +33,11 @@
 //! - `select` is approximated: every case body and the continuation
 //!   are reachable from the select head
 //! - `switch` case expressions are evaluated in the head block;
-//!   `fallthrough` is not modeled; type-switch aliases bind the same
-//!   name in every case (name-only variable identity conflates the
-//!   per-case types)
+//!   expression-switch `fallthrough` edges to the next clause in
+//!   source order (a trailing `fallthrough` is invalid Go and falls
+//!   back to the join); type-switch aliases bind the same name in
+//!   every case (name-only variable identity conflates the per-case
+//!   types)
 //! - Labeled `break`/`continue` resolve by label name to the enclosing
 //!   labeled breakable; labels on non-breakable statements, `continue`
 //!   to a labeled `switch`/`select`, and unknown labels fall back to
@@ -61,8 +63,7 @@ pub const GO_CFG_ASSUMPTIONS: &[&str] = &[
     "func_literal bodies are a separate scope and are not analyzed",
     "type expressions are not modeled as uses",
     "select is approximated: every case body and the continuation are reachable",
-    "switch case expressions are evaluated in the head block; fallthrough is not modeled",
-    "type-switch aliases bind the same name in every case",
+    "switch case expressions are evaluated in the head block; expression-switch fallthrough edges to the next clause in source order, a trailing fallthrough falls back to the join; type-switch aliases bind the same name in every case",
     "goto, plain labels, and labeled break/continue are modeled; invalid label uses fall back to the innermost breakable/loop",
     "variable identity is by name only",
 ];
@@ -654,9 +655,18 @@ impl<'a> CfgBuilder<'a> {
         // `break` inside a case targets the switch join.
         self.register_label_targets(join, None);
         self.break_stack.push(BreakCtx { target: join });
+        // `fallthrough` (expression switches only) transfers control to
+        // the next clause in source order: the exiting block edges to
+        // the next case body instead of the join. A `fallthrough` on
+        // the final clause is invalid Go; it falls back to the join.
+        let mut fallthrough_exit = None;
+        let allow_fallthrough = node.kind() == "expression_switch_statement";
         for case in cases {
             let cb = self.new_block();
             self.edge(head, cb);
+            if let Some(prev) = fallthrough_exit.take() {
+                self.edge(prev, cb);
+            }
             self.current = Some(cb);
             if node.kind() == "type_switch_statement" {
                 // `switch v := x.(type)`: the alias binds in every case.
@@ -671,11 +681,19 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
             self.gen_case_body(case);
+            let falls_through = allow_fallthrough && case_falls_through(case);
             if let Some(t) = self.current.take() {
-                self.edge(t, join);
+                if falls_through {
+                    fallthrough_exit = Some(t);
+                } else {
+                    self.edge(t, join);
+                }
             }
         }
         self.break_stack.pop();
+        if let Some(t) = fallthrough_exit.take() {
+            self.edge(t, join);
+        }
         self.edge(head, join); // no case matched
         self.current = Some(join);
     }
@@ -957,6 +975,25 @@ fn label_text(node: &Node, source: &str) -> String {
     node_text(node, source).trim_end_matches(':').to_string()
 }
 
+/// Whether a switch/select case's statement list ends in a
+/// `fallthrough` statement — the final non-comment, non-empty
+/// statement, per the Go spec's placement rule.
+fn case_falls_through(case: Node) -> bool {
+    let mut cursor = case.walk();
+    for child in case.named_children(&mut cursor) {
+        if child.kind() != "statement_list" {
+            continue;
+        }
+        let mut sc = child.walk();
+        let last = child
+            .named_children(&mut sc)
+            .filter(|c| !matches!(c.kind(), "comment" | "empty_statement"))
+            .last();
+        return last.is_some_and(|c| c.kind() == "fallthrough_statement");
+    }
+    false
+}
+
 /// Collect every `goto` target label in a function body so dead-code
 /// labels know whether they revive the path. `func_literal` bodies
 /// are separate scopes and are skipped.
@@ -1235,6 +1272,25 @@ mod tests {
         assert!(defs.contains(&"v")); // select case binding
         let results = reaching_definitions(g);
         assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn expression_switch_fallthrough_edges_to_next_case() {
+        let src = "package p\n\nfunc f(x int) {\n\tswitch x {\n\tcase 1:\n\t\ta := 1\n\t\t_ = a\n\t\tfallthrough\n\tcase 2:\n\t\tb := a\n\t\t_ = b\n\t}\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `a := 1` (row 5) reaches the `a` use in `b := a` (row 9)
+        // only via the fallthrough edge into case 2.
+        let results = reaching_definitions(g);
+        let reach = results
+            .iter()
+            .find(|r| r.variable == "a" && r.use_pos.row == 9)
+            .expect("use of a in `b := a`");
+        assert!(
+            reach.reaching.iter().any(|d| d.pos.row == 5),
+            "fallthrough should carry a's def into case 2: {reach:?}"
+        );
     }
 
     #[test]
