@@ -16,8 +16,12 @@
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
-//! - Closures, async blocks, and nested item bodies are not analyzed;
-//!   identifiers inside them are not uses of the enclosing function
+//! - Closure bodies lower to their own `<closure@LINE:COL>` graphs
+//!   (parameters are entry definitions; captured variables are uses
+//!   without definitions and are not uses of the enclosing function
+//!   either). Async blocks, async closures, and nested item bodies
+//!   are not analyzed; identifiers inside them are not uses of the
+//!   enclosing function
 //! - `?` is treated as transparent (its early-return edge is ignored)
 //! - Labeled `break`/`continue` resolve to the enclosing labeled loop;
 //!   labels on non-loop constructs or unknown labels fall back to the
@@ -50,7 +54,7 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closures, async blocks, and nested item bodies are not analyzed",
+    "closure bodies lower to separate <closure@LINE:COL> graphs; async blocks, async closures, and nested item bodies are not analyzed",
     "`?` is treated as transparent (early-return edge ignored)",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
@@ -75,11 +79,22 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "function_item" {
-            graphs.push((
-                build_function(&file.source, node),
-                function_variant(file, &node),
-            ));
+        match node.kind() {
+            "function_item" => {
+                graphs.push((
+                    build_function(&file.source, node),
+                    function_variant(file, &node),
+                ));
+            }
+            // `move`/non-`move` closures share `closure_expression`;
+            // async closures and async blocks stay unanalyzed.
+            "closure_expression" => {
+                graphs.push((
+                    build_closure(&file.source, node),
+                    function_variant(file, &node),
+                ));
+            }
+            _ => {}
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -158,6 +173,55 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
 
     if let Some(body) = func.child_by_field_name("body") {
         b.gen_seq(body);
+    }
+
+    FunctionGraph {
+        name,
+        entry,
+        blocks: b.blocks,
+    }
+}
+
+/// Build a graph for a `closure_expression` (`|params| body`, incl.
+/// `move`). Parameters are entry definitions; a block body lowers
+/// like a function body, an expression body contributes uses.
+/// Named `<closure@LINE:COL>`.
+fn build_closure(source: &str, closure: Node) -> FunctionGraph {
+    let p = closure.start_position();
+    let name = format!("<closure@{}:{}>", p.row + 1, p.column + 1);
+
+    let mut b = CfgBuilder::new(source);
+    let entry = b.new_block();
+    b.current = Some(entry);
+
+    // `closure_parameters` children are bare patterns (`|x|`,
+    // `|(a, b)|`) or typed `parameter` nodes (`|x: i32|`).
+    if let Some(params) = closure.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            let pattern = if param.kind() == "parameter" {
+                param.child_by_field_name("pattern")
+            } else {
+                Some(param)
+            };
+            if let Some(pattern) = pattern {
+                let defs = b.pattern_defs(pattern);
+                if !defs.is_empty() {
+                    b.emit(Statement { uses: vec![], defs });
+                }
+            }
+        }
+    }
+
+    if let Some(body) = closure.child_by_field_name("body") {
+        if body.kind() == "block" {
+            b.gen_seq(body);
+        } else {
+            let uses = b.uses_of(body);
+            if !uses.is_empty() {
+                b.emit(Statement { uses, defs: vec![] });
+            }
+        }
     }
 
     FunctionGraph {
@@ -1524,5 +1588,99 @@ fn f() {
             .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
             .collect();
         assert!(!uses.contains(&"a"), "label leaked as use: {uses:?}");
+    }
+
+    fn all_uses(g: &FunctionGraph) -> Vec<&str> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect()
+    }
+
+    fn all_defs(g: &FunctionGraph) -> Vec<&str> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn closure_gets_own_graph() {
+        let src = r#"
+fn f() {
+    let g = |x: i32, y| {
+        let z = x + y;
+        z
+    };
+    g(1, 2);
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<closure@"))
+            .expect("closure graph");
+        // `x`/`y` are entry defs; `z` is defined then used.
+        let defs = all_defs(lit);
+        assert!(defs.contains(&"x"), "missing def x: {defs:?}");
+        assert!(defs.contains(&"y"), "missing def y: {defs:?}");
+        assert!(defs.contains(&"z"), "missing def z: {defs:?}");
+        let uses = all_uses(lit);
+        assert!(uses.contains(&"x") && uses.contains(&"y") && uses.contains(&"z"));
+        // The closure interior is not part of `f`: `z` is not a def of f.
+        let f_graph = graph_for(&graphs, "f");
+        assert!(!all_defs(f_graph).contains(&"z"));
+        assert!(!all_uses(f_graph).contains(&"z"));
+    }
+
+    #[test]
+    fn closure_expression_body_and_move() {
+        let src = r#"
+fn f() {
+    let a = move |v| v * 2;
+    let b = |w| w + 1;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 3);
+        let lits: Vec<_> = graphs
+            .iter()
+            .filter(|g| g.name.starts_with("<closure@"))
+            .collect();
+        assert_eq!(lits.len(), 2);
+        // Expression bodies contribute uses; params are defs.
+        for lit in lits {
+            let defs = all_defs(lit);
+            assert_eq!(defs.len(), 1, "expected one param def: {defs:?}");
+        }
+    }
+
+    #[test]
+    fn nested_closures_get_separate_graphs() {
+        let src = r#"
+fn f() {
+    let outer = |a| {
+        let inner = |b| a + b;
+        inner(1)
+    };
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 3);
+        let names: std::collections::HashSet<_> = graphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names.len(), 3, "graph names must be unique");
+        // `b` is a def of the inner closure only; `a` is a use there.
+        let inner = graphs
+            .iter()
+            .find(|g| all_defs(g).contains(&"b"))
+            .expect("inner closure graph");
+        assert!(inner.name.starts_with("<closure@"));
+        assert!(all_uses(inner).contains(&"a"));
     }
 }
