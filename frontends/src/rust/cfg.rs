@@ -319,19 +319,13 @@ impl<'a> CfgBuilder<'a> {
         // pattern does not match and must diverge. Split the statement
         // so pattern defs land on a continuation block: the else branch
         // (a dead end) then sees pre-let state.
-        self.emit(Statement {
-            uses,
-            defs: vec![],
-        });
+        self.emit(Statement { uses, defs: vec![] });
         let Some(c) = self.current else { return };
         let cont = self.new_block();
         self.edge(c, cont);
         self.current = Some(cont);
         if !defs.is_empty() {
-            self.emit(Statement {
-                uses: vec![],
-                defs,
-            });
+            self.emit(Statement { uses: vec![], defs });
         }
 
         let else_b = self.new_block();
@@ -1354,8 +1348,7 @@ fn f() {
         }
         // The `{count}` capture sits on the `println!` line (row 5).
         assert!(
-            uses.iter()
-                .any(|(v, r)| v == "count" && *r == 5),
+            uses.iter().any(|(v, r)| v == "count" && *r == 5),
             "uses: {uses:?}"
         );
         // `{name:>width$}` captures `width` as a width argument.

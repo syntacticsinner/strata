@@ -134,6 +134,9 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Go CFG goto/labels: `go::cfg` models `goto`/labeled statements — labels get entry blocks, forward gotos resolve post-body, dead-code labels revive only when targeted; labeled break/continue remain unmodeled)
+2026-12-07 (Rust CFG format-string captures: `{name}`/`{:>width$}` captures inside std format macros count as uses via `rust::cfg::collect_format_captures`/`in_format_macro`)
+2026-12-07 (Rust CFG let-else: `let ... else` branches modeled as diverging dead ends via `rust::cfg::gen_let`)
 2026-12-07 (Python CFG match patterns: `python::cfg::case_pattern_parts` binds capture/splat/as/keyword/class/dict case-pattern names as definitions and counts class names + dotted value-pattern roots as uses)
 2026-12-07 (Rust CFG destructuring assignment: `(a, b) = t` binds leaf identifiers as definitions, place expressions as uses; `rust::cfg::destructure_lhs`)
 2026-12-07 (incremental invalidation slice: `FactStore::delete_for_source` producer+source scoped deletion; `strata dataflow`/`calls`/`versions --db` replace prior facts for the analyzed scope on rerun)
