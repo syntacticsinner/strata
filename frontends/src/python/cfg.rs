@@ -29,8 +29,10 @@
 //!   gets its own graph); identifiers inside them are not uses.
 //!   Decorator expressions on `decorated_definition`s do contribute
 //!   uses (they evaluate at definition time)
-//! - `try`/`except` is approximated: handlers are reachable from the
-//!   try-body entry block and `else` runs on normal completion;
+//! - `try`/`except` is approximated at block granularity: an exception
+//!   may be raised at any statement, so handlers are reachable from
+//!   every block created inside the try body; `else` runs on normal
+//!   completion;
 //!   `finally` statements are appended after the join for
 //!   normal-completion paths, and `return`/`raise`/`break`/
 //!   `continue` exits run enclosing `finally` bodies first
@@ -59,7 +61,7 @@ use super::{node_text, PythonFile};
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
     "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def/class bodies are not analyzed; decorator expressions contribute uses",
-    "try/except is approximated: handlers reachable from try-body entry; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
+    "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
     "global/nonlocal declarations are no-ops; type alias statements contribute RHS uses but bind no definition",
@@ -604,10 +606,15 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             self.finally_stack.push((body_b, f.range()));
         }
 
+        // An exception can be raised at any statement in the try
+        // body, so handler entries are reachable from every block
+        // created while the body is generated (block granularity).
+        let body_block_start = self.blocks.len();
         self.current = Some(body_b);
         if let Some(body) = node.child_by_field_name("body") {
             self.gen_seq(body);
         }
+        let body_block_end = self.blocks.len();
         let body_exit = self.current.take();
 
         if handlers.is_empty() && else_clause.is_none() {
@@ -619,6 +626,9 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             for h in &handlers {
                 let hb = self.new_block();
                 self.edge(body_b, hb); // exception may occur in try body
+                for b in body_block_start..body_block_end {
+                    self.edge(b, hb);
+                }
                 self.current = Some(hb);
                 self.gen_handler(*h);
                 if let Some(t) = self.current.take() {
@@ -1553,6 +1563,28 @@ def f(x):
         let defs = all_defs(&g);
         assert!(defs.contains(&"e")); // `except ... as e` binds e
         assert!(defs.contains(&"x"));
+    }
+
+    #[test]
+    fn try_handlers_reachable_from_every_body_block() {
+        use strata_core::dataflow::reaching_definitions;
+        let f = parse_str(
+            "def f(c):\n    try:\n        if c:\n            y = 2\n        risky()\n    except ValueError:\n        return y\n    return 0\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        let results = reaching_definitions(&g);
+        // `y` is defined inside the try body; an exception can be
+        // raised after that definition, so the handler's `return y`
+        // sees it — handlers are reachable from every try-body block,
+        // not just the entry.
+        let y_use = results
+            .iter()
+            .find(|r| r.variable == "y")
+            .expect("use of y in handler");
+        assert!(
+            y_use.reaching.iter().any(|d| d.pos.row == 3),
+            "def at row 3 should reach handler use: {y_use:?}"
+        );
     }
 
     #[test]
