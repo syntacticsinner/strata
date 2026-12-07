@@ -12,6 +12,9 @@
 //! - Control flow: `if`/`else if`/`else`, `if let`/`while let`, `match`
 //!   (incl. guards), `for`, `while`, `loop` (incl. `'a:` labels),
 //!   `break`/`continue` (incl. labels), `return`
+//! - Match-arm guards (`match_pattern`'s `condition` field):
+//!   control-flow guards lower to real branches, `let`/`let_chain`
+//!   guards bind their patterns, other guards are flat uses
 //! - `?` (`try_expression`): the evaluated expression's uses stay in
 //!   the current block, which branches to a shared per-graph dead-end
 //!   exit block (early return) and a continuation receiving the
@@ -54,7 +57,7 @@
 //!   their arms reach the join — including `block` expressions, whose
 //!   bindings ignore block scoping (name-only identity). Control-flow
 //!   expressions nested inside other expressions (call arguments,
-//!   binary operands, literals, match guards) and `?`-wrapped values
+//!   binary operands, literals) and `?`-wrapped values
 //!   stay straight-line uses
 //! - Variable identity is by name only (see `core::dataflow`)
 
@@ -926,14 +929,23 @@ impl<'a> CfgBuilder<'a> {
 
                 self.current = Some(arm_b);
                 if let Some(pat) = arm.child_by_field_name("pattern") {
-                    let defs = self.pattern_defs(pat);
-                    if !defs.is_empty() {
-                        self.emit(Statement { uses: vec![], defs });
+                    // `match_pattern` wraps the `_pattern` plus an
+                    // optional `if` guard in its `condition` field;
+                    // only the pattern child binds names.
+                    let guard = pat.child_by_field_name("condition");
+                    let mut cur = pat.walk();
+                    let pat_node = pat
+                        .named_children(&mut cur)
+                        .find(|c| Some(c.id()) != guard.map(|g| g.id()));
+                    if let Some(p) = pat_node {
+                        let defs = self.pattern_defs(p);
+                        if !defs.is_empty() {
+                            self.emit(Statement { uses: vec![], defs });
+                        }
                     }
-                }
-                if let Some(guard) = arm.child_by_field_name("condition") {
-                    let uses = self.uses_of(guard);
-                    self.emit_with_try(uses, vec![], contains_try(guard));
+                    if let Some(guard) = guard {
+                        self.gen_guard(guard);
+                    }
                 }
                 if let Some(val) = arm.child_by_field_name("value") {
                     self.gen_expr(val);
@@ -945,6 +957,63 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         self.current = Some(join);
+    }
+
+    /// A match-arm guard (`match_pattern`'s `condition` field). A
+    /// control-flow guard (`pat if if ..`, `pat if match ..`) lowers
+    /// to real branches so bindings inside its arms are modeled
+    /// before the arm body. `let` guards (`let_condition`, and
+    /// `let_chain` for `&&`-chained let guards) bind their pattern
+    /// names and use their value expressions; everything else is a
+    /// flat use.
+    fn gen_guard(&mut self, guard: Node) {
+        match guard.kind() {
+            "let_condition" => self.gen_let_condition(guard),
+            "let_chain" => {
+                let mut cur = guard.walk();
+                for c in guard.named_children(&mut cur) {
+                    match c.kind() {
+                        "let_condition" => self.gen_let_condition(c),
+                        _ => {
+                            if let Some(g) = value_expr(c) {
+                                self.gen_expr(g);
+                            } else {
+                                let uses = self.uses_of(c);
+                                self.emit_with_try(uses, vec![], contains_try(c));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(g) = value_expr(guard) {
+                    self.gen_expr(g);
+                } else {
+                    let uses = self.uses_of(guard);
+                    self.emit_with_try(uses, vec![], contains_try(guard));
+                }
+            }
+        }
+    }
+
+    /// `let Pat = expr` inside a guard position: emit pattern defs,
+    /// then the value expression's uses (a control-flow value lowers
+    /// to real branches).
+    fn gen_let_condition(&mut self, node: Node) {
+        if let Some(pat) = node.child_by_field_name("pattern") {
+            let defs = self.pattern_defs(pat);
+            if !defs.is_empty() {
+                self.emit(Statement { uses: vec![], defs });
+            }
+        }
+        if let Some(val) = node.child_by_field_name("value") {
+            if let Some(g) = value_expr(val) {
+                self.gen_expr(g);
+            } else {
+                let uses = self.uses_of(val);
+                self.emit_with_try(uses, vec![], contains_try(val));
+            }
+        }
     }
 
     /// `return [expr]`: a control-flow operand (`return if ..`,
@@ -1637,6 +1706,47 @@ fn f(v: Option<i32>) -> i32 {
         assert_eq!(n_defs.len(), 1);
         assert!(all_uses(&g).contains(&"v"));
         assert!(all_uses(&g).contains(&"n"));
+    }
+
+    #[test]
+    fn value_position_guard_lowers_branches() {
+        let src = r#"
+fn f(c: bool, p: bool, q: bool) -> i32 {
+    match 1 {
+        _ if if c { p } else { q } => 1,
+        _ => 0,
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The guard's `if` lowers to real branches: `p` and `q` are
+        // used in different blocks, both reached from the `c` block.
+        let c_blk = block_with_use(&g, "c").id;
+        let p_blk = block_with_use(&g, "p").id;
+        let q_blk = block_with_use(&g, "q").id;
+        assert_ne!(p_blk, q_blk);
+        assert!(g.blocks[c_blk].successors.contains(&p_blk));
+        assert!(g.blocks[c_blk].successors.contains(&q_blk));
+    }
+
+    #[test]
+    fn let_chain_guard_binds_pattern_and_uses_value() {
+        let src = r#"
+fn f(o: Option<i32>) -> i32 {
+    match 1 {
+        _ if let Some(z) = o && z > 0 => z,
+        _ => 0,
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The let-chain guard binds `z` (not a use) and uses `o`;
+        // `z` is then used by the arm value.
+        assert!(all_defs(&g).contains(&"z"));
+        assert!(all_uses(&g).contains(&"o"));
+        assert!(all_uses(&g).contains(&"z"));
     }
 
     #[test]
