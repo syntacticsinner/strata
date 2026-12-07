@@ -2,6 +2,8 @@
 
 This document provides a template for handing off work to the next agent or contributor. It is process guidance; implementation state is tracked in `project-status.md`.
 
+Save completed handoffs in [`../reports/`](../reports/) as `handoff-YYYY-MM-DD-<slug>.md`.
+
 ## Overview
 
 A good handoff enables the next person to continue efficiently without rereading the entire repository. Use this template when completing a task.

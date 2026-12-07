@@ -12,6 +12,7 @@ Reports capture the outcomes of significant work, audits, or milestone reviews. 
 - **Audit reports:** Results from audits conducted using the audit program
 - **Milestone reports:** Reports at project milestones (releases, major architectural changes)
 - **Retrospectives:** Post-mortem or retrospective analyses
+- **Session handoffs:** End-of-task summaries written per [`../development/handoff-template.md`](../development/handoff-template.md), named `handoff-YYYY-MM-DD-<slug>.md`
 
 ## Naming convention
 
@@ -20,6 +21,7 @@ Use lowercase with hyphens:
 - `audit-python-frontend-2026-12-06.md`
 - `milestone-v0.1.0-release.md`
 - `retrospective-q1-2026.md`
+- `handoff-2026-12-07-storage-indexes.md`
 
 ## When to create a report
 
@@ -29,7 +31,7 @@ Create a report when:
 - Reaching a significant milestone
 - Conducting a retrospective
 
-For routine tasks, use the handoff template in [`../development/handoff-template.md`](../development/handoff-template.md) instead of creating a full report.
+For routine tasks, use the handoff template in [`../development/handoff-template.md`](../development/handoff-template.md) and save the result here as `handoff-YYYY-MM-DD-<slug>.md` rather than creating a full report.
 
 ## Report format
 

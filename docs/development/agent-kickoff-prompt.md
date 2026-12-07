@@ -92,7 +92,8 @@ Stop only when one of these is true:
 - Further work would be speculative scope creep beyond the documented plan.
 
 In every stop case: write a handoff per
-`docs/development/handoff-template.md` (or a report in `docs/reports/` for major
+`docs/development/handoff-template.md`, save it in `docs/reports/` as
+`handoff-YYYY-MM-DD-<slug>.md` (or a full report in `docs/reports/` for major
 milestones), commit it, and give a concise summary of what was done and what
 remains.
 ```
