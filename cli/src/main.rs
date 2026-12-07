@@ -406,6 +406,9 @@ fn main() -> ExitCode {
                         if d.workspace_inherited {
                             suffix.push_str(" (workspace)");
                         }
+                        if let Some(p) = &d.package {
+                            suffix.push_str(&format!(" (package {p})"));
+                        }
                         println!(
                             "  {:<10} {:<24}{}{}",
                             d.kind.name(),
