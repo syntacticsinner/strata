@@ -212,6 +212,19 @@ pub struct ExportedFact {
     pub provenance: Provenance,
 }
 
+/// Extract the normalized caller/callee endpoint columns from a
+/// `call_edge` fact's JSON payload. Returns `(None, None)` for
+/// malformed payloads or non-call-edge data.
+fn call_edge_columns(data: &str) -> (Option<String>, Option<String>) {
+    let value: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return (None, None),
+    };
+    let caller = value["caller"].as_str().map(str::to_string);
+    let callee = value["callee"].as_str().map(str::to_string);
+    (caller, callee)
+}
+
 /// The fact store.
 pub struct FactStore {
     conn: Connection,
@@ -252,12 +265,39 @@ impl FactStore {
             self.conn
                 .execute("ALTER TABLE facts ADD COLUMN variant TEXT", [])?;
         }
+        // Migrate stores created before the call-edge endpoint columns
+        // existed, then backfill them from the JSON payloads.
+        if !columns.iter().any(|c| c == "caller") {
+            self.conn
+                .execute("ALTER TABLE facts ADD COLUMN caller TEXT", [])?;
+            self.conn
+                .execute("ALTER TABLE facts ADD COLUMN callee TEXT", [])?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, data FROM facts WHERE fact_type = 'call_edge'")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<SqliteResult<Vec<_>>>()?;
+            for (id, data) in rows {
+                let (caller, callee) = call_edge_columns(&data);
+                self.conn.execute(
+                    "UPDATE facts SET caller = ?2, callee = ?3 WHERE id = ?1",
+                    params![id, caller, callee],
+                )?;
+            }
+        }
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_fact_type ON facts(fact_type)",
             [],
         )?;
         self.conn
             .execute("CREATE INDEX IF NOT EXISTS idx_source ON facts(source)", [])?;
+        self.conn
+            .execute("CREATE INDEX IF NOT EXISTS idx_caller ON facts(caller)", [])?;
+        self.conn
+            .execute("CREATE INDEX IF NOT EXISTS idx_callee ON facts(callee)", [])?;
         Ok(())
     }
 
@@ -519,10 +559,15 @@ impl FactStore {
         let assumptions_json = serde_json::to_string(&provenance.assumptions).unwrap_or_default();
         let variant = variant.to_canonical_string();
         let created_at = chrono::Utc::now().timestamp();
+        let (caller, callee) = if fact_type == "call_edge" {
+            call_edge_columns(&data)
+        } else {
+            (None, None)
+        };
 
         self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 fact_type,
                 data,
@@ -531,6 +576,8 @@ impl FactStore {
                 provenance.configuration,
                 assumptions_json,
                 variant,
+                caller,
+                callee,
                 created_at,
             ],
         )?;
@@ -589,9 +636,14 @@ impl FactStore {
                     })?,
                 None => Variant::agnostic().to_canonical_string(),
             };
+            let (caller, callee) = if fact.fact_type == "call_edge" {
+                call_edge_columns(&fact.data)
+            } else {
+                (None, None)
+            };
             self.conn.execute(
-                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     fact.fact_type,
                     fact.data,
@@ -600,6 +652,8 @@ impl FactStore {
                     fact.provenance.configuration,
                     assumptions_json,
                     variant,
+                    caller,
+                    callee,
                     created_at,
                 ],
             )?;
@@ -685,6 +739,55 @@ impl FactStore {
             }
         }
         Ok(facts)
+    }
+
+    /// Call edges where `entity` is the resolved callee, across all
+    /// variants. Uses the normalized `callee` column index; edges with
+    /// unresolved callees never match. Returns [`Fact::CallEdge`] rows.
+    pub fn callers_of(&self, entity: &str) -> SqliteResult<Vec<Fact>> {
+        self.call_edges_where("callee = ?1", entity)
+    }
+
+    /// Call edges where `entity` is the caller, across all variants.
+    /// Uses the normalized `caller` column index. Returns
+    /// [`Fact::CallEdge`] rows.
+    pub fn callees_of(&self, entity: &str) -> SqliteResult<Vec<Fact>> {
+        self.call_edges_where("caller = ?1", entity)
+    }
+
+    fn call_edges_where(&self, condition: &str, entity: &str) -> SqliteResult<Vec<Fact>> {
+        let sql = format!(
+            "SELECT data, source, producer, configuration, assumptions, variant
+             FROM facts
+             WHERE fact_type = 'call_edge' AND {condition}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![entity], |row| {
+                let data: String = row.get(0)?;
+                let source: String = row.get(1)?;
+                let producer: String = row.get(2)?;
+                let configuration: Option<String> = row.get(3)?;
+                let assumptions_json: String = row.get(4)?;
+                let assumptions: Vec<String> =
+                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+                Ok((
+                    data,
+                    Provenance {
+                        source,
+                        producer,
+                        configuration,
+                        assumptions,
+                    },
+                ))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(data, provenance)| {
+                Self::deserialize_fact("call_edge", &data, provenance)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+            })
+            .collect()
     }
 
     fn query_facts(&self, fact_type: &str, variant: Option<&str>) -> SqliteResult<Vec<Fact>> {
@@ -1632,6 +1735,134 @@ mod tests {
             Fact::CallEdge { callee, .. } => assert_eq!(*callee, None),
             _ => panic!("expected call_edge fact"),
         }
+    }
+
+    #[test]
+    fn queries_call_edges_by_endpoint() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        store
+            .insert(&Fact::CallEdge {
+                caller: "app/src/lib.rs::f".to_string(),
+                callee_text: "g".to_string(),
+                callee: Some("app/src/lib.rs::g".to_string()),
+                row: 1,
+                col: 2,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::CallEdge {
+                caller: "app/src/lib.rs::h".to_string(),
+                callee_text: "g".to_string(),
+                callee: Some("app/src/lib.rs::g".to_string()),
+                row: 3,
+                col: 4,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::CallEdge {
+                caller: "app/src/lib.rs::f".to_string(),
+                callee_text: "external".to_string(),
+                callee: None,
+                row: 5,
+                col: 6,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let callers = store.callers_of("app/src/lib.rs::g").unwrap();
+        assert_eq!(callers.len(), 2);
+        assert!(callers.iter().all(|f| matches!(f, Fact::CallEdge { .. })));
+
+        let callees = store.callees_of("app/src/lib.rs::f").unwrap();
+        assert_eq!(callees.len(), 2);
+        // Unresolved edges have no callee endpoint and never appear
+        // in callers_of results.
+        assert!(store
+            .callers_of("app/src/lib.rs::external")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn migrates_and_backfills_call_edge_endpoints() {
+        // Build a store with the pre-endpoint-columns schema, then
+        // reopen through FactStore::open to exercise the migration.
+        let path = std::env::temp_dir().join(format!(
+            "strata-facts-migrate-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_type TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    configuration TEXT,
+                    assumptions TEXT,
+                    variant TEXT,
+                    created_at INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('call_edge', ?1, 'src/lib.rs', 'rust-call-graph', NULL, '[]', '{}', 0)",
+                params![serde_json::json!({
+                    "caller": "src/lib.rs::f",
+                    "callee_text": "g",
+                    "callee": "src/lib.rs::g",
+                    "position": { "row": 1, "col": 2 }
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = FactStore::open(&path).unwrap();
+        let callers = store.callers_of("src/lib.rs::g").unwrap();
+        assert_eq!(callers.len(), 1);
+        let callees = store.callees_of("src/lib.rs::f").unwrap();
+        assert_eq!(callees.len(), 1);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn import_populates_call_edge_endpoints() {
+        let store = temp_store();
+        let other = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        other
+            .insert(&Fact::CallEdge {
+                caller: "src/lib.rs::f".to_string(),
+                callee_text: "g".to_string(),
+                callee: Some("src/lib.rs::g".to_string()),
+                row: 1,
+                col: 2,
+                provenance,
+            })
+            .unwrap();
+        let exported = other.export_facts().unwrap();
+        store.import_facts(&exported).unwrap();
+        assert_eq!(store.callers_of("src/lib.rs::g").unwrap().len(), 1);
+        assert_eq!(store.callees_of("src/lib.rs::f").unwrap().len(), 1);
     }
 
     #[test]

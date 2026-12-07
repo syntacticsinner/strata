@@ -235,6 +235,8 @@ After the vertical slice works for one project:
 - Implement content-addressed caching
 - Add incremental invalidation
 
+**Status:** Started — `call_edge` facts now carry normalized `caller`/`callee` endpoint columns (schema auto-migrated with backfill on open; populated on insert and import) with `idx_caller`/`idx_callee` indexes, and `FactStore::callers_of`/`callees_of` provide indexed endpoint queries across all variants, exposed via `strata callers <facts.db> <entity>`/`strata callees <facts.db> <entity>`. Broader graph indexes for other fact types, content-addressed caching, and incremental invalidation remain.
+
 ### 2.4 More build systems
 - Add frontends for additional build systems (CMake, Make, etc.)
 - Improve configuration variant support (build on the `core::variant` fact dimension and `--variant` tagging)

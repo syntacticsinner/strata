@@ -117,6 +117,54 @@ pub fn store_call_edges(
     Ok(())
 }
 
+/// Print `call_edge` facts returned by [`FactStore::callers_of`] or
+/// [`FactStore::callees_of`] for the `strata callers`/`strata callees`
+/// commands. `callers` selects the "who calls entity" direction.
+pub fn print_stored_call_edges(entity: &str, edges: &[Fact], callers: bool) {
+    use strata_core::fact_store::Fact;
+    let mut lines = Vec::new();
+    for fact in edges {
+        if let Fact::CallEdge {
+            caller,
+            callee_text,
+            callee,
+            row,
+            col,
+            provenance,
+        } = fact
+        {
+            let pos = format!("{}:{}:{}", provenance.source, row + 1, col + 1);
+            if callers {
+                lines.push(format!("  {caller}  (calls {callee_text} at {pos})"));
+            } else {
+                let target = callee.as_deref().unwrap_or(callee_text);
+                let marker = if callee.is_some() {
+                    ""
+                } else {
+                    " (unresolved)"
+                };
+                lines.push(format!("  {caller} -> {target}{marker}  (at {pos})"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        if callers {
+            println!("no resolved callers of {entity}");
+        } else {
+            println!("no stored call edges from {entity}");
+        }
+    } else {
+        if callers {
+            println!("{} caller(s) of {entity}:", lines.len());
+        } else {
+            println!("{} callee(s) of {entity}:", lines.len());
+        }
+        for line in lines {
+            println!("{line}");
+        }
+    }
+}
+
 /// Print the call graph. When `callers_of` is set, print only the
 /// resolved callers of that entity instead.
 pub fn print_call_graph(root: &Path, graph: &CallGraph, callers_of: Option<&str>) {
