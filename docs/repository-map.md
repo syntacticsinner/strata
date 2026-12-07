@@ -134,6 +134,8 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Python CFG decorator/type-alias uses: `decorated_definition` decorator expressions and `type_alias_statement` RHS type expressions contribute variable uses in `python::cfg`; decorated bodies stay unanalyzed and alias names bind no definition)
+2026-12-07 (Go CFG expression-switch `fallthrough`: `go::cfg::gen_switch` edges a case's exit to the next clause in source order via `case_falls_through`; trailing `fallthrough` (invalid Go) falls back to the join; type-switch/select unaffected)
 2026-12-07 (C CFG goto/labels: `c::cfg` models `goto`/labeled statements — labels get entry blocks, forward gotos resolve post-body via `pending_gotos`, dead-code labels revive only when goto-targeted; `gen_seq`/`gen_case` no longer stop scanning at dead fallthrough; `goto_statement` added to `is_statement_kind`)
 2026-12-07 (Rust CFG labeled break/continue: `'a:` loop labels register break/continue targets via `rust::cfg::label_targets`/`register_loop_label`; `break 'a`/`continue 'a` resolve to the enclosing labeled loop with nearest-loop fallback for invalid labels; `label` subtrees no longer leak identifiers as uses)
 2026-12-07 (Go CFG labeled break/continue: `go::cfg` resolves `break L`/`continue L` to the enclosing labeled `for`/`switch`/`select`'s exit/continue blocks via `label_targets`/`pending_label`; invalid label uses fall back to innermost binding)
