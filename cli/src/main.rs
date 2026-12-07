@@ -9,7 +9,9 @@ use strata_core::dataflow::{
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_core::{build, cargo, cmake, config, scan, versions};
-use strata_frontends::c::cfg::{function_graphs as c_function_graphs, C_CFG_ASSUMPTIONS};
+use strata_frontends::c::cfg::{
+    function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
+};
 use strata_frontends::c::CFile;
 use strata_frontends::go::cfg::{
     function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
@@ -776,10 +778,7 @@ fn main() -> ExitCode {
                         eprintln!("warning: {} contains syntax errors", path.display());
                     }
                     (
-                        c_function_graphs(&file)
-                            .into_iter()
-                            .map(|graph| (graph, Variant::agnostic()))
-                            .collect(),
+                        c_graphs_with_variants(&file),
                         C_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                     )
                 }

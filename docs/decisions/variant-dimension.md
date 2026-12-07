@@ -77,9 +77,13 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
   data-flow facts derive file-level constraints from `//go:build` /
   `// +build` lines (`frontends::go::build`; GOOS tags map to
   `platform`, other tags to `features`, `||`/`!`/unparseable
-  expressions become opaque `go:build:` atoms). Call-graph/concept
-  facts and build-configuration variants for other producers still
-  rely on `--variant` or remain agnostic.
+  expressions become opaque `go:build:` atoms), and C data-flow facts
+  derive per-function constraints from enclosing
+  `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else` regions
+  (`frontends::c::preproc`; `defined(X)`/`#ifdef X` map to bare macro
+  atoms, negations and compound expressions to `c:if:` atoms).
+  Call-graph/concept facts and build-configuration variants for other
+  producers still rely on `--variant` or remain agnostic.
 - Trade-off: exact queries are cheap string comparisons, while
   satisfiability queries scan the requested fact type and parse stored
   variants in Rust; an index on `variant` is the likely next step if
@@ -88,7 +92,7 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
 ## Evidence or research links
 
 - Audit: `docs/audits/2026-12-06-scaling-architecture-review.md` (F1)
-- Code: `core/src/variant.rs`, `core/src/cfgexpr.rs`, `core/src/fact_store.rs`, `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `frontends/src/go/build.rs`, `frontends/src/go/cfg.rs`, `cli/src/main.rs`
+- Code: `core/src/variant.rs`, `core/src/cfgexpr.rs`, `core/src/fact_store.rs`, `frontends/src/rust.rs`, `frontends/src/rust/cfg.rs`, `frontends/src/go/build.rs`, `frontends/src/go/cfg.rs`, `frontends/src/c/preproc.rs`, `frontends/src/c/cfg.rs`, `cli/src/main.rs`
 
 ## Assumptions and conditions
 

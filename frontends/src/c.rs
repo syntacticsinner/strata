@@ -27,8 +27,11 @@
 //!   are not recorded as calls.
 //! - `imports` covers `#include`/`#include_next` directives; `module` is
 //!   the unquoted header path whether written `"..."` or `<...>`.
-//! - Preprocessor conditionals (`#ifdef`, `#if`) are not modeled; all
-//!   branches parse unconditionally (variant tagging is future work).
+//! - Preprocessor conditionals (`#if`, `#ifdef`, `#ifndef`, `#elif`,
+//!   `#else`) are not evaluated during parsing — all branches parse
+//!   unconditionally — but [`preproc::variant_for`] derives a
+//!   [`Variant`] from the conditionals enclosing a node for fact
+//!   tagging (see the module docs for the encoding).
 
 use std::fs;
 use std::io;
@@ -36,6 +39,7 @@ use std::path::{Path, PathBuf};
 
 use strata_core::scan::Language;
 use strata_core::semantic_model::{attached_docs, file_doc_text};
+use strata_core::variant::Variant;
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
@@ -44,6 +48,7 @@ pub use crate::model::{
 };
 
 pub mod cfg;
+pub mod preproc;
 
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
@@ -225,6 +230,14 @@ impl CFile {
                 }
             })
             .collect()
+    }
+
+    /// The [`Variant`] under which `node`'s declarations hold, derived
+    /// from the preprocessor conditionals (`#if`/`#ifdef`/`#ifndef`/
+    /// `#elif`/`#else`) enclosing it — see [`preproc::variant_for`]
+    /// for the constraint encoding.
+    pub fn variant_for(&self, node: &Node) -> Variant {
+        preproc::variant_for(self, node)
     }
 }
 

@@ -44,6 +44,7 @@
 use strata_core::dataflow::{
     BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
 };
+use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{declarator_name, function_declarator_for, node_text, CFile};
@@ -64,11 +65,22 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
 /// Extract a CFG for every function definition in the file, in source
 /// order. The graph `name` is the bare declared name.
 pub fn function_graphs(file: &CFile) -> Vec<FunctionGraph> {
+    function_graphs_with_variants(file)
+        .into_iter()
+        .map(|(graph, _)| graph)
+        .collect()
+}
+
+/// Extract CFGs paired with the [`Variant`] constraints implied by the
+/// preprocessor conditionals enclosing each function (see
+/// [`super::preproc`]). Functions outside any conditional get the
+/// agnostic variant.
+pub fn function_graphs_with_variants(file: &CFile) -> Vec<(FunctionGraph, Variant)> {
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "function_definition" {
-            graphs.push(build_function(&file.source, node));
+            graphs.push((build_function(&file.source, node), file.variant_for(&node)));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -999,6 +1011,19 @@ int f(int x) {
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].variable, "a");
         assert!(!liveness(g).is_empty());
+    }
+
+    #[test]
+    fn graphs_carry_enclosing_preproc_variant() {
+        let f = parse_str(
+            "#ifdef LINUX_ONLY\nint f(void) {\n    return 0;\n}\n#endif\nint g(void) {\n    return 1;\n}\n",
+        );
+        let graphs = function_graphs_with_variants(&f);
+        assert_eq!(graphs.len(), 2);
+        let f_graph = graphs.iter().find(|(g, _)| g.name == "f").unwrap();
+        assert!(f_graph.1.features.contains("LINUX_ONLY"));
+        let g_graph = graphs.iter().find(|(g, _)| g.name == "g").unwrap();
+        assert!(g_graph.1.is_agnostic());
     }
 
     #[test]
