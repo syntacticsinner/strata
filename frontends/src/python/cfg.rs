@@ -16,6 +16,10 @@
 //!   `try`/`except`/`else`/`finally`, `with ... as`, `match`/`case`
 //! - `class` definitions: the name binds a definition; header
 //!   arguments and top-level body statements contribute uses
+//! - `def` statements (incl. `decorated_definition`s): the name binds
+//!   a definition; parameter defaults and parameter/return
+//!   annotations contribute uses — bodies stay unanalyzed (each
+//!   `def`/`lambda` still gets its own graph)
 //! - Function parameters (incl. defaults, annotations, `*args`/`**kwargs`)
 //!   are entry-block definitions; default values and annotations are
 //!   modeled as uses
@@ -35,7 +39,8 @@
 //!   expressions are uses, while bindings inside the body become
 //!   class attributes rather than local definitions.
 //!   Decorator expressions on `decorated_definition`s do contribute
-//!   uses (they evaluate at definition time)
+//!   uses (they evaluate at definition time), and the decorated
+//!   `def`/`class` binds its name like an undecorated statement
 //! - `try`/`except` is approximated at block granularity: an exception
 //!   may be raised at any statement, so handlers are reachable from
 //!   every block created inside the try body; `else` runs on normal
@@ -67,7 +72,7 @@ use super::{node_text, PythonFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
-    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def bodies are not analyzed; class bodies contribute creation-time uses (the class name binds a local def; body bindings become class attributes); decorator expressions contribute uses",
+    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def bodies are not analyzed; def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
     "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
@@ -304,12 +309,22 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             }
             "decorated_definition" => {
                 // Decorator expressions evaluate at definition time;
-                // the decorated `def`/`class` body stays unanalyzed.
+                // the decorated `def`/`class` then binds its name like
+                // an undecorated statement (bodies stay unanalyzed).
                 let uses = self.decorator_uses(node);
                 if !uses.is_empty() {
                     self.emit(Statement { uses, defs: vec![] });
                 }
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "function_definition" => self.gen_function_stmt(child),
+                        "class_definition" => self.gen_class(child),
+                        _ => {}
+                    }
+                }
             }
+            "function_definition" => self.gen_function_stmt(node),
             "class_definition" => self.gen_class(node),
             "type_alias_statement" => {
                 // `type X = T`: the RHS type expression's identifiers
@@ -800,6 +815,38 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         }
     }
 
+    /// Uses evaluated in the enclosing scope when a `def` executes:
+    /// parameter defaults and parameter/return annotations. The
+    /// function name and parameter names are bindings, not uses.
+    fn function_def_uses(&mut self, func: Node) -> Vec<VariableUse> {
+        let mut uses = Vec::new();
+        if let Some(params) = func.child_by_field_name("parameters") {
+            let mut cursor = params.walk();
+            for param in params.named_children(&mut cursor) {
+                uses.extend(self.param_parts(param).0);
+            }
+        }
+        if let Some(ret) = func.child_by_field_name("return_type") {
+            uses.extend(self.uses_of(ret));
+        }
+        uses
+    }
+
+    /// A `def` statement: the name binds the function object in this
+    /// scope; defaults and annotations evaluate at definition time.
+    /// The body stays unanalyzed — each `def` still gets its own
+    /// graph via [`function_graphs`].
+    fn gen_function_stmt(&mut self, func: Node) {
+        let uses = self.function_def_uses(func);
+        let mut defs = Vec::new();
+        if let Some(name) = func.child_by_field_name("name") {
+            if matches!(name.kind(), "identifier" | "keyword_identifier") {
+                defs.push(self.def(node_text(&name, self.source), pos_of(&name)));
+            }
+        }
+        self.emit(Statement { uses, defs });
+    }
+
     /// Decorator expressions on a `decorated_definition` evaluate at
     /// definition time in the enclosing scope.
     fn decorator_uses(&self, node: Node) -> Vec<VariableUse> {
@@ -870,7 +917,19 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 .child_by_field_name("right")
                 .map(|r| self.uses_of(r))
                 .unwrap_or_default(),
-            "decorated_definition" => self.decorator_uses(stmt),
+            "decorated_definition" => {
+                let mut uses = self.decorator_uses(stmt);
+                let mut cursor = stmt.walk();
+                for child in stmt.named_children(&mut cursor) {
+                    match child.kind() {
+                        "function_definition" => uses.extend(self.function_def_uses(child)),
+                        "class_definition" => uses.extend(self.class_stmt_uses(child)),
+                        _ => {}
+                    }
+                }
+                uses
+            }
+            "function_definition" => self.function_def_uses(stmt),
             "class_definition" => {
                 let mut uses = Vec::new();
                 if let Some(args) = stmt.child_by_field_name("superclasses") {
@@ -884,7 +943,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 }
                 uses
             }
-            "function_definition" | "import_statement" | "import_from_statement" => Vec::new(),
+            "import_statement" | "import_from_statement" => Vec::new(),
             _ => self.uses_of(stmt),
         }
     }
@@ -1446,9 +1505,52 @@ def f(x):
         let uses = all_uses(g);
         assert!(uses.contains(&"dec"), "uses: {uses:?}");
         assert!(uses.contains(&"C"), "uses: {uses:?}");
-        // The decorated `def inner` body stays unanalyzed: `pass`
-        // contributes nothing and the name binds no definition.
-        assert!(!all_defs(g).contains(&"inner"));
+        // The decorated `def inner` binds its name like an
+        // undecorated `def`; its body stays unanalyzed (`pass`
+        // contributes nothing).
+        assert!(all_defs(g).contains(&"inner"));
+    }
+
+    #[test]
+    fn def_statement_binds_name_and_def_time_uses() {
+        let f = parse_str(
+            "def default():\n    return 1\n\ndef f():\n    def inner(x=default(), y: int = 2) -> default:\n        pass\n    return inner\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        assert!(defs.contains(&"inner"), "defs: {defs:?}");
+        // Parameter names bind inside `inner`, not the enclosing
+        // scope; defaults and annotations are def-time uses.
+        assert!(!defs.contains(&"x") && !defs.contains(&"y"));
+        let uses = all_uses(g);
+        assert!(uses.contains(&"default"), "uses: {uses:?}");
+        assert!(uses.contains(&"int"), "uses: {uses:?}");
+        // `return inner` reaches the `def` binding.
+        use strata_core::dataflow::reaching_definitions;
+        let results = reaching_definitions(g);
+        let inner_uses: Vec<_> = results.iter().filter(|r| r.variable == "inner").collect();
+        assert!(inner_uses.iter().any(|u| !u.reaching.is_empty()));
+    }
+
+    #[test]
+    fn decorated_class_binds_name_and_header_uses() {
+        let f = parse_str(
+            "def dec(c):\n    return c\n\ndef f():\n    @dec\n    class C(Base, metaclass=Meta):\n        x = 1\n    return C\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        assert!(defs.contains(&"C"), "defs: {defs:?}");
+        let uses = all_uses(g);
+        assert!(
+            uses.contains(&"dec") && uses.contains(&"Base") && uses.contains(&"Meta"),
+            "uses: {uses:?}"
+        );
+        use strata_core::dataflow::reaching_definitions;
+        let results = reaching_definitions(g);
+        let c_uses: Vec<_> = results.iter().filter(|r| r.variable == "C").collect();
+        assert!(c_uses.iter().any(|u| !u.reaching.is_empty()));
     }
 
     #[test]
