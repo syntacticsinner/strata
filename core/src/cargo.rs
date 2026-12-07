@@ -19,8 +19,11 @@
 //! Membership in `members`/`exclude` is not verified, `package.workspace`
 //! path pointers are honored, member-side `features` union with the
 //! workspace entry's, and workspace `path` dependencies are re-rooted at
-//! the workspace directory. Deps that cannot be resolved keep
-//! [`DepSource::Workspace`].
+//! the workspace directory. Dependency renames (`alias = { package =
+//! "real", ... }`) are modeled via [`Dependency::package`]; for
+//! `workspace = true` deps the rename comes from the workspace entry
+//! (Cargo ignores a member-side `package` key there). Deps that cannot
+//! be resolved keep [`DepSource::Workspace`].
 //!
 //! Unknown keys are ignored rather than rejected: Cargo manifests evolve
 //! faster than this parser, and partial models are more useful than hard
@@ -100,8 +103,14 @@ pub enum DepSource {
 /// A single dependency entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
-    /// Crate name (the table key; renamed deps keep `package` in detail).
+    /// Dependency key — the local name the crate is imported under.
     pub name: String,
+    /// Actual package name when the entry renames the dependency
+    /// (`alias = { package = "real", ... }`); `None` when `name` is the
+    /// package name. For `workspace = true` deps this comes from the
+    /// `[workspace.dependencies]` entry — Cargo ignores a member-side
+    /// `package` key there (rust-lang/cargo#14673).
+    pub package: Option<String>,
     pub kind: DepKind,
     /// `cfg(...)` target triple/expression for target-specific tables.
     pub target: Option<String>,
@@ -569,6 +578,10 @@ fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
         dep.optional = dep.optional || ws_dep.optional;
         dep.features = features;
         dep.workspace_inherited = true;
+        // Cargo ignores a member-side `package` key on `workspace =
+        // true` deps and looks the entry up by table key only; the
+        // effective rename comes from the workspace entry.
+        dep.package = ws_dep.package.clone();
     }
 
     // `package.<field> = { workspace = true }` inherits
@@ -700,10 +713,14 @@ fn collect_deps(
     out: &mut Vec<Dependency>,
 ) {
     for (name, spec) in deps {
-        let (optional, features, source) = match spec {
-            toml::Value::String(req) => (false, Vec::new(), DepSource::Registry(req.clone())),
+        let (optional, package, features, source) = match spec {
+            toml::Value::String(req) => (false, None, Vec::new(), DepSource::Registry(req.clone())),
             toml::Value::Table(t) => {
                 let optional = t.get("optional").and_then(|v| v.as_bool()).unwrap_or(false);
+                let package = t
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 let features = t
                     .get("features")
                     .and_then(|v| v.as_array())
@@ -739,12 +756,13 @@ fn collect_deps(
                             .to_string(),
                     )
                 };
-                (optional, features, source)
+                (optional, package, features, source)
             }
             _ => continue,
         };
         out.push(Dependency {
             name: name.clone(),
+            package,
             kind,
             target: target.clone(),
             optional,
@@ -1264,6 +1282,103 @@ missing.workspace = true
         let missing = dep("missing");
         assert_eq!(missing.source, DepSource::Workspace);
         assert!(!missing.workspace_inherited);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn models_package_rename_key() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-ren-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "ren"
+version = "0.1.0"
+
+[dependencies]
+alias = { package = "real", version = "1.0" }
+plain = "2.0"
+"#,
+        )
+        .unwrap();
+
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        let alias = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "alias")
+            .expect("alias dep");
+        assert_eq!(alias.package.as_deref(), Some("real"));
+        assert_eq!(alias.source, DepSource::Registry("1.0".to_string()));
+        let plain = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "plain")
+            .expect("plain dep");
+        assert_eq!(plain.package, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_rename_comes_from_workspace_entry() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-wsren-{}", std::process::id()));
+        let app = dir.join("crates/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+myfoo = { package = "foo", path = "foo" }
+serde = "1.0"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+myfoo.workspace = true
+# Cargo ignores a member-side `package` on workspace deps; the
+# workspace entry's rename wins.
+serde = { workspace = true, package = "ignored" }
+"#,
+        )
+        .unwrap();
+
+        let model = parse_cargo_toml(&app.join("Cargo.toml")).unwrap();
+
+        // Workspace-side rename propagates to the inherited dep.
+        let myfoo = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "myfoo")
+            .expect("myfoo dep");
+        assert_eq!(myfoo.package.as_deref(), Some("foo"));
+        assert_eq!(
+            myfoo.source,
+            DepSource::Path(dir.join("foo").to_string_lossy().into_owned())
+        );
+        assert!(myfoo.workspace_inherited);
+
+        // Member-side `package` is ignored: serde's ws entry has no
+        // rename, so the dep records none.
+        let serde = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "serde")
+            .expect("serde dep");
+        assert_eq!(serde.package, None);
+        assert!(serde.workspace_inherited);
 
         std::fs::remove_dir_all(&dir).ok();
     }
