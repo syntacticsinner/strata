@@ -90,9 +90,14 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
   (`rust::cfg::function_variant` looked up via `RustFile::function_node`
   by symbol range; conflicts yield `cfg:unsatisfiable`), and C
   `call_edge` facts merge endpoint functions' preprocessor-conditional
-  variants (`CFile::variant_for` via `CFile::function_node`). Python
-  call edges and concept facts still rely on `--variant` or remain
-  agnostic.
+  variants (`CFile::variant_for` via `CFile::function_node`), and
+  `concept_classification` facts carry per-entity variants via
+  `cli::concepts::entity_variants` (Go file build variants; Rust
+  per-function `#[cfg]` plus file-level `#![cfg]` via
+  `rust::cfg::file_variant`; C per-function `c::preproc` variants).
+  Python call edges and Python concept entities still rely on
+  `--variant` or remain agnostic (Python has no
+  conditional-compilation analog).
 - Trade-off: exact queries are cheap string comparisons, while
   satisfiability queries scan the requested fact type and parse stored
   variants in Rust; an index on `variant` is the likely next step if

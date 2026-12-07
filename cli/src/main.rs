@@ -1142,13 +1142,14 @@ fn main() -> ExitCode {
             if engine_disabled(&cfg, "concepts") {
                 return ExitCode::SUCCESS;
             }
-            let classifications = match concepts::classify_repository(Path::new(&path)) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error classifying {}: {e}", path);
-                    return ExitCode::FAILURE;
-                }
-            };
+            let (classifications, entity_variants) =
+                match concepts::classify_repository(Path::new(&path)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("error classifying {}: {e}", path);
+                        return ExitCode::FAILURE;
+                    }
+                };
             if let Some(p) = &db_path {
                 match FactStore::open(Path::new(p)) {
                     Ok(store) => {
@@ -1156,6 +1157,7 @@ fn main() -> ExitCode {
                             &store,
                             &classifications,
                             &variant,
+                            &entity_variants,
                             cfg.as_ref(),
                         ) {
                             eprintln!("error storing facts: {e}");

@@ -70,7 +70,7 @@ fn vertical_slice_pipeline_end_to_end() {
     assert!(!results.is_empty(), "expected reaching-definition results");
 
     // 6. Concepts: classification produces all three verdicts.
-    let classifications = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, _) = concepts::classify_repository(&vs()).unwrap();
     let verdicts: Vec<Verdict> = classifications.iter().map(|c| c.verdict).collect();
     assert!(verdicts.contains(&Verdict::Match));
     assert!(verdicts.contains(&Verdict::Candidate));
@@ -104,7 +104,7 @@ fn vertical_slice_pipeline_end_to_end() {
 
 #[test]
 fn concept_verdicts_cover_positive_negative_and_ambiguous() {
-    let classifications = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, _) = concepts::classify_repository(&vs()).unwrap();
     let by_id = |id: &str| {
         classifications
             .iter()
@@ -135,9 +135,16 @@ fn fact_store_persists_pipeline_outputs() {
     let store = FactStore::open(Path::new(":memory:")).unwrap();
 
     // Persist real classifications from the fixture.
-    let classifications = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, entity_variants) = concepts::classify_repository(&vs()).unwrap();
     assert!(!classifications.is_empty());
-    concepts::store_classifications(&store, &classifications, &Variant::agnostic(), None).unwrap();
+    concepts::store_classifications(
+        &store,
+        &classifications,
+        &Variant::agnostic(),
+        &entity_variants,
+        None,
+    )
+    .unwrap();
     let stored = store.query_by_type("concept_classification").unwrap();
     assert_eq!(stored.len(), classifications.len());
     assert!(stored.iter().all(|f| matches!(
@@ -213,7 +220,7 @@ fn c_frontend_fixture_end_to_end() {
     assert_eq!(main_fn.signature, "int (void)");
 
     // Concepts/diff consume the canonical semantic model for C files.
-    let classifications = concepts::classify_repository(&root).unwrap();
+    let (classifications, _) = concepts::classify_repository(&root).unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:src/main.c::main"));
