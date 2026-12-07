@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Rust CFG closures: `rust::cfg::function_graphs_with_variants` also lowers each `closure_expression` into its own `FunctionGraph` named `<closure@LINE:COL>` paired with `function_variant` — `closure_parameters` children (bare patterns or typed `parameter`s) become entry defs via `pattern_defs`, block bodies lower via `gen_seq`, expression bodies contribute uses; async blocks/closures stay unanalyzed)
 2026-12-07 (C CFG case ranges: `c::cfg::gen_switch` emits uses for every non-statement child of a `case_statement`, so GNU `case lo ... hi` range tails (parsed as `ERROR` nodes) contribute their endpoint identifiers as label uses in the head block)
 2026-12-07 (Python CFG lambdas: `python::cfg::function_graphs` also lowers each named `lambda` node into its own `FunctionGraph` named `<lambda@LINE:COL>` — parameters are entry defs via `param_parts`, the single-expression body contributes uses; `:=` targets inside lambdas bind the enclosing scope and are not modeled; the anonymous `lambda` keyword token shares the node kind and is excluded via `is_named()`)
 2026-12-07 (Go CFG func literals: `go::cfg::function_graphs[_with_variants]` now also lowers each `func_literal` into its own `FunctionGraph` named `<func_literal@LINE:COL>` — parameters are entry defs, captured variables are uses without definitions, and literal interiors remain excluded from the enclosing function's uses)
