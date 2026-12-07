@@ -20,13 +20,18 @@
 //! - Generator expressions (`$<...>`), lists with `;` separators are
 //!   preserved as single strings; `ENV{...}` references are left
 //!   unexpanded.
-//! - `include()` files that exist on disk (resolved relative to the
-//!   including file's directory) and `add_subdirectory()` directories
-//!   containing a `CMakeLists.txt` are processed recursively; each file
-//!   is processed at most once (cycle guard via canonical paths).
+//! - `include()` files that exist on disk are processed recursively,
+//!   resolved relative to the including file's directory first and then
+//!   each entry of `CMAKE_MODULE_PATH` (semicolon-separated; relative
+//!   entries resolve against the including file's directory, matching
+//!   CMake's search order); `add_subdirectory()` directories
+//!   containing a `CMakeLists.txt` are processed the same way. Each
+//!   file is processed at most once (cycle guard via canonical paths).
 //!   Includes that don't resolve to a file (e.g. `find_package`
 //!   modules) are recorded but not followed. `module()` files are
-//!   ignored. Directory scopes are not modeled: subdirectory contents
+//!   ignored. `list(APPEND var ...)` updates variables
+//!   (semicolon-separated); other `list` subcommands are ignored.
+//!   Directory scopes are not modeled: subdirectory contents
 //!   merge into the parent's variable/target namespace (an
 //!   over-approximation, consistent with `if`/`foreach` handling).
 //! - Unknown commands are ignored.
@@ -212,8 +217,10 @@ fn process_file(
     Ok(())
 }
 
-/// Follow an `include(file)` reference when it resolves to a file
-/// relative to the including file's directory.
+/// Follow an `include(file)` reference. Resolution order matches
+/// CMake: the including file's directory first, then each entry of
+/// `CMAKE_MODULE_PATH` (semicolon-separated; relative entries resolve
+/// against the including file's directory). The first match wins.
 fn follow_include(
     model: &mut CMakeModel,
     dir: &Path,
@@ -223,7 +230,16 @@ fn follow_include(
     let expanded = model.expand(arg);
     let candidate = dir.join(&expanded);
     if candidate.is_file() {
-        process_file(&candidate, model, visited)?;
+        return process_file(&candidate, model, visited);
+    }
+    let module_path = model.variables.get("CMAKE_MODULE_PATH").cloned();
+    if let Some(module_path) = module_path {
+        for entry in module_path.split(';').filter(|e| !e.is_empty()) {
+            let candidate = dir.join(entry).join(&expanded);
+            if candidate.is_file() {
+                return process_file(&candidate, model, visited);
+            }
+        }
     }
     Ok(())
 }
@@ -428,6 +444,22 @@ fn apply_command(model: &mut CMakeModel, name: &str, args: &[String]) {
             if let Some(f) = args.first() {
                 let expanded = model.expand(f);
                 model.includes.push(expanded);
+            }
+        }
+        "list" => {
+            // `list(APPEND var items...)` is the common way to build
+            // semicolon-separated variables such as CMAKE_MODULE_PATH.
+            if args.len() >= 3 && args[0].eq_ignore_ascii_case("APPEND") {
+                let items = args[2..]
+                    .iter()
+                    .map(|a| model.expand(a))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                let entry = model.variables.entry(args[1].clone()).or_default();
+                if !entry.is_empty() && !items.is_empty() {
+                    entry.push(';');
+                }
+                entry.push_str(&items);
             }
         }
         "add_subdirectory" => {
@@ -665,6 +697,37 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         // a.cmake is included once from main and once from b.cmake, but
         // processed only once.
         assert_eq!(m.includes.iter().filter(|i| *i == "a.cmake").count(), 2);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn include_searches_cmake_module_path() {
+        let dir = temp_project("module-path");
+        fs::create_dir_all(dir.join("cmake")).unwrap();
+        fs::create_dir_all(dir.join("modules")).unwrap();
+        // helpers.cmake exists only under cmake/, reached via
+        // CMAKE_MODULE_PATH rather than the including dir.
+        fs::write(dir.join("cmake/helpers.cmake"), "set(HELPER yes)\n").unwrap();
+        // Local resolution wins over CMAKE_MODULE_PATH.
+        fs::write(dir.join("local.cmake"), "set(LOCAL yes)\n").unwrap();
+        fs::write(dir.join("cmake/local.cmake"), "set(WRONG yes)\n").unwrap();
+        let main = dir.join("CMakeLists.txt");
+        fs::write(
+            &main,
+            "project(x)\nset(CMAKE_MODULE_PATH cmake)\ninclude(helpers.cmake)\nlist(APPEND CMAKE_MODULE_PATH modules)\ninclude(local.cmake)\n",
+        )
+        .unwrap();
+
+        let m = parse_cmake(&main).unwrap();
+        assert_eq!(m.variables.get("HELPER").unwrap(), "yes");
+        // include() found ./local.cmake first; the module-path copy
+        // was never processed.
+        assert_eq!(m.variables.get("LOCAL").unwrap(), "yes");
+        assert!(!m.variables.contains_key("WRONG"));
+        assert_eq!(
+            m.variables.get("CMAKE_MODULE_PATH").unwrap(),
+            "cmake;modules"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
