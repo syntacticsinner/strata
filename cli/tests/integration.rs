@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use strata_cli::{concepts, diff};
 use strata_core::build;
 use strata_core::concepts::{QueryFilter, Verdict};
-use strata_core::dataflow::reaching_definitions;
+use strata_core::dataflow::{available_definitions, reaching_definitions};
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language};
 use strata_core::variant::Variant;
@@ -68,6 +68,11 @@ fn vertical_slice_pipeline_end_to_end() {
     let graphs = function_graphs(&lib);
     let results: Vec<_> = graphs.iter().flat_map(reaching_definitions).collect();
     assert!(!results.is_empty(), "expected reaching-definition results");
+    let avail: Vec<_> = graphs.iter().flat_map(available_definitions).collect();
+    assert!(
+        avail.iter().any(|b| !b.available_out.is_empty()),
+        "expected available-definition results"
+    );
 
     // 6. Concepts: classification produces all three verdicts.
     let (classifications, _) = concepts::classify_repository(&vs()).unwrap();
