@@ -50,6 +50,7 @@ Each decision record should contain:
 | [`project-type.md`](project-type.md) | Accepted | 2026-12-06 | Project type and Cargo workspace layout |
 | [`sample-project.md`](sample-project.md) | Accepted | 2026-12-06 | Sample project for the Phase 1 vertical slice |
 | [`per-project-config-file.md`](per-project-config-file.md) | Accepted | 2026-12-06 | Per-project `strata.toml` configuration file |
+| [`python-variant-agnostic.md`](python-variant-agnostic.md) | Accepted | 2026-12-07 | Python facts remain agnostically variant-tagged |
 
 ## Creating a decision record
 
