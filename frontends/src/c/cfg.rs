@@ -21,6 +21,9 @@
 //!   a `case_statement` without a value), `break`/`continue`,
 //!   `return`, `goto`/labels (labeled statements get entry blocks;
 //!   forward gotos resolve after the body)
+//! - Condition expressions (`if`/`for`/`while`/`do`-`while`) lower
+//!   `&&`, `||`, `!`, parentheses, and `?:` into short-circuit
+//!   blocks; other operators stay flat
 //! - Preprocessor conditionals inside bodies (`#if`/`#ifdef`/`#else`/
 //!   `#elif`) are descended into unconditionally — all branches parse
 //! - Function parameters (incl. pointer/array declarators) are
@@ -33,8 +36,10 @@
 //!   enclosing body
 //! - Type expressions (cast types, `sizeof(type)`, declaration
 //!   specifiers) are not modeled as uses; `sizeof(expr)` operands are
-//! - Ternary (`?:`), `&&`/`||`, and comma expressions are evaluated
-//!   straight-line — no short-circuit branching
+//! - `&&`/`||`/`!`/`?:` get short-circuit edges only in condition
+//!   position; in value position (initializers, call arguments,
+//!   `switch` discriminant) they are evaluated straight-line, as are
+//!   comma expressions everywhere
 //! - `switch` case values are evaluated in the head block; statements
 //!   before the first `case` run in the head; GNU `case lo ... hi`
 //!   ranges are not specially modeled — the `... hi` tail parses as an
@@ -64,7 +69,7 @@ use super::{declarator_name, function_declarator_for, node_text, CFile};
 pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "nested function definitions are separate scopes and are not part of the enclosing function",
     "type expressions are not modeled as uses",
-    "ternary, logical, and comma expressions are evaluated straight-line",
+    "&&, ||, !, and ?: get short-circuit edges in condition position only; elsewhere and comma expressions are evaluated straight-line",
     "switch case values are evaluated in the head block; statements before the first case run in the head",
     "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
@@ -393,28 +398,140 @@ impl<'a> CfgBuilder<'a> {
         self.emit(Statement { uses, defs });
     }
 
-    /// `if (cond) stmt [else stmt]` — the condition's
-    /// `parenthesized_expression` contributes uses; `else if` nests as
-    /// an `if_statement` inside `else_clause`.
+    /// Generate a condition expression as real control flow: `&&`,
+    /// `||`, `!`, parentheses, and `?:` split evaluation into blocks
+    /// with short-circuit edges to `tt` (truthy) / `ft` (falsy).
+    /// Every other expression emits flat uses/defs into the current
+    /// block and branches on its truthiness — the same approximation
+    /// as before for non-logical operators.
+    ///
+    /// `self.current` must be live on entry; it is left pointing at
+    /// the last-evaluated block (callers always overwrite it).
+    fn gen_cond(&mut self, node: Node, tt: usize, ft: usize) {
+        let Some(c) = self.current else { return };
+        match node.kind() {
+            "parenthesized_expression" => {
+                let mut cursor = node.walk();
+                let inner = node.named_children(&mut cursor).next();
+                match inner {
+                    Some(inner) => self.gen_cond(inner, tt, ft),
+                    None => {
+                        self.edge(c, tt);
+                        self.edge(c, ft);
+                    }
+                }
+            }
+            "binary_expression" => match logical_operator(node) {
+                Some("&&") => {
+                    // Left false skips the right operand entirely.
+                    let mid = self.new_block();
+                    match node.child_by_field_name("left") {
+                        Some(left) => self.gen_cond(left, mid, ft),
+                        None => {
+                            self.edge(c, tt);
+                            self.edge(c, ft);
+                        }
+                    }
+                    self.current = Some(mid);
+                    match node.child_by_field_name("right") {
+                        Some(right) => self.gen_cond(right, tt, ft),
+                        None => {
+                            self.edge(mid, tt);
+                            self.edge(mid, ft);
+                        }
+                    }
+                }
+                Some("||") => {
+                    // Left true skips the right operand entirely.
+                    let mid = self.new_block();
+                    match node.child_by_field_name("left") {
+                        Some(left) => self.gen_cond(left, tt, mid),
+                        None => {
+                            self.edge(c, tt);
+                            self.edge(c, ft);
+                        }
+                    }
+                    self.current = Some(mid);
+                    match node.child_by_field_name("right") {
+                        Some(right) => self.gen_cond(right, tt, ft),
+                        None => {
+                            self.edge(mid, tt);
+                            self.edge(mid, ft);
+                        }
+                    }
+                }
+                _ => {
+                    self.emit_expr_stmt(node);
+                    self.edge(c, tt);
+                    self.edge(c, ft);
+                }
+            },
+            "unary_expression" if is_logical_not(node) => {
+                // `!expr` swaps the truthy/falsy targets.
+                match node.child_by_field_name("argument") {
+                    Some(arg) => self.gen_cond(arg, ft, tt),
+                    None => {
+                        self.edge(c, tt);
+                        self.edge(c, ft);
+                    }
+                }
+            }
+            "conditional_expression" => {
+                // `cond ? cons : alt` in condition position: the
+                // condition picks which operand is evaluated, and the
+                // chosen operand's truthiness decides the branch.
+                let cons_b = self.new_block();
+                let alt_b = self.new_block();
+                match node.child_by_field_name("condition") {
+                    Some(cond) => self.gen_cond(cond, cons_b, alt_b),
+                    None => {
+                        self.edge(c, cons_b);
+                        self.edge(c, alt_b);
+                    }
+                }
+                self.current = Some(cons_b);
+                match node.child_by_field_name("consequence") {
+                    Some(cons) => self.gen_cond(cons, tt, ft),
+                    None => {
+                        self.edge(cons_b, tt);
+                        self.edge(cons_b, ft);
+                    }
+                }
+                self.current = Some(alt_b);
+                match node.child_by_field_name("alternative") {
+                    Some(alt) => self.gen_cond(alt, tt, ft),
+                    None => {
+                        self.edge(alt_b, tt);
+                        self.edge(alt_b, ft);
+                    }
+                }
+            }
+            _ => {
+                self.emit_expr_stmt(node);
+                self.edge(c, tt);
+                self.edge(c, ft);
+            }
+        }
+    }
+
+    /// `if (cond) stmt [else stmt]` — `gen_cond` lowers the condition
+    /// (including `&&`/`||`/`!`/`?:` short-circuit) into edges to the
+    /// then/else blocks; `else if` nests as an `if_statement` inside
+    /// `else_clause`.
     fn gen_if(&mut self, node: Node) {
         if self.current.is_none() {
             return;
         }
 
-        if let Some(cond) = node.child_by_field_name("condition") {
-            self.emit_expr_stmt(cond);
-        }
-        let Some(c) = self.current else { return };
-
         let join = self.new_block();
         let then_b = self.new_block();
-        self.edge(c, then_b);
-
         let alternative = node.child_by_field_name("alternative");
         let else_b = alternative.map(|_| self.new_block());
         let false_target = else_b.unwrap_or(join);
-        self.edge(c, false_target);
 
+        if let Some(cond) = node.child_by_field_name("condition") {
+            self.gen_cond(cond, then_b, false_target);
+        }
         self.current = Some(then_b);
         if let Some(cons) = node.child_by_field_name("consequence") {
             self.gen_node(cons);
@@ -459,13 +576,10 @@ impl<'a> CfgBuilder<'a> {
 
         self.edge(c, cond_b);
         self.current = Some(cond_b);
-        if let Some(cond) = node.child_by_field_name("condition") {
-            self.emit_expr_stmt(cond);
-            self.edge(cond_b, body_b);
-            self.edge(cond_b, done);
-        } else {
+        match node.child_by_field_name("condition") {
+            Some(cond) => self.gen_cond(cond, body_b, done),
             // Infinite loop: only `break` reaches `done`.
-            self.edge(cond_b, body_b);
+            None => self.edge(cond_b, body_b),
         }
 
         self.current = Some(body_b);
@@ -501,11 +615,13 @@ impl<'a> CfgBuilder<'a> {
 
         self.edge(c, cond_b);
         self.current = Some(cond_b);
-        if let Some(cond) = node.child_by_field_name("condition") {
-            self.emit_expr_stmt(cond);
+        match node.child_by_field_name("condition") {
+            Some(cond) => self.gen_cond(cond, body_b, done),
+            None => {
+                self.edge(cond_b, body_b);
+                self.edge(cond_b, done);
+            }
         }
-        self.edge(cond_b, body_b);
-        self.edge(cond_b, done);
 
         self.current = Some(body_b);
         self.break_stack.push(BreakCtx { target: done });
@@ -548,11 +664,13 @@ impl<'a> CfgBuilder<'a> {
         }
 
         self.current = Some(cond_b);
-        if let Some(cond) = node.child_by_field_name("condition") {
-            self.emit_expr_stmt(cond);
+        match node.child_by_field_name("condition") {
+            Some(cond) => self.gen_cond(cond, body_b, done),
+            None => {
+                self.edge(cond_b, body_b);
+                self.edge(cond_b, done);
+            }
         }
-        self.edge(cond_b, body_b);
-        self.edge(cond_b, done);
         self.current = Some(done);
     }
 
@@ -794,6 +912,32 @@ impl<'a> CfgBuilder<'a> {
         collect_uses(node, self.source, &mut out);
         out
     }
+}
+
+/// `&&`/`||` operator token of a `binary_expression`, if it is a
+/// logical operator (other binary operators stay flat).
+fn logical_operator(node: Node) -> Option<&'static str> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "&&" => return Some("&&"),
+            "||" => return Some("||"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `unary_expression` is logical negation `!` (other
+/// unary operators — `-`, `~`, `*`, `&`, `++`, `--` — are not).
+fn is_logical_not(node: Node) -> bool {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "!" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Node kinds that can appear as statements (or statement containers)
@@ -1339,5 +1483,158 @@ int f(int x) {
         let uses = all_uses(outer);
         assert!(uses.contains(&"inner"));
         assert!(uses.contains(&"x"));
+    }
+
+    /// First block whose statements use `var`.
+    fn block_using(g: &FunctionGraph, var: &str) -> usize {
+        g.blocks
+            .iter()
+            .position(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.uses.iter().any(|u| u.variable == var))
+            })
+            .unwrap_or_else(|| panic!("no block uses {var}"))
+    }
+
+    /// First block whose statements define `var` on source `row`.
+    fn block_defining_row(g: &FunctionGraph, var: &str, row: usize) -> usize {
+        g.blocks
+            .iter()
+            .position(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.defs.iter().any(|d| d.variable == var && d.pos.row == row))
+            })
+            .unwrap_or_else(|| panic!("no block defines {var} on row {row}"))
+    }
+
+    #[test]
+    fn and_condition_short_circuits_right_operand() {
+        let src = r#"
+int f(int la, int lb) {
+    int x = 0;
+    if (la && lb) { x = 1; }
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        let then_blk = block_defining_row(g, "x", 3);
+        // `lb` is evaluated in its own block, reached only from `la`'s
+        // truthy edge; `la`'s falsy edge bypasses it to the join.
+        assert_ne!(a_blk, b_blk);
+        assert!(g.blocks[a_blk].successors.contains(&b_blk));
+        assert!(g.blocks[b_blk].successors.contains(&then_blk));
+        // `x = 1` is not a direct successor of the `la` block.
+        assert!(!g.blocks[a_blk].successors.contains(&then_blk));
+    }
+
+    #[test]
+    fn or_condition_short_circuits_to_then() {
+        let src = r#"
+int f(int la, int lb) {
+    int x = 0;
+    if (la || lb) { x = 1; }
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        let then_blk = block_defining_row(g, "x", 3);
+        assert_ne!(a_blk, b_blk);
+        // `la` true skips `lb` entirely: the then-block is a direct
+        // successor of the `la` block.
+        assert!(g.blocks[a_blk].successors.contains(&then_blk));
+        assert!(g.blocks[a_blk].successors.contains(&b_blk));
+    }
+
+    #[test]
+    fn negated_and_condition_swaps_targets() {
+        let src = r#"
+int f(int la, int lb) {
+    int x = 0;
+    if (!(la && lb)) { x = 1; }
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let a_blk = block_using(g, "la");
+        let then_blk = block_defining_row(g, "x", 3);
+        // `la` false makes `!(la && lb)` true: the then-block is a
+        // direct successor of the `la` block (opposite of plain &&).
+        assert!(g.blocks[a_blk].successors.contains(&then_blk));
+    }
+
+    #[test]
+    fn ternary_condition_evaluates_both_arms() {
+        let src = r#"
+int f(int lc, int la, int lb) {
+    int x = 0;
+    if (lc ? la : lb) { x = 1; }
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let c_blk = block_using(g, "lc");
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        let then_blk = block_defining_row(g, "x", 3);
+        // The condition picks the arm; each arm's truthiness reaches
+        // the then-block.
+        assert_ne!(c_blk, a_blk);
+        assert_ne!(a_blk, b_blk);
+        assert_eq!(g.blocks[c_blk].successors.len(), 2);
+        assert!(g.blocks[c_blk].successors.contains(&a_blk));
+        assert!(g.blocks[c_blk].successors.contains(&b_blk));
+        assert!(g.blocks[a_blk].successors.contains(&then_blk));
+        assert!(g.blocks[b_blk].successors.contains(&then_blk));
+    }
+
+    #[test]
+    fn while_condition_short_circuits() {
+        let src = r#"
+int f(int la, int lb) {
+    int i = 0;
+    while (la && lb) { i++; }
+    return i;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        assert_ne!(a_blk, b_blk);
+        assert!(g.blocks[a_blk].successors.contains(&b_blk));
+        // Back edge: the `lb` block loops the body back to `la`.
+        assert!(g.blocks[b_blk].successors.iter().any(|&s| s <= b_blk));
+    }
+
+    #[test]
+    fn logical_operators_in_value_position_stay_flat() {
+        let src = r#"
+int f(int la, int lb) {
+    int x = la && lb;
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // Initializer is not condition position: both uses share one
+        // statement in one block.
+        let blk = block_using(g, "la");
+        assert_eq!(blk, block_using(g, "lb"));
     }
 }
