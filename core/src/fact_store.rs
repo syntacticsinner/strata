@@ -700,20 +700,44 @@ impl FactStore {
     /// Deletion is not variant-scoped: rerunning a producer on a source
     /// replaces facts stored under every variant for that scope.
     pub fn delete_for_source(&self, producer: &str, source: &str) -> SqliteResult<usize> {
-        let source = source.trim_end_matches('/');
-        let mut pattern = String::with_capacity(source.len() + 2);
-        for ch in source.chars() {
-            if matches!(ch, '%' | '_' | '\\') {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        pattern.push_str("/%");
+        let (source, pattern) = source_scope_params(source);
         self.conn.execute(
             "DELETE FROM facts
              WHERE producer = ?1
                AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')",
             params![producer, source, pattern],
+        )
+    }
+
+    /// Variant-scoped counterpart of [`FactStore::delete_for_source`]:
+    /// deletes only facts whose stored variant equals `variant`'s
+    /// canonical string. Rows with no variant tag (stores written
+    /// before the variant column existed) match only the agnostic
+    /// variant, mirroring [`FactStore::query_by_type_for_variant`].
+    ///
+    /// Use this for producers that emit facts under a single variant
+    /// per run — e.g. `version-detection` stores under the invocation
+    /// variant — so rerunning under one variant preserves facts stored
+    /// under others. Producers that regenerate every variant a scope
+    /// can produce on each run (data-flow analyses, call graphs,
+    /// concept classification) must keep [`FactStore::delete_for_source`],
+    /// which also clears variant tags the current run no longer
+    /// produces.
+    pub fn delete_for_source_and_variant(
+        &self,
+        producer: &str,
+        source: &str,
+        variant: &Variant,
+    ) -> SqliteResult<usize> {
+        let (source, pattern) = source_scope_params(source);
+        let canonical = variant.to_canonical_string();
+        let agnostic = Variant::agnostic().to_canonical_string();
+        self.conn.execute(
+            "DELETE FROM facts
+             WHERE producer = ?1
+               AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')
+               AND (variant = ?4 OR (variant IS NULL AND ?4 = ?5))",
+            params![producer, source, pattern, canonical, agnostic],
         )
     }
 
@@ -1236,6 +1260,22 @@ impl FactStore {
             _ => Err(format!("unknown fact type: {}", fact_type)),
         }
     }
+}
+
+/// `(exact source, LIKE pattern)` pair for source-scoped deletes:
+/// exact match for file sources, `source/%` prefix match for
+/// directory sources, with LIKE wildcards escaped.
+fn source_scope_params(source: &str) -> (String, String) {
+    let source = source.trim_end_matches('/');
+    let mut pattern = String::with_capacity(source.len() + 2);
+    for ch in source.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push_str("/%");
+    (source.to_string(), pattern)
 }
 
 #[cfg(test)]
@@ -2340,5 +2380,84 @@ mod tests {
         let deleted = store.delete_for_source("p", "weird%dir").unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(store.query_by_type("file").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_for_source_and_variant_scopes_by_variant() {
+        let store = temp_store();
+        let linux = Variant::platform("linux");
+        let windows = Variant::platform("windows");
+        store
+            .insert_with_variant(&file_fact("src/lib.rs", "p"), &linux)
+            .unwrap();
+        store
+            .insert_with_variant(&file_fact("src/lib.rs", "p"), &windows)
+            .unwrap();
+        store
+            .insert_with_variant(&file_fact("src/lib.rs", "p"), &Variant::agnostic())
+            .unwrap();
+        store
+            .insert_with_variant(&file_fact("src/other.rs", "p"), &linux)
+            .unwrap();
+        store
+            .insert(&file_fact("src/lib.rs", "other-producer"))
+            .unwrap();
+
+        let deleted = store
+            .delete_for_source_and_variant("p", "src/lib.rs", &linux)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        // Same-source rows under other variants survive, as do
+        // descendants of the source and other producers' rows.
+        assert_eq!(
+            store
+                .query_by_type_for_variant("file", &linux)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_by_type_for_variant("file", &windows)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_by_type_for_variant("file", &Variant::agnostic())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn delete_for_source_and_variant_agnostic_matches_untagged_rows() {
+        let store = temp_store();
+        // A row written before the variant column existed has variant
+        // NULL; it counts as agnostic, mirroring
+        // query_by_type_for_variant.
+        store
+            .conn
+            .execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, created_at)
+                 VALUES ('file', '{}', 'src/lib.rs', 'p', NULL, '[]', NULL, NULL, NULL, 0)",
+                [],
+            )
+            .unwrap();
+        store
+            .insert_with_variant(&file_fact("src/lib.rs", "p"), &Variant::platform("linux"))
+            .unwrap();
+
+        let deleted = store
+            .delete_for_source_and_variant("p", "src/lib.rs", &Variant::agnostic())
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let remaining: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 }
