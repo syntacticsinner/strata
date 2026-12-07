@@ -15,8 +15,8 @@
 //! `[workspace]` tables for a root package), and `package.<field> =
 //! { workspace = true }` inherits `[workspace.package].<field>` —
 //! `version`, `edition`, and `rust-version` get dedicated fields, and
-//! any other string-valued field lands in
-//! [`CargoModel::package_inherited`].
+//! any other field lands in [`CargoModel::package_inherited`] (strings
+//! verbatim; arrays/tables/scalars rendered).
 //! Membership in `members`/`exclude` is not verified, `package.workspace`
 //! path pointers are honored, member-side `features` union with the
 //! workspace entry's, and workspace `path` dependencies are re-rooted at
@@ -147,10 +147,10 @@ pub struct CargoModel {
     /// inherited from `[workspace.package]`).
     pub package_edition: Option<String>,
     pub package_rust_version: Option<String>,
-    /// Other `package.<field> = { workspace = true }` fields resolved to
-    /// string values from `[workspace.package]` (e.g. `license`,
-    /// `repository`, `description`). Non-string workspace values are
-    /// not modeled.
+    /// Other `package.<field> = { workspace = true }` fields resolved
+    /// from `[workspace.package]` (e.g. `license`, `repository`,
+    /// `description`); non-string values are rendered (arrays/inline
+    /// tables/scalars) via [`render_value`].
     pub package_inherited: BTreeMap<String, String>,
     /// `[workspace] members` globs, when present.
     pub workspace_members: Vec<String>,
@@ -643,8 +643,8 @@ fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
             if !is_inherited {
                 continue;
             }
-            if let Some(s) = ws_pkg.get(key).and_then(|v| v.as_str()) {
-                model.package_inherited.insert(key.clone(), s.to_string());
+            if let Some(v) = ws_pkg.get(key) {
+                model.package_inherited.insert(key.clone(), render_value(v));
             }
         }
     }
@@ -710,6 +710,24 @@ fn workspace_manifest_path(model: &CargoModel, member: &toml::Value) -> Option<P
         if !dir.pop() {
             return None;
         }
+    }
+}
+
+/// Render a `[workspace.package]` value for
+/// [`CargoModel::package_inherited`]: strings verbatim, arrays and
+/// tables in TOML-ish inline form, scalars via `Display`.
+fn render_value(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Array(items) => {
+            let rendered: Vec<String> = items.iter().map(|i| i.to_string()).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        toml::Value::Table(table) => {
+            let rendered: Vec<String> = table.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+            format!("{{ {} }}", rendered.join(", "))
+        }
+        other => other.to_string(),
     }
 }
 
@@ -1264,8 +1282,8 @@ missing.workspace = true
         assert_eq!(model.package_version.as_deref(), Some("9.9.9"));
         assert_eq!(model.package_edition.as_deref(), Some("2021"));
         assert_eq!(model.package_rust_version.as_deref(), Some("1.80"));
-        // String-valued workspace.package fields are inherited verbatim;
-        // non-string values (keywords array, publish bool) are skipped.
+        // Workspace.package fields are inherited; strings verbatim,
+        // non-string values rendered (keywords array, publish bool).
         assert_eq!(
             model.package_inherited.get("license").map(String::as_str),
             Some("Apache-2.0")
@@ -1277,8 +1295,14 @@ missing.workspace = true
                 .map(String::as_str),
             Some("workspace crate")
         );
-        assert!(!model.package_inherited.contains_key("keywords"));
-        assert!(!model.package_inherited.contains_key("publish"));
+        assert_eq!(
+            model.package_inherited.get("keywords").map(String::as_str),
+            Some(r#"["a", "b"]"#)
+        );
+        assert_eq!(
+            model.package_inherited.get("publish").map(String::as_str),
+            Some("false")
+        );
 
         let dep = |name: &str| {
             model
