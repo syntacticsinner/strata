@@ -560,14 +560,105 @@ fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Run classification over `root` and return all classifications.
-pub fn classify_repository(root: &Path) -> io::Result<Vec<Classification>> {
+/// Run classification over `root` and return all classifications plus
+/// the per-entity build [`Variant`]s used to tag stored facts.
+pub fn classify_repository(
+    root: &Path,
+) -> io::Result<(Vec<Classification>, BTreeMap<String, Variant>)> {
     let ctx = load_context(root)?;
     let profiles = build_profiles(&ctx);
-    Ok(concepts::classify(
-        &concepts::builtin_definitions(),
-        &profiles,
-    ))
+    let classifications = concepts::classify(&concepts::builtin_definitions(), &profiles);
+    let variants = entity_variants(&ctx);
+    Ok((classifications, variants))
+}
+
+/// Per-entity [`Variant`]s for `concept_classification` facts, keyed by
+/// entity id (`file:{rel}` / `function:{rel}::{name}[#{row}]`).
+///
+/// Go entities carry the file's `//go:build`/filename variant; Rust
+/// function entities carry their `#[cfg]` variant and file entities the
+/// file-level `#![cfg]` variant; C function entities carry their
+/// preprocessor-conditional variant. File entities in Rust/C and all
+/// Python entities are agnostic (conditional compilation is
+/// per-function there). Only non-agnostic variants are recorded;
+/// absent keys are treated as agnostic at storage time.
+pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
+    let mut out = BTreeMap::new();
+    for file in &ctx.repo.files {
+        let abs = &file.absolute_path;
+        let rel = &file.path;
+        match file.language {
+            Language::Go => {
+                let Ok(f) = GoFile::parse(abs) else {
+                    continue;
+                };
+                let v = f.build_variant();
+                if v.is_agnostic() {
+                    continue;
+                }
+                out.insert(format!("file:{rel}"), v.clone());
+                for_each_function_entity(rel, &f.symbols(), |id, _| {
+                    out.insert(id, v.clone());
+                });
+            }
+            Language::Rust => {
+                let Ok(f) = RustFile::parse(abs) else {
+                    continue;
+                };
+                let fv = strata_frontends::rust::cfg::file_variant(&f);
+                if !fv.is_agnostic() {
+                    out.insert(format!("file:{rel}"), fv);
+                }
+                let symbols = f.symbols();
+                for_each_function_entity(rel, &symbols, |id, sym| {
+                    if let Some(node) = f.function_node(&sym.range) {
+                        let v = strata_frontends::rust::cfg::function_variant(&f, &node);
+                        if !v.is_agnostic() {
+                            out.insert(id, v);
+                        }
+                    }
+                });
+            }
+            Language::C => {
+                let Ok(f) = CFile::parse(abs) else {
+                    continue;
+                };
+                let symbols = f.symbols();
+                for_each_function_entity(rel, &symbols, |id, sym| {
+                    if let Some(node) = f.function_node(&sym.range) {
+                        let v = f.variant_for(&node);
+                        if !v.is_agnostic() {
+                            out.insert(id, v);
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Invoke `f` once per function entity id in `rel`, replicating the
+/// `function:{rel}::{name}[#{row}]` dedup scheme used by
+/// [`build_profiles`]. `sym` is the matched function symbol.
+fn for_each_function_entity(
+    rel: &str,
+    symbols: &[strata_core::semantic_model::Symbol],
+    mut f: impl FnMut(String, &strata_core::semantic_model::Symbol),
+) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for sym in symbols.iter().filter(|s| s.kind == SymbolKind::Function) {
+        let base = format!("function:{rel}::{}", sym.name);
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let id = if *count == 1 {
+            base
+        } else {
+            format!("{base}#{}", sym.range.start_row)
+        };
+        f(id, sym);
+    }
 }
 
 /// Serialize a classification's evidence detail for fact storage.
@@ -731,14 +822,17 @@ pub fn print_query_results(results: &[QueryResult], show_source: bool) {
     }
 }
 
-/// Store classifications as facts in the given fact store, tagged with
-/// `variant`. When `config` is present, its path and content fingerprint
-/// are recorded in each fact's provenance assumptions, since the config
-/// influenced file selection.
+/// Store classifications as facts in the given fact store. Each
+/// classification's entity variant (from `entity_variants`) is conjoined
+/// with `variant`; entities whose constraints conflict with the
+/// invocation variant are skipped. When `config` is present, its path
+/// and content fingerprint are recorded in each fact's provenance
+/// assumptions, since the config influenced file selection.
 pub fn store_classifications(
     store: &FactStore,
     classifications: &[Classification],
     variant: &Variant,
+    entity_variants: &BTreeMap<String, Variant>,
     config: Option<&ProjectConfig>,
 ) -> Result<(), rusqlite::Error> {
     for c in classifications {
@@ -746,6 +840,13 @@ pub fn store_classifications(
         if let Some(cfg) = config {
             provenance.assumptions.push(cfg.provenance_assumption());
         }
+        let entity_v = entity_variants
+            .get(&c.entity.id)
+            .cloned()
+            .unwrap_or_default();
+        let Some(fact_variant) = variant.merge(&entity_v) else {
+            continue;
+        };
         store.insert_with_variant(
             &Fact::ConceptClassification {
                 concept: c.concept.clone(),
@@ -757,7 +858,7 @@ pub fn store_classifications(
                 evidence: evidence_json(c),
                 provenance,
             },
-            variant,
+            &fact_variant,
         )?;
     }
     Ok(())
@@ -780,7 +881,7 @@ mod tests {
 
     #[test]
     fn classifies_fixture_entities() {
-        let cs = classify_repository(&fixture()).unwrap();
+        let (cs, _) = classify_repository(&fixture()).unwrap();
 
         // The Rust transform function is the clearest data transformer.
         let c = verdict_of(&cs, "function:app/src/lib.rs::transform_record");
@@ -813,7 +914,7 @@ mod tests {
 
     #[test]
     fn evidence_is_explainable() {
-        let cs = classify_repository(&fixture()).unwrap();
+        let (cs, _) = classify_repository(&fixture()).unwrap();
         let c = verdict_of(&cs, "function:app/src/lib.rs::transform_record");
         // Required evidence names the matched role predicate.
         assert!(c
@@ -999,5 +1100,69 @@ mod tests {
             .find(|p| p.entity.id == "file:scripts/report.py")
             .unwrap();
         assert!(report.doc.contains("Summarize"));
+    }
+
+    #[test]
+    fn entity_variants_cover_go_rust_and_c() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata-concepts-var-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("gated.go"),
+            "//go:build linux\n\npackage p\n\nfunc gated() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("gated.rs"),
+            "#[cfg(unix)]\nfn gated() {}\nfn plain() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("moduled.rs"), "#![cfg(unix)]\nfn inner() {}\n").unwrap();
+        std::fs::write(
+            dir.join("gated.c"),
+            "#ifdef LINUX\nint gated(void) { return 0; }\n#endif\nint plain(void) { return 1; }\n",
+        )
+        .unwrap();
+
+        let ctx = load_context(&dir).unwrap();
+        let v = entity_variants(&ctx);
+
+        // Go: file-level build variant applies to file and function
+        // entities alike.
+        assert_eq!(
+            v.get("file:gated.go").and_then(|x| x.platform.as_deref()),
+            Some("linux")
+        );
+        assert_eq!(
+            v.get("function:gated.go::gated")
+                .and_then(|x| x.platform.as_deref()),
+            Some("linux")
+        );
+        // Rust: per-function #[cfg] atoms; ungated entities absent.
+        assert!(v
+            .get("function:gated.rs::gated")
+            .is_some_and(|x| x.features.contains("unix")));
+        assert!(!v.contains_key("function:gated.rs::plain"));
+        assert!(!v.contains_key("file:gated.rs"));
+        // Rust file-level `#![cfg]` tags the file entity (and is also
+        // part of each function's variant via the ancestor walk).
+        assert!(v
+            .get("file:moduled.rs")
+            .is_some_and(|x| x.features.contains("unix")));
+        assert!(v
+            .get("function:moduled.rs::inner")
+            .is_some_and(|x| x.features.contains("unix")));
+        // C: per-function preprocessor atoms.
+        assert!(v
+            .get("function:gated.c::gated")
+            .is_some_and(|x| x.features.contains("LINUX")));
+        assert!(!v.contains_key("function:gated.c::plain"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

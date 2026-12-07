@@ -80,6 +80,14 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
     graphs
 }
 
+/// The [`Variant`] constraints applying file-wide: inner `#![cfg]`
+/// attributes on the `source_file` root (crate roots and `mod` files).
+/// Per-function and per-item `#[cfg]` gates are not included — see
+/// [`function_variant`].
+pub fn file_variant(file: &RustFile) -> Variant {
+    function_variant(file, &file.tree.root_node())
+}
+
 /// The [`Variant`] constraints implied by a `function_item` node's
 /// `#[cfg]` attributes — including `cfg`s on enclosing items,
 /// `cfg_attr`-applied `cfg`s (guard not modeled), and inner `#![cfg]`
