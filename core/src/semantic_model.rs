@@ -98,8 +98,9 @@ pub struct Symbol {
     /// Kind-specific detail (impl self type, use path, etc.).
     pub detail: String,
     /// Semantic signature: normalized parameter/return type text for
-    /// functions, the detail text for other kinds, empty when unknown.
-    /// Whitespace is collapsed so it is stable across formatting changes.
+    /// functions, declared type text for variables/constants when the
+    /// frontend records it, empty when unknown. Whitespace is collapsed
+    /// so it is stable across formatting changes.
     pub signature: String,
 }
 

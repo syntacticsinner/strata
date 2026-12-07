@@ -384,6 +384,10 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             } else {
                 SymbolKind::Variable
             };
+            let signature = node
+                .child_by_field_name("type")
+                .map(|n| normalize_ws(node_text(&n, source)))
+                .unwrap_or_default();
             let mut cursor = node.walk();
             for name in node.children_by_field_name("name", &mut cursor) {
                 let name_text = node_text(&name, source).to_string();
@@ -395,7 +399,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     kind,
                     range: range_of(&name),
                     detail: String::new(),
-                    signature: String::new(),
+                    signature: signature.clone(),
                 });
             }
         }
@@ -638,7 +642,7 @@ mod tests {
 
     #[test]
     fn emits_one_symbol_per_const_and_var_name() {
-        let src = "package p\n\nconst (\n\ta = 1\n\tb, c = 2, 3\n)\nvar d, e int\n";
+        let src = "package p\n\nconst (\n\ta = 1\n\tb, c = 2, 3\n\ttyped int = 4\n)\nvar d, e int\nvar f = \"x\"\n";
         let f = GoFile::parse_str(PathBuf::from("t.go"), src.to_string());
         let symbols = f.symbols();
         let names: Vec<_> = symbols
@@ -649,8 +653,22 @@ mod tests {
         assert!(names.contains(&("a", SymbolKind::Const)));
         assert!(names.contains(&("b", SymbolKind::Const)));
         assert!(names.contains(&("c", SymbolKind::Const)));
+        assert!(names.contains(&("typed", SymbolKind::Const)));
         assert!(names.contains(&("d", SymbolKind::Variable)));
         assert!(names.contains(&("e", SymbolKind::Variable)));
+        assert!(names.contains(&("f", SymbolKind::Variable)));
+
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("typed"), "int");
+        assert_eq!(signature_of("d"), "int");
+        assert_eq!(signature_of("e"), "int");
+        assert_eq!(signature_of("f"), "");
     }
 
     #[test]
