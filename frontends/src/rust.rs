@@ -261,6 +261,26 @@ impl RustFile {
             })
             .collect()
     }
+
+    /// The `function_item` node spanning `range` — as reported by
+    /// [`FunctionCalls::range`] or a function [`Symbol::range`] — or
+    /// `None` when no such node exists.
+    pub fn function_node(&self, range: &TextRange) -> Option<Node<'_>> {
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "function_item"
+                && node.start_byte() == range.start_byte
+                && node.end_byte() == range.end_byte
+            {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        None
+    }
 }
 
 /// Depth-first collection of `call_expression` nodes. Nested items

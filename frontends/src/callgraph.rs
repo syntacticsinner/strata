@@ -51,10 +51,12 @@ pub struct CallEdge {
     pub row: usize,
     pub col: usize,
     /// Configuration constraints under which this edge holds, derived
-    /// from the caller's and (when resolved) callee's file/function
-    /// build constraints. Go edges merge the endpoint files'
-    /// `//go:build`/filename variants; other producers currently leave
-    /// this agnostic (per-function derivation is follow-up work).
+    /// from the caller's and (when resolved) callee's build
+    /// constraints: Rust edges merge the endpoint functions' `#[cfg]`
+    /// variants, Go edges merge the endpoint files' `//go:build`/
+    /// filename variants, and C edges merge the endpoint functions'
+    /// preprocessor-conditional variants. Python edges remain agnostic.
+    /// Conflicting endpoint constraints yield an unsatisfiable atom.
     pub variant: Variant,
 }
 
@@ -198,10 +200,26 @@ impl RustProject {
                             }
                         }
                     };
-                    let (callee, callee_file) = match resolved {
-                        Some((file, entity)) => (Some(entity_id(&file, &entity)), Some(file)),
-                        None => (None, None),
+                    let (callee, callee_file, callee_entity) = match resolved {
+                        Some((file, entity)) => {
+                            (Some(entity_id(&file, &entity)), Some(file), Some(entity))
+                        }
+                        None => (None, None, None),
                     };
+                    // An edge holds only where both endpoint functions
+                    // are compiled; unresolved edges depend on the
+                    // caller alone.
+                    let caller_variant = file
+                        .function_node(&caller.range)
+                        .map(|n| crate::rust::cfg::function_variant(file, &n))
+                        .unwrap_or_default();
+                    let callee_variant = match (&callee_file, &callee_entity) {
+                        (Some(cf), Some(ce)) => entity_variant(&self.files, cf, ce),
+                        _ => Variant::agnostic(),
+                    };
+                    let edge_variant = caller_variant
+                        .merge(&callee_variant)
+                        .unwrap_or_else(|| Variant::agnostic().with_feature("cfg:unsatisfiable"));
                     graph.edges.push(CallEdge {
                         caller: caller_id.clone(),
                         caller_file: path.clone(),
@@ -210,7 +228,7 @@ impl RustProject {
                         callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
-                        variant: Variant::agnostic(),
+                        variant: edge_variant,
                     });
                 }
             }
@@ -360,6 +378,21 @@ fn function_entity(files: &BTreeMap<PathBuf, RustFile>, file: &Path, name: &str)
         .into_iter()
         .find(|f| f.name == name)
         .map(|f| f.entity)
+}
+
+/// The `#[cfg]`-derived [`Variant`] of function entity `entity` in
+/// `file`, or the agnostic variant when the entity or its function
+/// node cannot be found.
+fn entity_variant(files: &BTreeMap<PathBuf, RustFile>, file: &Path, entity: &str) -> Variant {
+    let Some(rust_file) = files.get(file) else {
+        return Variant::agnostic();
+    };
+    file_functions(rust_file)
+        .into_iter()
+        .find(|f| f.entity == entity)
+        .and_then(|f| rust_file.function_node(&f.range))
+        .map(|node| crate::rust::cfg::function_variant(rust_file, &node))
+        .unwrap_or_default()
 }
 
 /// Remove turbofish generic arguments (`::<T>`) from a call path so
@@ -560,5 +593,45 @@ fn caller() { make(); }
         assert_eq!(strip_generics("foo::<u8>"), "foo");
         assert_eq!(strip_generics("Vec::<T>::new"), "Vec::new");
         assert_eq!(strip_generics("a::b::c"), "a::b::c");
+    }
+
+    #[test]
+    fn edges_carry_merged_cfg_variants() {
+        let dir = std::env::temp_dir().join(format!("strata-cg-var-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            r#"
+#[cfg(unix)]
+fn gated() { plain(); }
+
+#[cfg(windows)]
+fn winonly() {}
+
+fn plain() {}
+
+fn caller() { gated(); winonly(); plain(); missing(); }
+"#,
+        )
+        .unwrap();
+        let project = RustProject::load(&dir.join("lib.rs")).unwrap();
+        let graph = project.call_graph();
+
+        // Ungated caller -> gated callee: callee's cfg atoms.
+        let e = edge(&graph, "lib.rs::caller", "gated");
+        assert!(e.variant.features.contains("unix"));
+        // Ungated caller -> windows-gated callee.
+        let e = edge(&graph, "lib.rs::caller", "winonly");
+        assert!(e.variant.features.contains("windows"));
+        // Gated caller -> ungated callee: caller's cfg atoms.
+        let e = edge(&graph, "lib.rs::gated", "plain");
+        assert!(e.variant.features.contains("unix"));
+        // Ungated -> ungated stays agnostic; unresolved -> caller only.
+        let e = edge(&graph, "lib.rs::caller", "plain");
+        assert!(e.variant.is_agnostic());
+        let e = edge(&graph, "lib.rs::caller", "missing");
+        assert!(e.variant.is_agnostic());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
