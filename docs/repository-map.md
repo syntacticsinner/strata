@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (C CFG goto/labels: `c::cfg` models `goto`/labeled statements — labels get entry blocks, forward gotos resolve post-body via `pending_gotos`, dead-code labels revive only when goto-targeted; `gen_seq`/`gen_case` no longer stop scanning at dead fallthrough; `goto_statement` added to `is_statement_kind`)
 2026-12-07 (Rust CFG labeled break/continue: `'a:` loop labels register break/continue targets via `rust::cfg::label_targets`/`register_loop_label`; `break 'a`/`continue 'a` resolve to the enclosing labeled loop with nearest-loop fallback for invalid labels; `label` subtrees no longer leak identifiers as uses)
 2026-12-07 (Go CFG labeled break/continue: `go::cfg` resolves `break L`/`continue L` to the enclosing labeled `for`/`switch`/`select`'s exit/continue blocks via `label_targets`/`pending_label`; invalid label uses fall back to innermost binding)
 2026-12-07 (fact store `idx_producer_source` composite index on `(producer, source)` backing `delete_for_source` invalidation deletes)
