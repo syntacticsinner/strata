@@ -49,6 +49,8 @@ fn usage() -> ! {
     );
     eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h> [--db <path>] [--callers-of NAME] [--variant JSON]");
     eprintln!("                           build the call graph and print call edges");
+    eprintln!("  callers <facts.db> <entity>   print stored callers of an entity");
+    eprintln!("  callees <facts.db> <entity>   print stored callees of an entity");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           classify repository entities against built-in concepts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
@@ -1170,6 +1172,38 @@ fn main() -> ExitCode {
                 }
             }
             calls::print_call_graph(path, &graph, callers_of.as_deref());
+            ExitCode::SUCCESS
+        }
+        Some(cmd @ ("callers" | "callees")) => {
+            let callers = cmd == "callers";
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let Some(entity) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            let store = match FactStore::open(Path::new(&db)) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let edges = match if callers {
+                store.callers_of(&entity)
+            } else {
+                store.callees_of(&entity)
+            } {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("error querying fact store {db}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            calls::print_stored_call_edges(&entity, &edges, callers);
             ExitCode::SUCCESS
         }
         Some("concepts") => {
