@@ -124,6 +124,21 @@ pub enum Fact {
         available_out: Vec<String>,
         provenance: Provenance,
     },
+    /// An available-definitions analysis result for one basic block:
+    /// definition sites reaching block entry/exit on every path.
+    AvailableDefinitions {
+        /// Analysis that produced this fact (e.g., "available-definitions").
+        analysis: String,
+        /// Function containing the block.
+        function: String,
+        /// Block index within the function CFG.
+        block: usize,
+        /// Definitions available at block entry.
+        available_in: Vec<DefSite>,
+        /// Definitions available at block exit.
+        available_out: Vec<DefSite>,
+        provenance: Provenance,
+    },
     /// A dead-store analysis result: a definition whose value is never
     /// used on any path before being overwritten or going out of scope.
     DeadStore {
@@ -390,6 +405,33 @@ impl FactStore {
                     "block": block,
                     "available_in": available_in,
                     "available_out": available_out
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::AvailableDefinitions {
+                analysis,
+                function,
+                block,
+                available_in,
+                available_out,
+                provenance,
+            } => (
+                "available_definitions",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "block": block,
+                    "available_in": available_in.iter().map(|d| serde_json::json!({
+                        "variable": d.variable,
+                        "row": d.row,
+                        "col": d.col
+                    })).collect::<Vec<_>>(),
+                    "available_out": available_out.iter().map(|d| serde_json::json!({
+                        "variable": d.variable,
+                        "row": d.row,
+                        "col": d.col
+                    })).collect::<Vec<_>>()
                 })
                 .to_string(),
                 provenance,
@@ -899,6 +941,41 @@ impl FactStore {
                     provenance,
                 })
             }
+            "available_definitions" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse available_definitions fact: {}", e))?;
+                let sites = |key: &str| -> Result<Vec<DefSite>, String> {
+                    value[key]
+                        .as_array()
+                        .ok_or_else(|| format!("missing {key}"))?
+                        .iter()
+                        .map(|v| {
+                            Ok(DefSite {
+                                variable: v["variable"]
+                                    .as_str()
+                                    .ok_or("site missing variable")?
+                                    .to_string(),
+                                row: v["row"].as_u64().ok_or("site missing row")? as usize,
+                                col: v["col"].as_u64().ok_or("site missing col")? as usize,
+                            })
+                        })
+                        .collect()
+                };
+                Ok(Fact::AvailableDefinitions {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    block: value["block"].as_u64().ok_or("missing block")? as usize,
+                    available_in: sites("available_in")?,
+                    available_out: sites("available_out")?,
+                    provenance,
+                })
+            }
             "dead_store" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse dead_store fact: {}", e))?;
@@ -1339,6 +1416,64 @@ mod tests {
                 assert_eq!(p.producer, "available-variables");
             }
             _ => panic!("expected available_variables fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_available_definitions_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "available-definitions".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        store
+            .insert(&Fact::AvailableDefinitions {
+                analysis: "available-definitions".to_string(),
+                function: "transform_record".to_string(),
+                block: 1,
+                available_in: vec![DefSite {
+                    variable: "record".to_string(),
+                    row: 4,
+                    col: 8,
+                }],
+                available_out: vec![
+                    DefSite {
+                        variable: "record".to_string(),
+                        row: 4,
+                        col: 8,
+                    },
+                    DefSite {
+                        variable: "raw".to_string(),
+                        row: 9,
+                        col: 12,
+                    },
+                ],
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("available_definitions").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::AvailableDefinitions {
+                analysis,
+                function,
+                block,
+                available_in,
+                available_out,
+                provenance: p,
+            } => {
+                assert_eq!(analysis, "available-definitions");
+                assert_eq!(function, "transform_record");
+                assert_eq!(*block, 1);
+                assert_eq!(available_in.len(), 1);
+                assert_eq!(available_in[0].variable, "record");
+                assert_eq!(available_out.len(), 2);
+                assert_eq!(p.producer, "available-definitions");
+            }
+            _ => panic!("expected available_definitions fact"),
         }
     }
 

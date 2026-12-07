@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use strata_core::dataflow::{
-    available_variables, dead_stores, liveness, reaching_definitions, use_def_chains,
+    available_definitions, available_variables, dead_stores, liveness, reaching_definitions,
+    use_def_chains,
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -41,7 +42,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables] [--variant JSON]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions] [--variant JSON]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, or C file"
@@ -702,6 +703,9 @@ fn main() -> ExitCode {
                         Some("dead-stores") => analysis = "dead-stores".to_string(),
                         Some("use-def-chains") => analysis = "use-def-chains".to_string(),
                         Some("available-variables") => analysis = "available-variables".to_string(),
+                        Some("available-definitions") => {
+                            analysis = "available-definitions".to_string()
+                        }
                         _ => usage(),
                     },
                     _ => usage(),
@@ -987,6 +991,52 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("{} blocks with available variables", total);
+            } else if analysis == "available-definitions" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let avail_blocks: Vec<_> = available_definitions(graph)
+                        .into_iter()
+                        .filter(|b| !b.available_in.is_empty() || !b.available_out.is_empty())
+                        .collect();
+                    if avail_blocks.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for b in &avail_blocks {
+                        total += 1;
+                        let fmt = |sites: &[DefSite]| {
+                            sites
+                                .iter()
+                                .map(|s| format!("{}@{}:{}", s.variable, s.row + 1, s.col))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        println!(
+                            "  block {}: avail-defs-in {{{}}} avail-defs-out {{{}}}",
+                            b.block,
+                            fmt(&b.available_in),
+                            fmt(&b.available_out)
+                        );
+                        if let Some(s) = &store {
+                            let fact = Fact::AvailableDefinitions {
+                                analysis: analysis.clone(),
+                                function: graph.name.clone(),
+                                block: b.block,
+                                available_in: b.available_in.clone(),
+                                available_out: b.available_out.clone(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{} blocks with available definitions", total);
             } else {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
