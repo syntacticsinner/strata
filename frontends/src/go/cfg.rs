@@ -23,11 +23,15 @@
 //!   after the body), labeled statements (descended)
 //! - Function and method receivers/parameters (incl. variadic) are
 //!   entry-block definitions
+//! - `func_literal` bodies lower to their own `FunctionGraph`s
+//!   (named `<func_literal@LINE:COL>`); captured variables appear as
+//!   uses with no matching definition in that graph
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
-//! - `func_literal` bodies are a separate scope and are not analyzed
-//!   as part of the enclosing function
+//! - `func_literal` bodies are analyzed as separate graphs; captured
+//!   (free) variables are uses without definitions, and the literal's
+//!   value flow back to the enclosing scope is not modeled
 //! - Type expressions (parameter/result types, `case` type lists,
 //!   conversions) are not modeled as uses
 //! - `select` is approximated: every case body and the continuation
@@ -60,7 +64,7 @@ use super::{node_text, GoFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const GO_CFG_ASSUMPTIONS: &[&str] = &[
-    "func_literal bodies are a separate scope and are not analyzed",
+    "func_literal bodies are analyzed as separate graphs; captured variables are uses without definitions",
     "type expressions are not modeled as uses",
     "select is approximated: every case body and the continuation are reachable",
     "switch case expressions are evaluated in the head block; expression-switch fallthrough edges to the next clause in source order, a trailing fallthrough falls back to the join; type-switch aliases bind the same name in every case",
@@ -87,7 +91,10 @@ pub fn function_graphs_with_variants(file: &GoFile) -> Vec<(FunctionGraph, Varia
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
-        if matches!(node.kind(), "function_declaration" | "method_declaration") {
+        if matches!(
+            node.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
             graphs.push((build_function(&file.source, node), variant.clone()));
         }
         let mut cursor = node.walk();
@@ -108,10 +115,15 @@ fn pos_of(node: &Node) -> SourcePos {
 }
 
 fn build_function(source: &str, func: Node) -> FunctionGraph {
+    // `func_literal` nodes have no `name` field; name them by
+    // position so multiple literals in one file stay distinguishable.
     let name = func
         .child_by_field_name("name")
         .map(|n| node_text(&n, source).to_string())
-        .unwrap_or_else(|| "<anonymous>".to_string());
+        .unwrap_or_else(|| {
+            let p = func.start_position();
+            format!("<func_literal@{}:{}>", p.row + 1, p.column + 1)
+        });
 
     let mut b = CfgBuilder::new(source);
     let entry = b.new_block();
@@ -1298,12 +1310,50 @@ mod tests {
         let src = "package p\n\nfunc f() {\n\tg := func() {\n\t\th()\n\t}\n\tg()\n}\n";
         let f = parse_str(src);
         let graphs = function_graphs(&f);
-        // Only `f` gets a graph; the literal has no name.
-        assert_eq!(graphs.len(), 1);
-        let uses = all_uses(&graphs[0]);
+        // `f` plus one graph for the literal.
+        assert_eq!(graphs.len(), 2);
+        let f_graph = graph_for(&graphs, "f");
+        let uses = all_uses(f_graph);
         // `h` inside the literal is not a use of f; `g` is.
         assert!(uses.contains(&"g"));
         assert!(!uses.contains(&"h"));
+    }
+
+    #[test]
+    fn func_literal_gets_own_graph() {
+        let src = "package p\n\nfunc f() {\n\tg := func(x int) int {\n\t\ty := x + 1\n\t\treturn y\n\t}\n\t_ = g\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<func_literal@"))
+            .expect("literal graph");
+        // Parameter `x` is an entry def; `y` is defined and used.
+        let defs = all_defs(lit);
+        assert!(defs.contains(&"x"), "missing param def x: {defs:?}");
+        assert!(defs.contains(&"y"), "missing def y: {defs:?}");
+        let uses = all_uses(lit);
+        assert!(uses.contains(&"x"), "missing use x: {uses:?}");
+        assert!(uses.contains(&"y"), "missing use y: {uses:?}");
+        // No defs/uses leak between the two graphs.
+        let fdefs = all_defs(graph_for(&graphs, "f"));
+        assert!(!fdefs.contains(&"y"));
+    }
+
+    #[test]
+    fn nested_func_literals_get_separate_graphs() {
+        let src = "package p\n\nvar f = func() func() {\n\treturn func() {\n\t\tg()\n\t}\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        // Two literals, no named declarations.
+        assert_eq!(graphs.len(), 2);
+        assert!(graphs.iter().all(|g| g.name.starts_with("<func_literal@")));
+        let names: std::collections::HashSet<_> = graphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "literal names must be unique");
+        // The inner literal's `g` call is a use in its own graph only.
+        let inner = graphs.iter().find(|g| all_uses(g).contains(&"g")).unwrap();
+        assert!(inner.name.starts_with("<func_literal@"));
     }
 
     #[test]
