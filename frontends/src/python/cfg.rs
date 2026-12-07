@@ -26,9 +26,12 @@
 //!   `decorated_definition`s do contribute uses (they evaluate at
 //!   definition time)
 //! - `try`/`except` is approximated: handlers are reachable from the
-//!   try-body entry block, `else` runs on normal completion, and
-//!   `finally` is appended after the join — `return`/`break`/
-//!   `continue` inside `try` bypass `finally`
+//!   try-body entry block and `else` runs on normal completion;
+//!   `finally` statements are appended after the join for
+//!   normal-completion paths, and `return`/`raise`/`break`/
+//!   `continue` exits run enclosing `finally` bodies first
+//!   (innermost to outermost; `break`/`continue` run only the
+//!   finallys inside their target loop)
 //! - `match` case patterns bind capture names (capture, `*`/`**`
 //!   splats, `as` aliases, class/keyword/dict sub-patterns); match
 //!   success is not evaluated — a no-match path to the join is assumed
@@ -44,7 +47,7 @@
 use strata_core::dataflow::{
     BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
 };
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use super::{node_text, PythonFile};
 
@@ -52,7 +55,7 @@ use super::{node_text, PythonFile};
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
     "lambdas and nested def/class bodies are not analyzed; decorator expressions contribute uses",
-    "try/except is approximated: handlers reachable from try-body entry, finally appended after join; return/break/continue inside try bypass finally",
+    "try/except is approximated: handlers reachable from try-body entry; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
     "global/nonlocal declarations are no-ops; type alias statements contribute RHS uses but bind no definition",
@@ -68,7 +71,7 @@ pub fn function_graphs(file: &PythonFile) -> Vec<FunctionGraph> {
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "function_definition" {
-            graphs.push(build_function(&file.source, node));
+            graphs.push(build_function(&file.source, node, &file.tree));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -87,13 +90,13 @@ fn pos_of(node: &Node) -> SourcePos {
     }
 }
 
-fn build_function(source: &str, func: Node) -> FunctionGraph {
+fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
     let name = func
         .child_by_field_name("name")
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_else(|| "<anonymous>".to_string());
 
-    let mut b = CfgBuilder::new(source);
+    let mut b = CfgBuilder::new(source, tree);
     let entry = b.new_block();
     b.current = Some(entry);
 
@@ -132,26 +135,41 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
 struct LoopCtx {
     break_target: usize,
     continue_target: usize,
+    /// `finally_stack` depth when the loop was entered: `break`/
+    /// `continue` run only the `finally` bodies pushed inside the
+    /// loop, not those enclosing it.
+    finally_depth: usize,
 }
 
-struct CfgBuilder<'a> {
+struct CfgBuilder<'a, 't> {
     source: &'a str,
+    /// Parse tree, used to re-locate `finally` bodies for exiting
+    /// paths (stored as byte ranges to avoid threading node
+    /// lifetimes through every generator).
+    tree: &'t Tree,
     blocks: Vec<BasicBlock>,
     /// Fallthrough block; `None` means the current path is dead
     /// (ended by `return`/`raise`/`break`/`continue`).
     current: Option<usize>,
     next_def: usize,
     loop_stack: Vec<LoopCtx>,
+    /// `finally` clauses enclosing the current position, outermost
+    /// first, tagged by the try's body block id and stored as byte
+    /// ranges (re-located via `tree` on exit) so each `try` removes
+    /// its own entry even if an exiting path already consumed it.
+    finally_stack: Vec<(usize, tree_sitter::Range)>,
 }
 
-impl<'a> CfgBuilder<'a> {
-    fn new(source: &'a str) -> Self {
+impl<'a, 't> CfgBuilder<'a, 't> {
+    fn new(source: &'a str, tree: &'t Tree) -> Self {
         CfgBuilder {
             source,
+            tree,
             blocks: Vec::new(),
             current: None,
             next_def: 0,
             loop_stack: Vec::new(),
+            finally_stack: Vec::new(),
         }
     }
 
@@ -210,6 +228,9 @@ impl<'a> CfgBuilder<'a> {
             "match_statement" => self.gen_match(node),
             "return_statement" | "raise_statement" => {
                 self.emit_expr_stmt(node);
+                // `return`/`raise` exit the function: every enclosing
+                // `finally` runs first (innermost to outermost).
+                self.run_finally_exits(0);
                 self.current = None;
             }
             "break_statement" | "continue_statement" => self.gen_jump(node),
@@ -404,6 +425,7 @@ impl<'a> CfgBuilder<'a> {
             self.loop_stack.push(LoopCtx {
                 break_target: done,
                 continue_target: cond_b,
+                finally_depth: self.finally_stack.len(),
             });
             self.gen_seq(body);
             self.loop_stack.pop();
@@ -458,6 +480,7 @@ impl<'a> CfgBuilder<'a> {
             self.loop_stack.push(LoopCtx {
                 break_target: done,
                 continue_target: next_b,
+                finally_depth: self.finally_stack.len(),
             });
             self.gen_seq(body);
             self.loop_stack.pop();
@@ -500,19 +523,11 @@ impl<'a> CfgBuilder<'a> {
     /// runs to a join; each handler is reachable from the try-body entry
     /// (exceptions may occur anywhere in the body); `else` runs on
     /// normal completion; `finally` statements are appended to the join
-    /// so they execute on every modeled path.
+    /// so they execute on every modeled normal-completion path. Exits
+    /// (`return`/`raise`/`break`/`continue`) inside the try suite run
+    /// the `finally` body before leaving via [`Self::run_finally_exits`].
     fn gen_try(&mut self, node: Node) {
         let Some(c) = self.current else { return };
-
-        let join = self.new_block();
-        let body_b = self.new_block();
-        self.edge(c, body_b);
-
-        self.current = Some(body_b);
-        if let Some(body) = node.child_by_field_name("body") {
-            self.gen_seq(body);
-        }
-        let body_exit = self.current.take();
 
         let mut handlers = Vec::new();
         let mut else_clause = None;
@@ -522,16 +537,28 @@ impl<'a> CfgBuilder<'a> {
             match child.kind() {
                 "except_clause" | "except_group_clause" => handlers.push(child),
                 "else_clause" => else_clause = Some(child),
+                "finally_clause" => finally_clause = Some(child),
                 _ => {}
             }
         }
-        // finally_clause is found via children too (no field name).
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            if child.kind() == "finally_clause" {
-                finally_clause = Some(child);
-            }
+
+        let join = self.new_block();
+        let body_b = self.new_block();
+        self.edge(c, body_b);
+
+        // While the try suite (body, handlers, else) is generated,
+        // exits route through this `finally`. The clause's own body is
+        // generated after the ctx is removed, so exits inside it see
+        // only outer finallys.
+        if let Some(f) = finally_clause {
+            self.finally_stack.push((body_b, f.range()));
         }
+
+        self.current = Some(body_b);
+        if let Some(body) = node.child_by_field_name("body") {
+            self.gen_seq(body);
+        }
+        let body_exit = self.current.take();
 
         if handlers.is_empty() && else_clause.is_none() {
             // try/finally (or bare try): normal completion goes to join.
@@ -578,8 +605,18 @@ impl<'a> CfgBuilder<'a> {
             }
         }
 
-        // `finally` runs on every modeled path: emit its statements
-        // into the join block itself.
+        // Remove this try's ctx by tag: exiting paths may already have
+        // consumed it via `run_finally_exits`.
+        if let Some(i) = self
+            .finally_stack
+            .iter()
+            .rposition(|(tag, _)| *tag == body_b)
+        {
+            self.finally_stack.remove(i);
+        }
+
+        // `finally` runs on every modeled normal-completion path:
+        // emit its statements into the join block itself.
         if let Some(f) = finally_clause {
             self.current = Some(join);
             if let Some(body) = f.children(&mut f.walk()).find(|c| c.kind() == "block") {
@@ -587,6 +624,28 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         self.current = Some(join);
+    }
+
+    /// Run enclosing `finally` bodies for an exiting path
+    /// (`return`/`raise`/`break`/`continue`), innermost first, popping
+    /// ctxs down to `keep` (`0` for function-level exits, the loop's
+    /// `finally_depth` for `break`/`continue`). Each clause is popped
+    /// before its body is generated so exits inside it see only outer
+    /// finallys; if the path dies inside a finally (e.g. a `return`
+    /// there), remaining ctxs stay for the surviving path.
+    fn run_finally_exits(&mut self, keep: usize) {
+        while self.finally_stack.len() > keep && self.current.is_some() {
+            let (_, range) = self.finally_stack.pop().expect("len checked");
+            if let Some(f) = self
+                .tree
+                .root_node()
+                .descendant_for_byte_range(range.start_byte, range.end_byte)
+            {
+                if let Some(body) = f.children(&mut f.walk()).find(|c| c.kind() == "block") {
+                    self.gen_seq(body);
+                }
+            }
+        }
     }
 
     /// One `except`/`except*` handler: exception-type uses, optional
@@ -856,17 +915,21 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// `break` / `continue`: edge to the nearest loop's target, then
-    /// the fallthrough path dies.
+    /// the fallthrough path dies. `finally` bodies enclosing the jump
+    /// but inside the target loop run first.
     fn gen_jump(&mut self, node: Node) {
         self.emit_expr_stmt(node);
-        if let Some(c) = self.current {
-            let target = if node.kind() == "break_statement" {
+        if self.current.is_some() {
+            let is_break = node.kind() == "break_statement";
+            let target = if is_break {
                 self.loop_stack.last().map(|l| l.break_target)
             } else {
                 self.loop_stack.last().map(|l| l.continue_target)
             };
-            if let Some(t) = target {
-                self.edge(c, t);
+            let keep = self.loop_stack.last().map(|l| l.finally_depth).unwrap_or(0);
+            self.run_finally_exits(keep);
+            if let (Some(last), Some(t)) = (self.current.take(), target) {
+                self.edge(last, t);
             }
         }
         self.current = None;
@@ -1440,6 +1503,42 @@ def f(x):
         let defs = all_defs(&g);
         assert!(defs.contains(&"e")); // `except ... as e` binds e
         assert!(defs.contains(&"x"));
+    }
+
+    #[test]
+    fn break_inside_try_runs_finally_before_loop_exit() {
+        use strata_core::dataflow::reaching_definitions;
+        let f = parse_str(
+            "def f():\n    for i in range(3):\n        try:\n            x = i\n            break\n        finally:\n            y = x\n    return y\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        // The `y = x` finally body runs on the break path: `y` is
+        // defined and reaches `return y` (row 7).
+        let results = reaching_definitions(&g);
+        let y_reach = results
+            .iter()
+            .find(|r| r.variable == "y" && r.use_pos.row == 7)
+            .expect("use of y in return y");
+        assert!(
+            y_reach.reaching.iter().any(|d| d.pos.row == 6),
+            "finally def should reach return y: {y_reach:?}"
+        );
+    }
+
+    #[test]
+    fn return_inside_try_runs_finally() {
+        use strata_core::dataflow::reaching_definitions;
+        let f = parse_str(
+            "def f():\n    a = 0\n    try:\n        return a\n    finally:\n        b = a\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        // `b = a` in the finally body is reachable from `a = 0` on the
+        // return path — previously `finally` only ran on the join
+        // path, which is unreachable when the body always returns.
+        let results = reaching_definitions(&g);
+        assert!(results
+            .iter()
+            .any(|r| { r.variable == "a" && r.use_pos.row == 5 && !r.reaching.is_empty() }));
     }
 
     #[test]
