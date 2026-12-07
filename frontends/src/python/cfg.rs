@@ -20,9 +20,11 @@
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
-//! - Lambdas, nested `def`/`class` bodies, and decorators are not
-//!   analyzed as part of the enclosing function (each `def` still gets
-//!   its own graph); identifiers inside them are not uses
+//! - Lambdas and nested `def`/`class` bodies are not analyzed as part
+//!   of the enclosing function (each `def` still gets its own graph);
+//!   identifiers inside them are not uses. Decorator expressions on
+//!   `decorated_definition`s do contribute uses (they evaluate at
+//!   definition time)
 //! - `try`/`except` is approximated: handlers are reachable from the
 //!   try-body entry block, `else` runs on normal completion, and
 //!   `finally` is appended after the join — `return`/`break`/
@@ -32,8 +34,9 @@
 //!   success is not evaluated — a no-match path to the join is assumed
 //! - Comprehension loop targets are not definitions (comprehension-
 //!   local scope); other identifiers inside comprehensions are uses
-//! - `global`/`nonlocal` declarations and `type` alias statements are
-//!   no-ops; `from __future__ import ...` binds nothing
+//! - `global`/`nonlocal` declarations are no-ops; `from __future__
+//!   import ...` binds nothing; `type` alias statements contribute
+//!   their RHS type expression as uses but bind no definition
 //! - Type annotations are counted as uses (they may not evaluate at
 //!   runtime for locals)
 //! - Variable identity is by name only (see `core::dataflow`)
@@ -48,11 +51,11 @@ use super::{node_text, PythonFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
-    "lambdas, nested def/class bodies, and decorators are not analyzed",
+    "lambdas and nested def/class bodies are not analyzed; decorator expressions contribute uses",
     "try/except is approximated: handlers reachable from try-body entry, finally appended after join; return/break/continue inside try bypass finally",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
-    "global/nonlocal declarations and type aliases are no-ops",
+    "global/nonlocal declarations are no-ops; type alias statements contribute RHS uses but bind no definition",
     "type annotations are counted as uses",
     "variable identity is by name only",
 ];
@@ -219,8 +222,32 @@ impl<'a> CfgBuilder<'a> {
             "assert_statement" | "delete_statement" | "exec_statement" | "print_statement" => {
                 self.emit_expr_stmt(node)
             }
-            // pass, global, nonlocal, future imports, type aliases,
-            // nested def/class/decorated definitions: no CFG effect.
+            "decorated_definition" => {
+                // Decorator expressions evaluate at definition time;
+                // the decorated `def`/`class` body stays unanalyzed.
+                let mut uses = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "decorator" {
+                        if let Some(expr) = child.named_children(&mut child.walk()).next() {
+                            uses.extend(self.uses_of(expr));
+                        }
+                    }
+                }
+                if !uses.is_empty() {
+                    self.emit(Statement { uses, defs: vec![] });
+                }
+            }
+            "type_alias_statement" => {
+                // `type X = T`: the RHS type expression's identifiers
+                // are uses (consistent with annotations); the alias
+                // name itself is not a definition.
+                if let Some(right) = node.child_by_field_name("right") {
+                    self.emit_expr_stmt(right);
+                }
+            }
+            // pass, global, nonlocal, future imports, nested
+            // def/class bodies: no CFG effect.
             _ => {}
         }
     }
@@ -1195,6 +1222,33 @@ def f(x):
                 assert!(s < g.blocks.len());
             }
         }
+    }
+
+    #[test]
+    fn decorator_expressions_contribute_uses() {
+        let f = parse_str(
+            "def dec(fn):\n    return fn\n\nclass C:\n    pass\n\ndef f():\n    @dec\n    @C.attr(1)\n    def inner():\n        pass\n    return inner\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let uses = all_uses(g);
+        assert!(uses.contains(&"dec"), "uses: {uses:?}");
+        assert!(uses.contains(&"C"), "uses: {uses:?}");
+        // The decorated `def inner` body stays unanalyzed: `pass`
+        // contributes nothing and the name binds no definition.
+        assert!(!all_defs(g).contains(&"inner"));
+    }
+
+    #[test]
+    fn type_alias_rhs_contributes_uses_without_def() {
+        let f = parse_str("def f():\n    type X = list[int]\n    x: X = []\n    return x\n");
+        let g = function_graphs(&f).remove(0);
+        let uses = all_uses(&g);
+        assert!(uses.contains(&"list"), "uses: {uses:?}");
+        // The alias name `X` binds no definition; the annotation use
+        // of `X` still counts (annotations are uses).
+        assert!(!all_defs(&g).contains(&"X"), "defs: {:?}", all_defs(&g));
+        assert!(uses.contains(&"X"), "uses: {uses:?}");
     }
 
     #[test]
