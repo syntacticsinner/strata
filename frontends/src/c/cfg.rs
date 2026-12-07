@@ -1093,7 +1093,7 @@ skip:
         // `goto skip` makes `a = 1` (row 4) unreachable: only the
         // `int a = 0` def (row 2) reaches `return a` (row 6). With
         // goto ignored, both defs reach.
-        assert_eq!(reaching_rows(&g, "a", 6), vec![2]);
+        assert_eq!(reaching_rows(g, "a", 6), vec![2]);
     }
 
     #[test]
@@ -1113,7 +1113,7 @@ end:
         // `end:` is goto-targeted so `return x` stays reachable; the
         // untargeted `dead:` label does not revive, so `x = 1`
         // (row 4) is never emitted — only the parameter def reaches.
-        assert_eq!(reaching_rows(&g, "x", 6), vec![1]);
+        assert_eq!(reaching_rows(g, "x", 6), vec![1]);
     }
 
     #[test]
