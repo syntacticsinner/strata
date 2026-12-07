@@ -148,6 +148,7 @@ fn fact_store_persists_pipeline_outputs() {
         &Variant::agnostic(),
         &entity_variants,
         None,
+        &vs(),
     )
     .unwrap();
     let stored = store.query_by_type("concept_classification").unwrap();
@@ -158,6 +159,52 @@ fn fact_store_persists_pipeline_outputs() {
             || verdict == "candidate"
             || verdict == "rejected"
     )));
+}
+
+#[test]
+fn concept_facts_replace_on_rerun() {
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    let (classifications, entity_variants) = concepts::classify_repository(&vs()).unwrap();
+
+    concepts::store_classifications(
+        &store,
+        &classifications,
+        &Variant::agnostic(),
+        &entity_variants,
+        None,
+        &vs(),
+    )
+    .unwrap();
+    let first = store.query_by_type("concept_classification").unwrap().len();
+    assert_eq!(first, classifications.len());
+
+    // Rerunning on the same scope replaces facts instead of duplicating.
+    concepts::store_classifications(
+        &store,
+        &classifications,
+        &Variant::agnostic(),
+        &entity_variants,
+        None,
+        &vs(),
+    )
+    .unwrap();
+    let second = store.query_by_type("concept_classification").unwrap().len();
+    assert_eq!(second, first);
+
+    // A different repository scope coexists: its facts are not invalidated.
+    let other = fixture("vertical-slice-r2");
+    let (other_cs, other_ev) = concepts::classify_repository(&other).unwrap();
+    concepts::store_classifications(
+        &store,
+        &other_cs,
+        &Variant::agnostic(),
+        &other_ev,
+        None,
+        &other,
+    )
+    .unwrap();
+    let total = store.query_by_type("concept_classification").unwrap().len();
+    assert_eq!(total, first + other_cs.len());
 }
 
 #[test]

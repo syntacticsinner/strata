@@ -822,7 +822,11 @@ pub fn print_query_results(results: &[QueryResult], show_source: bool) {
     }
 }
 
-/// Store classifications as facts in the given fact store. Each
+/// Store classifications as facts in the given fact store. `scope` is the
+/// repository root the classifications were computed for: it is recorded
+/// as each fact's provenance `source` and any prior `concept-engine`
+/// facts for that scope are deleted first, so rerunning `strata concepts
+/// --db` replaces rather than accumulates (roadmap 2.3). Each
 /// classification's entity variant (from `entity_variants`) is conjoined
 /// with `variant`; entities whose constraints conflict with the
 /// invocation variant are skipped. When `config` is present, its path
@@ -834,9 +838,14 @@ pub fn store_classifications(
     variant: &Variant,
     entity_variants: &BTreeMap<String, Variant>,
     config: Option<&ProjectConfig>,
+    scope: &Path,
 ) -> Result<(), rusqlite::Error> {
+    let scope_source = scope.display().to_string();
+    let scope_source = scope_source.trim_end_matches('/');
+    store.delete_for_source(concepts::PRODUCER, scope_source)?;
     for c in classifications {
         let mut provenance = c.provenance.clone();
+        provenance.source = scope_source.to_string();
         if let Some(cfg) = config {
             provenance.assumptions.push(cfg.provenance_assumption());
         }

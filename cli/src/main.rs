@@ -1265,6 +1265,7 @@ fn main() -> ExitCode {
                             &variant,
                             &entity_variants,
                             cfg.as_ref(),
+                            Path::new(&path),
                         ) {
                             eprintln!("error storing facts: {e}");
                             return ExitCode::FAILURE;
