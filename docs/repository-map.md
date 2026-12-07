@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (C file-scope variable declared types surfaced in `Symbol::signature`)
 2026-12-07 (Go `var`/`const` declared types surfaced in `Symbol::signature`)
 2026-12-07 (Go filename-implied constraints: `go::build::filename_variant` conjoins `_GOOS`/`_GOARCH`/`_test.go` suffixes with comment constraints)
 2026-12-07 (C preprocessor variants: `frontends::c::preproc`, `CFile::variant_for`, `c::cfg::function_graphs_with_variants`, `strata dataflow <file.c|file.h>` per-function variant tagging)
