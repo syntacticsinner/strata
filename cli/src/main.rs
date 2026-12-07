@@ -568,6 +568,14 @@ fn main() -> ExitCode {
                         match FactStore::open(Path::new(p)) {
                             Ok(store) => {
                                 let root = Path::new(&path);
+                                // Replace-on-rerun: drop prior
+                                // version-detection facts under this
+                                // root before inserting fresh ones.
+                                if let Err(e) = store.delete_for_source("version-detection", &path)
+                                {
+                                    eprintln!("error invalidating prior facts: {e}");
+                                    return ExitCode::FAILURE;
+                                }
                                 for v in &found {
                                     let mut assumptions =
                                         vec![format!("declared in repository {}", root.display())];
@@ -818,6 +826,14 @@ fn main() -> ExitCode {
             };
             if let Some(c) = &cfg {
                 provenance.assumptions.push(c.provenance_assumption());
+            }
+            // Replace-on-rerun: drop this analysis's prior facts for the
+            // file before inserting fresh ones (roadmap 2.3).
+            if let Some(s) = &store {
+                if let Err(e) = s.delete_for_source(&provenance.producer, &provenance.source) {
+                    eprintln!("error invalidating prior facts: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
 
             if analysis == "use-def-chains" {
