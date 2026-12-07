@@ -12,6 +12,10 @@
 //! - Control flow: `if`/`else if`/`else`, `if let`/`while let`, `match`
 //!   (incl. guards), `for`, `while`, `loop` (incl. `'a:` labels),
 //!   `break`/`continue` (incl. labels), `return`
+//! - `?` (`try_expression`): the evaluated expression's uses stay in
+//!   the current block, which branches to a shared per-graph dead-end
+//!   exit block (early return) and a continuation receiving the
+//!   statement's definitions — see `docs/decisions/rust-try-cfg-edges.md`
 //! - Function parameters (incl. `self`) are entry-block definitions
 //!
 //! # Known limitations (recorded as analysis assumptions)
@@ -22,7 +26,11 @@
 //!   either). Async blocks, async closures, and nested item bodies
 //!   are not analyzed; identifiers inside them are not uses of the
 //!   enclosing function
-//! - `?` is treated as transparent (its early-return edge is ignored)
+//! - `?` inside macro token trees is not detected (token trees are
+//!   unparsed, so `?` there is not a `try_expression` node), and `?`
+//!   inside `return`/`break`/`continue` operands stays transparent —
+//!   its early return coincides with a path that already ends. Several
+//!   `?` operators in one expression share a single exit edge
 //! - Labeled `break`/`continue` resolve to the enclosing labeled loop;
 //!   labels on non-loop constructs or unknown labels fall back to the
 //!   nearest enclosing loop
@@ -55,7 +63,7 @@ use super::{node_text, RustFile};
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
     "closure bodies lower to separate <closure@LINE:COL> graphs; async blocks, async closures, and nested item bodies are not analyzed",
-    "`?` is treated as transparent (early-return edge ignored)",
+    "`?` splits the path to a shared dead-end exit block; `?` inside macro token trees and return/break/continue operands is not modeled",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
@@ -218,9 +226,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             b.gen_seq(body);
         } else {
             let uses = b.uses_of(body);
-            if !uses.is_empty() {
-                b.emit(Statement { uses, defs: vec![] });
-            }
+            b.emit_with_try(uses, vec![], contains_try(body));
         }
     }
 
@@ -248,6 +254,9 @@ struct CfgBuilder<'a> {
     /// Label name → break/continue targets of the enclosing labeled
     /// loop. Entries live only while that loop's body is generated.
     label_targets: HashMap<String, LoopCtx>,
+    /// Shared dead-end block that `?` early returns edge to: no
+    /// statements, no successors. Created lazily on first use.
+    exit_block: Option<usize>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -259,6 +268,7 @@ impl<'a> CfgBuilder<'a> {
             next_def: 0,
             loop_stack: Vec::new(),
             label_targets: HashMap::new(),
+            exit_block: None,
         }
     }
 
@@ -291,6 +301,53 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// The shared dead-end block `?` early returns edge to.
+    fn exit_block(&mut self) -> usize {
+        if let Some(b) = self.exit_block {
+            return b;
+        }
+        let b = self.new_block();
+        self.exit_block = Some(b);
+        b
+    }
+
+    /// Split the live path for a `?` operator: the current block
+    /// gains edges to the shared exit block (early return) and to a
+    /// fresh continuation block, which becomes `current`. Returns the
+    /// continuation id — the point subsequent control flow branches
+    /// from. Requires a live path.
+    fn try_split(&mut self) -> usize {
+        let c = self.current.expect("try_split requires a live path");
+        let exit = self.exit_block();
+        let cont = self.new_block();
+        self.edge(c, exit);
+        self.edge(c, cont);
+        self.current = Some(cont);
+        cont
+    }
+
+    /// Emit a statement whose evaluated expression may contain `?`.
+    /// Without `?` this is a plain `emit`; with `?` the uses land in
+    /// the current block, which splits to the exit block and a
+    /// continuation receiving the defs — definitions are only visible
+    /// on the success path.
+    fn emit_with_try(&mut self, uses: Vec<VariableUse>, defs: Vec<Definition>, has_try: bool) {
+        if !has_try {
+            self.emit(Statement { uses, defs });
+            return;
+        }
+        if !uses.is_empty() {
+            self.emit(Statement { uses, defs: vec![] });
+        }
+        if self.current.is_none() {
+            return;
+        }
+        self.try_split();
+        if !defs.is_empty() {
+            self.emit(Statement { uses: vec![], defs });
+        }
     }
 
     /// If `node` carries a `'a:` label, record its break/continue
@@ -348,7 +405,7 @@ impl<'a> CfgBuilder<'a> {
             _ => {
                 // Tail expression or other statement-level expression.
                 let uses = self.uses_of(node);
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit_with_try(uses, vec![], contains_try(node));
             }
         }
     }
@@ -386,23 +443,22 @@ impl<'a> CfgBuilder<'a> {
             k if is_item_or_comment(k) => {}
             _ => {
                 let uses = self.uses_of(expr);
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit_with_try(uses, vec![], contains_try(expr));
             }
         }
     }
 
     fn gen_let(&mut self, node: Node) {
-        let uses = node
-            .child_by_field_name("value")
-            .map(|v| self.uses_of(v))
-            .unwrap_or_default();
+        let value = node.child_by_field_name("value");
+        let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
         let defs = node
             .child_by_field_name("pattern")
             .map(|p| self.pattern_defs(p))
             .unwrap_or_default();
+        let has_try = value.is_some_and(contains_try);
 
         let Some(alt) = node.child_by_field_name("alternative") else {
-            self.emit(Statement { uses, defs });
+            self.emit_with_try(uses, defs, has_try);
             return;
         };
 
@@ -410,7 +466,7 @@ impl<'a> CfgBuilder<'a> {
         // pattern does not match and must diverge. Split the statement
         // so pattern defs land on a continuation block: the else branch
         // (a dead end) then sees pre-let state.
-        self.emit(Statement { uses, defs: vec![] });
+        self.emit_with_try(uses, vec![], has_try);
         let Some(c) = self.current else { return };
         let cont = self.new_block();
         self.edge(c, cont);
@@ -473,7 +529,7 @@ impl<'a> CfgBuilder<'a> {
             uses.extend(self.uses_of(r));
         }
 
-        self.emit(Statement { uses, defs });
+        self.emit_with_try(uses, defs, contains_try(node));
     }
 
     /// Collect definitions and uses from a destructuring-assignment
@@ -507,21 +563,25 @@ impl<'a> CfgBuilder<'a> {
     fn gen_if(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
-        let (cond_uses, pat_defs) = self.condition_parts(node);
+        let (cond_uses, pat_defs, cond_try) = self.condition_parts(node);
         self.emit(Statement {
             uses: cond_uses,
             defs: vec![],
         });
 
+        // A `?` in the condition early-returns: the then/else edges
+        // leave the success continuation, not the pre-condition block.
+        let src = if cond_try { self.try_split() } else { c };
+
         let then_b = self.new_block();
         let join = self.new_block();
-        self.edge(c, then_b);
+        self.edge(src, then_b);
 
         let alt = node.child_by_field_name("alternative");
         let else_b = alt.map(|_| self.new_block());
         match else_b {
-            Some(e) => self.edge(c, e),
-            None => self.edge(c, join),
+            Some(e) => self.edge(src, e),
+            None => self.edge(src, join),
         }
 
         // Then branch: `let` pattern bindings are visible inside it.
@@ -572,16 +632,22 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cond_b);
         self.current = Some(cond_b);
 
-        let (cond_uses, pat_defs) = self.condition_parts(node);
+        let (cond_uses, pat_defs, cond_try) = self.condition_parts(node);
         self.emit(Statement {
             uses: cond_uses,
             defs: vec![],
         });
 
+        // A `?` in the condition early-returns: body/exit edges leave
+        // the success continuation. `continue` still targets `cond_b`,
+        // which re-evaluates the condition (and re-splits) each
+        // iteration.
+        let src = if cond_try { self.try_split() } else { cond_b };
+
         let body_b = self.new_block();
         let exit = self.new_block();
-        self.edge(cond_b, body_b);
-        self.edge(cond_b, exit);
+        self.edge(src, body_b);
+        self.edge(src, exit);
 
         self.current = Some(body_b);
         if !pat_defs.is_empty() {
@@ -639,10 +705,9 @@ impl<'a> CfgBuilder<'a> {
     fn gen_for(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
-        let iter_uses = node
-            .child_by_field_name("value")
-            .map(|v| self.uses_of(v))
-            .unwrap_or_default();
+        let iter = node.child_by_field_name("value");
+        let iter_uses = iter.map(|v| self.uses_of(v)).unwrap_or_default();
+        let iter_try = iter.is_some_and(contains_try);
         let pat_defs = node
             .child_by_field_name("pattern")
             .map(|p| self.pattern_defs(p))
@@ -653,15 +718,18 @@ impl<'a> CfgBuilder<'a> {
         let next_b = self.new_block();
         let exit = self.new_block();
         self.edge(c, header);
-        self.edge(header, body_b);
-        self.edge(header, exit); // zero iterations
 
-        // Header: iterator expression uses (evaluated once).
+        // Header: iterator expression uses (evaluated once). A `?`
+        // early-returns before the loop, so the body/exit edges leave
+        // the success continuation.
         self.current = Some(header);
         self.emit(Statement {
             uses: iter_uses,
             defs: vec![],
         });
+        let src = if iter_try { self.try_split() } else { header };
+        self.edge(src, body_b);
+        self.edge(src, exit); // zero iterations
 
         // Body: pattern bindings first.
         self.current = Some(body_b);
@@ -693,14 +761,20 @@ impl<'a> CfgBuilder<'a> {
     fn gen_match(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
-        let scrut_uses = node
-            .child_by_field_name("value")
-            .map(|v| self.uses_of(v))
-            .unwrap_or_default();
+        let scrut = node.child_by_field_name("value");
+        let scrut_uses = scrut.map(|v| self.uses_of(v)).unwrap_or_default();
         self.emit(Statement {
             uses: scrut_uses,
             defs: vec![],
         });
+
+        // A `?` in the scrutinee early-returns: arm edges leave the
+        // success continuation.
+        let src = if scrut.is_some_and(contains_try) {
+            self.try_split()
+        } else {
+            c
+        };
 
         let join = self.new_block();
         if let Some(body) = node.child_by_field_name("body") {
@@ -710,7 +784,7 @@ impl<'a> CfgBuilder<'a> {
                     continue;
                 }
                 let arm_b = self.new_block();
-                self.edge(c, arm_b);
+                self.edge(src, arm_b);
 
                 self.current = Some(arm_b);
                 if let Some(pat) = arm.child_by_field_name("pattern") {
@@ -721,7 +795,7 @@ impl<'a> CfgBuilder<'a> {
                 }
                 if let Some(guard) = arm.child_by_field_name("condition") {
                     let uses = self.uses_of(guard);
-                    self.emit(Statement { uses, defs: vec![] });
+                    self.emit_with_try(uses, vec![], contains_try(guard));
                 }
                 if let Some(val) = arm.child_by_field_name("value") {
                     self.gen_expr(val);
@@ -771,12 +845,13 @@ impl<'a> CfgBuilder<'a> {
         self.current = None;
     }
 
-    /// Uses and pattern definitions of an `if`/`while` condition,
-    /// handling `let_condition` (`if let`/`while let`).
-    fn condition_parts(&mut self, node: Node) -> (Vec<VariableUse>, Vec<Definition>) {
+    /// Uses, pattern definitions, and `?`-presence of an `if`/`while`
+    /// condition, handling `let_condition` (`if let`/`while let`).
+    fn condition_parts(&mut self, node: Node) -> (Vec<VariableUse>, Vec<Definition>, bool) {
         let Some(cond) = node.child_by_field_name("condition") else {
-            return (vec![], vec![]);
+            return (vec![], vec![], false);
         };
+        let has_try = contains_try(cond);
         if cond.kind() == "let_condition" {
             let uses = cond
                 .child_by_field_name("value")
@@ -786,9 +861,9 @@ impl<'a> CfgBuilder<'a> {
                 .child_by_field_name("pattern")
                 .map(|p| self.pattern_defs(p))
                 .unwrap_or_default();
-            (uses, defs)
+            (uses, defs, has_try)
         } else {
-            (self.uses_of(cond), vec![])
+            (self.uses_of(cond), vec![], has_try)
         }
     }
 
@@ -824,6 +899,36 @@ fn label_name(node: Node, source: &str) -> Option<String> {
         .map(|i| node_text(&i, source).to_string())
         .unwrap_or_else(|| node_text(&label, source).to_string());
     Some(text.trim_start_matches('\'').to_string())
+}
+
+/// Whether `node`'s subtree contains a `?` operator
+/// (`try_expression`). Subtrees that lower to separate graphs
+/// (closures, async blocks, nested items) are not descended into:
+/// their `?` returns from their own function, not this one.
+fn contains_try(node: Node) -> bool {
+    match node.kind() {
+        "try_expression" => return true,
+        "closure_expression"
+        | "async_block"
+        | "async_closure_expression"
+        | "label"
+        | "function_item"
+        | "struct_item"
+        | "enum_item"
+        | "union_item"
+        | "trait_item"
+        | "impl_item"
+        | "mod_item"
+        | "use_declaration"
+        | "const_item"
+        | "static_item"
+        | "type_item"
+        | "macro_definition" => return false,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    let found = node.named_children(&mut cursor).any(contains_try);
+    found
 }
 
 fn first_named_child(node: Node) -> Option<Node> {
@@ -1682,5 +1787,168 @@ fn f() {
             .expect("inner closure graph");
         assert!(inner.name.starts_with("<closure@"));
         assert!(all_uses(inner).contains(&"a"));
+    }
+
+    /// Dead-end successors of `pre` (no statements, no successors) —
+    /// the `?` exit edge is the dead-end successor of the split block.
+    /// The success continuation may itself end dead (e.g. tail
+    /// position), so tests pick sources where it does not.
+    fn dead_end_succs(g: &FunctionGraph, pre: &BasicBlock) -> Vec<usize> {
+        pre.successors
+            .iter()
+            .copied()
+            .filter(|s| {
+                let b = &g.blocks[*s];
+                b.statements.is_empty() && b.successors.is_empty()
+            })
+            .collect()
+    }
+
+    /// All dead-end blocks (no statements, no successors).
+    fn dead_end_blocks(g: &FunctionGraph) -> Vec<usize> {
+        g.blocks
+            .iter()
+            .filter(|b| b.statements.is_empty() && b.successors.is_empty())
+            .map(|b| b.id)
+            .collect()
+    }
+
+    fn block_with_use<'a>(g: &'a FunctionGraph, var: &str) -> &'a BasicBlock {
+        g.blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.uses.iter().any(|u| u.variable == var))
+            })
+            .unwrap_or_else(|| panic!("no block uses {var}"))
+    }
+
+    #[test]
+    fn try_operator_splits_let_to_shared_exit() {
+        let src = "fn f() -> Option<i32> {\n    let x = foo()?;\n    bar(x)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.blocks.len(), 3);
+
+        // The `foo` use block splits: one edge to the dead-end exit
+        // block, one to the continuation holding `x`'s def.
+        let pre = block_with_use(&g, "foo");
+        assert_eq!(pre.successors.len(), 2);
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1, "expected one exit edge");
+        let cont = pre
+            .successors
+            .iter()
+            .copied()
+            .find(|s| *s != exits[0])
+            .unwrap();
+        let cont_block = &g.blocks[cont];
+        assert!(
+            cont_block
+                .statements
+                .iter()
+                .any(|s| s.defs.iter().any(|d| d.variable == "x")),
+            "x def must land on the success continuation"
+        );
+        // `bar(x)` uses see the continuation: x's use sits in it.
+        assert!(cont_block
+            .statements
+            .iter()
+            .any(|s| s.uses.iter().any(|u| u.variable == "x")));
+    }
+
+    #[test]
+    fn try_in_if_condition_branches_from_continuation() {
+        let src = "fn f() -> Option<()> {\n    if ready()? {\n        work()\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        let pre = block_with_use(&g, "ready");
+        assert_eq!(pre.successors.len(), 2, "condition splits at `?`");
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1);
+        let exit = exits[0];
+
+        // The `work` call is only reachable via the success
+        // continuation, never via the exit block.
+        let work_block = block_with_use(&g, "work");
+        let mut stack = pre.successors.clone();
+        let mut seen_exit = false;
+        let mut reaches_work = false;
+        while let Some(b) = stack.pop() {
+            if b == exit {
+                seen_exit = true;
+                continue;
+            }
+            if b == work_block.id {
+                reaches_work = true;
+            }
+            stack.extend(g.blocks[b].successors.iter().copied());
+        }
+        assert!(seen_exit && reaches_work);
+    }
+
+    #[test]
+    fn try_in_match_scrutinee_splits_before_arms() {
+        let src = "fn f() -> Option<i32> {\n    match foo()? {\n        Some(v) => v,\n        None => 0,\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        let pre = block_with_use(&g, "foo");
+        assert_eq!(pre.successors.len(), 2);
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1);
+        let cont = pre
+            .successors
+            .iter()
+            .copied()
+            .find(|s| *s != exits[0])
+            .unwrap();
+        // Both match arms are successors of the continuation.
+        assert_eq!(g.blocks[cont].successors.len(), 2);
+    }
+
+    #[test]
+    fn try_sites_share_one_exit_block() {
+        let src =
+            "fn f() -> Option<i32> {\n    let a = foo()?;\n    let b = bar()?;\n    baz(a, b)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.blocks.len(), 4);
+
+        // Both `?` splits target the same dead-end exit block.
+        let exits = dead_end_blocks(&g);
+        assert_eq!(exits.len(), 1, "one shared exit block per graph");
+        let preds: Vec<usize> = g
+            .blocks
+            .iter()
+            .filter(|b| b.successors.contains(&exits[0]))
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(preds.len(), 2, "both `?` sites edge to the exit");
+    }
+
+    #[test]
+    fn try_inside_closure_splits_only_the_closure_graph() {
+        let src = "fn f() {\n    let g = || {\n        let y = foo()?;\n        y\n    };\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+
+        // The enclosing function sees no `?`: `contains_try` does not
+        // descend into the closure, so `f` stays a single block.
+        let outer = graph_for(&graphs, "f");
+        assert_eq!(outer.blocks.len(), 1);
+        assert!(dead_end_blocks(outer).is_empty());
+
+        // The closure's own graph splits at its `?`.
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<closure@"))
+            .expect("closure graph");
+        let pre = block_with_use(lit, "foo");
+        assert_eq!(pre.successors.len(), 2);
+        assert_eq!(dead_end_succs(lit, pre).len(), 1);
     }
 }
