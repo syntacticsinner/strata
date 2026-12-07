@@ -574,6 +574,10 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
             }
         }
         SymbolKind::Impl | SymbolKind::Use => detail.clone(),
+        SymbolKind::Const | SymbolKind::Static | SymbolKind::TypeAlias => node
+            .child_by_field_name("type")
+            .map(|n| normalize_ws(node_text(&n, source)))
+            .unwrap_or_default(),
         _ => String::new(),
     };
 
@@ -661,6 +665,23 @@ impl Foo {
         assert_eq!(imp.name, "Foo");
         // Method inside impl is also discovered.
         assert!(symbols.iter().any(|s| s.name == "method"));
+    }
+
+    #[test]
+    fn records_const_static_and_type_alias_types() {
+        let src = "const MAX: u32 = 10;\nstatic NAME: &str = \"x\";\ntype Id = u64;\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let symbols = f.symbols();
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("MAX"), "u32");
+        assert_eq!(signature_of("NAME"), "&str");
+        assert_eq!(signature_of("Id"), "u64");
     }
 
     #[test]
