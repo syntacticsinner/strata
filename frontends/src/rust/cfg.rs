@@ -28,10 +28,12 @@
 //!   not analyzed; identifiers inside them are not uses of the
 //!   enclosing function
 //! - `?` inside macro token trees is not detected (token trees are
-//!   unparsed, so `?` there is not a `try_expression` node), and `?`
-//!   inside `return`/`break`/`continue` operands stays transparent —
-//!   its early return coincides with a path that already ends. Several
-//!   `?` operators in one expression share a single exit edge
+//!   unparsed, so `?` there is not a `try_expression` node). `?` in
+//!   `return`/`break`/`continue` operands splits like anywhere else:
+//!   for `break`/`continue` only the success continuation edges to
+//!   the loop target — the `?` failure exits the function, not the
+//!   loop. Several `?` operators in one expression share a single
+//!   exit edge
 //! - Labeled `break`/`continue` resolve to the enclosing labeled loop;
 //!   labels on non-loop constructs or unknown labels fall back to the
 //!   nearest enclosing loop
@@ -71,7 +73,7 @@ use super::{node_text, RustFile};
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
     "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures and nested item bodies are not analyzed",
-    "`?` splits the path to a shared dead-end exit block; `?` inside macro token trees and return/break/continue operands is not modeled",
+    "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target); `?` inside macro token trees is not modeled",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
@@ -947,13 +949,16 @@ impl<'a> CfgBuilder<'a> {
 
     /// `return [expr]`: a control-flow operand (`return if ..`,
     /// `return match ..`) lowers to real branches so definitions
-    /// inside its arms are modeled before the path dies.
+    /// inside its arms are modeled before the path dies. A `?` in
+    /// the operand splits first: the early-return edge reaches the
+    /// shared exit block while the success continuation dies with the
+    /// return.
     fn gen_return(&mut self, node: Node) {
         if let Some(op) = first_named_child(node).and_then(value_expr) {
             self.gen_expr(op);
         } else {
             let uses = self.uses_of(node);
-            self.emit(Statement { uses, defs: vec![] });
+            self.emit_with_try(uses, vec![], contains_try(node));
         }
         self.current = None;
     }
@@ -979,8 +984,12 @@ impl<'a> CfgBuilder<'a> {
         match structured {
             Some(v) => self.gen_expr(v),
             None => {
+                // A `?` in the operand early-returns from the
+                // function: the split sends that path to the shared
+                // exit block, and only the success continuation edges
+                // to the break/continue target.
                 let uses = self.uses_of(node);
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit_with_try(uses, vec![], contains_try(node));
             }
         }
         if let Some(c) = self.current {
@@ -2355,5 +2364,53 @@ fn f() {
         let pre = block_with_use(lit, "foo");
         assert_eq!(pre.successors.len(), 2);
         assert_eq!(dead_end_succs(lit, pre).len(), 1);
+    }
+
+    #[test]
+    fn try_in_return_operand_edges_failure_to_exit() {
+        let src = "fn f(opt: Option<i32>) -> Option<i32> {\n    return opt?;\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // The `?` failure edges to the shared dead-end exit; the
+        // success continuation then dies with the return (it is
+        // itself a dead-end, so the split shows two dead successors).
+        let pre = block_with_use(&g, "opt");
+        assert_eq!(pre.successors.len(), 2);
+        assert!(pre.successors.iter().any(|s| {
+            let b = &g.blocks[*s];
+            b.statements.is_empty() && b.successors.is_empty()
+        }));
+    }
+
+    #[test]
+    fn try_in_break_operand_only_success_reaches_loop_target() {
+        let src = "fn f(opt: Option<i32>) -> Option<i32> {\n    let mut i = 0;\n    loop {\n        i += 1;\n        if i > 10 { break opt?; }\n    }\n    Some(i)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // `opt?` splits: the failure edge reaches the shared exit
+        // block, and only the success continuation edges to the loop
+        // exit — the `?` early return does not continue the loop.
+        let pre = block_with_use(&g, "opt");
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1);
+        let cont = pre
+            .successors
+            .iter()
+            .copied()
+            .find(|s| *s != exits[0])
+            .expect("success continuation");
+        // The continuation reaches the post-loop block holding
+        // `Some(i)`.
+        let post_loop = block_with_use(&g, "Some").id;
+        assert!(
+            g.blocks[cont].successors.contains(&post_loop)
+                || g.blocks[cont]
+                    .successors
+                    .iter()
+                    .any(|s| g.blocks[*s].successors.contains(&post_loop)),
+            "continuation should reach the loop exit"
+        );
     }
 }
