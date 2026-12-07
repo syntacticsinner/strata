@@ -59,7 +59,7 @@ required, so they can be created immediately.
 | `decision` | Draft a decision record following the repo format | `docs/decisions/README.md` | Interactive: gather context/alternives/consequences |
 | `research` | Run the research protocol and produce a research note | `docs/development/research-protocol.md`, `docs/research/README.md` | Requires a defined question before starting |
 | `report` | Produce a milestone/mission report in `docs/reports/` | `docs/reports/README.md` | For major missions only; routine work uses handoff |
-| `handoff` | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Lightweight; complements AGENTS.md handoff rules |
+| `handoff` | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Saved to `docs/reports/handoff-*.md`; complements AGENTS.md handoff rules |
 | `pr` | Create a PR via `gh` following repo conventions (conventional title, template body, linked issues) | `AGENTS.md` GitHub workflow section | `allowed-tools: exec` for `gh`/`git` read ops |
 
 ### Phase 0.1–0.2 — build and CI workflows (add once Cargo workspace exists)

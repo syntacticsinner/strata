@@ -37,7 +37,7 @@ All three increments were implemented, tested, documented, and merged via PR #74
 ## What I Changed
 
 **Files created:**
-- `docs/handoff-2026-12-07-storage-indexes.md` — this handoff document
+- `docs/reports/handoff-2026-12-07-storage-indexes.md` — this handoff document
 
 **Files modified:**
 - `core/src/fact_store.rs` — added three `CREATE INDEX IF NOT EXISTS` statements in `init_schema()`
@@ -136,7 +136,7 @@ cargo fmt --all -- --check
 ## Documentation Updates
 
 **Documentation created:**
-- `docs/handoff-2026-12-07-storage-indexes.md` — this handoff
+- `docs/reports/handoff-2026-12-07-storage-indexes.md` — this handoff
 
 **Documentation updated:**
 - `docs/project-status.md` — updated fact store description
