@@ -49,8 +49,11 @@
 //!   before the first `case` run in the head; GNU `case lo ... hi`
 //!   ranges are not specially modeled — the `... hi` tail parses as an
 //!   `ERROR` node but its identifiers still count as label uses
-//! - `longjmp`/`setjmp`, `alloca`, variable-length
-//!   arrays, and statement expressions are not modeled
+//! - GNU statement expressions `({ ... })` in value position lower
+//!   their inner statements in order, but bindings ignore the
+//!   statement expression's block scope (name-only identity)
+//! - `longjmp`/`setjmp`, `alloca`, and variable-length
+//!   arrays are not modeled
 //! - `goto` kills fallthrough; labels in dead code revive the path
 //!   only when targeted by a `goto` (labels inside dead nested
 //!   blocks may over-approximate reachability)
@@ -82,6 +85,7 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
+    "GNU statement expressions ({ ... }) in value position lower their inner statements in order; bindings ignore the statement expression's block scope",
     "variable identity is by name only",
 ];
 
@@ -342,6 +346,14 @@ impl<'a> CfgBuilder<'a> {
                 if let Some(right) = n.child_by_field_name("right") {
                     self.gen_value(right);
                 }
+            }
+            "compound_statement" => {
+                // GNU statement expression `({ ... })`: the inner
+                // statements lower in order. Bindings ignore the
+                // statement expression's block scope (name-only
+                // identity — the same approximation as Rust `block`
+                // expressions in value position).
+                self.gen_seq(n);
             }
             _ if short_circuit_value(n) && self.current.is_some() => {
                 let join = self.new_block();
@@ -1065,11 +1077,12 @@ fn short_circuit_value(node: Node) -> bool {
 }
 
 /// Whether a value-position expression has real control-flow
-/// structure: top-level comma sequencing or a short-circuit
-/// operator spine (looking through parentheses).
+/// structure: top-level comma sequencing, a GNU statement
+/// expression `({ ... })`, or a short-circuit operator spine
+/// (looking through parentheses).
 fn structured_value(node: Node) -> bool {
     let n = unparen(node);
-    n.kind() == "comma_expression" || short_circuit_value(n)
+    n.kind() == "comma_expression" || n.kind() == "compound_statement" || short_circuit_value(n)
 }
 
 /// Node kinds that can appear as statements (or statement containers)
@@ -1835,5 +1848,27 @@ int f(int la, int lb) {
         let b_blk = block_using(g, "lb");
         assert_ne!(a_blk, b_blk);
         assert!(g.blocks[a_blk].successors.contains(&b_blk));
+    }
+
+    #[test]
+    fn gnu_statement_expression_lowers_inner_statements() {
+        let src = r#"
+int f(int a) {
+    int x = ({ int t = a + 1; t * 2; });
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // The inner declaration binds `t` and the inner statements
+        // lower in order: the `t * 2` use on row 2 sees the `t = ..`
+        // definition (also row 2), which a flattened single
+        // statement could not express.
+        block_defining_row(g, "t", 2);
+        let rows = reaching_rows(g, "t", 2);
+        assert!(rows.contains(&2), "reaching defs for t: {rows:?}");
+        block_using(g, "a");
+        block_defining_row(g, "x", 2);
     }
 }
