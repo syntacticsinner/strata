@@ -16,6 +16,15 @@
 //! key is accepted for forward compatibility; with nearest-wins discovery
 //! it currently has no additional effect.
 //!
+//! # Nested configs
+//!
+//! When a scan is driven by [`ProjectConfig::scan_options`], the scanner
+//! additionally discovers `strata.toml` files inside the scanned tree
+//! and applies their `[scan]` settings per subtree (see
+//! [`crate::scan::ScanOptions::nested_configs`] and
+//! `docs/decisions/nested-strata-config.md`). `[analysis]` and `root`
+//! have no per-directory meaning and are ignored in nested files.
+//!
 //! # User-global defaults
 //!
 //! [`ProjectConfig::load_global`] loads an optional user-global
@@ -108,6 +117,10 @@ pub struct ProjectConfig {
     /// `[scan] include_generated` (default `true`): when `false`, files
     /// detected as generated are excluded from the scan entirely.
     pub scan_include_generated: bool,
+    /// Whether `scan.include_generated` was explicitly set in the file
+    /// (used by nested-config discovery: only explicit settings override
+    /// an ancestor's value).
+    pub(crate) scan_include_generated_set: bool,
     /// `[scan] generated_dirs` patterns, verbatim: gitignore-style globs
     /// marking matching files as generated.
     pub scan_generated_dirs: Vec<String>,
@@ -235,6 +248,7 @@ impl ProjectConfig {
         let mut scan_extra_excludes = Vec::new();
         let mut scan_generated_dirs = Vec::new();
         let mut scan_include_generated = true;
+        let mut scan_include_generated_set = false;
         if let Some(scan) = table.get("scan") {
             let scan = scan
                 .as_table()
@@ -267,6 +281,7 @@ impl ProjectConfig {
                 scan_include_generated = v.as_bool().ok_or_else(|| {
                     ConfigError::Parse("scan.include_generated must be a boolean".into())
                 })?;
+                scan_include_generated_set = true;
             }
             if let Some(v) = scan.get("generated_dirs") {
                 let arr = v.as_array().ok_or_else(|| {
@@ -352,6 +367,7 @@ impl ProjectConfig {
             root_marker,
             scan_extra_excludes,
             scan_include_generated,
+            scan_include_generated_set,
             scan_generated_dirs,
             analysis_default_variant,
             analysis_enabled,
@@ -396,13 +412,25 @@ impl ProjectConfig {
         &self.generated_matcher
     }
 
+    /// `Some(value)` when `scan.include_generated` was explicitly set in
+    /// the file, `None` when unset — used by nested-config discovery so
+    /// only explicit settings override an ancestor's value.
+    pub fn include_generated_override(&self) -> Option<bool> {
+        self.scan_include_generated_set
+            .then_some(self.scan_include_generated)
+    }
+
     /// [`crate::scan::ScanOptions`] derived from this config, for
-    /// [`crate::scan::scan_repository_opts`].
+    /// [`crate::scan::scan_repository_opts`]. Nested `strata.toml` files
+    /// inside the scanned tree are discovered and applied per
+    /// [`crate::scan::ScanOptions::nested_configs`].
     pub fn scan_options(&self) -> crate::scan::ScanOptions<'_> {
         crate::scan::ScanOptions {
             excludes: Some(&self.matcher),
             include_generated: self.scan_include_generated,
             generated_dirs: Some(&self.generated_matcher),
+            nested_configs: true,
+            applied_config: Some(&self.path),
         }
     }
 
@@ -460,6 +488,7 @@ impl ProjectConfig {
             root_marker: false,
             scan_extra_excludes: Vec::new(),
             scan_include_generated: true,
+            scan_include_generated_set: false,
             scan_generated_dirs: Vec::new(),
             analysis_default_variant: self.analysis_default_variant.clone(),
             analysis_enabled: self.analysis_enabled.clone(),

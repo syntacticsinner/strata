@@ -204,6 +204,9 @@ fn main() -> ExitCode {
             let opts = cfg.as_ref().map(|c| c.scan_options()).unwrap_or_default();
             match scan::scan_repository_opts(Path::new(&path), &opts) {
                 Ok(repo) => {
+                    for w in &repo.warnings {
+                        eprintln!("warning: {w}");
+                    }
                     println!("scanned {}", repo.root.display());
                     println!("{} files", repo.files.len());
                     let generated = repo.files.iter().filter(|f| f.generated).count();

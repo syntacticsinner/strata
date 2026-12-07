@@ -51,6 +51,7 @@ Each decision record should contain:
 | [`sample-project.md`](sample-project.md) | Accepted | 2026-12-06 | Sample project for the Phase 1 vertical slice |
 | [`per-project-config-file.md`](per-project-config-file.md) | Accepted | 2026-12-06 | Per-project `strata.toml` configuration file |
 | [`python-variant-agnostic.md`](python-variant-agnostic.md) | Accepted | 2026-12-07 | Python facts remain agnostically variant-tagged |
+| [`nested-strata-config.md`](nested-strata-config.md) | Accepted | 2026-12-07 | Per-directory nested `strata.toml` configs |
 
 ## Creating a decision record
 
