@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Rust CFG destructuring assignment: `(a, b) = t` binds leaf identifiers as definitions, place expressions as uses; `rust::cfg::destructure_lhs`)
 2026-12-07 (incremental invalidation slice: `FactStore::delete_for_source` producer+source scoped deletion; `strata dataflow`/`calls`/`versions --db` replace prior facts for the analyzed scope on rerun)
 2026-12-07 (fact store created_at index: `idx_created_at` on `created_at` column for time-based queries)
 2026-12-07 (fact store configuration index: `idx_configuration` on `configuration` column for filtering by configuration)
