@@ -316,6 +316,13 @@ impl FactStore {
             "CREATE INDEX IF NOT EXISTS idx_created_at ON facts(created_at)",
             [],
         )?;
+        // Backs variant-filtered queries (query_by_type_for_variant /
+        // query_by_type_for_configuration) as variant cardinality grows
+        // (roadmap 2.3; variant-dimension decision's noted next step).
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_variant ON facts(variant)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -2320,6 +2327,7 @@ mod tests {
             .collect::<SqliteResult<Vec<_>>>()
             .unwrap();
         assert!(names.iter().any(|n| n == "idx_producer_source"));
+        assert!(names.iter().any(|n| n == "idx_variant"));
     }
 
     #[test]
