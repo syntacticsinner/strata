@@ -113,6 +113,10 @@ pub struct FileEntry {
 pub struct Repository {
     pub root: PathBuf,
     pub files: Vec<FileEntry>,
+    /// Non-fatal problems encountered during the scan, e.g. nested
+    /// `strata.toml` files that failed to parse or carried ignored
+    /// settings (see [`crate::config`] nested-config discovery).
+    pub warnings: Vec<String>,
 }
 
 impl Repository {
@@ -289,6 +293,16 @@ pub struct ScanOptions<'a> {
     /// [`crate::config::ProjectConfig::generated_matcher`]). Matches are
     /// tagged, never excluded on their own.
     pub generated_dirs: Option<&'a Gitignore>,
+    /// Discover `strata.toml` files inside the scanned tree and apply
+    /// their `[scan]` settings to their subtree (see
+    /// [`crate::config`] and `docs/decisions/nested-strata-config.md`).
+    /// `applied_config` names the config file already represented by
+    /// the options above; it is skipped during discovery.
+    pub nested_configs: bool,
+    /// Path of the `strata.toml` already applied via `excludes`/
+    /// `generated_dirs`/`include_generated`, skipped during nested
+    /// discovery.
+    pub applied_config: Option<&'a Path>,
 }
 
 impl Default for ScanOptions<'_> {
@@ -297,6 +311,8 @@ impl Default for ScanOptions<'_> {
             excludes: None,
             include_generated: true,
             generated_dirs: None,
+            nested_configs: false,
+            applied_config: None,
         }
     }
 }
@@ -337,19 +353,130 @@ pub fn scan_repository_opts(root: &Path, opts: &ScanOptions<'_>) -> io::Result<R
     scan_repository_inner(root, opts)
 }
 
+/// A nested `strata.toml` discovered during traversal. Frames form a
+/// chain via `parent`; matching walks from the innermost frame outward.
+struct NestedFrame {
+    parent: Option<usize>,
+    /// This config's own `scan.extra_excludes` matcher (rooted at the
+    /// config file's directory).
+    excludes: Gitignore,
+    /// This config's own `scan.generated_dirs` matcher.
+    generated: Gitignore,
+    /// `scan.include_generated` when explicitly set; `None` inherits
+    /// from the next frame out (or the invocation-level options).
+    include_generated: Option<bool>,
+}
+
+/// Iterate a frame chain from innermost to outermost.
+fn frame_chain<'a>(
+    frames: &'a [NestedFrame],
+    mut frame: Option<usize>,
+) -> impl Iterator<Item = &'a NestedFrame> + 'a {
+    std::iter::from_fn(move || {
+        let i = frame?;
+        frame = frames[i].parent;
+        Some(&frames[i])
+    })
+}
+
+/// Whether two paths name the same file, tolerating canonicalization
+/// differences (discovery canonicalizes; traversal paths derive from a
+/// canonical root).
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Resolve the nested-config frame for `dir`: when `dir` contains a
+/// `strata.toml` other than the already-applied config, load it and
+/// push a [`NestedFrame`]. Returns the innermost frame index applying
+/// to `dir`'s subtree (`parent` when nothing new applies). Parse
+/// failures and ignored `[analysis]` settings become warnings — a bad
+/// nested config never fails the scan.
+fn nested_frame(
+    dir: &Path,
+    parent: Option<usize>,
+    applied_config: Option<&Path>,
+    frames: &mut Vec<NestedFrame>,
+    warnings: &mut Vec<String>,
+) -> Option<usize> {
+    let candidate = dir.join(crate::config::CONFIG_FILE_NAME);
+    if !candidate.is_file() {
+        return parent;
+    }
+    if applied_config.is_some_and(|applied| same_file_path(applied, &candidate)) {
+        return parent;
+    }
+    match crate::config::ProjectConfig::load(&candidate) {
+        Ok(cfg) => {
+            warnings.extend(
+                cfg.warnings
+                    .iter()
+                    .map(|w| format!("{}: {w}", candidate.display())),
+            );
+            if cfg.analysis_default_variant.is_some() || cfg.analysis_enabled.is_some() {
+                warnings.push(format!(
+                    "{}: [analysis] settings are ignored in nested configs",
+                    candidate.display()
+                ));
+            }
+            let idx = frames.len();
+            frames.push(NestedFrame {
+                parent,
+                excludes: cfg.matcher().clone(),
+                generated: cfg.generated_matcher().clone(),
+                include_generated: cfg.include_generated_override(),
+            });
+            Some(idx)
+        }
+        Err(e) => {
+            warnings.push(format!("ignoring {}: {e}", candidate.display()));
+            parent
+        }
+    }
+}
+
 fn scan_repository_inner(root: &Path, opts: &ScanOptions<'_>) -> io::Result<Repository> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    // Nested `strata.toml` frames discovered during traversal; each
+    // stack entry carries the innermost frame applying to its directory
+    // (None = only the invocation-level options apply).
+    let mut frames: Vec<NestedFrame> = Vec::new();
     // Each stack entry carries the ignore-matcher chain for its directory:
     // git's global/info-exclude matchers (lowest precedence), then
     // ancestor `.gitignore`/`.ignore` files plus this directory's own.
-    let mut stack = vec![(root.clone(), 0usize, vcs_exclude_matchers(&root))];
+    let mut stack = vec![(
+        root.clone(),
+        0usize,
+        vcs_exclude_matchers(&root),
+        None::<usize>,
+    )];
 
-    while let Some((dir, depth, matchers)) = stack.pop() {
+    while let Some((dir, depth, matchers, parent_frame)) = stack.pop() {
         if depth > MAX_DEPTH {
             continue;
         }
         let dir_matchers = dir_matchers(&dir, &matchers);
+        let frame = if opts.nested_configs {
+            nested_frame(
+                &dir,
+                parent_frame,
+                opts.applied_config,
+                &mut frames,
+                &mut warnings,
+            )
+        } else {
+            parent_frame
+        };
+        // `include_generated`: the innermost explicit nested setting
+        // wins; otherwise the invocation-level value applies.
+        let include_generated = frame_chain(&frames, frame)
+            .find_map(|f| f.include_generated)
+            .unwrap_or(opts.include_generated);
         let entries = fs::read_dir(&dir)?;
         let mut subdirs = Vec::new();
         for entry in entries {
@@ -361,11 +488,16 @@ fn scan_repository_inner(root: &Path, opts: &ScanOptions<'_>) -> io::Result<Repo
             let is_dir = file_type.is_dir();
 
             // Project-config exclusions are additive-only: they can exclude
-            // but never re-include what ignore files exclude.
-            if let Some(excludes) = opts.excludes {
-                if excludes.matched(&absolute_path, is_dir).is_ignore() {
-                    continue;
-                }
+            // but never re-include what ignore files exclude. The
+            // invocation-level matcher and every applicable nested config
+            // matcher all apply.
+            if opts
+                .excludes
+                .is_some_and(|m| m.matched(&absolute_path, is_dir).is_ignore())
+                || frame_chain(&frames, frame)
+                    .any(|f| f.excludes.matched(&absolute_path, is_dir).is_ignore())
+            {
+                continue;
             }
             if ignored_by(&dir_matchers, &absolute_path, is_dir) {
                 continue;
@@ -373,14 +505,20 @@ fn scan_repository_inner(root: &Path, opts: &ScanOptions<'_>) -> io::Result<Repo
 
             if is_dir {
                 if !SKIP_DIRS.contains(&name_str.as_ref()) {
-                    subdirs.push((entry.path(), dir_matchers.clone()));
+                    subdirs.push((entry.path(), dir_matchers.clone(), frame));
                 }
             } else if file_type.is_file() {
-                let generated = opts.generated_dirs.is_some_and(|m| {
-                    m.matched_path_or_any_parents(&absolute_path, false)
-                        .is_ignore()
-                }) || has_generated_marker(&absolute_path);
-                if generated && !opts.include_generated {
+                let generated = has_generated_marker(&absolute_path)
+                    || opts.generated_dirs.is_some_and(|m| {
+                        m.matched_path_or_any_parents(&absolute_path, false)
+                            .is_ignore()
+                    })
+                    || frame_chain(&frames, frame).any(|f| {
+                        f.generated
+                            .matched_path_or_any_parents(&absolute_path, false)
+                            .is_ignore()
+                    });
+                if generated && !include_generated {
                     continue;
                 }
                 let relative = absolute_path
@@ -401,13 +539,17 @@ fn scan_repository_inner(root: &Path, opts: &ScanOptions<'_>) -> io::Result<Repo
         }
         // Push in reverse so traversal order is deterministic.
         subdirs.sort_by(|a, b| a.0.cmp(&b.0));
-        for (subdir, sub_matchers) in subdirs.into_iter().rev() {
-            stack.push((subdir, depth + 1, sub_matchers));
+        for (subdir, sub_matchers, sub_frame) in subdirs.into_iter().rev() {
+            stack.push((subdir, depth + 1, sub_matchers, sub_frame));
         }
     }
 
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Repository { root, files })
+    Ok(Repository {
+        root,
+        files,
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -642,5 +784,205 @@ mod tests {
     fn errors_on_missing_root() {
         let missing = std::env::temp_dir().join("strata-scan-test-does-not-exist");
         assert!(scan_repository(&missing).is_err());
+    }
+
+    /// Scan `root` driven by the `strata.toml` at `config_dir` (usually
+    /// `root` itself), enabling nested-config discovery.
+    fn scan_with_config(root: &Path, config_dir: &Path) -> Repository {
+        let cfg = crate::config::ProjectConfig::load(&config_dir.join("strata.toml")).unwrap();
+        let opts = cfg.scan_options();
+        scan_repository_opts(root, &opts).unwrap()
+    }
+
+    fn paths(repo: &Repository) -> Vec<&str> {
+        repo.files.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    #[test]
+    fn nested_config_extra_excludes_apply_to_subtree() {
+        let root = temp_dir("nested-excludes");
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        fs::write(
+            root.join("strata.toml"),
+            "schema_version = 1\n[scan]\nextra_excludes = [\"root_only.txt\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sub/strata.toml"),
+            "schema_version = 1\n[scan]\nextra_excludes = [\"deep\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("keep.rs"), "x").unwrap();
+        fs::write(root.join("root_only.txt"), "x").unwrap();
+        fs::write(root.join("sub/keep.rs"), "x").unwrap();
+        fs::write(root.join("sub/deep/dropped.rs"), "x").unwrap();
+        fs::create_dir_all(root.join("other/deep")).unwrap();
+        fs::write(root.join("other/deep/kept.rs"), "x").unwrap();
+
+        let repo = scan_with_config(&root, &root);
+        assert_eq!(
+            paths(&repo),
+            vec![
+                "keep.rs",
+                "other/deep/kept.rs",
+                "strata.toml",
+                "sub/keep.rs",
+                "sub/strata.toml"
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_config_cannot_reinclude() {
+        let root = temp_dir("nested-no-reinclude");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(
+            root.join("strata.toml"),
+            "schema_version = 1\n[scan]\nextra_excludes = [\"*.log\"]\n",
+        )
+        .unwrap();
+        // A nested `!` whitelist cannot resurrect what the root excluded.
+        fs::write(
+            root.join("sub/strata.toml"),
+            "schema_version = 1\n[scan]\nextra_excludes = [\"!keep.log\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("sub/keep.log"), "x").unwrap();
+        fs::write(root.join("sub/other.log"), "x").unwrap();
+        fs::write(root.join("keep.rs"), "x").unwrap();
+
+        let repo = scan_with_config(&root, &root);
+        assert_eq!(
+            paths(&repo),
+            vec!["keep.rs", "strata.toml", "sub/strata.toml"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_include_generated_nearest_explicit_wins() {
+        let root = temp_dir("nested-include-generated");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        // Root excludes generated files; the nested config re-includes
+        // them for its subtree only.
+        fs::write(
+            root.join("strata.toml"),
+            "schema_version = 1\n[scan]\ninclude_generated = false\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sub/strata.toml"),
+            "schema_version = 1\n[scan]\ninclude_generated = true\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen_root.rs"), "// @generated\nfn a() {}\n").unwrap();
+        fs::write(root.join("sub/gen_sub.rs"), "// @generated\nfn b() {}\n").unwrap();
+        fs::write(root.join("sub/keep.rs"), "fn c() {}\n").unwrap();
+
+        let repo = scan_with_config(&root, &root);
+        assert_eq!(
+            paths(&repo),
+            vec![
+                "strata.toml",
+                "sub/gen_sub.rs",
+                "sub/keep.rs",
+                "sub/strata.toml"
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_generated_dirs_union() {
+        let root = temp_dir("nested-generated-dirs");
+        fs::create_dir_all(root.join("sub/out")).unwrap();
+        fs::write(
+            root.join("strata.toml"),
+            "schema_version = 1\n[scan]\ngenerated_dirs = [\"rootgen/**\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sub/strata.toml"),
+            "schema_version = 1\n[scan]\ngenerated_dirs = [\"out/**\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("rootgen")).unwrap();
+        fs::write(root.join("rootgen/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(root.join("sub/out/b.rs"), "fn b() {}\n").unwrap();
+        fs::write(root.join("sub/keep.rs"), "fn c() {}\n").unwrap();
+
+        let repo = scan_with_config(&root, &root);
+        // Both files are tagged generated (rootgen via root config,
+        // sub/out via nested config); include_generated defaults to true
+        // so both remain in the scan.
+        let generated: Vec<&str> = repo
+            .files
+            .iter()
+            .filter(|f| f.generated)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(generated, vec!["rootgen/a.rs", "sub/out/b.rs"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_nested_config_warns_and_scan_continues() {
+        let root = temp_dir("nested-malformed");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("strata.toml"), "schema_version = 1\n").unwrap();
+        fs::write(root.join("sub/strata.toml"), "this is not [ valid toml\n").unwrap();
+        fs::write(root.join("sub/keep.rs"), "x").unwrap();
+
+        let repo = scan_with_config(&root, &root);
+        assert_eq!(
+            paths(&repo),
+            vec!["strata.toml", "sub/keep.rs", "sub/strata.toml"]
+        );
+        assert_eq!(repo.warnings.len(), 1);
+        assert!(repo.warnings[0].contains("sub/strata.toml"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_analysis_settings_warn_ignored() {
+        let root = temp_dir("nested-analysis");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("strata.toml"), "schema_version = 1\n").unwrap();
+        fs::write(
+            root.join("sub/strata.toml"),
+            "schema_version = 1\n[analysis]\nenabled = [\"versions\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("sub/keep.rs"), "x").unwrap();
+
+        let repo = scan_with_config(&root, &root);
+        assert_eq!(
+            paths(&repo),
+            vec!["strata.toml", "sub/keep.rs", "sub/strata.toml"]
+        );
+        assert!(repo
+            .warnings
+            .iter()
+            .any(|w| w.contains("[analysis]") && w.contains("ignored")));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn flat_scan_ignores_nested_configs() {
+        let root = temp_dir("nested-flat");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(
+            root.join("sub/strata.toml"),
+            "schema_version = 1\n[scan]\nextra_excludes = [\"*.log\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("sub/drop.log"), "x").unwrap();
+
+        // Without a project config driving the scan, nested configs are
+        // not discovered.
+        let repo = scan_repository(&root).unwrap();
+        assert_eq!(paths(&repo), vec!["sub/drop.log", "sub/strata.toml"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -104,8 +104,10 @@ Define an optional `strata.toml` project configuration file:
   enabled` gates the analysis commands listed above.
 
 Explicitly out of scope for v1 (reserved, warn-if-unknown today):
-per-directory nested configs, config-defined concepts/plugins, and
-per-concept selection within the `concepts` engine. Global `scan.*`
+config-defined concepts/plugins and per-concept selection within the
+`concepts` engine. Per-directory nested configs were deferred here and
+have since been implemented under
+[`nested-strata-config.md`](nested-strata-config.md). Global `scan.*`
 exclusions are deferred: gitignore patterns anchor relative to the
 config file's directory, which has no meaningful project-relative
 global root.
@@ -168,7 +170,9 @@ scan root other than those two sources are still not consulted.
 ### Trade-offs
 
 - Nearest-wins single config over EditorConfig-style layered fragments:
-  simpler, covers monorepo roots; per-directory configs deferred.
+  simpler, covers monorepo roots; per-directory configs were deferred
+  at the time and later implemented under
+  [`nested-strata-config.md`](nested-strata-config.md).
 - Hard error on `schema_version > 1` over warn-and-ignore: fails fast
   rather than silently mis-parsing a newer format.
 
@@ -196,8 +200,10 @@ scan root other than those two sources are still not consulted.
 
 ### Conditions for revisiting
 
-- If monorepo corpus targets need per-directory configs, adopt
-  EditorConfig-style upward collection with glob-scoped sections.
+- Per-directory nested configs are implemented
+  ([`nested-strata-config.md`](nested-strata-config.md)); revisit if
+  consumers need per-directory `[analysis]` semantics or glob-scoped
+  sections within a single config.
 - If `.gitignore` honoring lands, revisit whether `extra_excludes`
   should support re-include (`!`) semantics beyond git's parent-dir
   limitation.
