@@ -36,8 +36,9 @@
 //! - Ternary (`?:`), `&&`/`||`, and comma expressions are evaluated
 //!   straight-line — no short-circuit branching
 //! - `switch` case values are evaluated in the head block; statements
-//!   before the first `case` run in the head; `case` ranges
-//!   (`case 1 ... 3`) are not specially modeled
+//!   before the first `case` run in the head; GNU `case lo ... hi`
+//!   ranges are not specially modeled — the `... hi` tail parses as an
+//!   `ERROR` node but its identifiers still count as label uses
 //! - `longjmp`/`setjmp`, `alloca`, variable-length
 //!   arrays, and statement expressions are not modeled
 //! - `goto` kills fallthrough; labels in dead code revive the path
@@ -575,15 +576,21 @@ impl<'a> CfgBuilder<'a> {
         }
 
         // Case value expressions are evaluated in the head block — an
-        // approximation of C's sequential matching. Non-case
-        // statements before the first case run in the head too.
+        // approximation of C's sequential matching. GNU `case lo ...
+        // hi` ranges parse the `... hi` tail as an `ERROR` node; its
+        // identifiers still count as label uses. Non-case statements
+        // before the first case run in the head too.
         let mut cases = Vec::new();
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
             for child in body.named_children(&mut cursor) {
                 if child.kind() == "case_statement" {
-                    if let Some(value) = child.child_by_field_name("value") {
-                        self.emit_expr_stmt(value);
+                    let mut cc = child.walk();
+                    for part in child.named_children(&mut cc) {
+                        if is_statement_kind(part.kind()) {
+                            continue;
+                        }
+                        self.emit_expr_stmt(part);
                     }
                     cases.push(child);
                 } else if is_statement_kind(child.kind()) {
@@ -979,6 +986,20 @@ mod tests {
             .flat_map(|b| b.statements.iter())
             .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn case_range_end_counts_as_use() {
+        let f = parse_str(
+            "int f(int x) {\n\tswitch (x) {\n\tcase LO ... HI:\n\t\treturn 1;\n\t}\n\treturn 0;\n}\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `LO ... HI` parses with `HI` inside an ERROR node; both
+        // endpoints still count as case-label uses.
+        let uses = all_uses(g);
+        assert!(uses.contains(&"LO"), "uses: {uses:?}");
+        assert!(uses.contains(&"HI"), "uses: {uses:?}");
     }
 
     #[test]
