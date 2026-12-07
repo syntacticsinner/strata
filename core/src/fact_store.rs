@@ -298,6 +298,18 @@ impl FactStore {
             .execute("CREATE INDEX IF NOT EXISTS idx_caller ON facts(caller)", [])?;
         self.conn
             .execute("CREATE INDEX IF NOT EXISTS idx_callee ON facts(callee)", [])?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_producer ON facts(producer)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_configuration ON facts(configuration)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_created_at ON facts(created_at)",
+            [],
+        )?;
         Ok(())
     }
 
