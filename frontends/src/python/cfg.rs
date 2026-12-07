@@ -20,11 +20,15 @@
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
-//! - Lambdas and nested `def`/`class` bodies are not analyzed as part
-//!   of the enclosing function (each `def` still gets its own graph);
-//!   identifiers inside them are not uses. Decorator expressions on
-//!   `decorated_definition`s do contribute uses (they evaluate at
-//!   definition time)
+//! - Lambda bodies lower to their own `<lambda@LINE:COL>` graphs:
+//!   parameters are entry definitions and the single-expression body
+//!   contributes uses (captured variables are uses without
+//!   definitions; `:=` targets inside a lambda bind the enclosing
+//!   scope and are not modeled). Nested `def`/`class` bodies are not
+//!   analyzed as part of the enclosing function (each `def` still
+//!   gets its own graph); identifiers inside them are not uses.
+//!   Decorator expressions on `decorated_definition`s do contribute
+//!   uses (they evaluate at definition time)
 //! - `try`/`except` is approximated: handlers are reachable from the
 //!   try-body entry block and `else` runs on normal completion;
 //!   `finally` statements are appended after the join for
@@ -54,7 +58,7 @@ use super::{node_text, PythonFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
-    "lambdas and nested def/class bodies are not analyzed; decorator expressions contribute uses",
+    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def/class bodies are not analyzed; decorator expressions contribute uses",
     "try/except is approximated: handlers reachable from try-body entry; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
@@ -70,8 +74,17 @@ pub fn function_graphs(file: &PythonFile) -> Vec<FunctionGraph> {
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "function_definition" {
-            graphs.push(build_function(&file.source, node, &file.tree));
+        match node.kind() {
+            "function_definition" => {
+                graphs.push(build_function(&file.source, node, &file.tree));
+            }
+            // The `lambda` keyword token is anonymous but shares the
+            // named expression node's kind; only the named node gets
+            // a graph.
+            "lambda" if node.is_named() => {
+                graphs.push(build_lambda(&file.source, node, &file.tree));
+            }
+            _ => {}
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -123,6 +136,43 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
 
     if let Some(body) = func.child_by_field_name("body") {
         b.gen_seq(body);
+    }
+
+    FunctionGraph {
+        name,
+        entry,
+        blocks: b.blocks,
+    }
+}
+
+/// Build a graph for a `lambda` expression. Parameters are entry
+/// definitions; the body is a single expression contributing uses, so
+/// the graph is entry → one statement. Named `<lambda@LINE:COL>`.
+fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
+    let p = lambda.start_position();
+    let name = format!("<lambda@{}:{}>", p.row + 1, p.column + 1);
+
+    let mut b = CfgBuilder::new(source, tree);
+    let entry = b.new_block();
+    b.current = Some(entry);
+
+    if let Some(params) = lambda.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            let (uses, defs) = b.param_parts(param);
+            if !uses.is_empty() || !defs.is_empty() {
+                b.emit(Statement { uses, defs });
+            }
+        }
+    }
+
+    if let Some(body) = lambda.child_by_field_name("body") {
+        // `:=` targets inside a lambda bind the enclosing scope; they
+        // are uses of the value but not defs of this graph.
+        let uses = b.uses_of(body);
+        if !uses.is_empty() {
+            b.emit(Statement { uses, defs: vec![] });
+        }
     }
 
     FunctionGraph {
@@ -1584,6 +1634,56 @@ def f(x):
         // (called) but `return 1` produces no defs in outer.
         let outer = graph_for(&graphs, "outer");
         assert!(all_uses(outer).contains(&"inner"));
+    }
+
+    #[test]
+    fn lambda_gets_own_graph() {
+        let f = parse_str("def f():\n    g = lambda x, y=1: x + y + z\n    return g\n");
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<lambda@"))
+            .expect("lambda graph");
+        // Parameters are entry defs; the body contributes uses.
+        let defs = all_defs(lit);
+        assert!(defs.contains(&"x"), "missing param def x: {defs:?}");
+        assert!(defs.contains(&"y"), "missing param def y: {defs:?}");
+        let uses = all_uses(lit);
+        for v in ["x", "y", "z"] {
+            assert!(uses.contains(&v), "missing use {v}: {uses:?}");
+        }
+        // The lambda interior is not part of `f`: `z` is not a use of f.
+        let f_uses = all_uses(graph_for(&graphs, "f"));
+        assert!(!f_uses.contains(&"z"), "uses: {f_uses:?}");
+        assert!(f_uses.contains(&"g"));
+    }
+
+    #[test]
+    fn nested_lambdas_get_separate_graphs() {
+        let f = parse_str("f = lambda: lambda: h()\n");
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        let names: std::collections::HashSet<_> = graphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "lambda names must be unique");
+        // `h` is a use of the inner lambda only.
+        let inner = graphs.iter().find(|g| all_uses(g).contains(&"h")).unwrap();
+        assert!(inner.name.starts_with("<lambda@"));
+    }
+
+    #[test]
+    fn lambda_walrus_target_is_not_a_def() {
+        let f = parse_str("def f():\n    g = lambda: (x := compute())\n    return g\n");
+        let graphs = function_graphs(&f);
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<lambda@"))
+            .expect("lambda graph");
+        // `x :=` binds the enclosing scope; the lambda graph records
+        // `compute` as a use but no `x` definition.
+        let uses = all_uses(lit);
+        assert!(uses.contains(&"compute"), "uses: {uses:?}");
+        assert!(!all_defs(lit).contains(&"x"));
     }
 
     #[test]
