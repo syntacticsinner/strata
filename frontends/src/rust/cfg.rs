@@ -20,7 +20,8 @@
 //!   identifiers inside them are not uses of the enclosing function
 //! - `?` is treated as transparent (its early-return edge is ignored)
 //! - Labeled `break`/`continue` target the nearest enclosing loop
-//! - Destructuring assignment (`(a, b) = t`) defines no variables
+//! - Destructuring assignment (`(a, b) = t`) binds leaf identifiers;
+//!   place expressions inside it are uses
 //! - `let ... else` else-branches are not modeled
 //! - Format-string captures (`"{x}")` are not counted as uses
 //! - Control-flow expressions in value position (`let x = if ..`)
@@ -43,7 +44,7 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
     "closures, async blocks, and nested item bodies are not analyzed",
     "`?` is treated as transparent (early-return edge ignored)",
     "labeled break/continue target the nearest enclosing loop",
-    "destructuring assignment defines no variables",
+    "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are not modeled",
     "format-string captures are not counted as uses",
     "control-flow expressions in value position are straight-line uses",
@@ -336,6 +337,10 @@ impl<'a> CfgBuilder<'a> {
                     });
                 }
                 defs.push(self.def(node_text(&l, self.source), pos_of(&l)));
+            } else if !compound && matches!(l.kind(), "tuple_expression" | "array_expression") {
+                // Destructuring assignment (`(a, b) = t`): leaf
+                // identifiers bind; place expressions are uses.
+                self.destructure_lhs(l, &mut uses, &mut defs);
             } else {
                 // Complex place expression (`x.f`, `x[i]`, `*p`): the
                 // place is evaluated (uses) but defines no local var.
@@ -347,6 +352,33 @@ impl<'a> CfgBuilder<'a> {
         }
 
         self.emit(Statement { uses, defs });
+    }
+
+    /// Collect definitions and uses from a destructuring-assignment
+    /// left side. `identifier` leaves bind (except `_`); nested
+    /// tuple/array/parenthesized expressions recurse; anything else is
+    /// a place expression whose evaluation is a use.
+    fn destructure_lhs(
+        &mut self,
+        node: Node,
+        uses: &mut Vec<VariableUse>,
+        defs: &mut Vec<Definition>,
+    ) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "identifier" => {
+                    let name = node_text(&child, self.source);
+                    if name != "_" {
+                        defs.push(self.def(name, pos_of(&child)));
+                    }
+                }
+                "tuple_expression" | "array_expression" | "parenthesized_expression" => {
+                    self.destructure_lhs(child, uses, defs);
+                }
+                _ => uses.extend(self.uses_of(child)),
+            }
+        }
     }
 
     /// `if` / `else if` / `else`, including `if let` conditions.
@@ -998,6 +1030,40 @@ fn f(x: i32) -> i32 {
             .expect("use in `transform_record(&line)`");
         assert_eq!(arg.reaching.len(), 1);
         assert_eq!(arg.reaching[0].pos.row, 12);
+    }
+
+    #[test]
+    fn destructuring_assignment_binds_leaf_identifiers() {
+        let src = r#"
+fn f() {
+    let t = (1, (2, 3));
+    let s = S { f: 0 };
+    (a, (b, _)) = t;
+    (s.f, c) = t;
+    a + b + c;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let entry = &g.blocks[g.entry];
+        let defs: Vec<&str> = entry
+            .statements
+            .iter()
+            .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
+            .collect();
+        assert!(defs.contains(&"t"));
+        assert!(defs.contains(&"a"), "defs: {defs:?}");
+        assert!(defs.contains(&"b"), "defs: {defs:?}");
+        assert!(defs.contains(&"c"), "defs: {defs:?}");
+        assert!(!defs.contains(&"_"));
+        // `s.f` is a place expression: `s` is a use, `f` is not bound.
+        let uses: Vec<&str> = entry
+            .statements
+            .iter()
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        assert!(uses.contains(&"s"), "uses: {uses:?}");
+        assert!(!uses.contains(&"f"), "uses: {uses:?}");
     }
 
     #[test]
