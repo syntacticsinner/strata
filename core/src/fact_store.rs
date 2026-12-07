@@ -294,6 +294,12 @@ impl FactStore {
         )?;
         self.conn
             .execute("CREATE INDEX IF NOT EXISTS idx_source ON facts(source)", [])?;
+        // Composite index backing delete_for_source's producer+source
+        // invalidation deletes (roadmap 2.3).
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_producer_source ON facts(producer, source)",
+            [],
+        )?;
         self.conn
             .execute("CREATE INDEX IF NOT EXISTS idx_caller ON facts(caller)", [])?;
         self.conn
@@ -2302,6 +2308,18 @@ mod tests {
             Fact::File { provenance, .. } => assert_eq!(provenance.producer, "producer-b"),
             _ => panic!("expected file fact"),
         }
+    }
+
+    #[test]
+    fn invalidation_index_exists() {
+        let store = temp_store();
+        let mut stmt = store.conn.prepare("PRAGMA index_list(facts)").unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<SqliteResult<Vec<_>>>()
+            .unwrap();
+        assert!(names.iter().any(|n| n == "idx_producer_source"));
     }
 
     #[test]

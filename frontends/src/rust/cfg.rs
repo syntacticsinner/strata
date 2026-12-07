@@ -10,8 +10,8 @@
 //!   assignments (`=` and compound ops), expression statements, tail
 //!   expressions
 //! - Control flow: `if`/`else if`/`else`, `if let`/`while let`, `match`
-//!   (incl. guards), `for`, `while`, `loop`, `break`/`continue`,
-//!   `return`
+//!   (incl. guards), `for`, `while`, `loop` (incl. `'a:` labels),
+//!   `break`/`continue` (incl. labels), `return`
 //! - Function parameters (incl. `self`) are entry-block definitions
 //!
 //! # Known limitations (recorded as analysis assumptions)
@@ -19,7 +19,9 @@
 //! - Closures, async blocks, and nested item bodies are not analyzed;
 //!   identifiers inside them are not uses of the enclosing function
 //! - `?` is treated as transparent (its early-return edge is ignored)
-//! - Labeled `break`/`continue` target the nearest enclosing loop
+//! - Labeled `break`/`continue` resolve to the enclosing labeled loop;
+//!   labels on non-loop constructs or unknown labels fall back to the
+//!   nearest enclosing loop
 //! - Destructuring assignment (`(a, b) = t`) binds leaf identifiers;
 //!   place expressions inside it are uses
 //! - `let ... else` else-branches are modeled as diverging dead-end
@@ -33,6 +35,8 @@
 //!   are treated as straight-line uses; definitions inside their arms
 //!   are not modeled
 //! - Variable identity is by name only (see `core::dataflow`)
+
+use std::collections::HashMap;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
@@ -48,7 +52,7 @@ use super::{node_text, RustFile};
 pub const CFG_ASSUMPTIONS: &[&str] = &[
     "closures, async blocks, and nested item bodies are not analyzed",
     "`?` is treated as transparent (early-return edge ignored)",
-    "labeled break/continue target the nearest enclosing loop",
+    "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
     "format-string captures in std format macros are uses; non-format string arguments of those macros over-approximate",
@@ -163,6 +167,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     }
 }
 
+#[derive(Clone, Copy)]
 struct LoopCtx {
     break_target: usize,
     continue_target: usize,
@@ -176,6 +181,9 @@ struct CfgBuilder<'a> {
     current: Option<usize>,
     next_def: usize,
     loop_stack: Vec<LoopCtx>,
+    /// Label name → break/continue targets of the enclosing labeled
+    /// loop. Entries live only while that loop's body is generated.
+    label_targets: HashMap<String, LoopCtx>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -186,6 +194,7 @@ impl<'a> CfgBuilder<'a> {
             current: None,
             next_def: 0,
             loop_stack: Vec::new(),
+            label_targets: HashMap::new(),
         }
     }
 
@@ -218,6 +227,24 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// If `node` carries a `'a:` label, record its break/continue
+    /// targets so labeled jumps inside the loop body resolve to this
+    /// loop rather than the innermost one. Returns the label name for
+    /// later removal via [`Self::unregister_loop_label`].
+    fn register_loop_label(&mut self, node: Node, ctx: LoopCtx) -> Option<String> {
+        let name = label_name(node, self.source);
+        if let Some(n) = &name {
+            self.label_targets.insert(n.clone(), ctx);
+        }
+        name
+    }
+
+    fn unregister_loop_label(&mut self, name: Option<String>) {
+        if let Some(n) = name {
+            self.label_targets.remove(&n);
+        }
     }
 
     /// Process all named children of a block-like node in order.
@@ -499,14 +526,17 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
             });
         }
+        let ctx = LoopCtx {
+            break_target: exit,
+            continue_target: cond_b,
+        };
+        let label = self.register_loop_label(node, ctx);
         if let Some(body) = node.child_by_field_name("body") {
-            self.loop_stack.push(LoopCtx {
-                break_target: exit,
-                continue_target: cond_b,
-            });
+            self.loop_stack.push(ctx);
             self.gen_seq(body);
             self.loop_stack.pop();
         }
+        self.unregister_loop_label(label);
         if let Some(t) = self.current.take() {
             self.edge(t, cond_b); // back edge
         }
@@ -522,14 +552,17 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, body_b);
 
         self.current = Some(body_b);
+        let ctx = LoopCtx {
+            break_target: exit,
+            continue_target: body_b,
+        };
+        let label = self.register_loop_label(node, ctx);
         if let Some(body) = node.child_by_field_name("body") {
-            self.loop_stack.push(LoopCtx {
-                break_target: exit,
-                continue_target: body_b,
-            });
+            self.loop_stack.push(ctx);
             self.gen_seq(body);
             self.loop_stack.pop();
         }
+        self.unregister_loop_label(label);
         if let Some(t) = self.current.take() {
             self.edge(t, body_b); // back edge
         }
@@ -574,14 +607,17 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
             });
         }
+        let ctx = LoopCtx {
+            break_target: exit,
+            continue_target: next_b,
+        };
+        let label = self.register_loop_label(node, ctx);
         if let Some(body) = node.child_by_field_name("body") {
-            self.loop_stack.push(LoopCtx {
-                break_target: exit,
-                continue_target: next_b,
-            });
+            self.loop_stack.push(ctx);
             self.gen_seq(body);
             self.loop_stack.pop();
         }
+        self.unregister_loop_label(label);
         if let Some(t) = self.current.take() {
             self.edge(t, next_b);
         }
@@ -635,17 +671,35 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(join);
     }
 
-    /// `break` / `continue`: edge to the nearest loop's target, then
-    /// the fallthrough path dies.
+    /// `break` / `continue`: edge to the jump target, then the
+    /// fallthrough path dies. A `'a` label resolves through
+    /// [`Self::label_targets`] to the enclosing labeled loop's
+    /// exit/continue block; labels on non-loop constructs and
+    /// unknown labels (invalid Rust) fall back to the nearest
+    /// enclosing loop.
     fn gen_jump(&mut self, node: Node) {
         let uses = self.uses_of(node);
         self.emit(Statement { uses, defs: vec![] });
         if let Some(c) = self.current {
-            let target = if node.kind() == "break_expression" {
-                self.loop_stack.last().map(|l| l.break_target)
-            } else {
-                self.loop_stack.last().map(|l| l.continue_target)
-            };
+            let is_break = node.kind() == "break_expression";
+            let labeled = label_name(node, self.source).and_then(|n| {
+                self.label_targets.get(&n).map(|t| {
+                    if is_break {
+                        t.break_target
+                    } else {
+                        t.continue_target
+                    }
+                })
+            });
+            let target = labeled.or_else(|| {
+                self.loop_stack.last().map(|l| {
+                    if is_break {
+                        l.break_target
+                    } else {
+                        l.continue_target
+                    }
+                })
+            });
             if let Some(t) = target {
                 self.edge(c, t);
             }
@@ -689,6 +743,23 @@ impl<'a> CfgBuilder<'a> {
         collect_uses(node, self.source, &mut out);
         out
     }
+}
+
+/// Label name on a loop or jump node (`'a:` / `break 'a`), without
+/// the leading quote. `None` when unlabeled.
+fn label_name(node: Node, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    let label = node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "label")?;
+    let mut lc = label.walk();
+    let ident = label
+        .named_children(&mut lc)
+        .find(|c| c.kind() == "identifier");
+    let text = ident
+        .map(|i| node_text(&i, source).to_string())
+        .unwrap_or_else(|| node_text(&label, source).to_string());
+    Some(text.trim_start_matches('\'').to_string())
 }
 
 fn first_named_child(node: Node) -> Option<Node> {
@@ -737,6 +808,7 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
         "closure_expression"
         | "async_block"
         | "async_closure_expression"
+        | "label"
         | "function_item"
         | "struct_item"
         | "enum_item"
@@ -1353,5 +1425,104 @@ fn f() {
         );
         // `{name:>width$}` captures `width` as a width argument.
         assert!(uses.iter().any(|(v, r)| v == "width" && *r == 6));
+    }
+
+    /// Reaching definitions at the use of `var` on `use_row`: the rows
+    /// of the definitions that may reach it.
+    fn reaching_rows(g: &FunctionGraph, var: &str, use_row: usize) -> Vec<usize> {
+        use strata_core::dataflow::reaching_definitions;
+        reaching_definitions(g)
+            .into_iter()
+            .find(|r| r.variable == var && r.use_pos.row == use_row)
+            .unwrap_or_else(|| panic!("no reaching-definitions result for {var} at row {use_row}"))
+            .reaching
+            .iter()
+            .map(|d| d.pos.row)
+            .collect()
+    }
+
+    #[test]
+    fn labeled_break_exits_enclosing_loop() {
+        let src = r#"
+fn f() {
+    let mut x = 0;
+    'outer: loop {
+        loop {
+            x = 1;
+            break 'outer;
+        }
+        x = 2;
+    }
+    let y = x;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // `break 'outer` exits both loops, so only the `x = 1` def
+        // (row 5) reaches `let y = x` (row 10); `x = 2` (row 8) is
+        // unreachable and `let mut x` (row 2) is killed. With
+        // nearest-loop semantics the outer loop never exits and the
+        // use has no result at all.
+        assert_eq!(reaching_rows(&g, "x", 10), vec![5]);
+    }
+
+    #[test]
+    fn labeled_continue_targets_labeled_loop() {
+        let src = r#"
+fn f() {
+    let mut i = 0;
+    'outer: while i < 3 {
+        i += 1;
+        loop {
+            continue 'outer;
+        }
+        i = 99;
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The `i < 3` condition use is at row 3; its block is the
+        // labeled loop's continue target. A reachable block with no
+        // uses or defs (the inner loop body, which holds only the
+        // `continue 'outer` jump) must edge to it — the unreachable
+        // inner-loop exit also edges there but has no predecessors.
+        let cond_block = g
+            .blocks
+            .iter()
+            .position(|b| {
+                b.statements
+                    .iter()
+                    .flat_map(|s| s.uses.iter())
+                    .any(|u| u.variable == "i" && u.pos.row == 3)
+            })
+            .expect("no block evaluates `i < 3`");
+        assert!(g.blocks.iter().any(|b| {
+            b.statements
+                .iter()
+                .all(|s| s.uses.is_empty() && s.defs.is_empty())
+                && b.successors.contains(&cond_block)
+                && g.blocks.iter().any(|p| p.successors.contains(&b.id))
+        }));
+    }
+
+    #[test]
+    fn label_identifiers_are_not_uses() {
+        let src = r#"
+fn f() {
+    'a: loop {
+        break 'a;
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses: Vec<&str> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        assert!(!uses.contains(&"a"), "label leaked as use: {uses:?}");
     }
 }

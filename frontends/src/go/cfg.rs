@@ -17,9 +17,10 @@
 //! - Control flow: `if`/`else if`/`else` (with initializer), `for`
 //!   (3-clause, condition-only, infinite, and `range` forms),
 //!   `switch` (expression and type forms), `select`, `go`/`defer`,
-//!   `return`, `break`/`continue`, `goto`/labels (labeled
-//!   statements get entry blocks; forward gotos resolve after the
-//!   body), labeled statements (descended)
+//!   `return`, `break`/`continue` (including labeled jumps to an
+//!   enclosing labeled `for`/`switch`/`select`), `goto`/labels
+//!   (labeled statements get entry blocks; forward gotos resolve
+//!   after the body), labeled statements (descended)
 //! - Function and method receivers/parameters (incl. variadic) are
 //!   entry-block definitions
 //!
@@ -35,8 +36,10 @@
 //!   `fallthrough` is not modeled; type-switch aliases bind the same
 //!   name in every case (name-only variable identity conflates the
 //!   per-case types)
-//! - Labeled `break`/`continue` are not modeled — they bind to the
-//!   innermost breakable/loop like unlabeled jumps
+//! - Labeled `break`/`continue` resolve by label name to the enclosing
+//!   labeled breakable; labels on non-breakable statements, `continue`
+//!   to a labeled `switch`/`select`, and unknown labels fall back to
+//!   the innermost breakable/loop binding (all invalid Go)
 //! - `goto` kills fallthrough; labels in dead code revive the path
 //!   only when targeted by a `goto` (labels inside dead nested
 //!   blocks may over-approximate reachability)
@@ -60,7 +63,7 @@ pub const GO_CFG_ASSUMPTIONS: &[&str] = &[
     "select is approximated: every case body and the continuation are reachable",
     "switch case expressions are evaluated in the head block; fallthrough is not modeled",
     "type-switch aliases bind the same name in every case",
-    "goto and plain labels are modeled; labeled break/continue are not — they bind to the innermost breakable/loop",
+    "goto, plain labels, and labeled break/continue are modeled; invalid label uses fall back to the innermost breakable/loop",
     "variable identity is by name only",
 ];
 
@@ -153,6 +156,16 @@ struct LoopCtx {
     continue_target: usize,
 }
 
+/// Break/continue targets implied by an enclosing labeled breakable
+/// statement (`L: for ...`, `L: switch ...`, `L: select ...`).
+struct LabelTargets {
+    /// Block reached by `break L` (the construct's exit/join).
+    break_target: usize,
+    /// Block reached by `continue L`; `None` for `switch`/`select`,
+    /// which cannot be continued.
+    continue_target: Option<usize>,
+}
+
 struct CfgBuilder<'a> {
     source: &'a str,
     blocks: Vec<BasicBlock>,
@@ -169,6 +182,14 @@ struct CfgBuilder<'a> {
     /// Labels targeted by some `goto` in the function (pre-scanned so
     /// dead-code labels know whether they revive the path).
     goto_targets: HashSet<String>,
+    /// Label name → break/continue targets of the enclosing labeled
+    /// breakable statement. Entries live only while that statement's
+    /// body is being generated.
+    label_targets: HashMap<String, LabelTargets>,
+    /// Label of the labeled statement currently being generated, when
+    /// its inner statement is a breakable construct; consumed by the
+    /// inner generator to register [`Self::label_targets`].
+    pending_label: Option<String>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -183,6 +204,8 @@ impl<'a> CfgBuilder<'a> {
             labels: HashMap::new(),
             pending_gotos: Vec::new(),
             goto_targets: HashSet::new(),
+            label_targets: HashMap::new(),
+            pending_label: None,
         }
     }
 
@@ -215,6 +238,23 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// Record the exit/continue targets of a labeled breakable
+    /// statement so `break L`/`continue L` inside it resolve to this
+    /// construct rather than the innermost one. Called by the
+    /// loop/switch/select generators once their target blocks exist;
+    /// a no-op unless [`Self::pending_label`] is set.
+    fn register_label_targets(&mut self, break_target: usize, continue_target: Option<usize>) {
+        if let Some(name) = self.pending_label.take() {
+            self.label_targets.insert(
+                name,
+                LabelTargets {
+                    break_target,
+                    continue_target,
+                },
+            );
+        }
     }
 
     /// Process all named children of a block-like node in order.
@@ -475,6 +515,7 @@ impl<'a> CfgBuilder<'a> {
         let body_b = self.new_block();
         let update_b = update.map(|_| self.new_block());
         let continue_target = update_b.unwrap_or(cond_b);
+        self.register_label_targets(done, Some(continue_target));
 
         self.edge(c, cond_b);
         self.current = Some(cond_b);
@@ -547,6 +588,7 @@ impl<'a> CfgBuilder<'a> {
             }
             self.emit(Statement { uses, defs });
         }
+        self.register_label_targets(done, Some(loop_b));
         self.break_stack.push(BreakCtx { target: done });
         self.loop_stack.push(LoopCtx {
             continue_target: loop_b,
@@ -610,6 +652,7 @@ impl<'a> CfgBuilder<'a> {
         }
 
         // `break` inside a case targets the switch join.
+        self.register_label_targets(join, None);
         self.break_stack.push(BreakCtx { target: join });
         for case in cases {
             let cb = self.new_block();
@@ -684,6 +727,7 @@ impl<'a> CfgBuilder<'a> {
             }
         }
 
+        self.register_label_targets(join, None);
         self.break_stack.push(BreakCtx { target: join });
         for (case, left_targets) in cases {
             let cb = self.new_block();
@@ -751,11 +795,30 @@ impl<'a> CfgBuilder<'a> {
             }
         };
         self.current = Some(lb);
-        if let Some(name) = label {
-            self.labels.insert(name, lb);
+        if let Some(name) = &label {
+            self.labels.insert(name.clone(), lb);
+        }
+        // `L:` on a breakable statement arms label targets so
+        // `break L`/`continue L` inside resolve to this construct.
+        if label.is_some()
+            && inner.as_ref().is_some_and(|i| {
+                matches!(
+                    i.kind(),
+                    "for_statement"
+                        | "expression_switch_statement"
+                        | "type_switch_statement"
+                        | "select_statement"
+                )
+            })
+        {
+            self.pending_label = label.clone();
         }
         if let Some(inner) = inner {
             self.gen_node(inner);
+        }
+        self.pending_label = None;
+        if let Some(name) = label {
+            self.label_targets.remove(&name);
         }
     }
 
@@ -779,16 +842,35 @@ impl<'a> CfgBuilder<'a> {
         self.current = None;
     }
 
-    /// `break` / `continue`: edge to the innermost breakable/loop
-    /// target, then the fallthrough path dies. Labels on them are
-    /// ignored (labeled break/continue are not modeled).
+    /// `break` / `continue`: edge to the target and the fallthrough
+    /// path dies. A label resolves through [`Self::label_targets`] to
+    /// the enclosing labeled breakable's exit/continue block; labels
+    /// on non-breakable statements, `continue` to a labeled
+    /// `switch`/`select`, and unknown labels (all invalid Go) fall
+    /// back to the innermost breakable/loop binding.
     fn gen_jump(&mut self, node: Node) {
         if let Some(c) = self.current {
-            let target = if node.kind() == "break_statement" {
-                self.break_stack.last().map(|b| b.target)
-            } else {
-                self.loop_stack.last().map(|l| l.continue_target)
-            };
+            let is_break = node.kind() == "break_statement";
+            let label = node
+                .named_children(&mut node.walk())
+                .find(|c| c.kind() == "label_name")
+                .map(|l| label_text(&l, self.source));
+            let labeled = label.as_deref().and_then(|name| {
+                self.label_targets.get(name).and_then(|t| {
+                    if is_break {
+                        Some(t.break_target)
+                    } else {
+                        t.continue_target
+                    }
+                })
+            });
+            let target = labeled.or_else(|| {
+                if is_break {
+                    self.break_stack.last().map(|b| b.target)
+                } else {
+                    self.loop_stack.last().map(|l| l.continue_target)
+                }
+            });
             if let Some(t) = target {
                 self.edge(c, t);
             }
@@ -1073,6 +1155,74 @@ mod tests {
             .blocks
             .iter()
             .any(|b| { b.successors.iter().any(|&s| s < b.id) }));
+    }
+
+    /// Reaching definitions at the use of `var` on `use_row`: the rows
+    /// of the definitions that may reach it.
+    fn reaching_rows(g: &FunctionGraph, var: &str, use_row: usize) -> Vec<usize> {
+        reaching_definitions(g)
+            .into_iter()
+            .find(|r| r.variable == var && r.use_pos.row == use_row)
+            .unwrap_or_else(|| panic!("no reaching-definitions result for {var} at row {use_row}"))
+            .reaching
+            .iter()
+            .map(|d| d.pos.row)
+            .collect()
+    }
+
+    #[test]
+    fn labeled_break_exits_enclosing_loop() {
+        let src = "package p\n\nfunc f() {\n\tx := 0\nOuter:\n\tfor {\n\t\tfor {\n\t\t\tx = 1\n\t\t\tbreak Outer\n\t\t}\n\t\tx = 2\n\t}\n\ty := x\n\t_ = y\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `break Outer` exits both loops, so only the `x = 1` def (row 7)
+        // reaches `y := x` (row 12); `x = 2` (row 10) is unreachable and
+        // `x := 0` (row 3) is killed. With unlabeled-break semantics the
+        // outer loop never exits and the use has no result at all.
+        assert_eq!(reaching_rows(g, "x", 12), vec![7]);
+    }
+
+    #[test]
+    fn labeled_break_exits_past_inner_switch() {
+        let src = "package p\n\nfunc f() {\n\tx := 0\nOuter:\n\tfor {\n\t\tswitch {\n\t\tdefault:\n\t\t\tx = 1\n\t\t\tbreak Outer\n\t\t}\n\t\tx = 2\n\t}\n\ty := x\n\t_ = y\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // Every path to the loop exit passes through `x = 1` (row 8)
+        // before `break Outer`; `x = 2` (row 11) is redefined before
+        // the break on every path.
+        assert_eq!(reaching_rows(g, "x", 13), vec![8]);
+    }
+
+    #[test]
+    fn labeled_continue_targets_labeled_loop() {
+        let src = "package p\n\nfunc f() {\n\ti := 0\nL:\n\tfor i < 3 {\n\t\ti++\n\t\tfor {\n\t\t\tcontinue L\n\t\t}\n\t\ti = 99\n\t}\n\t_ = i\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // The outer condition `i < 3` use is at row 5; its block is the
+        // labeled loop's continue target.
+        let cond_block = g
+            .blocks
+            .iter()
+            .position(|b| {
+                b.statements
+                    .iter()
+                    .flat_map(|s| s.uses.iter())
+                    .any(|u| u.variable == "i" && u.pos.row == 5)
+            })
+            .expect("no block evaluates `i < 3`");
+        // `continue L` jumps to the outer condition: a reachable,
+        // statement-free block (the inner loop body) edges to it. The
+        // unreachable inner-loop exit also edges there but has no
+        // predecessors, so require one.
+        assert!(g.blocks.iter().any(|b| {
+            b.statements.is_empty()
+                && b.successors.contains(&cond_block)
+                && g.blocks.iter().any(|p| p.successors.contains(&b.id))
+        }));
+        assert!(!reaching_definitions(g).is_empty());
     }
 
     #[test]

@@ -14,6 +14,12 @@
 
 use crate::fact_store::Provenance;
 
+/// Producer name recorded in the provenance of `concept_classification`
+/// facts. [`FactStore::delete_for_source`](crate::fact_store::FactStore::delete_for_source)
+/// uses it (with the repository scope stored in `Provenance::source`) for
+/// replace-on-rerun invalidation.
+pub const PRODUCER: &str = "concept-engine";
+
 /// Kind of entity a concept can apply to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum EntityKind {
@@ -434,7 +440,7 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
         alternatives: Vec::new(),
         provenance: Provenance {
             source: def.name.clone(),
-            producer: "concept-engine".to_string(),
+            producer: PRODUCER.to_string(),
             configuration: None,
             assumptions: def.assumptions.clone(),
         },
