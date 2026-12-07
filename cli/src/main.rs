@@ -11,7 +11,9 @@ use strata_core::variant::Variant;
 use strata_core::{build, cargo, cmake, config, scan, versions};
 use strata_frontends::c::cfg::{function_graphs as c_function_graphs, C_CFG_ASSUMPTIONS};
 use strata_frontends::c::CFile;
-use strata_frontends::go::cfg::{function_graphs as go_function_graphs, GO_CFG_ASSUMPTIONS};
+use strata_frontends::go::cfg::{
+    function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
+};
 use strata_frontends::go::GoFile;
 use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::python::cfg::{
@@ -758,10 +760,7 @@ fn main() -> ExitCode {
                         eprintln!("warning: {} contains syntax errors", path.display());
                     }
                     (
-                        go_function_graphs(&file)
-                            .into_iter()
-                            .map(|graph| (graph, Variant::agnostic()))
-                            .collect(),
+                        go_graphs_with_variants(&file),
                         GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                     )
                 }

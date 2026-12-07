@@ -21,6 +21,10 @@
 //!   like ordinary calls — resolution decides whether they are calls.
 //! - `imports` covers single, grouped (`import ( ... )`), aliased,
 //!   dot, and blank imports; paths are unquoted.
+//! - `build_constraints`/`build_variant` extract `//go:build` and
+//!   legacy `// +build` lines before the `package` clause and lower
+//!   them to the [`Variant`] fact dimension (see [`build`] module
+//!   docs for the encoding and approximations).
 
 use std::fs;
 use std::io;
@@ -28,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use strata_core::scan::Language;
 use strata_core::semantic_model::{attached_docs, file_doc_text};
+use strata_core::variant::Variant;
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::model::{
@@ -35,6 +40,7 @@ pub use crate::model::{
     SemanticFile, Symbol, SymbolKind, TextRange, Tier,
 };
 
+pub mod build;
 pub mod cfg;
 
 /// Highest frontend tier this module currently supports.
@@ -159,6 +165,20 @@ impl GoFile {
         }
         out.reverse();
         out
+    }
+
+    /// The raw build-constraint expressions gating this file (see
+    /// [`build::constraints`]). `//go:build` takes precedence over
+    /// `// +build` lines. Empty when unconstrained.
+    pub fn build_constraints(&self) -> Vec<String> {
+        build::constraints(self)
+    }
+
+    /// The [`Variant`] under which this file's declarations hold,
+    /// derived from its build constraints (see [`build::variant`]).
+    /// Files without applicable constraints get the agnostic variant.
+    pub fn build_variant(&self) -> Variant {
+        build::variant(self)
     }
 
     /// Lower this file into the canonical [`SemanticFile`] semantic model:

@@ -41,6 +41,7 @@
 use strata_core::dataflow::{
     BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
 };
+use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{node_text, GoFile};
@@ -60,11 +61,24 @@ pub const GO_CFG_ASSUMPTIONS: &[&str] = &[
 /// Extract a CFG for every function and method declaration in the
 /// file, in source order. The graph `name` is the bare declared name.
 pub fn function_graphs(file: &GoFile) -> Vec<FunctionGraph> {
+    function_graphs_with_variants(file)
+        .into_iter()
+        .map(|(graph, _)| graph)
+        .collect()
+}
+
+/// Extract CFGs paired with the [`Variant`] constraints implied by the
+/// file's build constraints (`//go:build` / `// +build` lines; see
+/// [`super::build`]). Go has no per-declaration build gates, so every
+/// graph in a file shares the file-level variant; unconstrained files
+/// get the agnostic variant.
+pub fn function_graphs_with_variants(file: &GoFile) -> Vec<(FunctionGraph, Variant)> {
+    let variant = file.build_variant();
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if matches!(node.kind(), "function_declaration" | "method_declaration") {
-            graphs.push(build_function(&file.source, node));
+            graphs.push((build_function(&file.source, node), variant.clone()));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -1016,6 +1030,22 @@ mod tests {
         let stores = dead_stores(g);
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].variable, "x");
+    }
+
+    #[test]
+    fn graphs_carry_file_build_variant() {
+        let f = parse_str(
+            "//go:build linux && amd64\n\npackage p\n\nfunc f() {\n\tx := 1\n\t_ = x\n}\n",
+        );
+        let graphs = function_graphs_with_variants(&f);
+        assert_eq!(graphs.len(), 1);
+        assert_eq!(graphs[0].1.platform.as_deref(), Some("linux"));
+        assert!(graphs[0].1.features.contains("amd64"));
+
+        // Unconstrained files stay agnostic.
+        let f = parse_str("package p\n\nfunc f() {}\n");
+        let graphs = function_graphs_with_variants(&f);
+        assert!(graphs[0].1.is_agnostic());
     }
 
     #[test]
