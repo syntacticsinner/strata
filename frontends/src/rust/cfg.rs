@@ -23,8 +23,9 @@
 //! - Closure bodies lower to their own `<closure@LINE:COL>` graphs
 //!   (parameters are entry definitions; captured variables are uses
 //!   without definitions and are not uses of the enclosing function
-//!   either). Async blocks, async closures, and nested item bodies
-//!   are not analyzed; identifiers inside them are not uses of the
+//!   either). `async` blocks lower to their own `<async@LINE:COL>`
+//!   graphs the same way. Async closures and nested item bodies are
+//!   not analyzed; identifiers inside them are not uses of the
 //!   enclosing function
 //! - `?` inside macro token trees is not detected (token trees are
 //!   unparsed, so `?` there is not a `try_expression` node), and `?`
@@ -69,7 +70,7 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies lower to separate <closure@LINE:COL> graphs; async blocks, async closures, and nested item bodies are not analyzed",
+    "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures and nested item bodies are not analyzed",
     "`?` splits the path to a shared dead-end exit block; `?` inside macro token trees and return/break/continue operands is not modeled",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
@@ -102,10 +103,16 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
                 ));
             }
             // `move`/non-`move` closures share `closure_expression`;
-            // async closures and async blocks stay unanalyzed.
+            // async closures stay unanalyzed.
             "closure_expression" => {
                 graphs.push((
                     build_closure(&file.source, node),
+                    function_variant(file, &node),
+                ));
+            }
+            "async_block" => {
+                graphs.push((
+                    build_async_block(&file.source, node),
                     function_variant(file, &node),
                 ));
             }
@@ -234,6 +241,33 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         } else {
             let uses = b.uses_of(body);
             b.emit_with_try(uses, vec![], contains_try(body));
+        }
+    }
+
+    FunctionGraph {
+        name,
+        entry,
+        blocks: b.blocks,
+    }
+}
+
+/// Build a graph for an `async_block` (`async { .. }`,
+/// `async move { .. }`): the body lowers like a function body and
+/// captured variables are uses without definitions. Named
+/// `<async@LINE:COL>`.
+fn build_async_block(source: &str, node: Node) -> FunctionGraph {
+    let p = node.start_position();
+    let name = format!("<async@{}:{}>", p.row + 1, p.column + 1);
+
+    let mut b = CfgBuilder::new(source);
+    let entry = b.new_block();
+    b.current = Some(entry);
+
+    // `async`/`move` are keyword children; the `block` holds the body.
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "block" {
+            b.gen_seq(child);
         }
     }
 
@@ -2104,6 +2138,60 @@ fn f() {
             .expect("inner closure graph");
         assert!(inner.name.starts_with("<closure@"));
         assert!(all_uses(inner).contains(&"a"));
+    }
+
+    #[test]
+    fn async_block_gets_own_graph() {
+        let src = r#"
+fn f() {
+    let fut = async move {
+        let z = g(1);
+        z
+    };
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<async@"))
+            .expect("async block graph");
+        let defs = all_defs(lit);
+        assert!(defs.contains(&"z"), "missing def z: {defs:?}");
+        let uses = all_uses(lit);
+        assert!(uses.contains(&"g"), "missing use g: {uses:?}");
+        assert!(uses.contains(&"z"));
+        // The async interior is not part of `f`: `z` is not a def/use
+        // of the enclosing function.
+        let f_graph = graph_for(&graphs, "f");
+        assert!(!all_defs(f_graph).contains(&"z"));
+        assert!(!all_uses(f_graph).contains(&"z"));
+        assert!(!all_uses(f_graph).contains(&"g"));
+    }
+
+    #[test]
+    fn try_inside_async_block_splits_only_the_async_graph() {
+        let src = r#"
+fn f() {
+    let fut = async {
+        let x = maybe()?;
+        x
+    };
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        // `f` has no `?` of its own: single block, no dead-end exit.
+        let f_graph = graph_for(&graphs, "f");
+        assert!(dead_end_blocks(f_graph).is_empty());
+        // The async graph splits at its `?`.
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<async@"))
+            .expect("async block graph");
+        assert!(!dead_end_blocks(lit).is_empty());
     }
 
     /// Dead-end successors of `pre` (no statements, no successors) —
