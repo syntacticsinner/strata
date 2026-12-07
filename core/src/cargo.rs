@@ -5,7 +5,8 @@
 //! (lib/bins/examples/tests/benches — explicit tables plus Cargo's
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
 //! optional, path/git/workspace sources), features, target
-//! `required-features` gating, `[patch.<registry>]` overrides, and
+//! `required-features` gating, `[patch.<registry>]` overrides (applied
+//! to matching registry dependencies by package name), and
 //! `[profile.<name>]` scalar settings.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
@@ -119,6 +120,9 @@ pub struct Dependency {
     pub source: DepSource,
     /// `workspace = true` resolved against `[workspace.dependencies]`.
     pub workspace_inherited: bool,
+    /// `[patch.<registry>]` entry overriding this dependency's source,
+    /// when one matches (registry deps only; matched by package name).
+    pub patch: Option<Patch>,
 }
 
 /// A `[patch.<registry>]` entry overriding where a dependency resolves.
@@ -192,7 +196,32 @@ pub fn parse_cargo_toml(path: &Path) -> io::Result<CargoModel> {
         .unwrap_or_else(|| PathBuf::from("."));
     let mut model = build_model(path, &manifest_dir, &value);
     resolve_workspace_inheritance(&mut model, &value);
+    apply_patches(&mut model);
     Ok(model)
+}
+
+/// Apply `[patch.<registry>]` entries to registry-sourced dependencies.
+///
+/// Cargo matches patches by package name against deps resolved from the
+/// patched registry; only `DepSource::Registry` deps (crates.io —
+/// alternate dep registries are not modeled) are eligible, and matches
+/// require `patch.registry == "crates-io"`. Version-requirement
+/// compatibility between the dep spec and the patch is not evaluated.
+fn apply_patches(model: &mut CargoModel) {
+    for dep in &mut model.dependencies {
+        if !matches!(dep.source, DepSource::Registry(_)) {
+            continue;
+        }
+        let package = dep.package.as_deref().unwrap_or(&dep.name);
+        if let Some(patch) = model
+            .patches
+            .iter()
+            .find(|p| p.registry == "crates-io" && p.name == package)
+            .cloned()
+        {
+            dep.patch = Some(patch);
+        }
+    }
 }
 
 fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
@@ -769,6 +798,7 @@ fn collect_deps(
             features,
             source,
             workspace_inherited: false,
+            patch: None,
         });
     }
 }
@@ -1512,6 +1542,56 @@ anyhow = { git = "https://example.com/anyhow", rev = "abc123" }
                 detail: "rev=abc123".to_string(),
             }
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn applies_patches_to_matching_registry_deps() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-apply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+renamed = { package = "uuid", version = "1" }
+local = { path = "../local" }
+
+[patch.crates-io]
+serde = { path = "../serde" }
+uuid = { path = "../uuid" }
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        let serde = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "serde")
+            .unwrap();
+        assert_eq!(
+            serde.patch.as_ref().map(|p| &p.source),
+            Some(&DepSource::Path("../serde".to_string()))
+        );
+        // Patches match by package name, so the renamed `uuid` dep is
+        // patched even though its local name differs.
+        let renamed = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "renamed")
+            .unwrap();
+        assert!(renamed.patch.is_some());
+        // Path deps are never patched.
+        let local = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "local")
+            .unwrap();
+        assert!(local.patch.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
