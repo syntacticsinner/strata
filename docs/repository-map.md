@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Go CFG labeled break/continue: `go::cfg` resolves `break L`/`continue L` to the enclosing labeled `for`/`switch`/`select`'s exit/continue blocks via `label_targets`/`pending_label`; invalid label uses fall back to innermost binding)
 2026-12-07 (fact store `idx_producer_source` composite index on `(producer, source)` backing `delete_for_source` invalidation deletes)
 2026-12-07 (concept-classification invalidation: `cli::concepts::store_classifications` takes the repo scope, records it as fact provenance `source` (replacing the concept-name source; the concept name remains in the fact payload), and deletes prior `concept-engine` facts for the scope via `FactStore::delete_for_source`; `core::concepts::PRODUCER` names the producer; `strata concepts --db` now replaces on rerun)
 2026-12-07 (Go CFG goto/labels: `go::cfg` models `goto`/labeled statements — labels get entry blocks, forward gotos resolve post-body, dead-code labels revive only when targeted; labeled break/continue remain unmodeled)
