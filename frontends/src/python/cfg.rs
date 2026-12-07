@@ -27,10 +27,10 @@
 //! # Known limitations (recorded as analysis assumptions)
 //!
 //! - Lambda bodies lower to their own `<lambda@LINE:COL>` graphs:
-//!   parameters are entry definitions and the single-expression body
-//!   contributes uses (captured variables are uses without
-//!   definitions; `:=` targets inside a lambda bind the enclosing
-//!   scope and are not modeled). Nested `def` bodies are not
+//!   parameters are entry definitions, `:=` targets bind in the
+//!   lambda's own scope, and the single-expression body contributes
+//!   uses and walrus definitions (captured variables are uses
+//!   without definitions). Nested `def` bodies are not
 //!   analyzed as part of the enclosing function (each `def` still
 //!   gets its own graph); identifiers inside them are not uses.
 //!   `class` bodies contribute uses evaluated at class-creation
@@ -181,11 +181,14 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
     }
 
     if let Some(body) = lambda.child_by_field_name("body") {
-        // `:=` targets inside a lambda bind the enclosing scope; they
-        // are uses of the value but not defs of this graph.
+        // `:=` targets bind in the lambda's own scope (they do not
+        // leak to the enclosing function), so they are defs of this
+        // graph; walruses inside nested lambdas/defs belong to those
+        // scopes and are skipped by `collect_walrus`.
         let uses = b.uses_of(body);
-        if !uses.is_empty() {
-            b.emit(Statement { uses, defs: vec![] });
+        let defs = b.walrus_defs_of(body);
+        if !uses.is_empty() || !defs.is_empty() {
+            b.emit(Statement { uses, defs });
         }
     }
 
@@ -1938,18 +1941,21 @@ def f(x):
     }
 
     #[test]
-    fn lambda_walrus_target_is_not_a_def() {
+    fn lambda_walrus_target_binds_in_lambda_scope() {
         let f = parse_str("def f():\n    g = lambda: (x := compute())\n    return g\n");
         let graphs = function_graphs(&f);
         let lit = graphs
             .iter()
             .find(|g| g.name.starts_with("<lambda@"))
             .expect("lambda graph");
-        // `x :=` binds the enclosing scope; the lambda graph records
-        // `compute` as a use but no `x` definition.
+        // `x :=` binds in the lambda's own scope: the lambda graph
+        // records `compute` as a use and `x` as a definition.
         let uses = all_uses(lit);
         assert!(uses.contains(&"compute"), "uses: {uses:?}");
-        assert!(!all_defs(lit).contains(&"x"));
+        assert!(all_defs(lit).contains(&"x"), "defs: {:?}", all_defs(lit));
+        // It does not leak to the enclosing function.
+        let outer = graph_for(&graphs, "f");
+        assert!(!all_defs(outer).contains(&"x"));
     }
 
     #[test]
