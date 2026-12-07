@@ -25,7 +25,10 @@
 //! - `let ... else` else-branches are modeled as diverging dead-end
 //!   branches: they see pre-let state and their fallthrough is dropped
 //!   (Rust requires them to diverge)
-//! - Format-string captures (`"{x}")` are not counted as uses
+//! - Format-string captures in the standard format macros
+//!   (`format!`, `println!`, `panic!`, `assert*!`, `write!`, etc.) are
+//!   counted as uses; captures inside non-format string arguments of
+//!   those macros over-approximate
 //! - Control-flow expressions in value position (`let x = if ..`)
 //!   are treated as straight-line uses; definitions inside their arms
 //!   are not modeled
@@ -48,7 +51,7 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
     "labeled break/continue target the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
-    "format-string captures are not counted as uses",
+    "format-string captures in std format macros are uses; non-format string arguments of those macros over-approximate",
     "control-flow expressions in value position are straight-line uses",
     "variable identity is by name only",
 ];
@@ -752,6 +755,17 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
         | "static_item"
         | "type_item"
         | "macro_definition" => return,
+        "string_literal" | "raw_string_literal" => {
+            if in_format_macro(&node, source) {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "string_content" {
+                        collect_format_captures(child, source, out);
+                    }
+                }
+            }
+            return;
+        }
         k if k.contains("comment") => return,
         _ => {}
     }
@@ -759,6 +773,146 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_uses(child, source, out);
+    }
+}
+
+/// Macros whose string arguments are format strings. Captures in
+/// string literals inside these macros' token trees count as uses;
+/// other macros' strings are ignored.
+const FORMAT_MACROS: &[&str] = &[
+    "format",
+    "format_args",
+    "format_args_nl",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "unreachable",
+    "todo",
+    "unimplemented",
+];
+
+/// Whether a string literal sits inside the token tree of a standard
+/// format macro (`println!("{x}")`, `format_args!(...)`, ...).
+fn in_format_macro(node: &Node, source: &str) -> bool {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if n.kind() == "macro_invocation" {
+            return n
+                .child_by_field_name("macro")
+                .map(|m| {
+                    let text = node_text(&m, source);
+                    let name = text.rsplit("::").next().unwrap_or(text);
+                    FORMAT_MACROS.contains(&name)
+                })
+                .unwrap_or(false);
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Row/column of a byte offset within `bytes`, whose first byte sits
+/// at `start` (tree-sitter columns are byte offsets).
+fn offset_pos(bytes: &[u8], offset: usize, start: tree_sitter::Point) -> SourcePos {
+    let mut row = start.row;
+    let mut col = start.column;
+    for &b in &bytes[..offset.min(bytes.len())] {
+        if b == b'\n' {
+            row += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    SourcePos { row, col }
+}
+
+/// Record implicit argument captures in a format string
+/// (`{name}`, `{:>width$}`, `{name:.*}` style precision refs) as uses.
+/// `{{`/`}}` escapes, positional `{0}`/`{}` args, and format-type
+/// specs are ignored.
+fn collect_format_captures(content: Node, source: &str, out: &mut Vec<VariableUse>) {
+    let text = node_text(&content, source);
+    let start = content.start_position();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => i += 2,
+            b'}' if i + 1 < bytes.len() && bytes[i + 1] == b'}' => i += 2,
+            b'{' => {
+                // Find the matching close brace (depth-tracked so a
+                // stray nested `{` does not end the scan early).
+                let mut depth = 1usize;
+                let mut j = i + 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let closed = depth == 0;
+                let body_end = if closed { j - 1 } else { bytes.len() };
+
+                // Head argument: an identifier (`{name}`, `{name:...}`)
+                // captures a variable; digits/empty are positional.
+                let mut head_end = i + 1;
+                if head_end < body_end && is_ident_start(bytes[head_end]) {
+                    let s = head_end;
+                    while head_end < body_end && is_ident_continue(bytes[head_end]) {
+                        head_end += 1;
+                    }
+                    out.push(VariableUse {
+                        variable: text[s..head_end].to_string(),
+                        pos: offset_pos(bytes, s, start),
+                    });
+                }
+
+                // Width/precision argument refs (`ident$`) in the
+                // format spec also capture variables.
+                let mut m = head_end;
+                while m < body_end {
+                    if is_ident_start(bytes[m]) {
+                        let s = m;
+                        while m < body_end && is_ident_continue(bytes[m]) {
+                            m += 1;
+                        }
+                        if m < body_end && bytes[m] == b'$' {
+                            out.push(VariableUse {
+                                variable: text[s..m].to_string(),
+                                pos: offset_pos(bytes, s, start),
+                            });
+                        }
+                    } else {
+                        m += 1;
+                    }
+                }
+
+                i = if closed { j } else { bytes.len() };
+            }
+            _ => i += 1,
+        }
     }
 }
 
@@ -1161,5 +1315,50 @@ fn f(o: Option<i32>, fallback: i32) -> i32 {
             else_block.successors.is_empty(),
             "let-else branch must not fall through"
         );
+    }
+
+    #[test]
+    fn format_string_captures_are_uses() {
+        let src = r#"
+fn f() {
+    let name = "x";
+    let count = 1;
+    let width = 8;
+    println!("{name} has {count} items");
+    let s = format!("{name:>width$}");
+    println!("{{literal}} and {count}");
+    let lit = "{not_a_use}";
+    vec!["{also_not}"];
+    panic!("{}", missing);
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses: Vec<(String, usize)> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| {
+                s.uses
+                    .iter()
+                    .map(|u| (u.variable.clone(), u.pos.row))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let names: Vec<&str> = uses.iter().map(|(v, _)| v.as_str()).collect();
+        for v in ["name", "count", "width", "missing"] {
+            assert!(names.contains(&v), "missing use {v}: {names:?}");
+        }
+        for v in ["not_a_use", "also_not", "literal"] {
+            assert!(!names.contains(&v), "unexpected use {v}: {names:?}");
+        }
+        // The `{count}` capture sits on the `println!` line (row 5).
+        assert!(
+            uses.iter()
+                .any(|(v, r)| v == "count" && *r == 5),
+            "uses: {uses:?}"
+        );
+        // `{name:>width$}` captures `width` as a width argument.
+        assert!(uses.iter().any(|(v, r)| v == "width" && *r == 6));
     }
 }
