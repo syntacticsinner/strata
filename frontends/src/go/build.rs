@@ -31,6 +31,15 @@
 //!   `go:build:unparsed(...)`) — conservative: facts only match a
 //!   configuration that asserts the same atom.
 //!
+//! # Filename-implied constraints
+//!
+//! `go/build` also gates files by name: `name_GOOS.go`,
+//! `name_GOARCH.go`, `name_GOOS_GOARCH.go`, and the `_test.go` suffix
+//! (test-only files). [`variant`] conjoins these with any comment
+//! constraints — `foo_linux.go` gets `platform = linux` even without a
+//! `//go:build` line, and `foo_linux_test.go` additionally requires the
+//! `go:test` feature atom.
+//!
 //! # Placement rules (approximated)
 //!
 //! Per `go/build`, constraints must appear before the `package` clause,
@@ -67,6 +76,36 @@ const GOOS: &[&str] = &[
     "wasip1",
     "windows",
     "zos",
+];
+
+/// GOARCH values recognized by the Go toolchain. Positive occurrences
+/// in a conjunction lower to [`Variant::features`] (there is no arch
+/// dimension on `Variant`).
+const GOARCH: &[&str] = &[
+    "386",
+    "amd64",
+    "amd64p32",
+    "arm",
+    "arm64",
+    "arm64be",
+    "armbe",
+    "loong64",
+    "mips",
+    "mipsle",
+    "mips64",
+    "mips64le",
+    "mips64p32",
+    "mips64p32le",
+    "ppc",
+    "ppc64",
+    "ppc64le",
+    "riscv",
+    "riscv64",
+    "s390",
+    "s390x",
+    "sparc",
+    "sparc64",
+    "wasm",
 ];
 
 /// Feature atom marking a constraint that can never be satisfied
@@ -181,10 +220,10 @@ fn raw_constraints(file: &GoFile) -> Vec<(bool, String)> {
 }
 
 /// The [`Variant`] under which this file's declarations hold, derived
-/// from its build constraints. Files without constraints (or with only
-/// unconstrained tags) get the agnostic variant.
+/// from its filename-implied constraints conjoined with its build
+/// constraints. Files without either get the agnostic variant.
 pub fn variant(file: &GoFile) -> Variant {
-    let mut variant = Variant::agnostic();
+    let mut variant = filename_variant(file);
     for (is_plus_build, expr) in raw_constraints(file) {
         let derived = if is_plus_build {
             variant_from_plus_build(&expr)
@@ -193,6 +232,42 @@ pub fn variant(file: &GoFile) -> Variant {
         }
         .unwrap_or_else(|| unparsed_variant(&expr));
         variant = variant.merge(&derived).unwrap_or_else(unsatisfiable);
+    }
+    variant
+}
+
+/// The [`Variant`] implied by the file's name: `_<GOOS>`, `_<GOARCH>`,
+/// or `_<GOOS>_<GOARCH>` suffixes before `.go`, plus the `_test.go`
+/// test-only marker (`go:test` feature atom). Unrecognized suffixes
+/// impose no constraint.
+fn filename_variant(file: &GoFile) -> Variant {
+    let mut variant = Variant::agnostic();
+    let Some(name) = file.path().file_name().and_then(|n| n.to_str()) else {
+        return variant;
+    };
+    let Some(mut stem) = name.strip_suffix(".go") else {
+        return variant;
+    };
+    if let Some(rest) = stem.strip_suffix("_test") {
+        variant = variant.with_feature("go:test");
+        stem = rest;
+    }
+    let Some(idx) = stem.rfind('_') else {
+        return variant;
+    };
+    let (head, last) = (&stem[..idx], &stem[idx + 1..]);
+    if GOARCH.contains(&last) {
+        variant = variant.with_feature(last);
+        if let Some(idx2) = head.rfind('_') {
+            let goos = &head[idx2 + 1..];
+            if GOOS.contains(&goos) {
+                variant.platform = Some(goos.to_string());
+            }
+        }
+        return variant;
+    }
+    if GOOS.contains(&last) {
+        variant.platform = Some(last.to_string());
     }
     variant
 }
@@ -443,6 +518,10 @@ mod tests {
         GoFile::parse_str(PathBuf::from("t.go"), src.to_string())
     }
 
+    fn file_at(name: &str) -> GoFile {
+        GoFile::parse_str(PathBuf::from(name), "package p\n".to_string())
+    }
+
     #[test]
     fn parses_go_build_operators_and_parens() {
         let e = GoBuildParser::new("linux && (amd64 || arm64) && !cgo")
@@ -515,6 +594,38 @@ mod tests {
         assert!(v.features.contains("amd64"));
         assert!(variant_from_plus_build("").is_none());
         assert!(variant_from_plus_build("linux && amd64").is_none());
+    }
+
+    #[test]
+    fn filename_implied_constraints() {
+        let v = variant(&file_at("foo_linux.go"));
+        assert_eq!(v.platform.as_deref(), Some("linux"));
+        assert!(!v.is_agnostic());
+
+        let v = variant(&file_at("foo_amd64.go"));
+        assert!(v.platform.is_none());
+        assert!(v.features.contains("amd64"));
+
+        let v = variant(&file_at("foo_linux_amd64.go"));
+        assert_eq!(v.platform.as_deref(), Some("linux"));
+        assert!(v.features.contains("amd64"));
+
+        let v = variant(&file_at("foo_linux_test.go"));
+        assert_eq!(v.platform.as_deref(), Some("linux"));
+        assert!(v.features.contains("go:test"));
+
+        // Unrecognized suffixes and plain names stay agnostic.
+        assert!(variant(&file_at("foo.go")).is_agnostic());
+        assert!(variant(&file_at("my_file.go")).is_agnostic());
+        assert!(variant(&file_at("latest.go")).is_agnostic());
+
+        // Filename and comment constraints conjoin; conflicts are
+        // unsatisfiable.
+        let f = GoFile::parse_str(
+            PathBuf::from("foo_linux.go"),
+            "//go:build windows\n\npackage p\n".to_string(),
+        );
+        assert!(variant(&f).features.contains("go:build:unsatisfiable"));
     }
 
     #[test]
