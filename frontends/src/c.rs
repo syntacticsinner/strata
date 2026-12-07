@@ -14,10 +14,12 @@
 //!   `int (*fp)(int)` are [`SymbolKind::Variable`]s, named
 //!   `struct`/`union`/`enum`
 //!   specifiers *with a body* (references without a body are ignored),
-//!   `typedef`s (`type_definition`, kind inferred from the aliased type),
+//!   `typedef`s (`type_definition`, kind inferred from the aliased type;
+//!   simple leaf typedefs record the aliased type in `signature`),
 //!   `#define` object-like and function-like macros, `enum` constants, and
-//!   file-scope `declaration` variables. Local declarations inside function
-//!   bodies and struct fields are not recorded.
+//!   file-scope `declaration` variables (declared type text is recorded in
+//!   `signature`, e.g. `int *` or `int (*)(int)`). Local declarations inside
+//!   function bodies and struct fields are not recorded.
 //! - `call_sites` covers `function_definition` bodies. `call_expression`s
 //!   with an `identifier` callee are [`Callee::Path`]; `field_expression`
 //!   callees (`s.f()`, `p->f()` lowers to the same node shape) are
@@ -517,12 +519,13 @@ fn declarator_symbol(
             signature,
         })
     } else {
+        let signature = c_variable_signature(decl, declarator, &name_node, source);
         Some(Symbol {
             name,
             kind: SymbolKind::Variable,
             range: range_of(declarator),
             detail: String::new(),
-            signature: String::new(),
+            signature,
         })
     }
 }
@@ -577,18 +580,32 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
     if name.is_empty() {
         return None;
     }
-    let kind = match node.child_by_field_name("type").map(|n| n.kind()) {
+    let type_node = node.child_by_field_name("type");
+    let kind = match type_node.map(|n| n.kind()) {
         Some("struct_specifier") => SymbolKind::Struct,
         Some("union_specifier") => SymbolKind::Union,
         Some("enum_specifier") => SymbolKind::Enum,
         _ => SymbolKind::TypeAlias,
+    };
+    // Record the aliased type only for simple leaf declarators
+    // (`typedef unsigned long size_t;`). Pointer/array/function typedefs
+    // stay empty rather than recording an incomplete type.
+    let signature = if matches!(
+        declarator.kind(),
+        "identifier" | "type_identifier" | "field_identifier" | "primitive_type"
+    ) {
+        type_node
+            .map(|n| normalize_ws(node_text(&n, source)))
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
     Some(Symbol {
         name,
         kind,
         range: range_of(node),
         detail: String::new(),
-        signature: String::new(),
+        signature,
     })
 }
 
@@ -639,17 +656,7 @@ const SPECIFIER_KINDS: &[&str] = &[
 /// children before `declarator`); `func` is the name's own
 /// `function_declarator`, which supplies the `parameters` text.
 fn c_signature(decl: &Node, declarator: &Node, func: &Node, source: &str) -> String {
-    let mut parts = Vec::new();
-    let mut cursor = decl.walk();
-    for child in decl.children(&mut cursor) {
-        if child.id() == declarator.id() {
-            break;
-        }
-        if SPECIFIER_KINDS.contains(&child.kind()) {
-            parts.push(normalize_ws(node_text(&child, source)));
-        }
-    }
-    let ret = parts.join(" ");
+    let ret = specifier_prefix(decl, declarator, source);
     let params = func
         .child_by_field_name("parameters")
         .map(|n| normalize_ws(node_text(&n, source)))
@@ -661,6 +668,86 @@ fn c_signature(decl: &Node, declarator: &Node, func: &Node, source: &str) -> Str
     } else {
         format!("{ret} {params}")
     }
+}
+
+/// `<declaration specifiers> <declarator-without-name>` signature for a
+/// variable, whitespace-normalized, e.g. `int`, `static const int`,
+/// `char *`, `int [4]`, or `int (*)(int)` for a function pointer.
+fn c_variable_signature(decl: &Node, declarator: &Node, name: &Node, source: &str) -> String {
+    let spec = specifier_prefix(decl, declarator, source);
+    let skeleton = declarator_skeleton(declarator, name, source);
+    match (spec.is_empty(), skeleton.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => skeleton,
+        (false, true) => spec,
+        (false, false) => format!("{spec} {skeleton}"),
+    }
+}
+
+/// Declaration-specifier text preceding `declarator`, joined with
+/// single spaces. Struct/union/enum specifiers contribute only their
+/// tag (`struct Point`), not an inline body.
+fn specifier_prefix(decl: &Node, declarator: &Node, source: &str) -> String {
+    let mut parts = Vec::new();
+    let mut cursor = decl.walk();
+    for child in decl.children(&mut cursor) {
+        if child.id() == declarator.id() {
+            break;
+        }
+        if SPECIFIER_KINDS.contains(&child.kind()) {
+            parts.push(specifier_text(&child, source));
+        }
+    }
+    parts.join(" ")
+}
+
+/// Text for one declaration specifier. Tag specifiers collapse to
+/// `struct|union|enum Name` (or the bare keyword for anonymous tags) so
+/// inline bodies do not leak into signatures.
+fn specifier_text(node: &Node, source: &str) -> String {
+    let keyword = match node.kind() {
+        "struct_specifier" => Some("struct"),
+        "union_specifier" => Some("union"),
+        "enum_specifier" => Some("enum"),
+        _ => None,
+    };
+    let Some(keyword) = keyword else {
+        return normalize_ws(node_text(node, source));
+    };
+    match node.child_by_field_name("name") {
+        Some(name) if !node_text(&name, source).trim().is_empty() => {
+            format!("{keyword} {}", node_text(&name, source).trim())
+        }
+        _ => keyword.to_string(),
+    }
+}
+
+/// The declarator node that carries the declared type, skipping
+/// initializers (`int x = 1`) and attributed wrappers.
+fn type_declarator<'a>(node: &Node<'a>) -> Node<'a> {
+    match node.kind() {
+        "init_declarator" | "attributed_declarator" => node
+            .child_by_field_name("declarator")
+            .map(|d| type_declarator(&d))
+            .unwrap_or(*node),
+        _ => *node,
+    }
+}
+
+/// Declarator text with the declared name removed: `*p` -> `*`,
+/// `scores[4]` -> `[4]`, `(*fp)(int)` -> `(*)(int)`.
+fn declarator_skeleton(declarator: &Node, name: &Node, source: &str) -> String {
+    let ty = type_declarator(declarator);
+    let text = node_text(&ty, source);
+    let start = name.start_byte().saturating_sub(ty.start_byte());
+    let end = name.end_byte().saturating_sub(ty.start_byte());
+    if start > text.len() || end > text.len() || start > end {
+        return normalize_ws(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..start]);
+    out.push_str(&text[end..]);
+    normalize_ws(&out)
 }
 
 /// Collapse all whitespace runs to single spaces for stable comparison.
@@ -764,6 +851,8 @@ mod tests {
         };
         // `(*fp)(int)` is a function pointer -> Variable.
         assert_eq!(kind_of("fp"), SymbolKind::Variable);
+        let fp = symbols.iter().find(|s| s.name == "fp").unwrap();
+        assert_eq!(fp.signature, "int (*)(int)");
         // `*g(int)` and `(*h(void))(int)` declare functions.
         assert_eq!(kind_of("g"), SymbolKind::Function);
         assert_eq!(kind_of("h"), SymbolKind::Function);
@@ -776,7 +865,7 @@ mod tests {
 
     #[test]
     fn classifies_type_kinds() {
-        let src = "struct Point { int x; int y; };\nunion U { int i; float f; };\nenum Color { RED, GREEN };\ntypedef struct Point Point;\ntypedef unsigned long size_t;\n#define MAX(a,b) ((a)>(b)?(a):(b))\n";
+        let src = "struct Point { int x; int y; };\nunion U { int i; float f; };\nenum Color { RED, GREEN };\ntypedef struct Point Point;\ntypedef unsigned long size_t;\ntypedef int (*handler)(int);\n#define MAX(a,b) ((a)>(b)?(a):(b))\n";
         let f = CFile::parse_str(PathBuf::from("t.c"), src.to_string());
         let symbols = f.symbols();
         let kind_of = |name: &str| {
@@ -798,14 +887,35 @@ mod tests {
             .collect();
         assert!(typedefs.contains(&("Point", SymbolKind::Struct)));
         assert!(typedefs.contains(&("size_t", SymbolKind::TypeAlias)));
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("size_t"), "unsigned long");
+        // Function-pointer typedefs keep an empty signature rather than
+        // recording only the return type.
+        assert_eq!(signature_of("handler"), "");
+        assert!(symbols
+            .iter()
+            .any(|s| s.name == "Point" && s.signature == "struct Point"));
         assert_eq!(kind_of("MAX"), SymbolKind::Macro);
     }
 
     #[test]
     fn emits_file_scope_variables_but_not_locals() {
-        let src = "int g;\nstatic const int LIMIT = 10;\nint f(void) {\n\tint local = 0;\n\treturn local;\n}\n";
+        let src = "int g;\nstatic const int LIMIT = 10;\nchar *name;\nint scores[4];\nint f(void) {\n\tint local = 0;\n\treturn local;\n}\n";
         let f = CFile::parse_str(PathBuf::from("t.c"), src.to_string());
         let symbols = f.symbols();
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
         assert!(symbols
             .iter()
             .any(|s| s.name == "g" && s.kind == SymbolKind::Variable));
@@ -813,6 +923,10 @@ mod tests {
             .iter()
             .any(|s| s.name == "LIMIT" && s.kind == SymbolKind::Variable));
         assert!(!symbols.iter().any(|s| s.name == "local"));
+        assert_eq!(signature_of("g"), "int");
+        assert_eq!(signature_of("LIMIT"), "static const int");
+        assert_eq!(signature_of("name"), "char *");
+        assert_eq!(signature_of("scores"), "int [4]");
     }
 
     #[test]

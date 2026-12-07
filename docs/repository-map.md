@@ -134,6 +134,12 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (C simple typedef aliased types surfaced in `Symbol::signature`)
+2026-12-07 (Python PEP 695 `type` aliases surfaced in `Symbol::signature`)
+2026-12-07 (Go `type` spec/alias underlying types surfaced in `Symbol::signature`)
+2026-12-07 (Rust `const`/`static`/type-alias declared types surfaced in `Symbol::signature`)
+2026-12-07 (C file-scope variable declared types surfaced in `Symbol::signature`)
+2026-12-07 (Go `var`/`const` declared types surfaced in `Symbol::signature`)
 2026-12-07 (Go filename-implied constraints: `go::build::filename_variant` conjoins `_GOOS`/`_GOARCH`/`_test.go` suffixes with comment constraints)
 2026-12-07 (C preprocessor variants: `frontends::c::preproc`, `CFile::variant_for`, `c::cfg::function_graphs_with_variants`, `strata dataflow <file.c|file.h>` per-function variant tagging)
 2026-12-07 (Go build constraints: `frontends::go::build`, `GoFile::build_constraints`/`build_variant`, `go::cfg::function_graphs_with_variants`, `strata dataflow <file.go>` variant tagging)

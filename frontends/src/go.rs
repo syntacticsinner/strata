@@ -9,9 +9,10 @@
 //! # Documented subset
 //!
 //! - Symbols: `package` clause, `func` declarations, methods (with the
-//!   receiver type recorded in `detail`), `type` specs (struct ->
-//!   `Struct`, interface -> `Trait`, everything else -> `TypeAlias`),
-//!   `const`/`var` specs (one symbol per declared name).
+//!   receiver type recorded in `detail`), `type` specs/aliases (struct ->
+//!   `Struct`, interface -> `Trait`, everything else -> `TypeAlias`; the
+//!   underlying type text is recorded in `signature`), `const`/`var`
+//!   specs (one symbol per declared name; declared types in `signature`).
 //! - `call_sites` covers `function_declaration` and
 //!   `method_declaration` bodies. Calls inside `func_literal`s are
 //!   attributed to the enclosing named function. Selector calls
@@ -384,6 +385,10 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             } else {
                 SymbolKind::Variable
             };
+            let signature = node
+                .child_by_field_name("type")
+                .map(|n| normalize_ws(node_text(&n, source)))
+                .unwrap_or_default();
             let mut cursor = node.walk();
             for name in node.children_by_field_name("name", &mut cursor) {
                 let name_text = node_text(&name, source).to_string();
@@ -395,7 +400,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     kind,
                     range: range_of(&name),
                     detail: String::new(),
-                    signature: String::new(),
+                    signature: signature.clone(),
                 });
             }
         }
@@ -470,21 +475,10 @@ fn func_symbol(node: &Node, source: &str) -> Option<Symbol> {
 }
 
 fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
-    // `type_spec` carries name+type fields; `type_alias` is `type Name = T`
-    // and has no separate name field in this grammar version — fall back
-    // to the first type_identifier child.
-    let (name_node, type_node) = if node.kind() == "type_spec" {
-        (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("type"),
-        )
-    } else {
-        let mut cursor = node.walk();
-        let name = node
-            .children(&mut cursor)
-            .find(|c| c.kind() == "type_identifier");
-        (name, None)
-    };
+    // `type_spec` and `type_alias` both carry name+type fields; the
+    // underlying type text is recorded in `signature`.
+    let name_node = node.child_by_field_name("name");
+    let type_node = node.child_by_field_name("type");
     let name = name_node
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_default();
@@ -503,8 +497,8 @@ fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
         name,
         kind,
         range: range_of(node),
-        detail,
-        signature: String::new(),
+        detail: detail.clone(),
+        signature: detail,
     })
 }
 
@@ -634,11 +628,23 @@ mod tests {
         assert_eq!(kind_of("I"), SymbolKind::Trait);
         assert_eq!(kind_of("A"), SymbolKind::TypeAlias);
         assert_eq!(kind_of("L"), SymbolKind::TypeAlias);
+
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("S"), "struct { x int }");
+        assert_eq!(signature_of("I"), "interface { M() }");
+        assert_eq!(signature_of("A"), "int");
+        assert_eq!(signature_of("L"), "[]string");
     }
 
     #[test]
     fn emits_one_symbol_per_const_and_var_name() {
-        let src = "package p\n\nconst (\n\ta = 1\n\tb, c = 2, 3\n)\nvar d, e int\n";
+        let src = "package p\n\nconst (\n\ta = 1\n\tb, c = 2, 3\n\ttyped int = 4\n)\nvar d, e int\nvar f = \"x\"\n";
         let f = GoFile::parse_str(PathBuf::from("t.go"), src.to_string());
         let symbols = f.symbols();
         let names: Vec<_> = symbols
@@ -649,8 +655,22 @@ mod tests {
         assert!(names.contains(&("a", SymbolKind::Const)));
         assert!(names.contains(&("b", SymbolKind::Const)));
         assert!(names.contains(&("c", SymbolKind::Const)));
+        assert!(names.contains(&("typed", SymbolKind::Const)));
         assert!(names.contains(&("d", SymbolKind::Variable)));
         assert!(names.contains(&("e", SymbolKind::Variable)));
+        assert!(names.contains(&("f", SymbolKind::Variable)));
+
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("typed"), "int");
+        assert_eq!(signature_of("d"), "int");
+        assert_eq!(signature_of("e"), "int");
+        assert_eq!(signature_of("f"), "");
     }
 
     #[test]
