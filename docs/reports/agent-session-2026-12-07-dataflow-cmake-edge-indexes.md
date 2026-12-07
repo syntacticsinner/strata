@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-07
 **Scope:** Autonomous kickoff session (`docs/development/agent-kickoff-prompt.md`), continuing Phase 2 roadmap increments (2.2, 2.3, 2.4, 2.6)
-**Branches:** `feature/declared-type-signatures` (PR #67 — pre-existing local batch pushed and merged), `feature/available-definitions` (PR #68), `feature/cmake-module-path` (PR #69), `feature/call-edge-indexes` (PR #70) — all CI-green and merged
+**Branches:** `feature/declared-type-signatures` (PR #67 — pre-existing local batch pushed and merged), `feature/available-definitions` (PR #68), `feature/cmake-module-path` (PR #69), `feature/call-edge-indexes` (PR #70), `feature/cargo-patch-application` (PR #72) — all CI-green and merged
 
 ## What was done
 
@@ -50,12 +50,21 @@ declared types in `Symbol.signature` for semantic-diff comparisons.
   <facts.db> <entity>` commands print stored edges with source
   positions.
 
+### Cargo `[patch]` application to the dep graph (PR #72, roadmap 2.4)
+
+- `Dependency::patch`: `[patch.crates-io]` entries matching a registry
+  dep's package name annotate it with the overriding source
+  (`strata cargo` prints `(patch -> <source>)`). Renamed deps match by
+  `package` name; path/git/workspace-source deps are never patched.
+- Documented approximations: version-req compatibility not evaluated,
+  unused patches not reported, alternate dep registries unmodeled.
+
 ## Verification
 
 - `cargo build --workspace --all-targets`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --all -- --check` — clean on every PR; GitHub CI passed on
-  all four.
+  all five.
 - Manual smoke tests: `strata dataflow --analysis
   available-definitions` on the vertical-slice fixture;
   `strata calls --db` followed by `strata callers`/`callees`.
