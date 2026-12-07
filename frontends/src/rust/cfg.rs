@@ -22,7 +22,9 @@
 //! - Labeled `break`/`continue` target the nearest enclosing loop
 //! - Destructuring assignment (`(a, b) = t`) binds leaf identifiers;
 //!   place expressions inside it are uses
-//! - `let ... else` else-branches are not modeled
+//! - `let ... else` else-branches are modeled as diverging dead-end
+//!   branches: they see pre-let state and their fallthrough is dropped
+//!   (Rust requires them to diverge)
 //! - Format-string captures (`"{x}")` are not counted as uses
 //! - Control-flow expressions in value position (`let x = if ..`)
 //!   are treated as straight-line uses; definitions inside their arms
@@ -45,7 +47,7 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
     "`?` is treated as transparent (early-return edge ignored)",
     "labeled break/continue target the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
-    "let-else else-branches are not modeled",
+    "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
     "format-string captures are not counted as uses",
     "control-flow expressions in value position are straight-line uses",
     "variable identity is by name only",
@@ -304,7 +306,39 @@ impl<'a> CfgBuilder<'a> {
             .child_by_field_name("pattern")
             .map(|p| self.pattern_defs(p))
             .unwrap_or_default();
-        self.emit(Statement { uses, defs });
+
+        let Some(alt) = node.child_by_field_name("alternative") else {
+            self.emit(Statement { uses, defs });
+            return;
+        };
+
+        // `let PAT = EXPR else { ... };` — the else block runs when the
+        // pattern does not match and must diverge. Split the statement
+        // so pattern defs land on a continuation block: the else branch
+        // (a dead end) then sees pre-let state.
+        self.emit(Statement {
+            uses,
+            defs: vec![],
+        });
+        let Some(c) = self.current else { return };
+        let cont = self.new_block();
+        self.edge(c, cont);
+        self.current = Some(cont);
+        if !defs.is_empty() {
+            self.emit(Statement {
+                uses: vec![],
+                defs,
+            });
+        }
+
+        let else_b = self.new_block();
+        self.edge(c, else_b);
+        self.current = Some(else_b);
+        self.gen_seq(alt);
+        // The else block must diverge; if it falls through anyway
+        // (invalid Rust) the path is dropped. Restore the
+        // post-let continuation regardless of how the else block ended.
+        self.current = Some(cont);
     }
 
     fn gen_assign(&mut self, node: Node) {
@@ -1081,5 +1115,51 @@ fn f() {
         assert!(uses.contains(&"x"));
         assert!(!uses.contains(&"lock"));
         assert!(!uses.contains(&"read"));
+    }
+
+    #[test]
+    fn let_else_models_else_as_diverging_branch() {
+        let src = r#"
+fn f(o: Option<i32>, fallback: i32) -> i32 {
+    let Some(x) = o else {
+        return fallback;
+    };
+    x + 1
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses: Vec<&str> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        assert!(uses.contains(&"o"), "uses: {uses:?}");
+        assert!(uses.contains(&"fallback"), "uses: {uses:?}");
+        assert!(uses.contains(&"x"), "uses: {uses:?}");
+        // `x` is bound on the continuation path.
+        assert!(g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .any(|d| d.variable == "x"));
+        // The else branch must diverge: the block using `fallback`
+        // has no successors.
+        let else_block = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .flat_map(|s| s.uses.iter())
+                    .any(|u| u.variable == "fallback")
+            })
+            .expect("else branch should contain the `fallback` use");
+        assert!(
+            else_block.successors.is_empty(),
+            "let-else branch must not fall through"
+        );
     }
 }
