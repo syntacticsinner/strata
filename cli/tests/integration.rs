@@ -208,6 +208,33 @@ fn call_graph_resolves_fixture_edges() {
 }
 
 #[test]
+fn call_edge_storage_is_replace_on_rerun() {
+    use strata_cli::calls;
+
+    // Roadmap 2.3 incremental invalidation: storing the same graph twice
+    // replaces prior facts instead of accumulating duplicates.
+    let root = vs().join("app/src/lib.rs");
+    let graph = calls::build_call_graph(&root).unwrap();
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    for _ in 0..2 {
+        calls::store_call_edges(
+            &store,
+            &root,
+            &graph,
+            "rust-call-graph",
+            calls::CALL_GRAPH_ASSUMPTIONS,
+            &Variant::agnostic(),
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.query_by_type("call_edge").unwrap().len(),
+        graph.edges.len()
+    );
+}
+
+#[test]
 fn c_frontend_fixture_end_to_end() {
     let root = fixture("c-sample");
 

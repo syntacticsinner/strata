@@ -79,6 +79,11 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
 /// invocation are skipped. When `config` is present, its path and
 /// content fingerprint are recorded in each fact's provenance
 /// assumptions.
+///
+/// Storing is replace-on-rerun (roadmap 2.3 incremental invalidation):
+/// prior `call_edge` facts for the same producer and root are deleted
+/// first, so re-running `strata calls --db` does not accumulate
+/// duplicates.
 pub fn store_call_edges(
     store: &FactStore,
     root: &Path,
@@ -88,6 +93,7 @@ pub fn store_call_edges(
     variant: &Variant,
     config: Option<&ProjectConfig>,
 ) -> Result<(), rusqlite::Error> {
+    store.delete_for_source(producer, &root.display().to_string())?;
     let mut all_assumptions: Vec<String> = assumptions.iter().map(|s| s.to_string()).collect();
     if let Some(cfg) = config {
         all_assumptions.push(cfg.provenance_assumption());

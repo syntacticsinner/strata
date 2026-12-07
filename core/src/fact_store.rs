@@ -674,6 +674,36 @@ impl FactStore {
         Ok(count)
     }
 
+    /// Delete facts produced by `producer` whose `source` equals `source`
+    /// or lies beneath it as a directory prefix.
+    ///
+    /// This is the first slice of incremental invalidation (roadmap 2.3):
+    /// rerunning an analysis pass on the same scope replaces its prior
+    /// results instead of accumulating duplicates. Matching is exact for
+    /// file sources and prefix-based (`source/...`) for directory sources.
+    /// Facts from other producers, other sources, and other fact types
+    /// are untouched. Returns the number of rows deleted.
+    ///
+    /// Deletion is not variant-scoped: rerunning a producer on a source
+    /// replaces facts stored under every variant for that scope.
+    pub fn delete_for_source(&self, producer: &str, source: &str) -> SqliteResult<usize> {
+        let source = source.trim_end_matches('/');
+        let mut pattern = String::with_capacity(source.len() + 2);
+        for ch in source.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push_str("/%");
+        self.conn.execute(
+            "DELETE FROM facts
+             WHERE producer = ?1
+               AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')",
+            params![producer, source, pattern],
+        )
+    }
+
     /// List the distinct fact types present in the store.
     ///
     /// [`FactStore::query_by_type`] can only deserialize fact types this
@@ -2212,5 +2242,77 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    fn file_fact(source: &str, producer: &str) -> Fact {
+        Fact::File {
+            path: "src/lib.rs".to_string(),
+            language: "Rust".to_string(),
+            provenance: Provenance {
+                source: source.to_string(),
+                producer: producer.to_string(),
+                configuration: None,
+                assumptions: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn delete_for_source_removes_exact_and_descendant_sources() {
+        let store = temp_store();
+        store
+            .insert(&file_fact("src/lib.rs", "rust-frontend"))
+            .unwrap();
+        store
+            .insert(&file_fact("src/lib.rs", "rust-frontend"))
+            .unwrap();
+        store
+            .insert(&file_fact("src/other.rs", "rust-frontend"))
+            .unwrap();
+        // Directory-scope deletion removes every file beneath it.
+        store
+            .insert(&file_fact("src/nested/deep.rs", "rust-frontend"))
+            .unwrap();
+
+        let deleted = store
+            .delete_for_source("rust-frontend", "src/lib.rs")
+            .unwrap();
+        assert_eq!(deleted, 2);
+        // A directory source removes descendants but not siblings.
+        let deleted = store.delete_for_source("rust-frontend", "src").unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(store.query_by_type("file").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn delete_for_source_is_scoped_by_producer() {
+        let store = temp_store();
+        store
+            .insert(&file_fact("src/lib.rs", "producer-a"))
+            .unwrap();
+        store
+            .insert(&file_fact("src/lib.rs", "producer-b"))
+            .unwrap();
+
+        let deleted = store.delete_for_source("producer-a", "src/lib.rs").unwrap();
+        assert_eq!(deleted, 1);
+        let remaining = store.query_by_type("file").unwrap();
+        assert_eq!(remaining.len(), 1);
+        match &remaining[0] {
+            Fact::File { provenance, .. } => assert_eq!(provenance.producer, "producer-b"),
+            _ => panic!("expected file fact"),
+        }
+    }
+
+    #[test]
+    fn delete_for_source_escapes_like_wildcards() {
+        let store = temp_store();
+        store.insert(&file_fact("weird%dir/file.rs", "p")).unwrap();
+        store.insert(&file_fact("weirdXdir/file.rs", "p")).unwrap();
+
+        // The literal `%` in the source must not act as a wildcard.
+        let deleted = store.delete_for_source("p", "weird%dir").unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(store.query_by_type("file").unwrap().len(), 1);
     }
 }
