@@ -9,9 +9,10 @@
 //! # Documented subset
 //!
 //! - Symbols: `package` clause, `func` declarations, methods (with the
-//!   receiver type recorded in `detail`), `type` specs (struct ->
-//!   `Struct`, interface -> `Trait`, everything else -> `TypeAlias`),
-//!   `const`/`var` specs (one symbol per declared name).
+//!   receiver type recorded in `detail`), `type` specs/aliases (struct ->
+//!   `Struct`, interface -> `Trait`, everything else -> `TypeAlias`; the
+//!   underlying type text is recorded in `signature`), `const`/`var`
+//!   specs (one symbol per declared name; declared types in `signature`).
 //! - `call_sites` covers `function_declaration` and
 //!   `method_declaration` bodies. Calls inside `func_literal`s are
 //!   attributed to the enclosing named function. Selector calls
@@ -474,21 +475,10 @@ fn func_symbol(node: &Node, source: &str) -> Option<Symbol> {
 }
 
 fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
-    // `type_spec` carries name+type fields; `type_alias` is `type Name = T`
-    // and has no separate name field in this grammar version — fall back
-    // to the first type_identifier child.
-    let (name_node, type_node) = if node.kind() == "type_spec" {
-        (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("type"),
-        )
-    } else {
-        let mut cursor = node.walk();
-        let name = node
-            .children(&mut cursor)
-            .find(|c| c.kind() == "type_identifier");
-        (name, None)
-    };
+    // `type_spec` and `type_alias` both carry name+type fields; the
+    // underlying type text is recorded in `signature`.
+    let name_node = node.child_by_field_name("name");
+    let type_node = node.child_by_field_name("type");
     let name = name_node
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_default();
@@ -507,8 +497,8 @@ fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
         name,
         kind,
         range: range_of(node),
-        detail,
-        signature: String::new(),
+        detail: detail.clone(),
+        signature: detail,
     })
 }
 
@@ -638,6 +628,18 @@ mod tests {
         assert_eq!(kind_of("I"), SymbolKind::Trait);
         assert_eq!(kind_of("A"), SymbolKind::TypeAlias);
         assert_eq!(kind_of("L"), SymbolKind::TypeAlias);
+
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("S"), "struct { x int }");
+        assert_eq!(signature_of("I"), "interface { M() }");
+        assert_eq!(signature_of("A"), "int");
+        assert_eq!(signature_of("L"), "[]string");
     }
 
     #[test]
