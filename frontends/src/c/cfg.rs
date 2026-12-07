@@ -23,7 +23,13 @@
 //!   forward gotos resolve after the body)
 //! - Condition expressions (`if`/`for`/`while`/`do`-`while`) lower
 //!   `&&`, `||`, `!`, parentheses, and `?:` into short-circuit
-//!   blocks; other operators stay flat
+//!   blocks; the same operators in value position (assignment RHS,
+//!   initializers, `return`, expression statements, `switch`
+//!   discriminant) also split — both outcomes converge on a join so
+//!   skipped operands stay unreachable. Top-level comma expressions
+//!   in value position emit one statement per operand, preserving
+//!   evaluation order; commas and short-circuit operators nested
+//!   inside other expressions stay flat
 //! - Preprocessor conditionals inside bodies (`#if`/`#ifdef`/`#else`/
 //!   `#elif`) are descended into unconditionally — all branches parse
 //! - Function parameters (incl. pointer/array declarators) are
@@ -36,10 +42,9 @@
 //!   enclosing body
 //! - Type expressions (cast types, `sizeof(type)`, declaration
 //!   specifiers) are not modeled as uses; `sizeof(expr)` operands are
-//! - `&&`/`||`/`!`/`?:` get short-circuit edges only in condition
-//!   position; in value position (initializers, call arguments,
-//!   `switch` discriminant) they are evaluated straight-line, as are
-//!   comma expressions everywhere
+//! - `&&`/`||`/`!`/`?:` get short-circuit edges in condition position
+//!   and at the top level of value positions; nested inside other
+//!   expressions they are evaluated straight-line
 //! - `switch` case values are evaluated in the head block; statements
 //!   before the first `case` run in the head; GNU `case lo ... hi`
 //!   ranges are not specially modeled — the `... hi` tail parses as an
@@ -51,7 +56,9 @@
 //!   blocks may over-approximate reachability)
 //! - Assignments nested inside expressions bind definitions, but
 //!   uses/defs within one expression are flattened into a single
-//!   statement (no intra-expression ordering)
+//!   statement (no intra-expression ordering) — except top-level
+//!   comma operands and short-circuit operands, which emit ordered
+//!   statements/blocks
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use std::collections::{HashMap, HashSet};
@@ -69,11 +76,12 @@ use super::{declarator_name, function_declarator_for, node_text, CFile};
 pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "nested function definitions are separate scopes and are not part of the enclosing function",
     "type expressions are not modeled as uses",
-    "&&, ||, !, and ?: get short-circuit edges in condition position only; elsewhere and comma expressions are evaluated straight-line",
+    "&&, ||, !, and ?: get short-circuit edges in condition position and at the top level of value positions (both outcomes converge on a join); nested inside other expressions they are evaluated straight-line",
+    "top-level comma expressions in value position emit one statement per operand; commas nested inside other expressions are flattened",
     "switch case values are evaluated in the head block; statements before the first case run in the head",
     "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
-    "assignments nested inside expressions bind definitions; ordering within one expression is flattened",
+    "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
     "variable identity is by name only",
 ];
 
@@ -254,7 +262,13 @@ impl<'a> CfgBuilder<'a> {
             }
             "declaration" => self.gen_declaration(node),
             "return_statement" => {
-                self.emit_expr_stmt(node);
+                // A structured operand (`return a && b;`,
+                // `return c ? x : y;`, `return (p, q);`) lowers to
+                // real control flow / ordered statements.
+                match first_named_child(node).filter(|e| structured_value(*e)) {
+                    Some(expr) => self.gen_value(expr),
+                    None => self.emit_expr_stmt(node),
+                }
                 self.current = None;
             }
             "if_statement" => self.gen_if(node),
@@ -293,8 +307,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Generate an expression position: assignments and updates bind
-    /// definitions; everything else contributes uses. `comma_expression`
-    /// recurses so `a = 1, b++` binds both.
+    /// definitions; `comma_expression` recurses so `a = 1, b++` binds
+    /// both; everything else goes through `gen_value` (short-circuit
+    /// operators get real control flow, the rest contribute uses).
     fn gen_expression(&mut self, node: Node) {
         match node.kind() {
             "assignment_expression" => self.gen_assignment(node),
@@ -307,7 +322,33 @@ impl<'a> CfgBuilder<'a> {
                     self.gen_expression(right);
                 }
             }
-            _ => self.emit_expr_stmt(node),
+            _ => self.gen_value(node),
+        }
+    }
+
+    /// Value-position expression: top-level comma operands emit one
+    /// statement each (evaluation order preserved) and short-circuit
+    /// operators (`&&`/`||`/`?:`, `!` over them) split into blocks
+    /// whose outcomes converge on a join — skipped operands stay
+    /// unreachable. Everything else is a flat uses/definitions
+    /// statement.
+    fn gen_value(&mut self, node: Node) {
+        let n = unparen(node);
+        match n.kind() {
+            "comma_expression" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    self.gen_value(left);
+                }
+                if let Some(right) = n.child_by_field_name("right") {
+                    self.gen_value(right);
+                }
+            }
+            _ if short_circuit_value(n) && self.current.is_some() => {
+                let join = self.new_block();
+                self.gen_cond(n, join, join);
+                self.current = Some(join);
+            }
+            _ => self.emit_expr_stmt(n),
         }
     }
 
@@ -322,6 +363,39 @@ impl<'a> CfgBuilder<'a> {
         let mut uses = Vec::new();
         let mut defs = Vec::new();
         if let Some(right) = node.child_by_field_name("right") {
+            if structured_value(right) {
+                // Structured RHS (`x = a && b`, `x = c ? p : q`,
+                // `x = (p, q)`): real control flow / ordered comma
+                // statements. Non-identifier targets contribute
+                // place uses evaluated before the RHS; identifier
+                // targets (compound reads included) bind after it.
+                let ident_target = node
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.kind() == "identifier");
+                let (t_uses, t_defs) = node
+                    .child_by_field_name("left")
+                    .map(|l| self.assign_target_parts(l, reads_target))
+                    .unwrap_or_default();
+                let (pre, post) = if ident_target {
+                    (Vec::new(), t_uses)
+                } else {
+                    (t_uses, Vec::new())
+                };
+                if !pre.is_empty() {
+                    self.emit(Statement {
+                        uses: pre,
+                        defs: Vec::new(),
+                    });
+                }
+                self.gen_value(right);
+                if !post.is_empty() || !t_defs.is_empty() {
+                    self.emit(Statement {
+                        uses: post,
+                        defs: t_defs,
+                    });
+                }
+                return;
+            }
             let (u, d) = self.expr_parts(right);
             uses.extend(u);
             defs.extend(d);
@@ -690,7 +764,7 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(head);
 
         if let Some(cond) = node.child_by_field_name("condition") {
-            self.emit_expr_stmt(cond);
+            self.gen_value(cond);
         }
 
         // Case value expressions are evaluated in the head block — an
@@ -721,10 +795,13 @@ impl<'a> CfgBuilder<'a> {
         }
 
         // Case blocks chain for fallthrough: each surviving case end
-        // edges into the next case's block.
+        // edges into the next case's block. Entries leave from the
+        // post-discriminant point (`disc_src`), which differs from
+        // `head` when the discriminant lowered to control flow.
+        let disc_src = self.current.unwrap_or(head);
         let case_blocks: Vec<usize> = cases.iter().map(|_| self.new_block()).collect();
         for &cb in &case_blocks {
-            self.edge(head, cb);
+            self.edge(disc_src, cb);
         }
         self.break_stack.push(BreakCtx { target: join });
         for (i, case) in cases.iter().enumerate() {
@@ -738,7 +815,7 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         self.break_stack.pop();
-        self.edge(head, join); // no case matched
+        self.edge(disc_src, join); // no case matched
         self.current = Some(join);
     }
 
@@ -864,6 +941,19 @@ impl<'a> CfgBuilder<'a> {
         let mut defs = Vec::new();
         if declarator.kind() == "init_declarator" {
             if let Some(value) = declarator.child_by_field_name("value") {
+                if structured_value(value) {
+                    // Structured initializer lowers to real control
+                    // flow / ordered statements; the declared name
+                    // binds on the post-value point.
+                    self.gen_value(value);
+                    let pos = pos_of(&name_node);
+                    let def = self.def(&name, pos);
+                    self.emit(Statement {
+                        uses: Vec::new(),
+                        defs: vec![def],
+                    });
+                    return;
+                }
                 let (u, d) = self.expr_parts(value);
                 uses = u;
                 defs = d;
@@ -938,6 +1028,48 @@ fn is_logical_not(node: Node) -> bool {
         }
     }
     false
+}
+
+/// First named child of `node`, if any.
+fn first_named_child(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    let child = node.named_children(&mut cursor).next();
+    child
+}
+
+/// Strip `parenthesized_expression` wrappers.
+fn unparen(mut node: Node) -> Node {
+    while node.kind() == "parenthesized_expression" {
+        match first_named_child(node) {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
+}
+
+/// Whether `node` is a short-circuiting expression spine — `&&`,
+/// `||`, `?:`, or `!` over one — looking through parentheses.
+/// These skip operand evaluation, so value positions give them real
+/// control flow; other operators evaluate both sides anyway.
+fn short_circuit_value(node: Node) -> bool {
+    let n = unparen(node);
+    match n.kind() {
+        "unary_expression" if is_logical_not(n) => n
+            .child_by_field_name("argument")
+            .is_some_and(short_circuit_value),
+        "binary_expression" => matches!(logical_operator(n), Some("&&") | Some("||")),
+        "conditional_expression" => true,
+        _ => false,
+    }
+}
+
+/// Whether a value-position expression has real control-flow
+/// structure: top-level comma sequencing or a short-circuit
+/// operator spine (looking through parentheses).
+fn structured_value(node: Node) -> bool {
+    let n = unparen(node);
+    n.kind() == "comma_expression" || short_circuit_value(n)
 }
 
 /// Node kinds that can appear as statements (or statement containers)
@@ -1622,7 +1754,7 @@ int f(int la, int lb) {
     }
 
     #[test]
-    fn logical_operators_in_value_position_stay_flat() {
+    fn logical_operators_in_value_position_split() {
         let src = r#"
 int f(int la, int lb) {
     int x = la && lb;
@@ -1632,9 +1764,76 @@ int f(int la, int lb) {
         let f = parse_str(src);
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
-        // Initializer is not condition position: both uses share one
-        // statement in one block.
-        let blk = block_using(g, "la");
-        assert_eq!(blk, block_using(g, "lb"));
+        // Initializer is a value position: `lb` is only evaluated when
+        // `la` is true, so the uses land in different blocks and both
+        // outcomes converge on the block defining `x`.
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        let x_blk = block_defining_row(g, "x", 2);
+        assert_ne!(a_blk, b_blk);
+        assert!(g.blocks[a_blk].successors.contains(&b_blk));
+        assert!(g.blocks[a_blk].successors.contains(&x_blk));
+        assert!(g.blocks[b_blk].successors.contains(&x_blk));
+    }
+
+    #[test]
+    fn ternary_in_value_position_evaluates_only_taken_arm() {
+        let src = r#"
+int f(int lc, int la, int lb) {
+    int x = lc ? la : lb;
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let c_blk = block_using(g, "lc");
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        let x_blk = block_defining_row(g, "x", 2);
+        assert_ne!(a_blk, b_blk);
+        assert!(g.blocks[c_blk].successors.contains(&a_blk));
+        assert!(g.blocks[c_blk].successors.contains(&b_blk));
+        assert!(g.blocks[a_blk].successors.contains(&x_blk));
+        assert!(g.blocks[b_blk].successors.contains(&x_blk));
+    }
+
+    #[test]
+    fn comma_expression_in_value_position_orders_operands() {
+        let src = r#"
+int f(int a) {
+    int x = (a = 1, a);
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `a = 1` binds before the second operand reads `a`, so the
+        // parameter definition (row 1) does not reach that use.
+        let rows = reaching_rows(g, "a", 2);
+        assert!(rows.contains(&2));
+        assert!(!rows.contains(&1));
+    }
+
+    #[test]
+    fn switch_discriminant_short_circuits() {
+        let src = r#"
+int f(int la, int lb) {
+    int x = 0;
+    switch (la && lb) {
+    case 1: x = 1; break;
+    default: x = 2;
+    }
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let a_blk = block_using(g, "la");
+        let b_blk = block_using(g, "lb");
+        assert_ne!(a_blk, b_blk);
+        assert!(g.blocks[a_blk].successors.contains(&b_blk));
     }
 }

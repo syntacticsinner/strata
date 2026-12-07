@@ -23,14 +23,17 @@
 //! - Closure bodies lower to their own `<closure@LINE:COL>` graphs
 //!   (parameters are entry definitions; captured variables are uses
 //!   without definitions and are not uses of the enclosing function
-//!   either). Async blocks, async closures, and nested item bodies
-//!   are not analyzed; identifiers inside them are not uses of the
+//!   either). `async` blocks lower to their own `<async@LINE:COL>`
+//!   graphs the same way. Async closures and nested item bodies are
+//!   not analyzed; identifiers inside them are not uses of the
 //!   enclosing function
 //! - `?` inside macro token trees is not detected (token trees are
-//!   unparsed, so `?` there is not a `try_expression` node), and `?`
-//!   inside `return`/`break`/`continue` operands stays transparent —
-//!   its early return coincides with a path that already ends. Several
-//!   `?` operators in one expression share a single exit edge
+//!   unparsed, so `?` there is not a `try_expression` node). `?` in
+//!   `return`/`break`/`continue` operands splits like anywhere else:
+//!   for `break`/`continue` only the success continuation edges to
+//!   the loop target — the `?` failure exits the function, not the
+//!   loop. Several `?` operators in one expression share a single
+//!   exit edge
 //! - Labeled `break`/`continue` resolve to the enclosing labeled loop;
 //!   labels on non-loop constructs or unknown labels fall back to the
 //!   nearest enclosing loop
@@ -43,9 +46,16 @@
 //!   (`format!`, `println!`, `panic!`, `assert*!`, `write!`, etc.) are
 //!   counted as uses; captures inside non-format string arguments of
 //!   those macros over-approximate
-//! - Control-flow expressions in value position (`let x = if ..`)
-//!   are treated as straight-line uses; definitions inside their arms
-//!   are not modeled
+//! - Control-flow expressions in value position (`let x = if ..`,
+//!   `x = match ..`, `return if ..`, `for i in if ..`, `match if ..`,
+//!   `if if ..` conditions, `break`/`continue` operands) lower to
+//!   real branches through `if`/`match`/`for`/`while`/`loop`/`block`
+//!   nodes (looking through parentheses), so definitions inside
+//!   their arms reach the join — including `block` expressions, whose
+//!   bindings ignore block scoping (name-only identity). Control-flow
+//!   expressions nested inside other expressions (call arguments,
+//!   binary operands, literals, match guards) and `?`-wrapped values
+//!   stay straight-line uses
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use std::collections::HashMap;
@@ -62,13 +72,13 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies lower to separate <closure@LINE:COL> graphs; async blocks, async closures, and nested item bodies are not analyzed",
-    "`?` splits the path to a shared dead-end exit block; `?` inside macro token trees and return/break/continue operands is not modeled",
+    "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures and nested item bodies are not analyzed",
+    "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target); `?` inside macro token trees is not modeled",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
     "format-string captures in std format macros are uses; non-format string arguments of those macros over-approximate",
-    "control-flow expressions in value position are straight-line uses",
+    "control-flow expressions in value position lower to branches for if/match/for/while/loop/block nodes (block bindings ignore scoping); nested inside other expressions or under ? they stay straight-line uses",
     "variable identity is by name only",
 ];
 
@@ -95,10 +105,16 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
                 ));
             }
             // `move`/non-`move` closures share `closure_expression`;
-            // async closures and async blocks stay unanalyzed.
+            // async closures stay unanalyzed.
             "closure_expression" => {
                 graphs.push((
                     build_closure(&file.source, node),
+                    function_variant(file, &node),
+                ));
+            }
+            "async_block" => {
+                graphs.push((
+                    build_async_block(&file.source, node),
                     function_variant(file, &node),
                 ));
             }
@@ -227,6 +243,33 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         } else {
             let uses = b.uses_of(body);
             b.emit_with_try(uses, vec![], contains_try(body));
+        }
+    }
+
+    FunctionGraph {
+        name,
+        entry,
+        blocks: b.blocks,
+    }
+}
+
+/// Build a graph for an `async_block` (`async { .. }`,
+/// `async move { .. }`): the body lowers like a function body and
+/// captured variables are uses without definitions. Named
+/// `<async@LINE:COL>`.
+fn build_async_block(source: &str, node: Node) -> FunctionGraph {
+    let p = node.start_position();
+    let name = format!("<async@{}:{}>", p.row + 1, p.column + 1);
+
+    let mut b = CfgBuilder::new(source);
+    let entry = b.new_block();
+    b.current = Some(entry);
+
+    // `async`/`move` are keyword children; the `block` holds the body.
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "block" {
+            b.gen_seq(child);
         }
     }
 
@@ -393,11 +436,7 @@ impl<'a> CfgBuilder<'a> {
             "for_expression" => self.gen_for(node),
             "while_expression" => self.gen_while(node),
             "loop_expression" => self.gen_loop(node),
-            "return_expression" => {
-                let uses = self.uses_of(node);
-                self.emit(Statement { uses, defs: vec![] });
-                self.current = None;
-            }
+            "return_expression" => self.gen_return(node),
             "break_expression" | "continue_expression" => self.gen_jump(node),
             "assignment_expression" => self.gen_assign(node),
             "block" => self.gen_seq(node),
@@ -418,11 +457,7 @@ impl<'a> CfgBuilder<'a> {
             "for_expression" => self.gen_for(expr),
             "while_expression" => self.gen_while(expr),
             "loop_expression" => self.gen_loop(expr),
-            "return_expression" => {
-                let uses = self.uses_of(expr);
-                self.emit(Statement { uses, defs: vec![] });
-                self.current = None;
-            }
+            "return_expression" => self.gen_return(expr),
             "break_expression" | "continue_expression" => self.gen_jump(expr),
             "assignment_expression" => self.gen_assign(expr),
             "macro_invocation" => {
@@ -450,11 +485,29 @@ impl<'a> CfgBuilder<'a> {
 
     fn gen_let(&mut self, node: Node) {
         let value = node.child_by_field_name("value");
-        let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
         let defs = node
             .child_by_field_name("pattern")
             .map(|p| self.pattern_defs(p))
             .unwrap_or_default();
+
+        // A control-flow value (`let x = if ..`, `let x = match ..`,
+        // `let x = { .. }`) lowers to real branches; the pattern
+        // bindings land on the post-value join. `?` operators inside
+        // are modeled per statement, so no extra split is needed.
+        if let Some(v) = value.and_then(value_expr) {
+            self.gen_expr(v);
+            let Some(c) = self.current else { return };
+            let Some(alt) = node.child_by_field_name("alternative") else {
+                if !defs.is_empty() {
+                    self.emit(Statement { uses: vec![], defs });
+                }
+                return;
+            };
+            self.let_else_tail(c, alt, defs);
+            return;
+        }
+
+        let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
         let has_try = value.is_some_and(contains_try);
 
         let Some(alt) = node.child_by_field_name("alternative") else {
@@ -468,6 +521,13 @@ impl<'a> CfgBuilder<'a> {
         // (a dead end) then sees pre-let state.
         self.emit_with_try(uses, vec![], has_try);
         let Some(c) = self.current else { return };
+        self.let_else_tail(c, alt, defs);
+    }
+
+    /// Shared tail of `gen_let` for `let ... else`: `c` is the
+    /// post-value block the else branch and the definition
+    /// continuation both leave from.
+    fn let_else_tail(&mut self, c: usize, alt: Node, defs: Vec<Definition>) {
         let cont = self.new_block();
         self.edge(c, cont);
         self.current = Some(cont);
@@ -502,14 +562,20 @@ impl<'a> CfgBuilder<'a> {
                     )
             });
 
-        let mut uses = Vec::new();
+        // `place_uses` are assignee place evaluations (`a[i]`,
+        // destructure place expressions); `read_uses` is the compound
+        // target read (`x += e` reads `x`); `defs` bind the targets.
+        // Place evaluation precedes the RHS; the target read/write
+        // happens after it.
+        let mut place_uses = Vec::new();
+        let mut read_uses = Vec::new();
         let mut defs = Vec::new();
 
         if let Some(l) = left {
             if l.kind() == "identifier" {
                 if compound {
                     // `x += e` reads x before redefining it.
-                    uses.push(VariableUse {
+                    read_uses.push(VariableUse {
                         variable: node_text(&l, self.source).to_string(),
                         pos: pos_of(&l),
                     });
@@ -518,17 +584,36 @@ impl<'a> CfgBuilder<'a> {
             } else if !compound && matches!(l.kind(), "tuple_expression" | "array_expression") {
                 // Destructuring assignment (`(a, b) = t`): leaf
                 // identifiers bind; place expressions are uses.
-                self.destructure_lhs(l, &mut uses, &mut defs);
+                self.destructure_lhs(l, &mut place_uses, &mut defs);
             } else {
                 // Complex place expression (`x.f`, `x[i]`, `*p`): the
                 // place is evaluated (uses) but defines no local var.
-                uses.extend(self.uses_of(l));
+                place_uses.extend(self.uses_of(l));
             }
         }
+
+        // A control-flow RHS (`x = if ..`, `x = match ..`) lowers to
+        // real branches; the target binds on the post-value join.
+        if let Some(v) = right.and_then(value_expr) {
+            let left_try = left.is_some_and(contains_try);
+            if !place_uses.is_empty() || left_try {
+                self.emit_with_try(place_uses, vec![], left_try);
+            }
+            self.gen_expr(v);
+            if !read_uses.is_empty() || !defs.is_empty() {
+                self.emit(Statement {
+                    uses: read_uses,
+                    defs,
+                });
+            }
+            return;
+        }
+
+        let mut uses = place_uses;
+        uses.extend(read_uses);
         if let Some(r) = right {
             uses.extend(self.uses_of(r));
         }
-
         self.emit_with_try(uses, defs, contains_try(node));
     }
 
@@ -564,14 +649,29 @@ impl<'a> CfgBuilder<'a> {
         let Some(c) = self.current else { return };
 
         let (cond_uses, pat_defs, cond_try) = self.condition_parts(node);
-        self.emit(Statement {
-            uses: cond_uses,
-            defs: vec![],
-        });
 
-        // A `?` in the condition early-returns: the then/else edges
-        // leave the success continuation, not the pre-condition block.
-        let src = if cond_try { self.try_split() } else { c };
+        // A control-flow condition (`if if ..`, `if match ..`) lowers
+        // to real branches; the then/else edges leave its join. `?`
+        // operators inside are modeled per statement.
+        let src = if let Some(v) = node.child_by_field_name("condition").and_then(value_expr) {
+            self.gen_expr(v);
+            match self.current {
+                Some(j) => j,
+                None => return,
+            }
+        } else {
+            self.emit(Statement {
+                uses: cond_uses,
+                defs: vec![],
+            });
+            // A `?` in the condition early-returns: the then/else
+            // edges leave the success continuation.
+            if cond_try {
+                self.try_split()
+            } else {
+                c
+            }
+        };
 
         let then_b = self.new_block();
         let join = self.new_block();
@@ -633,16 +733,30 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(cond_b);
 
         let (cond_uses, pat_defs, cond_try) = self.condition_parts(node);
-        self.emit(Statement {
-            uses: cond_uses,
-            defs: vec![],
-        });
 
-        // A `?` in the condition early-returns: body/exit edges leave
-        // the success continuation. `continue` still targets `cond_b`,
-        // which re-evaluates the condition (and re-splits) each
-        // iteration.
-        let src = if cond_try { self.try_split() } else { cond_b };
+        // A control-flow condition lowers to real branches; the
+        // body/exit edges leave its join.
+        let src = if let Some(v) = node.child_by_field_name("condition").and_then(value_expr) {
+            self.gen_expr(v);
+            match self.current {
+                Some(j) => j,
+                None => return,
+            }
+        } else {
+            self.emit(Statement {
+                uses: cond_uses,
+                defs: vec![],
+            });
+            // A `?` in the condition early-returns: body/exit edges
+            // leave the success continuation. `continue` still
+            // targets `cond_b`, which re-evaluates the condition
+            // (and re-splits) each iteration.
+            if cond_try {
+                self.try_split()
+            } else {
+                cond_b
+            }
+        };
 
         let body_b = self.new_block();
         let exit = self.new_block();
@@ -706,28 +820,42 @@ impl<'a> CfgBuilder<'a> {
         let Some(c) = self.current else { return };
 
         let iter = node.child_by_field_name("value");
-        let iter_uses = iter.map(|v| self.uses_of(v)).unwrap_or_default();
-        let iter_try = iter.is_some_and(contains_try);
+        let iter_struct = iter.and_then(value_expr);
         let pat_defs = node
             .child_by_field_name("pattern")
             .map(|p| self.pattern_defs(p))
             .unwrap_or_default();
 
         let header = self.new_block();
+        self.edge(c, header);
+
+        // Header: the iterator expression (evaluated once). A
+        // control-flow iterable lowers to real branches whose join is
+        // the loop-entry point; a `?` early-returns before the loop,
+        // so the body/exit edges leave the success continuation.
+        self.current = Some(header);
+        let src = if let Some(v) = iter_struct {
+            self.gen_expr(v);
+            match self.current {
+                Some(j) => j,
+                None => return,
+            }
+        } else {
+            let iter_uses = iter.map(|v| self.uses_of(v)).unwrap_or_default();
+            self.emit(Statement {
+                uses: iter_uses,
+                defs: vec![],
+            });
+            if iter.is_some_and(contains_try) {
+                self.try_split()
+            } else {
+                header
+            }
+        };
+
         let body_b = self.new_block();
         let next_b = self.new_block();
         let exit = self.new_block();
-        self.edge(c, header);
-
-        // Header: iterator expression uses (evaluated once). A `?`
-        // early-returns before the loop, so the body/exit edges leave
-        // the success continuation.
-        self.current = Some(header);
-        self.emit(Statement {
-            uses: iter_uses,
-            defs: vec![],
-        });
-        let src = if iter_try { self.try_split() } else { header };
         self.edge(src, body_b);
         self.edge(src, exit); // zero iterations
 
@@ -762,18 +890,28 @@ impl<'a> CfgBuilder<'a> {
         let Some(c) = self.current else { return };
 
         let scrut = node.child_by_field_name("value");
-        let scrut_uses = scrut.map(|v| self.uses_of(v)).unwrap_or_default();
-        self.emit(Statement {
-            uses: scrut_uses,
-            defs: vec![],
-        });
 
-        // A `?` in the scrutinee early-returns: arm edges leave the
-        // success continuation.
-        let src = if scrut.is_some_and(contains_try) {
-            self.try_split()
+        // A control-flow scrutinee lowers to real branches whose join
+        // feeds the arms; `?` inside is modeled per statement.
+        let src = if let Some(v) = scrut.and_then(value_expr) {
+            self.gen_expr(v);
+            match self.current {
+                Some(j) => j,
+                None => return,
+            }
         } else {
-            c
+            let scrut_uses = scrut.map(|v| self.uses_of(v)).unwrap_or_default();
+            self.emit(Statement {
+                uses: scrut_uses,
+                defs: vec![],
+            });
+            // A `?` in the scrutinee early-returns: arm edges leave
+            // the success continuation.
+            if scrut.is_some_and(contains_try) {
+                self.try_split()
+            } else {
+                c
+            }
         };
 
         let join = self.new_block();
@@ -809,15 +947,51 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(join);
     }
 
-    /// `break` / `continue`: edge to the jump target, then the
-    /// fallthrough path dies. A `'a` label resolves through
+    /// `return [expr]`: a control-flow operand (`return if ..`,
+    /// `return match ..`) lowers to real branches so definitions
+    /// inside its arms are modeled before the path dies. A `?` in
+    /// the operand splits first: the early-return edge reaches the
+    /// shared exit block while the success continuation dies with the
+    /// return.
+    fn gen_return(&mut self, node: Node) {
+        if let Some(op) = first_named_child(node).and_then(value_expr) {
+            self.gen_expr(op);
+        } else {
+            let uses = self.uses_of(node);
+            self.emit_with_try(uses, vec![], contains_try(node));
+        }
+        self.current = None;
+    }
+
+    /// `break [value]` / `continue`: edge to the jump target, then
+    /// the fallthrough path dies. A `'a` label resolves through
     /// [`Self::label_targets`] to the enclosing labeled loop's
     /// exit/continue block; labels on non-loop constructs and
     /// unknown labels (invalid Rust) fall back to the nearest
-    /// enclosing loop.
+    /// enclosing loop. A control-flow operand lowers to real
+    /// branches before the jump kills the path.
     fn gen_jump(&mut self, node: Node) {
-        let uses = self.uses_of(node);
-        self.emit(Statement { uses, defs: vec![] });
+        let mut cursor = node.walk();
+        let operands: Vec<Node> = node
+            .named_children(&mut cursor)
+            .filter(|c| c.kind() != "label")
+            .collect();
+        let structured = if operands.len() == 1 {
+            value_expr(operands[0])
+        } else {
+            None
+        };
+        match structured {
+            Some(v) => self.gen_expr(v),
+            None => {
+                // A `?` in the operand early-returns from the
+                // function: the split sends that path to the shared
+                // exit block, and only the success continuation edges
+                // to the break/continue target.
+                let uses = self.uses_of(node);
+                self.emit_with_try(uses, vec![], contains_try(node));
+            }
+        }
         if let Some(c) = self.current {
             let is_break = node.kind() == "break_expression";
             let labeled = label_name(node, self.source).and_then(|n| {
@@ -935,6 +1109,28 @@ fn first_named_child(node: Node) -> Option<Node> {
     let mut cursor = node.walk();
     let first = node.named_children(&mut cursor).next();
     first
+}
+
+/// Control-flow/block expressions that get real CFG structure in
+/// value position: `if`/`match`/`for`/`while`/`loop` and `block`,
+/// looking through `parenthesized_expression` wrappers. Returns the
+/// unwrapped node to lower; `None` for everything else (which stays
+/// a flat uses statement).
+fn value_expr(node: Node) -> Option<Node> {
+    let mut n = node;
+    while n.kind() == "parenthesized_expression" {
+        n = first_named_child(n)?;
+    }
+    matches!(
+        n.kind(),
+        "if_expression"
+            | "match_expression"
+            | "for_expression"
+            | "while_expression"
+            | "loop_expression"
+            | "block"
+    )
+    .then_some(n)
 }
 
 fn is_item_or_comment(kind: &str) -> bool {
@@ -1351,8 +1547,8 @@ mod inner {
 
     #[test]
     fn if_else_expression_records_uses() {
-        // `if` in expression position defines no variables, so it is
-        // modeled as straight-line uses within the `let` statement.
+        // `if` in value position lowers to real branches: the
+        // condition and each arm's tail uses land in separate blocks.
         let src = r#"
 fn f(x: i32) -> i32 {
     let y = if x > 0 { x } else { -x };
@@ -1361,21 +1557,185 @@ fn f(x: i32) -> i32 {
 "#;
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
-        let entry = &g.blocks[g.entry];
-        let x_uses = entry
-            .statements
+        let x_uses = g
+            .blocks
             .iter()
+            .flat_map(|b| b.statements.iter())
             .flat_map(|s| s.uses.iter())
             .filter(|u| u.variable == "x")
             .count();
         assert_eq!(x_uses, 3, "condition and both arms use x");
-        let y_defs = entry
-            .statements
+        let y_defs = g
+            .blocks
             .iter()
+            .flat_map(|b| b.statements.iter())
             .flat_map(|s| s.defs.iter())
             .filter(|d| d.variable == "y")
             .count();
         assert_eq!(y_defs, 1);
+        // The `y` def sits on the if-expression's join block, not in
+        // the entry block.
+        let entry = &g.blocks[g.entry];
+        assert!(!entry
+            .statements
+            .iter()
+            .flat_map(|s| s.defs.iter())
+            .any(|d| d.variable == "y"));
+    }
+
+    #[test]
+    fn value_position_if_arms_bind_definitions() {
+        // Definitions inside `if` arms reach the join and subsequent
+        // uses — previously they were not modeled at all.
+        let src = r#"
+fn f(c: bool) {
+    let y = if c { let a = 1; a } else { let a = 2; a };
+    let z = a;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // Both arm `let a` defs exist (rows 2 and 3 — the arms are on
+        // the `let y` line; distinguish by column instead: two defs
+        // total for `a` inside the if, plus none for `z`'s use).
+        let a_defs: Vec<_> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .filter(|d| d.variable == "a")
+            .collect();
+        assert_eq!(a_defs.len(), 2, "both arm bindings modeled");
+        // The post-let use of `a` (row 3) may see either arm's def —
+        // name-only identity leaks the arm-local binding, which is
+        // the documented approximation.
+        assert_eq!(reaching_rows(&g, "a", 3).len(), 2);
+    }
+
+    #[test]
+    fn value_position_match_lowers_arms() {
+        let src = r#"
+fn f(v: Option<i32>) -> i32 {
+    let y = match v {
+        Some(n) => n,
+        None => 0,
+    };
+    y
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // `n` is bound by the match arm pattern and used by the arm
+        // value.
+        let n_defs: Vec<_> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .filter(|d| d.variable == "n")
+            .collect();
+        assert_eq!(n_defs.len(), 1);
+        assert!(all_uses(&g).contains(&"v"));
+        assert!(all_uses(&g).contains(&"n"));
+    }
+
+    #[test]
+    fn assignment_rhs_control_flow_binds_target_on_join() {
+        let src = r#"
+fn f(c: bool) {
+    let mut x = 0;
+    x = if c { 1 } else { 2 };
+    let y = x;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // `x` is defined by `let mut x` (row 2) and the assignment
+        // (row 3); the `let y = x` use (row 4) reaches only the
+        // assignment def — the if-join kills the earlier def.
+        assert_eq!(reaching_rows(&g, "x", 4), vec![3]);
+    }
+
+    #[test]
+    fn return_with_control_flow_operand_lowers_branches() {
+        let src = r#"
+fn f(c: bool, a: i32, b: i32) -> i32 {
+    return if c { a } else { b };
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses = all_uses(&g);
+        assert!(uses.contains(&"c") && uses.contains(&"a") && uses.contains(&"b"));
+        // Both arm exits dead-end at the join (no successors), which
+        // itself has no successors — the return kills the path.
+        let join_sinks: Vec<_> = g
+            .blocks
+            .iter()
+            .filter(|b| b.successors.is_empty())
+            .collect();
+        assert!(!join_sinks.is_empty());
+    }
+
+    #[test]
+    fn for_iterable_control_flow_lowers_before_loop() {
+        let src = r#"
+fn f(c: bool, v1: Vec<i32>, v2: Vec<i32>) {
+    for i in if c { v1 } else { v2 } {
+        work(i);
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The iterable's `if` produces real branches; `i` is still
+        // bound by the for pattern and `work` is still called.
+        assert!(all_defs(&g).contains(&"i"));
+        assert!(all_uses(&g).contains(&"work"));
+        assert!(all_uses(&g).contains(&"v1") && all_uses(&g).contains(&"v2"));
+    }
+
+    #[test]
+    fn match_scrutinee_control_flow_lowers_before_arms() {
+        let src = r#"
+fn f(c: bool, a: i32, b: i32) {
+    match if c { a } else { b } {
+        0 => one(),
+        _ => other(),
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(all_uses(&g).contains(&"a") && all_uses(&g).contains(&"b"));
+        assert!(all_uses(&g).contains(&"one") && all_uses(&g).contains(&"other"));
+        // The scrutinee's if-join feeds both arms: `a`/`b` uses are
+        // not in the same block as the arm bodies.
+        let arm_block = block_with_use(&g, "one");
+        assert!(!arm_block
+            .statements
+            .iter()
+            .flat_map(|s| s.uses.iter())
+            .any(|u| u.variable == "a" || u.variable == "b"));
+    }
+
+    #[test]
+    fn block_expression_value_lowers_inner_statements() {
+        let src = r#"
+fn f() -> i32 {
+    let x = {
+        let a = 1;
+        a + 1
+    };
+    x
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The inner `let a` binds a definition (block scoping is not
+        // modeled — documented approximation).
+        assert!(all_defs(&g).contains(&"a"));
+        assert!(all_defs(&g).contains(&"x"));
     }
 
     #[test]
@@ -1789,6 +2149,60 @@ fn f() {
         assert!(all_uses(inner).contains(&"a"));
     }
 
+    #[test]
+    fn async_block_gets_own_graph() {
+        let src = r#"
+fn f() {
+    let fut = async move {
+        let z = g(1);
+        z
+    };
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<async@"))
+            .expect("async block graph");
+        let defs = all_defs(lit);
+        assert!(defs.contains(&"z"), "missing def z: {defs:?}");
+        let uses = all_uses(lit);
+        assert!(uses.contains(&"g"), "missing use g: {uses:?}");
+        assert!(uses.contains(&"z"));
+        // The async interior is not part of `f`: `z` is not a def/use
+        // of the enclosing function.
+        let f_graph = graph_for(&graphs, "f");
+        assert!(!all_defs(f_graph).contains(&"z"));
+        assert!(!all_uses(f_graph).contains(&"z"));
+        assert!(!all_uses(f_graph).contains(&"g"));
+    }
+
+    #[test]
+    fn try_inside_async_block_splits_only_the_async_graph() {
+        let src = r#"
+fn f() {
+    let fut = async {
+        let x = maybe()?;
+        x
+    };
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(graphs.len(), 2);
+        // `f` has no `?` of its own: single block, no dead-end exit.
+        let f_graph = graph_for(&graphs, "f");
+        assert!(dead_end_blocks(f_graph).is_empty());
+        // The async graph splits at its `?`.
+        let lit = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<async@"))
+            .expect("async block graph");
+        assert!(!dead_end_blocks(lit).is_empty());
+    }
+
     /// Dead-end successors of `pre` (no statements, no successors) —
     /// the `?` exit edge is the dead-end successor of the split block.
     /// The success continuation may itself end dead (e.g. tail
@@ -1950,5 +2364,53 @@ fn f() {
         let pre = block_with_use(lit, "foo");
         assert_eq!(pre.successors.len(), 2);
         assert_eq!(dead_end_succs(lit, pre).len(), 1);
+    }
+
+    #[test]
+    fn try_in_return_operand_edges_failure_to_exit() {
+        let src = "fn f(opt: Option<i32>) -> Option<i32> {\n    return opt?;\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // The `?` failure edges to the shared dead-end exit; the
+        // success continuation then dies with the return (it is
+        // itself a dead-end, so the split shows two dead successors).
+        let pre = block_with_use(&g, "opt");
+        assert_eq!(pre.successors.len(), 2);
+        assert!(pre.successors.iter().any(|s| {
+            let b = &g.blocks[*s];
+            b.statements.is_empty() && b.successors.is_empty()
+        }));
+    }
+
+    #[test]
+    fn try_in_break_operand_only_success_reaches_loop_target() {
+        let src = "fn f(opt: Option<i32>) -> Option<i32> {\n    let mut i = 0;\n    loop {\n        i += 1;\n        if i > 10 { break opt?; }\n    }\n    Some(i)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // `opt?` splits: the failure edge reaches the shared exit
+        // block, and only the success continuation edges to the loop
+        // exit — the `?` early return does not continue the loop.
+        let pre = block_with_use(&g, "opt");
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1);
+        let cont = pre
+            .successors
+            .iter()
+            .copied()
+            .find(|s| *s != exits[0])
+            .expect("success continuation");
+        // The continuation reaches the post-loop block holding
+        // `Some(i)`.
+        let post_loop = block_with_use(&g, "Some").id;
+        assert!(
+            g.blocks[cont].successors.contains(&post_loop)
+                || g.blocks[cont]
+                    .successors
+                    .iter()
+                    .any(|s| g.blocks[*s].successors.contains(&post_loop)),
+            "continuation should reach the loop exit"
+        );
     }
 }

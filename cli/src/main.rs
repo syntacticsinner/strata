@@ -571,11 +571,18 @@ fn main() -> ExitCode {
                         match FactStore::open(Path::new(p)) {
                             Ok(store) => {
                                 let root = Path::new(&path);
-                                // Replace-on-rerun: drop prior
-                                // version-detection facts under this
-                                // root before inserting fresh ones.
-                                if let Err(e) = store.delete_for_source("version-detection", &path)
-                                {
+                                // Replace-on-rerun, variant-scoped:
+                                // version facts are stored under the
+                                // single invocation variant, so drop
+                                // only prior facts under this variant
+                                // before inserting fresh ones — facts
+                                // stored under other variants remain
+                                // valid.
+                                if let Err(e) = store.delete_for_source_and_variant(
+                                    "version-detection",
+                                    &path,
+                                    &variant,
+                                ) {
                                     eprintln!("error invalidating prior facts: {e}");
                                     return ExitCode::FAILURE;
                                 }
