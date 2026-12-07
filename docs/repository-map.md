@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (C simple typedef aliased types surfaced in `Symbol::signature`)
 2026-12-07 (Python PEP 695 `type` aliases surfaced in `Symbol::signature`)
 2026-12-07 (Go `type` spec/alias underlying types surfaced in `Symbol::signature`)
 2026-12-07 (Rust `const`/`static`/type-alias declared types surfaced in `Symbol::signature`)

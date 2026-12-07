@@ -14,7 +14,8 @@
 //!   `int (*fp)(int)` are [`SymbolKind::Variable`]s, named
 //!   `struct`/`union`/`enum`
 //!   specifiers *with a body* (references without a body are ignored),
-//!   `typedef`s (`type_definition`, kind inferred from the aliased type),
+//!   `typedef`s (`type_definition`, kind inferred from the aliased type;
+//!   simple leaf typedefs record the aliased type in `signature`),
 //!   `#define` object-like and function-like macros, `enum` constants, and
 //!   file-scope `declaration` variables (declared type text is recorded in
 //!   `signature`, e.g. `int *` or `int (*)(int)`). Local declarations inside
@@ -579,18 +580,32 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
     if name.is_empty() {
         return None;
     }
-    let kind = match node.child_by_field_name("type").map(|n| n.kind()) {
+    let type_node = node.child_by_field_name("type");
+    let kind = match type_node.map(|n| n.kind()) {
         Some("struct_specifier") => SymbolKind::Struct,
         Some("union_specifier") => SymbolKind::Union,
         Some("enum_specifier") => SymbolKind::Enum,
         _ => SymbolKind::TypeAlias,
+    };
+    // Record the aliased type only for simple leaf declarators
+    // (`typedef unsigned long size_t;`). Pointer/array/function typedefs
+    // stay empty rather than recording an incomplete type.
+    let signature = if matches!(
+        declarator.kind(),
+        "identifier" | "type_identifier" | "field_identifier" | "primitive_type"
+    ) {
+        type_node
+            .map(|n| normalize_ws(node_text(&n, source)))
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
     Some(Symbol {
         name,
         kind,
         range: range_of(node),
         detail: String::new(),
-        signature: String::new(),
+        signature,
     })
 }
 
@@ -850,7 +865,7 @@ mod tests {
 
     #[test]
     fn classifies_type_kinds() {
-        let src = "struct Point { int x; int y; };\nunion U { int i; float f; };\nenum Color { RED, GREEN };\ntypedef struct Point Point;\ntypedef unsigned long size_t;\n#define MAX(a,b) ((a)>(b)?(a):(b))\n";
+        let src = "struct Point { int x; int y; };\nunion U { int i; float f; };\nenum Color { RED, GREEN };\ntypedef struct Point Point;\ntypedef unsigned long size_t;\ntypedef int (*handler)(int);\n#define MAX(a,b) ((a)>(b)?(a):(b))\n";
         let f = CFile::parse_str(PathBuf::from("t.c"), src.to_string());
         let symbols = f.symbols();
         let kind_of = |name: &str| {
@@ -872,6 +887,20 @@ mod tests {
             .collect();
         assert!(typedefs.contains(&("Point", SymbolKind::Struct)));
         assert!(typedefs.contains(&("size_t", SymbolKind::TypeAlias)));
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(signature_of("size_t"), "unsigned long");
+        // Function-pointer typedefs keep an empty signature rather than
+        // recording only the return type.
+        assert_eq!(signature_of("handler"), "");
+        assert!(symbols
+            .iter()
+            .any(|s| s.name == "Point" && s.signature == "struct Point"));
         assert_eq!(kind_of("MAX"), SymbolKind::Macro);
     }
 
