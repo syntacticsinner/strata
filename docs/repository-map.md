@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (Python CFG `finally` on exits: `python::cfg` tracks enclosing `finally` clauses on `finally_stack` (tagged by try body-block id, stored as byte ranges re-located via the parse tree); `return`/`raise` run all enclosing finallys, `break`/`continue` run finallys pushed inside their target loop via `LoopCtx::finally_depth`; normal completion still emits `finally` into the join)
 2026-12-07 (C CFG nested-expression assignments: `c::cfg::expr_parts`/`collect_expr_parts` bind identifier targets of `assignment_expression`/`update_expression`/`comma_expression` descendants anywhere in an expression — conditions, case values, call arguments, initializer values — via `emit_expr_stmt`; ordering within one expression stays flattened)
 2026-12-07 (Python CFG decorator/type-alias uses: `decorated_definition` decorator expressions and `type_alias_statement` RHS type expressions contribute variable uses in `python::cfg`; decorated bodies stay unanalyzed and alias names bind no definition)
 2026-12-07 (Go CFG expression-switch `fallthrough`: `go::cfg::gen_switch` edges a case's exit to the next clause in source order via `case_falls_through`; trailing `fallthrough` (invalid Go) falls back to the join; type-switch/select unaffected)
