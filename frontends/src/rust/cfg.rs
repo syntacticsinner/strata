@@ -27,7 +27,9 @@
 //!   (parameters are entry definitions; captured variables are uses
 //!   without definitions and are not uses of the enclosing function
 //!   either). `async` blocks lower to their own `<async@LINE:COL>`
-//!   graphs the same way. Async closures are not analyzed; nested
+//!   graphs the same way. `async` closures share `closure_expression`
+//!   and lower to `<closure@LINE:COL>` graphs like plain closures;
+//!   nested
 //!   items lower to their own graphs via the top-level walk and bind
 //!   their names in the enclosing scope (`use` declarations bind no
 //!   modeled definition)
@@ -76,7 +78,7 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures are not analyzed, and nested items lower to their own graphs while binding only their names in the enclosing scope (use declarations bind nothing)",
+    "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; nested items lower to their own graphs while binding only their names in the enclosing scope (use declarations bind nothing)",
     "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target); `?` inside macro token trees is not modeled",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
@@ -108,8 +110,10 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
                     function_variant(file, &node),
                 ));
             }
-            // `move`/non-`move` closures share `closure_expression`;
-            // async closures stay unanalyzed.
+            // `move`/non-`move`/`async` closures share
+            // `closure_expression` (tree-sitter-rust has no distinct
+            // async-closure node), so async closures lower to
+            // `<closure@LINE:COL>` graphs like plain closures.
             "closure_expression" => {
                 graphs.push((
                     build_closure(&file.source, node),
@@ -504,7 +508,7 @@ impl<'a> CfgBuilder<'a> {
                     .unwrap_or_default();
                 self.emit(Statement { uses, defs: vec![] });
             }
-            "closure_expression" | "async_block" | "async_closure_expression" => {
+            "closure_expression" | "async_block" => {
                 // Deferred execution contexts: not analyzed as part of
                 // this function's CFG.
             }
@@ -1182,22 +1186,11 @@ fn label_name(node: Node, source: &str) -> Option<String> {
 fn contains_try(node: Node) -> bool {
     match node.kind() {
         "try_expression" => return true,
-        "closure_expression"
-        | "async_block"
-        | "async_closure_expression"
-        | "label"
-        | "function_item"
-        | "struct_item"
-        | "enum_item"
-        | "union_item"
-        | "trait_item"
-        | "impl_item"
-        | "mod_item"
-        | "use_declaration"
-        | "const_item"
-        | "static_item"
-        | "type_item"
-        | "macro_definition" => return false,
+        "closure_expression" | "async_block" | "label" | "function_item" | "struct_item"
+        | "enum_item" | "union_item" | "trait_item" | "impl_item" | "mod_item"
+        | "use_declaration" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
+            return false
+        }
         _ => {}
     }
     let mut cursor = node.walk();
@@ -1270,22 +1263,11 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             }
             return;
         }
-        "closure_expression"
-        | "async_block"
-        | "async_closure_expression"
-        | "label"
-        | "function_item"
-        | "struct_item"
-        | "enum_item"
-        | "union_item"
-        | "trait_item"
-        | "impl_item"
-        | "mod_item"
-        | "use_declaration"
-        | "const_item"
-        | "static_item"
-        | "type_item"
-        | "macro_definition" => return,
+        "closure_expression" | "async_block" | "label" | "function_item" | "struct_item"
+        | "enum_item" | "union_item" | "trait_item" | "impl_item" | "mod_item"
+        | "use_declaration" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
+            return
+        }
         "string_literal" | "raw_string_literal" => {
             if in_format_macro(&node, source) {
                 let mut cursor = node.walk();
