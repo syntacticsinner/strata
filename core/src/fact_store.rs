@@ -302,6 +302,10 @@ impl FactStore {
             "CREATE INDEX IF NOT EXISTS idx_producer ON facts(producer)",
             [],
         )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_configuration ON facts(configuration)",
+            [],
+        )?;
         Ok(())
     }
 
