@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-07 (C CFG nested-expression assignments: `c::cfg::expr_parts`/`collect_expr_parts` bind identifier targets of `assignment_expression`/`update_expression`/`comma_expression` descendants anywhere in an expression — conditions, case values, call arguments, initializer values — via `emit_expr_stmt`; ordering within one expression stays flattened)
 2026-12-07 (Python CFG decorator/type-alias uses: `decorated_definition` decorator expressions and `type_alias_statement` RHS type expressions contribute variable uses in `python::cfg`; decorated bodies stay unanalyzed and alias names bind no definition)
 2026-12-07 (Go CFG expression-switch `fallthrough`: `go::cfg::gen_switch` edges a case's exit to the next clause in source order via `case_falls_through`; trailing `fallthrough` (invalid Go) falls back to the join; type-switch/select unaffected)
 2026-12-07 (C CFG goto/labels: `c::cfg` models `goto`/labeled statements — labels get entry blocks, forward gotos resolve post-body via `pending_gotos`, dead-code labels revive only when goto-targeted; `gen_seq`/`gen_case` no longer stop scanning at dead fallthrough; `goto_statement` added to `is_statement_kind`)
