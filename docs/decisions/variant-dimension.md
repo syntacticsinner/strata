@@ -81,9 +81,13 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
   derive per-function constraints from enclosing
   `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else` regions
   (`frontends::c::preproc`; `defined(X)`/`#ifdef X` map to bare macro
-  atoms, negations and compound expressions to `c:if:` atoms).
-  Call-graph/concept facts and build-configuration variants for other
-  producers still rely on `--variant` or remain agnostic.
+  atoms, negations and compound expressions to `c:if:` atoms), and Go
+  `call_edge` facts derive variants by merging each edge's caller- and
+  callee-file build variants (`CallEdge::variant`;
+  `frontends::go_project`), with conflicting endpoint constraints
+  yielding an unsatisfiable `go:build:` atom. Concept facts and
+  call-graph variants for the other languages still rely on
+  `--variant` or remain agnostic.
 - Trade-off: exact queries are cheap string comparisons, while
   satisfiability queries scan the requested fact type and parse stored
   variants in Rust; an index on `variant` is the likely next step if

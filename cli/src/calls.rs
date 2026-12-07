@@ -73,9 +73,12 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
     }
 }
 
-/// Store every call edge as a `call_edge` fact tagged with `variant`.
-/// When `config` is present, its path and content fingerprint are recorded
-/// in each fact's provenance assumptions.
+/// Store every call edge as a `call_edge` fact. Each edge's derived
+/// `variant` (e.g. merged Go file build constraints) is conjoined with
+/// the invocation `variant`; edges whose constraints conflict with the
+/// invocation are skipped. When `config` is present, its path and
+/// content fingerprint are recorded in each fact's provenance
+/// assumptions.
 pub fn store_call_edges(
     store: &FactStore,
     root: &Path,
@@ -96,6 +99,9 @@ pub fn store_call_edges(
         assumptions: all_assumptions,
     };
     for edge in &graph.edges {
+        let Some(edge_variant) = variant.merge(&edge.variant) else {
+            continue;
+        };
         store.insert_with_variant(
             &Fact::CallEdge {
                 caller: edge.caller.clone(),
@@ -105,7 +111,7 @@ pub fn store_call_edges(
                 col: edge.col,
                 provenance: provenance.clone(),
             },
-            variant,
+            &edge_variant,
         )?;
     }
     Ok(())

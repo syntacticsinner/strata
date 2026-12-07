@@ -29,6 +29,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::variant::Variant;
+
 use crate::callgraph::{CallEdge, CallGraph};
 use crate::model::{Callee, SymbolKind};
 use crate::python::PythonFile;
@@ -262,6 +264,7 @@ impl PythonProject {
                         callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
+                        variant: Variant::agnostic(),
                     });
                 }
             }

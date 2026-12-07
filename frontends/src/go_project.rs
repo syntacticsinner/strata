@@ -34,6 +34,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::callgraph::{CallEdge, CallGraph};
+use crate::go::build;
 use crate::go::GoFile;
 use crate::model::{Callee, Import, SymbolKind};
 
@@ -191,6 +192,21 @@ impl GoProject {
                         Some((file, entity)) => (Some(entity_id(&file, &entity)), Some(file)),
                         None => (None, None),
                     };
+                    // An edge holds only where both endpoint files are
+                    // built; unresolved edges depend on the caller alone.
+                    let caller_variant = self
+                        .files
+                        .get(path)
+                        .map(|f| f.build_variant())
+                        .unwrap_or_default();
+                    let callee_variant = callee_file
+                        .as_ref()
+                        .and_then(|f| self.files.get(f))
+                        .map(|f| f.build_variant())
+                        .unwrap_or_default();
+                    let edge_variant = caller_variant
+                        .merge(&callee_variant)
+                        .unwrap_or_else(build::unsatisfiable);
                     graph.edges.push(CallEdge {
                         caller: caller_id.clone(),
                         caller_file: path.clone(),
@@ -199,6 +215,7 @@ impl GoProject {
                         callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
+                        variant: edge_variant,
                     });
                 }
             }
@@ -503,6 +520,39 @@ mod tests {
         let graph = project.call_graph();
         let e = edge(&graph, "lib.go::caller", "R.M");
         assert!(e.callee.as_deref().unwrap().ends_with("lib.go::R::M"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edges_carry_merged_file_variants() {
+        let dir = std::env::temp_dir().join(format!("strata-go-var-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a_linux.go"),
+            "//go:build linux\n\npackage p\n\nfunc caller() {\n\thelper()\n\twinonly()\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.go"), "package p\n\nfunc helper() {}\n").unwrap();
+        std::fs::write(
+            dir.join("c_windows.go"),
+            "//go:build windows\n\npackage p\n\nfunc winonly() {}\n\nfunc other() {\n\twinonly()\n\thelper()\n}\n",
+        )
+        .unwrap();
+        let project = GoProject::load(&dir.join("a_linux.go")).unwrap();
+        let graph = project.call_graph();
+
+        // linux caller -> unconstrained callee: platform linux.
+        let e = edge(&graph, "a_linux.go::caller", "helper");
+        assert_eq!(e.variant.platform.as_deref(), Some("linux"));
+        // windows caller -> unconstrained callee: platform windows.
+        let e = edge(&graph, "c_windows.go::other", "helper");
+        assert_eq!(e.variant.platform.as_deref(), Some("windows"));
+        // linux caller -> windows callee: constraints conflict.
+        let e = edge(&graph, "a_linux.go::caller", "winonly");
+        assert!(e.variant.features.contains("go:build:unsatisfiable"));
+        // windows caller -> windows callee: platform windows.
+        let e = edge(&graph, "c_windows.go::other", "winonly");
+        assert_eq!(e.variant.platform.as_deref(), Some("windows"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
