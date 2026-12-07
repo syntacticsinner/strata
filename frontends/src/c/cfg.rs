@@ -17,7 +17,8 @@
 //!   (init/condition/update, incl. `for(;;)`), `while`, `do`/`while`,
 //!   `switch` with `case_statement`s (fallthrough modeled; `default` is
 //!   a `case_statement` without a value), `break`/`continue`,
-//!   `return`, `goto`/labels (labels ignored, goto not modeled)
+//!   `return`, `goto`/labels (labeled statements get entry blocks;
+//!   forward gotos resolve after the body)
 //! - Preprocessor conditionals inside bodies (`#if`/`#ifdef`/`#else`/
 //!   `#elif`) are descended into unconditionally — all branches parse
 //! - Function parameters (incl. pointer/array declarators) are
@@ -35,11 +36,16 @@
 //! - `switch` case values are evaluated in the head block; statements
 //!   before the first `case` run in the head; `case` ranges
 //!   (`case 1 ... 3`) are not specially modeled
-//! - `goto`, labels, `longjmp`/`setjmp`, `alloca`, variable-length
+//! - `longjmp`/`setjmp`, `alloca`, variable-length
 //!   arrays, and statement expressions are not modeled
+//! - `goto` kills fallthrough; labels in dead code revive the path
+//!   only when targeted by a `goto` (labels inside dead nested
+//!   blocks may over-approximate reachability)
 //! - Assignments nested inside expressions (e.g. `while ((c = get())
 //!   != EOF)`) contribute uses only, not definitions
 //! - Variable identity is by name only (see `core::dataflow`)
+
+use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
     BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
@@ -56,7 +62,7 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "type expressions are not modeled as uses",
     "ternary, logical, and comma expressions are evaluated straight-line",
     "switch case values are evaluated in the head block; statements before the first case run in the head",
-    "goto and labels are not modeled; jumps bind to the innermost breakable/loop",
+    "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions contribute uses only, not definitions",
     "variable identity is by name only",
@@ -121,7 +127,15 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     }
 
     if let Some(body) = func.child_by_field_name("body") {
+        collect_goto_targets(body, source, &mut b.goto_targets);
         b.gen_seq(body);
+    }
+    // Resolve forward gotos now that every label is known.
+    let pending = std::mem::take(&mut b.pending_gotos);
+    for (from, name) in pending {
+        if let Some(&t) = b.labels.get(&name) {
+            b.edge(from, t);
+        }
     }
 
     FunctionGraph {
@@ -151,6 +165,13 @@ struct CfgBuilder<'a> {
     next_def: usize,
     break_stack: Vec<BreakCtx>,
     loop_stack: Vec<LoopCtx>,
+    /// Label name → entry block of the labeled statement.
+    labels: HashMap<String, usize>,
+    /// `(from_block, label)` gotos whose label was not yet defined.
+    pending_gotos: Vec<(usize, String)>,
+    /// Labels targeted by some `goto` in the function (pre-scanned so
+    /// dead-code labels know whether they revive the path).
+    goto_targets: HashSet<String>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -162,6 +183,9 @@ impl<'a> CfgBuilder<'a> {
             next_def: 0,
             break_stack: Vec::new(),
             loop_stack: Vec::new(),
+            labels: HashMap::new(),
+            pending_gotos: Vec::new(),
+            goto_targets: HashSet::new(),
         }
     }
 
@@ -197,6 +221,8 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Process all named children of a block-like node in order.
+    /// Dead fallthrough does not stop the scan: `goto` kills the
+    /// path, but a later labeled statement can revive it.
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
@@ -204,10 +230,6 @@ impl<'a> CfgBuilder<'a> {
                 continue;
             }
             self.gen_node(child);
-            if self.current.is_none() {
-                // Dead fallthrough: remaining statements are unreachable.
-                break;
-            }
         }
     }
 
@@ -233,14 +255,15 @@ impl<'a> CfgBuilder<'a> {
             "switch_statement" => self.gen_switch(node),
             "break_statement" | "continue_statement" => self.gen_jump(node),
             "case_statement" => self.gen_case(node),
-            "labeled_statement" | "attributed_statement" => self.gen_seq(node),
+            "labeled_statement" => self.gen_labeled(node),
+            "attributed_statement" => self.gen_seq(node),
             "else_clause" => self.gen_seq(node),
-            // `goto`, `goto_statement` labels, empty `;`, local
+            "goto_statement" => self.gen_goto(node),
+            // `goto_statement` labels, empty `;`, local
             // `typedef`s, nested `function_definition`s (separate
             // scope), preprocessor directives/defs, and attribute
             // specifiers have no data-flow effect in this subset.
-            "goto_statement"
-            | "type_definition"
+            "type_definition"
             | "function_definition"
             | "preproc_call"
             | "preproc_def"
@@ -599,11 +622,66 @@ impl<'a> CfgBuilder<'a> {
             if Some(child) == value || !is_statement_kind(child.kind()) {
                 continue;
             }
+            // Dead fallthrough does not stop the scan: a `goto` kills
+            // the path, but a later labeled statement can revive it.
             self.gen_node(child);
-            if self.current.is_none() {
-                break;
+        }
+    }
+
+    /// `label: stmt` — the label gets its own entry block so `goto
+    /// label` lands exactly at the labeled statement. In dead code
+    /// the label revives the path only when a `goto` targets it.
+    fn gen_labeled(&mut self, node: Node) {
+        let label = node
+            .child_by_field_name("label")
+            .map(|l| node_text(&l, self.source).to_string());
+        let mut ic = node.walk();
+        let inner = node
+            .named_children(&mut ic)
+            .find(|c| c.kind() != "statement_identifier");
+
+        let lb = match self.current {
+            Some(c) => {
+                let lb = self.new_block();
+                self.edge(c, lb);
+                lb
+            }
+            None => {
+                if !label
+                    .as_ref()
+                    .is_some_and(|l| self.goto_targets.contains(l.as_str()))
+                {
+                    return;
+                }
+                self.new_block()
+            }
+        };
+        self.current = Some(lb);
+        if let Some(name) = label {
+            self.labels.insert(name, lb);
+        }
+        if let Some(inner) = inner {
+            self.gen_node(inner);
+        }
+    }
+
+    /// `goto label` — unconditional jump to the labeled statement's
+    /// entry block; the fallthrough path dies. Forward references
+    /// are resolved after the whole body is generated.
+    fn gen_goto(&mut self, node: Node) {
+        if let Some(c) = self.current {
+            if let Some(name) = node
+                .child_by_field_name("label")
+                .map(|l| node_text(&l, self.source).to_string())
+            {
+                if let Some(&t) = self.labels.get(&name) {
+                    self.edge(c, t);
+                } else {
+                    self.pending_gotos.push((c, name));
+                }
             }
         }
+        self.current = None;
     }
 
     /// `break` / `continue`: edge to the innermost breakable/loop
@@ -727,6 +805,7 @@ fn is_statement_kind(kind: &str) -> bool {
             | "continue_statement"
             | "case_statement"
             | "labeled_statement"
+            | "goto_statement"
             | "attributed_statement"
             | "else_clause"
             | "preproc_if"
@@ -735,6 +814,25 @@ fn is_statement_kind(kind: &str) -> bool {
             | "preproc_elifdef"
             | "preproc_else"
     )
+}
+
+/// Collect every `goto` target label in a function body so dead-code
+/// labels know whether they revive the path. Nested
+/// `function_definition`s are separate scopes and are skipped.
+fn collect_goto_targets(node: Node, source: &str, out: &mut HashSet<String>) {
+    if node.kind() == "goto_statement" {
+        if let Some(l) = node.child_by_field_name("label") {
+            out.insert(node_text(&l, source).to_string());
+        }
+        return;
+    }
+    if node.kind() == "function_definition" {
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_goto_targets(child, source, out);
+    }
 }
 
 /// Collect variable-use positions from an expression subtree.
@@ -965,20 +1063,78 @@ int f(int n) {
             .any(|b| { b.successors.iter().any(|&s| s < b.id) }));
     }
 
+    /// Reaching definitions at the use of `var` on `use_row`: the rows
+    /// of the definitions that may reach it.
+    fn reaching_rows(g: &FunctionGraph, var: &str, use_row: usize) -> Vec<usize> {
+        reaching_definitions(g)
+            .into_iter()
+            .find(|r| r.variable == var && r.use_pos.row == use_row)
+            .unwrap_or_else(|| panic!("no reaching-definitions result for {var} at row {use_row}"))
+            .reaching
+            .iter()
+            .map(|d| d.pos.row)
+            .collect()
+    }
+
     #[test]
-    fn goto_and_labels_are_ignored() {
+    fn goto_jumps_over_dead_code() {
         let src = r#"
 int f(int x) {
-    if (x) { goto done; }
+    int a = 0;
+    goto skip;
+    a = 1;
+skip:
+    return a;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // `goto skip` makes `a = 1` (row 4) unreachable: only the
+        // `int a = 0` def (row 2) reaches `return a` (row 6). With
+        // goto ignored, both defs reach.
+        assert_eq!(reaching_rows(g, "a", 6), vec![2]);
+    }
+
+    #[test]
+    fn dead_code_label_revives_only_when_goto_targeted() {
+        let src = r#"
+int f(int x) {
+    goto end;
+dead:
     x = 1;
-done:
+end:
     return x;
 }
 "#;
         let f = parse_str(src);
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
-        // `goto` does not jump: the fallthrough after `if` still runs.
+        // `end:` is goto-targeted so `return x` stays reachable; the
+        // untargeted `dead:` label does not revive, so `x = 1`
+        // (row 4) is never emitted — only the parameter def reaches.
+        assert_eq!(reaching_rows(g, "x", 6), vec![1]);
+    }
+
+    #[test]
+    fn backward_goto_creates_back_edge() {
+        let src = r#"
+int f(void) {
+    int i = 0;
+top:
+    i++;
+    if (i < 3) goto top;
+    return i;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // The backward `goto top` edges to an earlier block.
+        assert!(g
+            .blocks
+            .iter()
+            .any(|b| { b.successors.iter().any(|&s| s < b.id) }));
         assert!(!reaching_definitions(g).is_empty());
     }
 
