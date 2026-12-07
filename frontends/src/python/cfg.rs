@@ -14,6 +14,8 @@
 //!   `break`/`continue`
 //! - Control flow: `if`/`elif`/`else`, `for`/`else`, `while`/`else`,
 //!   `try`/`except`/`else`/`finally`, `with ... as`, `match`/`case`
+//! - `class` definitions: the name binds a definition; header
+//!   arguments and top-level body statements contribute uses
 //! - Function parameters (incl. defaults, annotations, `*args`/`**kwargs`)
 //!   are entry-block definitions; default values and annotations are
 //!   modeled as uses
@@ -24,13 +26,20 @@
 //!   parameters are entry definitions and the single-expression body
 //!   contributes uses (captured variables are uses without
 //!   definitions; `:=` targets inside a lambda bind the enclosing
-//!   scope and are not modeled). Nested `def`/`class` bodies are not
+//!   scope and are not modeled). Nested `def` bodies are not
 //!   analyzed as part of the enclosing function (each `def` still
 //!   gets its own graph); identifiers inside them are not uses.
+//!   `class` bodies contribute uses evaluated at class-creation
+//!   time: the class name binds a local definition, base-class and
+//!   keyword header arguments plus each top-level body statement's
+//!   expressions are uses, while bindings inside the body become
+//!   class attributes rather than local definitions.
 //!   Decorator expressions on `decorated_definition`s do contribute
 //!   uses (they evaluate at definition time)
-//! - `try`/`except` is approximated: handlers are reachable from the
-//!   try-body entry block and `else` runs on normal completion;
+//! - `try`/`except` is approximated at block granularity: an exception
+//!   may be raised at any statement, so handlers are reachable from
+//!   every block created inside the try body; `else` runs on normal
+//!   completion;
 //!   `finally` statements are appended after the join for
 //!   normal-completion paths, and `return`/`raise`/`break`/
 //!   `continue` exits run enclosing `finally` bodies first
@@ -58,8 +67,8 @@ use super::{node_text, PythonFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
-    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def/class bodies are not analyzed; decorator expressions contribute uses",
-    "try/except is approximated: handlers reachable from try-body entry; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
+    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def bodies are not analyzed; class bodies contribute creation-time uses (the class name binds a local def; body bindings become class attributes); decorator expressions contribute uses",
+    "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
     "global/nonlocal declarations are no-ops; type alias statements contribute RHS uses but bind no definition",
@@ -296,19 +305,12 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             "decorated_definition" => {
                 // Decorator expressions evaluate at definition time;
                 // the decorated `def`/`class` body stays unanalyzed.
-                let mut uses = Vec::new();
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    if child.kind() == "decorator" {
-                        if let Some(expr) = child.named_children(&mut child.walk()).next() {
-                            uses.extend(self.uses_of(expr));
-                        }
-                    }
-                }
+                let uses = self.decorator_uses(node);
                 if !uses.is_empty() {
                     self.emit(Statement { uses, defs: vec![] });
                 }
             }
+            "class_definition" => self.gen_class(node),
             "type_alias_statement" => {
                 // `type X = T`: the RHS type expression's identifiers
                 // are uses (consistent with annotations); the alias
@@ -318,7 +320,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 }
             }
             // pass, global, nonlocal, future imports, nested
-            // def/class bodies: no CFG effect.
+            // def bodies: no CFG effect.
             _ => {}
         }
     }
@@ -604,10 +606,15 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             self.finally_stack.push((body_b, f.range()));
         }
 
+        // An exception can be raised at any statement in the try
+        // body, so handler entries are reachable from every block
+        // created while the body is generated (block granularity).
+        let body_block_start = self.blocks.len();
         self.current = Some(body_b);
         if let Some(body) = node.child_by_field_name("body") {
             self.gen_seq(body);
         }
+        let body_block_end = self.blocks.len();
         let body_exit = self.current.take();
 
         if handlers.is_empty() && else_clause.is_none() {
@@ -619,6 +626,9 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             for h in &handlers {
                 let hb = self.new_block();
                 self.edge(body_b, hb); // exception may occur in try body
+                for b in body_block_start..body_block_end {
+                    self.edge(b, hb);
+                }
                 self.current = Some(hb);
                 self.gen_handler(*h);
                 if let Some(t) = self.current.take() {
@@ -787,6 +797,95 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         }
         if let Some(body) = node.child_by_field_name("body") {
             self.gen_seq(body);
+        }
+    }
+
+    /// Decorator expressions on a `decorated_definition` evaluate at
+    /// definition time in the enclosing scope.
+    fn decorator_uses(&self, node: Node) -> Vec<VariableUse> {
+        let mut uses = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "decorator" {
+                if let Some(expr) = child.named_children(&mut child.walk()).next() {
+                    uses.extend(self.uses_of(expr));
+                }
+            }
+        }
+        uses
+    }
+
+    /// `class Name(bases, metaclass=...): body`. The class name binds
+    /// in the enclosing scope; the header arguments (base classes,
+    /// `metaclass=`, etc.) and each top-level class-body statement
+    /// evaluate in the enclosing scope at class-creation time, so
+    /// their identifiers are uses. Bindings inside the body become
+    /// class attributes, not local definitions; nested `def`/`lambda`
+    /// interiors stay unanalyzed (methods still get their own graphs).
+    fn gen_class(&mut self, node: Node) {
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
+        if let Some(name) = node.child_by_field_name("name") {
+            if matches!(name.kind(), "identifier" | "keyword_identifier") {
+                defs.push(self.def(node_text(&name, self.source), pos_of(&name)));
+            }
+        }
+        if let Some(args) = node.child_by_field_name("superclasses") {
+            uses.extend(self.uses_of(args));
+        }
+        if !uses.is_empty() || !defs.is_empty() {
+            self.emit(Statement { uses, defs });
+        }
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut cursor = body.walk();
+            for stmt in body.named_children(&mut cursor) {
+                let uses = self.class_stmt_uses(stmt);
+                if !uses.is_empty() {
+                    self.emit(Statement { uses, defs: vec![] });
+                }
+            }
+        }
+    }
+
+    /// Uses contributed by one top-level class-body statement. Simple
+    /// assignments contribute only their RHS/place uses (targets bind
+    /// class attributes); `def`/`import` bind class attributes and
+    /// contribute no uses; decorated defs contribute decorator uses;
+    /// nested classes recurse. Other statements fall back to
+    /// syntactic uses, which may over-count binding positions.
+    fn class_stmt_uses(&mut self, stmt: Node) -> Vec<VariableUse> {
+        match stmt.kind() {
+            "expression_statement" => {
+                let mut cursor = stmt.walk();
+                let first = stmt.named_children(&mut cursor).next();
+                match first {
+                    Some(f) if matches!(f.kind(), "assignment" | "augmented_assignment") => {
+                        self.assign_parts(f).0
+                    }
+                    _ => self.uses_of(stmt),
+                }
+            }
+            "assignment" | "augmented_assignment" => self.assign_parts(stmt).0,
+            "type_alias_statement" => stmt
+                .child_by_field_name("right")
+                .map(|r| self.uses_of(r))
+                .unwrap_or_default(),
+            "decorated_definition" => self.decorator_uses(stmt),
+            "class_definition" => {
+                let mut uses = Vec::new();
+                if let Some(args) = stmt.child_by_field_name("superclasses") {
+                    uses.extend(self.uses_of(args));
+                }
+                if let Some(body) = stmt.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for s in body.named_children(&mut cursor) {
+                        uses.extend(self.class_stmt_uses(s));
+                    }
+                }
+                uses
+            }
+            "function_definition" | "import_statement" | "import_from_statement" => Vec::new(),
+            _ => self.uses_of(stmt),
         }
     }
 
@@ -1553,6 +1652,71 @@ def f(x):
         let defs = all_defs(&g);
         assert!(defs.contains(&"e")); // `except ... as e` binds e
         assert!(defs.contains(&"x"));
+    }
+
+    #[test]
+    fn try_handlers_reachable_from_every_body_block() {
+        use strata_core::dataflow::reaching_definitions;
+        let f = parse_str(
+            "def f(c):\n    try:\n        if c:\n            y = 2\n        risky()\n    except ValueError:\n        return y\n    return 0\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        let results = reaching_definitions(&g);
+        // `y` is defined inside the try body; an exception can be
+        // raised after that definition, so the handler's `return y`
+        // sees it — handlers are reachable from every try-body block,
+        // not just the entry.
+        let y_use = results
+            .iter()
+            .find(|r| r.variable == "y")
+            .expect("use of y in handler");
+        assert!(
+            y_use.reaching.iter().any(|d| d.pos.row == 3),
+            "def at row 3 should reach handler use: {y_use:?}"
+        );
+    }
+
+    #[test]
+    fn class_body_contributes_creation_time_uses() {
+        use strata_core::dataflow::reaching_definitions;
+        let f = parse_str(
+            "def f():\n    class C(Base, metaclass=Meta):\n        x = compute()\n        def m(self):\n            pass\n        class Inner(G):\n            y = g()\n    return C\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        // The class name binds a local definition...
+        assert!(defs.contains(&"C"), "defs: {defs:?}");
+        // ...but body bindings are class attributes, not local defs.
+        for bound in ["x", "m", "Inner", "y"] {
+            assert!(!defs.contains(&bound), "unexpected def {bound}: {defs:?}");
+        }
+        let uses = all_uses(g);
+        for v in ["Base", "Meta", "compute", "G", "g"] {
+            assert!(uses.contains(&v), "missing use {v}: {uses:?}");
+        }
+        // The class definition reaches `return C`.
+        let results = reaching_definitions(g);
+        let c_use = results
+            .iter()
+            .find(|r| r.variable == "C")
+            .expect("use of C in return");
+        assert!(
+            c_use.reaching.iter().any(|d| d.pos.row == 1),
+            "class def should reach return C: {c_use:?}"
+        );
+    }
+
+    #[test]
+    fn class_body_compound_statements_contribute_uses() {
+        let f = parse_str(
+            "def f():\n    class C:\n        if flag:\n            x = compute()\n        for i in items:\n            y = i\n    return C\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        let uses = all_uses(&g);
+        for v in ["flag", "compute", "items"] {
+            assert!(uses.contains(&v), "missing use {v}: {uses:?}");
+        }
     }
 
     #[test]
