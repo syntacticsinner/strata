@@ -85,9 +85,14 @@ configuration `C` when every constraint in `V` is satisfied by `C`).
   `call_edge` facts derive variants by merging each edge's caller- and
   callee-file build variants (`CallEdge::variant`;
   `frontends::go_project`), with conflicting endpoint constraints
-  yielding an unsatisfiable `go:build:` atom. Concept facts and
-  call-graph variants for the other languages still rely on
-  `--variant` or remain agnostic.
+  yielding an unsatisfiable `go:build:` atom. Rust `call_edge` facts
+  merge endpoint functions' `#[cfg]` variants
+  (`rust::cfg::function_variant` looked up via `RustFile::function_node`
+  by symbol range; conflicts yield `cfg:unsatisfiable`), and C
+  `call_edge` facts merge endpoint functions' preprocessor-conditional
+  variants (`CFile::variant_for` via `CFile::function_node`). Python
+  call edges and concept facts still rely on `--variant` or remain
+  agnostic.
 - Trade-off: exact queries are cheap string comparisons, while
   satisfiability queries scan the requested fact type and parse stored
   variants in Rust; an index on `variant` is the likely next step if

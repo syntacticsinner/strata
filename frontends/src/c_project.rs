@@ -180,6 +180,20 @@ impl CProject {
                         Some(file) => (Some(entity_id(&file, &callee_text)), Some(file)),
                         None => (None, None),
                     };
+                    // An edge holds only where both endpoint functions
+                    // are compiled under their preprocessor conditionals;
+                    // unresolved edges depend on the caller alone.
+                    let caller_variant = file
+                        .function_node(&fc.range)
+                        .map(|n| file.variant_for(&n))
+                        .unwrap_or_default();
+                    let callee_variant = match &callee_file {
+                        Some(cf) => c_entity_variant(&self.files, cf, &callee_text),
+                        None => Variant::agnostic(),
+                    };
+                    let edge_variant = caller_variant
+                        .merge(&callee_variant)
+                        .unwrap_or_else(|| Variant::agnostic().with_feature("c:if:unsatisfiable"));
                     graph.edges.push(CallEdge {
                         caller: caller_id.clone(),
                         caller_file: path.clone(),
@@ -188,7 +202,7 @@ impl CProject {
                         callee_file,
                         row: site.range.start_row,
                         col: site.range.start_col,
-                        variant: Variant::agnostic(),
+                        variant: edge_variant,
                     });
                 }
             }
@@ -267,6 +281,22 @@ impl CProject {
         }
         seen
     }
+}
+
+/// The preprocessor-conditional [`Variant`] of the function `name`
+/// defined in `file`, or the agnostic variant when no definition or
+/// function node is found.
+fn c_entity_variant(files: &BTreeMap<PathBuf, CFile>, file: &Path, name: &str) -> Variant {
+    let Some(cfile) = files.get(file) else {
+        return Variant::agnostic();
+    };
+    cfile
+        .symbols()
+        .into_iter()
+        .filter(|s| s.kind == SymbolKind::Function && s.detail.is_empty() && s.name == name)
+        .find_map(|s| cfile.function_node(&s.range))
+        .map(|node| cfile.variant_for(&node))
+        .unwrap_or_default()
 }
 
 fn entity_id(file: &Path, entity: &str) -> String {
@@ -419,6 +449,32 @@ mod tests {
         assert_eq!(e.callee, None);
         let e = edge(&graph, "lib.c::caller", "apply");
         assert!(e.callee.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edges_carry_merged_preproc_variants() {
+        let dir = std::env::temp_dir().join(format!("strata-cproj-var-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.c"),
+            "#ifdef LINUX\nint gated(void) { return plain(); }\n#endif\nint plain(void) { return 1; }\nint caller(void) { return gated() + plain(); }\n",
+        )
+        .unwrap();
+
+        let project = CProject::load(&dir.join("lib.c")).unwrap();
+        let graph = project.call_graph();
+
+        // Ungated caller -> gated callee: callee's `LINUX` atom.
+        let e = edge(&graph, "lib.c::caller", "gated");
+        assert!(e.variant.features.contains("LINUX"));
+        // Gated caller -> ungated callee: caller's `LINUX` atom.
+        let e = edge(&graph, "lib.c::gated", "plain");
+        assert!(e.variant.features.contains("LINUX"));
+        // Ungated -> ungated stays agnostic.
+        let e = edge(&graph, "lib.c::caller", "plain");
+        assert!(e.variant.is_agnostic());
 
         std::fs::remove_dir_all(&dir).ok();
     }

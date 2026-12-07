@@ -239,6 +239,26 @@ impl CFile {
     pub fn variant_for(&self, node: &Node) -> Variant {
         preproc::variant_for(self, node)
     }
+
+    /// The `function_definition` node spanning `range` — as reported
+    /// by [`FunctionCalls::range`] or a function [`Symbol::range`] —
+    /// or `None` when no such node exists.
+    pub fn function_node(&self, range: &TextRange) -> Option<Node<'_>> {
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "function_definition"
+                && node.start_byte() == range.start_byte
+                && node.end_byte() == range.end_byte
+            {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        None
+    }
 }
 
 /// Whether a comment is a C doc-style comment (`//` or `/* ... */`).

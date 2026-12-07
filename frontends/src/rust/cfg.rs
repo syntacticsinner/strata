@@ -66,7 +66,10 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "function_item" {
-            graphs.push((build_function(&file.source, node), cfg_variant(file, &node)));
+            graphs.push((
+                build_function(&file.source, node),
+                function_variant(file, &node),
+            ));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -77,7 +80,12 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
     graphs
 }
 
-fn cfg_variant(file: &RustFile, node: &Node) -> Variant {
+/// The [`Variant`] constraints implied by a `function_item` node's
+/// `#[cfg]` attributes — including `cfg`s on enclosing items,
+/// `cfg_attr`-applied `cfg`s (guard not modeled), and inner `#![cfg]`
+/// attributes. Ungated functions get the agnostic variant; multiple
+/// `#[cfg]` attributes are conjoined.
+pub fn function_variant(file: &RustFile, node: &Node) -> Variant {
     let mut variant = Variant::agnostic();
     for predicate in file.cfg_predicates_for(node) {
         let derived = cfgexpr::variant_from_expr(&predicate)
