@@ -27,8 +27,9 @@
 //!   try-body entry block, `else` runs on normal completion, and
 //!   `finally` is appended after the join — `return`/`break`/
 //!   `continue` inside `try` bypass `finally`
-//! - `match` case-pattern bindings are not modeled (guards and bodies
-//!   are); a no-match path to the join is assumed
+//! - `match` case patterns bind capture names (capture, `*`/`**`
+//!   splats, `as` aliases, class/keyword/dict sub-patterns); match
+//!   success is not evaluated — a no-match path to the join is assumed
 //! - Comprehension loop targets are not definitions (comprehension-
 //!   local scope); other identifiers inside comprehensions are uses
 //! - `global`/`nonlocal` declarations and `type` alias statements are
@@ -49,7 +50,7 @@ use super::{node_text, PythonFile};
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
     "lambdas, nested def/class bodies, and decorators are not analyzed",
     "try/except is approximated: handlers reachable from try-body entry, finally appended after join; return/break/continue inside try bypass finally",
-    "match case-pattern bindings are not modeled",
+    "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
     "global/nonlocal declarations and type aliases are no-ops",
     "type annotations are counted as uses",
@@ -654,8 +655,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// `match subject: case ...`. Subject uses fan out to each case
-    /// body plus a no-match edge to the join. Case-pattern bindings
-    /// are not modeled (see module docs).
+    /// body plus a no-match edge to the join. Case patterns bind
+    /// capture names (see [`Self::case_pattern_parts`]); match success
+    /// itself is not evaluated.
     fn gen_match(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
@@ -678,6 +680,23 @@ impl<'a> CfgBuilder<'a> {
                 self.edge(c, cb);
 
                 self.current = Some(cb);
+                // Pattern bindings (and value-pattern uses) are
+                // visible to the guard and the case body.
+                let mut p_uses = Vec::new();
+                let mut p_defs = Vec::new();
+                let mut pc = case.walk();
+                if let Some(pat) = case
+                    .named_children(&mut pc)
+                    .find(|c| c.kind() == "case_pattern")
+                {
+                    self.case_pattern_parts(pat, &mut p_uses, &mut p_defs);
+                }
+                if !p_uses.is_empty() || !p_defs.is_empty() {
+                    self.emit(Statement {
+                        uses: p_uses,
+                        defs: p_defs,
+                    });
+                }
                 if let Some(guard) = case.child_by_field_name("guard") {
                     // `if_clause` wraps the guard expression.
                     self.emit_expr_stmt(guard);
@@ -691,6 +710,122 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         self.current = Some(join);
+    }
+
+    /// Collect uses and binding definitions from a `case` pattern
+    /// subtree. Capture names bind: `dotted_name` with a single
+    /// identifier, `splat_pattern` (`*rest`/`**rest`), `as_pattern`
+    /// aliases, and bare `identifier`s. Dotted value patterns
+    /// (`Color.RED`, `mod.CONST`) contribute a use of their root
+    /// object; literals and `_` bind nothing. `keyword_pattern`'s
+    /// first child (the attribute name) and `class_pattern`'s first
+    /// child (the class expression) are not bindings; `dict_pattern`
+    /// keys are value patterns (uses only).
+    fn case_pattern_parts(
+        &mut self,
+        node: Node,
+        uses: &mut Vec<VariableUse>,
+        defs: &mut Vec<Definition>,
+    ) {
+        match node.kind() {
+            "dotted_name" => {
+                let mut cursor = node.walk();
+                let idents: Vec<Node> = node
+                    .named_children(&mut cursor)
+                    .filter(|c| c.kind() == "identifier")
+                    .collect();
+                match idents.as_slice() {
+                    // Bare name: capture pattern — binds.
+                    [only] => {
+                        defs.push(self.def(node_text(only, self.source), pos_of(only)));
+                    }
+                    // Dotted path: value pattern — the root object is
+                    // evaluated; attribute segments are not variables.
+                    [first, ..] => uses.push(VariableUse {
+                        variable: node_text(first, self.source).to_string(),
+                        pos: pos_of(first),
+                    }),
+                    [] => {}
+                }
+            }
+            "keyword_pattern" => {
+                // First named child is the attribute name (not a
+                // binding); the rest are value patterns.
+                let mut cursor = node.walk();
+                for (i, child) in node.named_children(&mut cursor).enumerate() {
+                    if i == 0 && child.kind() == "identifier" {
+                        continue;
+                    }
+                    self.case_pattern_parts(child, uses, defs);
+                }
+            }
+            "class_pattern" => {
+                // First named child is the class expression — a use,
+                // never a binding; remaining children are sub-patterns.
+                let mut cursor = node.walk();
+                for (i, child) in node.named_children(&mut cursor).enumerate() {
+                    if i == 0 {
+                        self.pattern_value_uses(child, uses);
+                    } else {
+                        self.case_pattern_parts(child, uses, defs);
+                    }
+                }
+            }
+            "dict_pattern" => {
+                // Mapping keys are value patterns (uses only);
+                // values and `**rest` are ordinary sub-patterns.
+                let mut cursor = node.walk();
+                for key in node.children_by_field_name("key", &mut cursor) {
+                    self.pattern_value_uses(key, uses);
+                }
+                let mut cursor = node.walk();
+                for val in node.children_by_field_name("value", &mut cursor) {
+                    self.case_pattern_parts(val, uses, defs);
+                }
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "splat_pattern" {
+                        self.case_pattern_parts(child, uses, defs);
+                    }
+                }
+            }
+            "identifier" => {
+                defs.push(self.def(node_text(&node, self.source), pos_of(&node)));
+            }
+            // `splat_pattern`, `as_pattern_target`, `case_pattern`,
+            // `list_pattern`, `tuple_pattern`, `union_pattern`,
+            // `as_pattern`, `pattern`, `pattern_list`, and literals:
+            // recurse (literals contribute nothing).
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.case_pattern_parts(child, uses, defs);
+                }
+            }
+        }
+    }
+
+    /// Uses contributed by a value pattern (a `class_pattern`'s class
+    /// expression or a `dict_pattern` key): dotted paths evaluate
+    /// their root object; literals contribute nothing.
+    fn pattern_value_uses(&self, node: Node, uses: &mut Vec<VariableUse>) {
+        if node.kind() == "dotted_name" {
+            let mut cursor = node.walk();
+            if let Some(first) = node
+                .named_children(&mut cursor)
+                .find(|c| c.kind() == "identifier")
+            {
+                uses.push(VariableUse {
+                    variable: node_text(&first, self.source).to_string(),
+                    pos: pos_of(&first),
+                });
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.pattern_value_uses(child, uses);
+        }
     }
 
     /// `break` / `continue`: edge to the nearest loop's target, then
@@ -1006,6 +1141,46 @@ mod tests {
             .flat_map(|b| b.statements.iter())
             .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn match_case_patterns_bind_captures() {
+        let f = parse_str(
+            r#"class Point: pass
+class Color: pass
+Color.RED = 1
+def f(x):
+    match x:
+        case [a, *rest]:
+            return a
+        case Point(x=px, y=_):
+            return px
+        case {"k": v, **kw}:
+            return v
+        case Color.RED:
+            return 0
+        case 1 | "s" as name if name:
+            return name
+"#,
+        );
+        let g = function_graphs(&f).remove(0);
+        let defs = all_defs(&g);
+        for bound in ["a", "rest", "px", "v", "kw", "name"] {
+            assert!(defs.contains(&bound), "missing def {bound}: {defs:?}");
+        }
+        // `_`, the `y` keyword name, and the `"k"` key bind nothing.
+        assert!(!defs.contains(&"_"));
+        assert!(!defs.contains(&"y"));
+        assert!(!defs.contains(&"k"));
+        let uses = all_uses(&g);
+        // Class names and dotted value patterns are uses.
+        assert!(uses.contains(&"Point"), "uses: {uses:?}");
+        assert!(uses.contains(&"Color"), "uses: {uses:?}");
+        // The `as name` binding reaches the `if name` guard.
+        use strata_core::dataflow::reaching_definitions;
+        let results = reaching_definitions(&g);
+        let name_uses: Vec<_> = results.iter().filter(|r| r.variable == "name").collect();
+        assert!(name_uses.iter().all(|u| !u.reaching.is_empty()));
     }
 
     #[test]
