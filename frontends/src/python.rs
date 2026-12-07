@@ -1,7 +1,7 @@
 //! Python language frontend.
 //!
 //! Tier 1 (syntax parsing via tree-sitter), Tier 2 (local semantics:
-//! function/class/import declarations, comments), and Tier 3-lite
+//! function/class/type-alias/import declarations, comments), and Tier 3-lite
 //! (`imports`, `call_sites`, and [`crate::python_project::PythonProject`]
 //! module/import resolution). Dynamic imports (`importlib`,
 //! `__import__`), `sys.path` manipulation, and star-import expansion are
@@ -484,10 +484,35 @@ fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
+/// Alias name for `type X = ...` / `type List[T] = ...`: the leftmost
+/// identifier in the `left` type expression.
+fn type_alias_name(node: &Node, source: &str) -> String {
+    let Some(left) = node.child_by_field_name("left") else {
+        return String::new();
+    };
+    first_identifier(&left, source)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn first_identifier<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
+    if node.kind() == "identifier" {
+        return Some(node_text(node, source));
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(name) = first_identifier(&child, source) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     let kind = match node.kind() {
         "function_definition" => SymbolKind::Function,
         "class_definition" => SymbolKind::Class,
+        "type_alias_statement" => SymbolKind::TypeAlias,
         "import_statement" | "import_from_statement" | "future_import_statement" => SymbolKind::Use,
         _ => return None,
     };
@@ -497,6 +522,8 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         // use the trimmed statement text as both name and detail.
         let text = node_text(node, source).trim().to_string();
         (text.clone(), text)
+    } else if kind == SymbolKind::TypeAlias {
+        (type_alias_name(node, source), String::new())
     } else {
         let name = node
             .child_by_field_name("name")
@@ -522,6 +549,10 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
                 normalize_ws(&format!("{params} -> {ret}"))
             }
         }
+        SymbolKind::TypeAlias => node
+            .child_by_field_name("right")
+            .map(|n| normalize_ws(node_text(&n, source)))
+            .unwrap_or_default(),
         _ => String::new(),
     };
 
@@ -597,6 +628,22 @@ mod tests {
         assert!(names.contains(&"A"));
         assert!(names.contains(&"method"));
         assert!(names.contains(&"top"));
+    }
+
+    #[test]
+    fn records_type_alias_signatures() {
+        let src = "type X = int\ntype List[T] = list[T]\n";
+        let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
+        let symbols = f.symbols();
+        let signature_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.kind == SymbolKind::TypeAlias && s.name == name)
+                .map(|s| s.signature.as_str())
+                .unwrap_or_else(|| panic!("missing type alias {name}"))
+        };
+        assert_eq!(signature_of("X"), "int");
+        assert_eq!(signature_of("List"), "list[T]");
     }
 
     /// Projection of an [`Import`] for assertions, ignoring `range`.
