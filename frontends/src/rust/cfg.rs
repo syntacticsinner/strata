@@ -27,9 +27,10 @@
 //!   (parameters are entry definitions; captured variables are uses
 //!   without definitions and are not uses of the enclosing function
 //!   either). `async` blocks lower to their own `<async@LINE:COL>`
-//!   graphs the same way. Async closures and nested item bodies are
-//!   not analyzed; identifiers inside them are not uses of the
-//!   enclosing function
+//!   graphs the same way. Async closures are not analyzed; nested
+//!   items lower to their own graphs via the top-level walk and bind
+//!   their names in the enclosing scope (`use` declarations bind no
+//!   modeled definition)
 //! - `?` inside macro token trees is not detected (token trees are
 //!   unparsed, so `?` there is not a `try_expression` node). `?` in
 //!   `return`/`break`/`continue` operands splits like anywhere else:
@@ -75,7 +76,7 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures and nested item bodies are not analyzed",
+    "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures are not analyzed, and nested items lower to their own graphs while binding only their names in the enclosing scope (use declarations bind nothing)",
     "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target); `?` inside macro token trees is not modeled",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
@@ -443,12 +444,42 @@ impl<'a> CfgBuilder<'a> {
             "break_expression" | "continue_expression" => self.gen_jump(node),
             "assignment_expression" => self.gen_assign(node),
             "block" => self.gen_seq(node),
-            k if is_item_or_comment(k) => {}
+            k if is_item_or_comment(k) => self.gen_item(node),
             _ => {
                 // Tail expression or other statement-level expression.
                 let uses = self.uses_of(node);
                 self.emit_with_try(uses, vec![], contains_try(node));
             }
+        }
+    }
+
+    /// Nested items bind their name in the enclosing scope; the item
+    /// bodies themselves lower to their own graphs via the top-level
+    /// walk in [`function_graphs_with_variants`]. `use` declarations,
+    /// `impl` blocks, `macro_rules!`, `extern crate`, and comments
+    /// bind no modeled definition.
+    fn gen_item(&mut self, node: Node) {
+        let binds = matches!(
+            node.kind(),
+            "function_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "trait_item"
+                | "mod_item"
+                | "const_item"
+                | "static_item"
+                | "type_item"
+        );
+        if !binds {
+            return;
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            let d = self.def(node_text(&name, self.source), pos_of(&name));
+            self.emit(Statement {
+                uses: vec![],
+                defs: vec![d],
+            });
         }
     }
 
@@ -1747,6 +1778,27 @@ fn f(o: Option<i32>) -> i32 {
         assert!(all_defs(&g).contains(&"z"));
         assert!(all_uses(&g).contains(&"o"));
         assert!(all_uses(&g).contains(&"z"));
+    }
+
+    #[test]
+    fn nested_item_binds_name_definition() {
+        let src = r#"
+fn outer() {
+    fn inner(x: i32) -> i32 { x + 1 }
+    struct Local;
+    let y = inner(2);
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        // `inner` lowers to its own graph and binds a definition in
+        // `outer`; `Local` binds too. Both names reach the `inner`
+        // call site.
+        let outer = graphs.iter().find(|g| g.name == "outer").unwrap();
+        let defs: Vec<&str> = all_defs(outer);
+        assert!(defs.contains(&"inner") && defs.contains(&"Local"));
+        assert!(graphs.iter().any(|g| g.name == "inner"));
+        assert_eq!(reaching_rows(outer, "inner", 4), vec![2]);
     }
 
     #[test]
