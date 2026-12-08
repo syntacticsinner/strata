@@ -4,8 +4,8 @@
 //! item 1.1's build-system parsing deliverable, targeting the
 //! vertical-slice fixture's Makefile. Sibling modules parse other build
 //! systems into their own models: [`cargo`] (Cargo.toml), [`cmake`]
-//! (CMakeLists.txt), [`meson`] (meson.build), and [`package_json`]
-//! (package.json).
+//! (CMakeLists.txt), [`meson`] (meson.build), [`package_json`]
+//! (package.json), and [`compile_commands`] (compile_commands.json).
 //!
 //! The Makefile subset supports a documented subset of GNU Make syntax:
 //!
@@ -23,6 +23,7 @@
 
 pub mod cargo;
 pub mod cmake;
+pub mod compile_commands;
 pub mod meson;
 pub mod package_json;
 

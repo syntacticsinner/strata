@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use strata_core::build::{cargo, cmake, meson, package_json};
+use strata_core::build::{cargo, cmake, compile_commands, meson, package_json};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, constant_propagation,
@@ -49,6 +49,8 @@ fn usage() -> ! {
     );
     eprintln!("  meson <meson.build> [--json]  parse a meson.build and print the build model");
     eprintln!("  package <package.json|dir> [--json]  parse an npm package.json and print the build model");
+    eprintln!("  compile-commands <compile_commands.json|dir> [--json]");
+    eprintln!("                           parse a compile_commands.json database and print the build model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
@@ -831,6 +833,61 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("compile-commands") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            let db_path = match compile_commands::find_compile_commands(Path::new(&path)) {
+                Some(p) => p,
+                None => {
+                    eprintln!("error: no compile_commands.json found at {}", path);
+                    return ExitCode::FAILURE;
+                }
+            };
+            match compile_commands::parse_compile_commands(&db_path) {
+                Ok(db) => {
+                    if json {
+                        return print_model_json(&db);
+                    }
+                    println!("database {}", db.database.display());
+                    println!(
+                        "{} entries, {} skipped",
+                        db.entries.len(),
+                        db.skipped_entries
+                    );
+                    for e in &db.entries {
+                        println!("  file {}", e.resolved_file().display());
+                        println!("    compiler {}", e.compiler().unwrap_or("(none)"));
+                        if let Some(std) = &e.std {
+                            println!("    std {std}");
+                        }
+                        if !e.defines.is_empty() {
+                            println!("    defines {}", e.defines.join(", "));
+                        }
+                        if !e.include_dirs.is_empty() {
+                            println!("    includes {}", e.include_dirs.join(", "));
+                        }
+                        println!("    argv: {}", e.arguments.join(" "));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", db_path.display());
                     ExitCode::FAILURE
                 }
             }

@@ -187,7 +187,7 @@ Types, visibility, overloads, macros, and generics remain unmodeled.
 - Connects to workflow model for build steps
 - Informs language semantic model (compiler options affect semantics)
 
-**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::build::cargo` and `core::build::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::build::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options), and `core::build::package_json` parses a documented `package.json` subset (metadata, entry points, `bin`, `scripts`, dependency sections, `workspaces` resolution, `engines`).
+**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::build::cargo` and `core::build::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::build::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options), and `core::build::package_json` parses a documented `package.json` subset (metadata, entry points, `bin`, `scripts`, dependency sections, `workspaces` resolution, `engines`), and `core::build::compile_commands` parses a compile_commands.json database (per-translation-unit argv, resolved file/output paths, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction).
 Other build systems and configure-time evaluation remain proposed.
 
 **Implementation notes:**

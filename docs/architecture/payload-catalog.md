@@ -96,7 +96,7 @@ stays 1.
 `strata confirm --json`, `strata overrides --json`,
 `strata dataflow --json`, `strata search --json`, `strata reach --json`,
 and the build-model commands
-(`build`/`cargo`/`cmake`/`meson`/`package`/`generated --json`) emit
+(`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
 
 - `versions`: `[{name, version, kind, source}]`
@@ -116,8 +116,8 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
   `BlockAvailable`, `BlockAvailableDefs`, `BlockAvailableExprs`,
   `ConstantFact`, `UnusedVariable`, `UnreachableBlock`)
 - build models: the serialized model verbatim (`BuildModel`,
-  `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel` — all derive
-  `serde::Serialize`)
+  `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel`,
+  `CompileDatabase` — all derive `serde::Serialize`)
 - `concepts`: the `strata-entities/1` document (versioned)
 - `query`: `{results: [{classification, location, source}]}`
 - `search`: `{db, query, results: [<strata-facts/1 element>]}` — FTS5

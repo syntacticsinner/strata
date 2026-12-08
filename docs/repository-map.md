@@ -17,6 +17,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/build/cmake.rs` (CMakeLists.txt-subset parser: targets, variables incl. `list(APPEND)`, custom commands, include/subdirectory refs with `CMAKE_MODULE_PATH` resolution, `if`/`elseif`/`else` condition evaluation, `option()`, per-directory variable scopes, `return()`)
   - `src/build/meson.rs` (meson.build-subset parser: `project()` metadata, `executable`/`library`/`shared_library`/`static_library`/`both_libraries`/`jar` targets incl. the `target = fn(...)` idiom with sources/includes/dependencies/install/outputs, `custom_target()`/`configure_file()` outputs, `dependency()`/`subdir()` refs with parent-scope variables + once-per-file cycle guard, `meson_options.txt` `option()` declarations resolved via `get_option()`)
   - `src/build/package_json.rs` (package.json-subset parser: package metadata, `main`/`module`/`types`/`typings` entries, `bin` string/object forms, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag)
+  - `src/build/compile_commands.rs` (compile_commands.json database parser: `arguments`/`command` entry forms with a POSIX-ish command splitter, `directory`/`file`/`output` path resolution, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory discovery at `compile_commands.json` or `build/compile_commands.json`)
   - `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser)
   - `src/versions.rs` (declared language/toolchain version detection)
   - `src/fact_store.rs` (SQLite fact store with provenance + evidence-envelope fields (certainty/revision/source_kind/producer_version/derived_from), `FACT_SCHEMA_VERSION` on exports, variant tags, call-edge endpoint columns/indexes, a `function` column + index on analysis facts backing `facts_for_function`, producer/configuration/created_at indexes, `callers_of`/`callees_of` queries, a `(producer, source)` composite index backing invalidation, `delete_for_source`/`delete_for_source_and_variant` scoped invalidation, and a `PRAGMA user_version`-tracked `MIGRATIONS` registry replacing ad-hoc `ALTER TABLE` steps)
@@ -38,6 +39,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `build::cmake::{parse_cmake, CMakeModel}`
   - `build::meson::{parse_meson, MesonModel, MesonTarget, MesonTargetKind, MesonOption}`
   - `build::package_json::{parse_package_json, PackageModel, PackageDependency, DepKind}`
+  - `build::compile_commands::{parse_compile_commands, parse_compile_commands_str, find_compile_commands, CompileDatabase, CompileEntry, split_command}`
   - `fact_store::{FactStore, Fact, Provenance, DefSite, ExportedFact}`
   - `fact_store::FactStore::delete_for_source`
   - `cfgexpr::{CfgPredicate, parse_cfg_expr, variant_from_expr}`
@@ -127,6 +129,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `cmake <CMakeLists.txt>` (CMake build model)
   - `meson <meson.build>` (Meson build model)
   - `package <package.json|dir>` (npm package.json build model)
+  - `compile-commands <compile_commands.json|dir>` (compile_commands.json build model; gated on `build-model`)
   - `generated <makefile>`
   - `symbols <file.rs|file.py|file.go|file.c|file.h|file.js>`
   - `dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--cache <dir>]` (data-flow analyses; `--cache` stores lowered CFGs content-addressed so unchanged files skip parse+CFG lowering while analyses rerun fresh; analyses run over Rust, Python, Go, C, or JavaScript CFGs, optionally persisted to a fact store)
@@ -158,6 +161,11 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `tests/fixtures/package-json-sample/`
 
 - **Purpose:** npm workspace monorepo exercising `core::build::package_json` parsing — root manifest with `workspaces`/`scripts`/`engines`, three member packages covering object-form `bin`, `exports`, string-form `bin`, and `peerDependencies`
+- **Maturity:** Implemented
+
+### `tests/fixtures/compile-commands-sample/`
+
+- **Purpose:** CMake-layout `build/compile_commands.json` exercising `core::build::compile_commands` — `command` and `arguments` entry forms, `-D`/`-I`/`-isystem`/`-std` flag extraction, `output` paths, and a skipped malformed entry
 - **Maturity:** Implemented
 
 ### `tests/fixtures/go-sample/`
@@ -251,6 +259,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-08 (compile_commands.json build model: `core::build::compile_commands` — `arguments`/`command` entry forms, POSIX-ish command splitter, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory/file/output path resolution, `find_compile_commands` discovery; `strata compile-commands <file|dir>` gated on `build-model`; `tests/fixtures/compile-commands-sample/` fixture; roadmap 2B/B2 first slice)
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
 2026-12-08 (Phase 2A/2E/2F: `core::entity` canonical entity keys, fact-store evidence envelope + `FACT_SCHEMA_VERSION` + `MIGRATIONS` registry, `SemanticFile` schema version, `[concepts] paths` config)
 2026-12-08 (Phase 2D/2E: `unused-variables`/`unreachable-blocks` analyses, `strata entities` semantic-entity extraction with `semantic_entity`/`symbol`/`import` facts)
