@@ -330,6 +330,31 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// An unused-variable analysis result: a binding (local or
+    /// parameter) whose variable is never read in the function.
+    UnusedVariable {
+        /// Analysis that produced this fact (e.g., "unused-variables").
+        analysis: String,
+        /// Function containing the binding.
+        function: String,
+        /// Variable name being bound.
+        variable: String,
+        /// Position of the definition (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
+    /// An unreachable-block analysis result: a basic block no path
+    /// from the function entry reaches.
+    UnreachableBlock {
+        /// Analysis that produced this fact (e.g., "unreachable-blocks").
+        analysis: String,
+        /// Function containing the block.
+        function: String,
+        /// Block index within the function CFG.
+        block: usize,
+        provenance: Provenance,
+    },
     /// A constant-propagation result: a variable use whose value is a
     /// single known constant on every path reaching it.
     ConstantPropagation {
@@ -850,6 +875,39 @@ impl FactStore {
                     "function": function,
                     "variable": variable,
                     "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::UnusedVariable {
+                analysis,
+                function,
+                variable,
+                row,
+                col,
+                provenance,
+            } => (
+                "unused_variable",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::UnreachableBlock {
+                analysis,
+                function,
+                block,
+                provenance,
+            } => (
+                "unreachable_block",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "block": block
                 })
                 .to_string(),
                 provenance,
@@ -1656,6 +1714,47 @@ impl FactStore {
                     col: value["position"]["col"]
                         .as_u64()
                         .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "unused_variable" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse unused_variable fact: {}", e))?;
+                Ok(Fact::UnusedVariable {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "unreachable_block" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse unreachable_block fact: {}", e))?;
+                Ok(Fact::UnreachableBlock {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    block: value["block"].as_u64().ok_or("missing block")? as usize,
                     provenance,
                 })
             }

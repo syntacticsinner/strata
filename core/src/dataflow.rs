@@ -41,6 +41,9 @@ pub const ANALYSES: &[&str] = &[
     "available-variables",
     "available-definitions",
     "constant-propagation",
+    "available-expressions",
+    "unused-variables",
+    "unreachable-blocks",
 ];
 
 /// A source position: zero-based row and column.
@@ -665,6 +668,101 @@ pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
 
     results.sort_by_key(|d| (d.pos.row, d.pos.col));
     results
+}
+
+/// An unused variable binding: a definition whose variable is never
+/// read anywhere in the function. Function parameters count — they are
+/// entry-block definitions like any other binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedVariable {
+    /// Function the binding belongs to.
+    pub function: String,
+    /// Variable name being bound.
+    pub variable: String,
+    /// Position of the definition.
+    pub pos: SourcePos,
+}
+
+/// Run unused-variable detection over a function CFG.
+///
+/// A binding is unused when its variable name has no [`VariableUse`]
+/// anywhere in the function — a whole-function check, not a
+/// per-program-point one, so it complements rather than duplicates
+/// dead-store detection: a dead store's value may still be read on some
+/// path, while an unused binding's variable is never read at all.
+/// Variable identity is by name (same caveat as the other analyses): a
+/// shadowed or same-named variable anywhere in the function counts as
+/// a use. Bindings named `_` or prefixed `_` are reported like any
+/// other; consumers may filter by convention.
+pub fn unused_variables(func: &FunctionGraph) -> Vec<UnusedVariable> {
+    let used: HashSet<&str> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.statements)
+        .flat_map(|s| &s.uses)
+        .map(|u| u.variable.as_str())
+        .collect();
+
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                if !used.contains(def.variable.as_str()) {
+                    results.push(UnusedVariable {
+                        function: func.name.clone(),
+                        variable: def.variable.clone(),
+                        pos: def.pos,
+                    });
+                }
+            }
+        }
+    }
+
+    results.sort_by_key(|u| (u.pos.row, u.pos.col));
+    results
+}
+
+/// An unreachable basic block: no path from the function entry reaches
+/// it, so every statement in it is dead code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreachableBlock {
+    /// Function the block belongs to.
+    pub function: String,
+    /// Index into `FunctionGraph::blocks`.
+    pub block: usize,
+}
+
+/// Run unreachable-block detection over a function CFG.
+///
+/// Forward reachability from the entry block over successor edges;
+/// any block not visited is unreachable. Block granularity: all
+/// statements in an unreachable block are dead, but a reachable block
+/// may still contain dead statements (e.g., after a `return`) — that
+/// finer detection is out of scope. Frontends are expected to emit
+/// only structurally reachable blocks for straight-line lowering, so
+/// findings typically indicate genuine dead branches (constant-folded
+/// conditions the frontend did not eliminate, `if false` bodies, etc.).
+pub fn unreachable_blocks(func: &FunctionGraph) -> Vec<UnreachableBlock> {
+    let mut reachable = vec![false; func.blocks.len()];
+    let mut stack = vec![func.entry];
+    while let Some(id) = stack.pop() {
+        if id >= func.blocks.len() || reachable[id] {
+            continue;
+        }
+        reachable[id] = true;
+        for &succ in &func.blocks[id].successors {
+            stack.push(succ);
+        }
+    }
+
+    func.blocks
+        .iter()
+        .filter(|b| !reachable[b.id])
+        .map(|b| UnreachableBlock {
+            function: func.name.clone(),
+            block: b.id,
+        })
+        .collect()
 }
 
 /// Available-variables results for one basic block: variables defined
@@ -2542,5 +2640,151 @@ mod tests {
         assert!(results[0].available_in.is_empty());
         assert!(results[0].available_out.is_empty());
         assert!(results[0].recomputed.is_empty());
+    }
+
+    /// A defined-but-never-read variable is reported; used variables
+    /// and parameters that are read are not.
+    #[test]
+    fn unused_variables_flags_never_read_bindings() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    // Parameters (entry defs): `used` is read later,
+                    // `unused_param` never is.
+                    stmt(vec![], vec![def(1, "used", 0), def(2, "unused_param", 0)]),
+                    stmt(vec![], vec![def(3, "dead_local", 1)]),
+                    stmt(vec![use_("used", 2), use_("dead_local_later", 2)], vec![]),
+                    stmt(vec![], vec![def(4, "dead_local_later", 3)]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let results = unused_variables(&func);
+        let vars: Vec<&str> = results.iter().map(|u| u.variable.as_str()).collect();
+        assert_eq!(vars, vec!["unused_param", "dead_local"]);
+        assert!(results.iter().all(|u| u.function == "f"));
+    }
+
+    /// A variable used on any path counts as used even when some
+    /// definitions of it are dead stores.
+    #[test]
+    fn unused_variables_counts_any_use() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![], vec![def(2, "x", 1)]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        assert!(unused_variables(&func).is_empty());
+        // Same name used in a *different* function does not count.
+        let other = FunctionGraph {
+            name: "g".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        assert_eq!(unused_variables(&other).len(), 0);
+        let lonely = FunctionGraph {
+            name: "h".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                successors: vec![],
+            }],
+        };
+        assert_eq!(unused_variables(&lonely).len(), 1);
+    }
+
+    /// Blocks unreachable from entry are reported; reachable blocks
+    /// (including loop bodies reached via back edges) are not.
+    #[test]
+    fn unreachable_blocks_flags_orphaned_blocks() {
+        // 0 -> 1 -> 3; block 2 has no predecessors (dead branch).
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let results = unreachable_blocks(&func);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].block, 2);
+        assert_eq!(results[0].function, "f");
+    }
+
+    /// A fully connected CFG (incl. a loop back-edge) has no
+    /// unreachable blocks.
+    #[test]
+    fn unreachable_blocks_empty_when_all_reachable() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                // Loop: 3 branches back to 1.
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![1, 4],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(unreachable_blocks(&func).is_empty());
     }
 }

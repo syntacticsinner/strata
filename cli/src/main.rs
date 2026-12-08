@@ -8,7 +8,8 @@ use strata_core::build::{cargo, cmake, meson, package_json};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, constant_propagation,
-    dead_stores, liveness, reaching_definitions, use_def_chains,
+    dead_stores, liveness, reaching_definitions, unreachable_blocks, unused_variables,
+    use_def_chains,
 };
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -51,7 +52,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation] [--variant JSON] [--cache <dir>]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -951,6 +952,8 @@ fn main() -> ExitCode {
                         Some("constant-propagation") => {
                             analysis = "constant-propagation".to_string()
                         }
+                        Some("unused-variables") => analysis = "unused-variables".to_string(),
+                        Some("unreachable-blocks") => analysis = "unreachable-blocks".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
@@ -1435,6 +1438,71 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("{} constant uses", total);
+            } else if analysis == "unused-variables" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let unused = unused_variables(graph);
+                    if unused.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for u in &unused {
+                        total += 1;
+                        println!(
+                            "  unused '{}' at {}:{}",
+                            u.variable,
+                            u.pos.row + 1,
+                            u.pos.col
+                        );
+                        if let Some(s) = &store {
+                            let fact = Fact::UnusedVariable {
+                                analysis: analysis.clone(),
+                                function: u.function.clone(),
+                                variable: u.variable.clone(),
+                                row: u.pos.row,
+                                col: u.pos.col,
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{} unused variables", total);
+            } else if analysis == "unreachable-blocks" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let unreachable = unreachable_blocks(graph);
+                    if unreachable.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for u in &unreachable {
+                        total += 1;
+                        println!("  unreachable block {}", u.block);
+                        if let Some(s) = &store {
+                            let fact = Fact::UnreachableBlock {
+                                analysis: analysis.clone(),
+                                function: u.function.clone(),
+                                block: u.block,
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{} unreachable blocks", total);
             } else {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
