@@ -1,0 +1,1596 @@
+//! Meson build-model parsing (roadmap item 2.4).
+//!
+//! Parses the documented subset of a `meson.build` file into a
+//! [`MesonModel`]: `project()` metadata (name, languages, version,
+//! `default_options`), build targets (`executable`, `library`,
+//! `shared_library`, `static_library`, `both_libraries`, `jar`),
+//! `custom_target()` outputs, `configure_file()` generated outputs,
+//! `dependency()` references, `subdir()` recursion, and `meson_options.txt`
+//! option declarations.
+//!
+//! # Documented subset and approximations
+//!
+//! - Meson syntax is Python-like: `#` comments, single-quoted strings
+//!   (with `\'`, `\\`, `\n`, `\t`, `\r` escapes and `'''` multiline
+//!   strings; double-quoted strings are accepted leniently), integer
+//!   literals, arrays `[...]`, dictionaries `{k: v}`, function calls
+//!   `f(args, kwarg: value)`, method calls `obj.method(...)`, index
+//!   `x[y]`, unary `not`/`-`/`+`, binary `or`/`and`/comparisons/`+`/`-`/
+//!   `*`/`/`/`%`, and `cond ? a : b`.
+//! - Variables (`x = expr`, `x += expr`) evaluate a documented subset
+//!   of expressions: literals, arrays, dicts, `files()`,
+//!   `include_directories()`, `get_option()`, `get_variable()`,
+//!   `dependency()` (as a name string), `configure_file()` (as its
+//!   output name), `+` concatenation, integer arithmetic, comparisons,
+//!   `not`, and ternaries with decidable conditions. Everything else —
+//!   method calls, `run_command()`, `configuration_data()`,
+//!   `custom_target()`/`generator()` objects, `and`/`or`/`in`
+//!   short-circuit logic — evaluates to [`MValue::Unknown`].
+//! - `if`/`elif`/`else`/`endif` and `foreach`/`endforeach` blocks are
+//!   processed transparently: every branch's statements are collected
+//!   once (an over-approximation — conditions and loop semantics are
+//!   not modeled).
+//! - `subdir('dir')` processes `<dir>/meson.build` recursively with a
+//!   copy of the parent's variables (Meson subdir scope: children see
+//!   parent variables; child assignments do not leak back). Each file
+//!   is processed at most once (cycle guard via canonical paths).
+//! - `meson_options.txt` (same syntax) is parsed for `option()`
+//!   declarations when present beside the entry `meson.build`;
+//!   `get_option('name')` resolves against it.
+//! - Statements with side effects we do not model (`test()`,
+//!   `benchmark()`, `install_*()`, `run_target()`, `alias_target()`,
+//!   `summary()`, `message()`, `warning()`, `error()`, `assert()`,
+//!   `vcs_tag()`, etc.) are ignored.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// A parsed Meson option declaration from `meson_options.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MesonOption {
+    /// Option name.
+    pub name: String,
+    /// Option type as written (`'string'`, `'boolean'`, `'combo'`,
+    /// `'integer'`, `'array'`).
+    pub kind: String,
+    /// Default value rendered as a string.
+    pub value: String,
+    /// Optional description.
+    pub description: Option<String>,
+}
+
+/// The kind of a Meson build target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MesonTargetKind {
+    /// `executable()`.
+    Executable,
+    /// `library()` (build-type dependent).
+    Library,
+    /// `shared_library()`.
+    SharedLibrary,
+    /// `static_library()`.
+    StaticLibrary,
+    /// `both_libraries()` (shared + static).
+    BothLibraries,
+    /// `jar()`.
+    Jar,
+    /// `custom_target()`.
+    CustomTarget,
+}
+
+impl MesonTargetKind {
+    /// Stable name for reporting.
+    pub fn name(self) -> &'static str {
+        match self {
+            MesonTargetKind::Executable => "executable",
+            MesonTargetKind::Library => "library",
+            MesonTargetKind::SharedLibrary => "shared_library",
+            MesonTargetKind::StaticLibrary => "static_library",
+            MesonTargetKind::BothLibraries => "both_libraries",
+            MesonTargetKind::Jar => "jar",
+            MesonTargetKind::CustomTarget => "custom_target",
+        }
+    }
+}
+
+/// A build target declared in a `meson.build` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MesonTarget {
+    /// Target name (first positional argument).
+    pub name: String,
+    /// Target kind.
+    pub kind: MesonTargetKind,
+    /// Source files (positional arguments after the name, flattened
+    /// through `files()`/arrays where evaluable).
+    pub sources: Vec<String>,
+    /// `include_directories:` entries.
+    pub include_directories: Vec<String>,
+    /// `dependencies:` entries that evaluated to plain names.
+    pub dependencies: Vec<String>,
+    /// `install:` flag (default `false`).
+    pub install: bool,
+    /// `custom_target()` `output:` files (empty for other kinds).
+    pub outputs: Vec<String>,
+    /// `meson.build` file that declared the target.
+    pub file: PathBuf,
+}
+
+/// The parsed Meson build model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MesonModel {
+    /// The entry `meson.build` path.
+    pub manifest: PathBuf,
+    /// `project()` name.
+    pub project_name: Option<String>,
+    /// `project(version:)` value.
+    pub project_version: Option<String>,
+    /// `project()` language arguments.
+    pub languages: Vec<String>,
+    /// `project(default_options:)` entries (`key=value`).
+    pub default_options: BTreeMap<String, String>,
+    /// Declared targets across the entry file and followed `subdir()`s.
+    pub targets: Vec<MesonTarget>,
+    /// `configure_file()` output paths.
+    pub configure_outputs: Vec<String>,
+    /// `dependency()` names referenced by `subdir()`-level calls or
+    /// target `dependencies:` kwargs.
+    pub dependencies: Vec<String>,
+    /// `subdir()` arguments encountered (as written).
+    pub subdirs: Vec<String>,
+    /// Options declared in the sibling `meson_options.txt`, if any.
+    pub options: Vec<MesonOption>,
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Punct(&'static str),
+    Newline,
+    Eof,
+}
+
+fn lex(src: &str) -> io::Result<Vec<Tok>> {
+    let err = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut toks = Vec::new();
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' => {
+                while let Some(&c2) = chars.peek() {
+                    if c2 == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            '\n' => toks.push(Tok::Newline),
+            c if c.is_whitespace() => {}
+            '\'' | '"' => {
+                let quote = c;
+                // Triple-quoted multiline string.
+                if chars.peek() == Some(&quote) {
+                    chars.next();
+                    if chars.peek() == Some(&quote) {
+                        chars.next();
+                        let mut s = String::new();
+                        let mut closed = false;
+                        while let Some(c2) = chars.next() {
+                            if c2 == quote {
+                                if chars.peek() == Some(&quote) {
+                                    chars.next();
+                                    if chars.peek() == Some(&quote) {
+                                        chars.next();
+                                        closed = true;
+                                        break;
+                                    }
+                                    // Two quotes not followed by a third:
+                                    // literal quotes inside the string.
+                                    s.push(quote);
+                                    s.push(quote);
+                                    continue;
+                                }
+                                s.push(quote);
+                                continue;
+                            }
+                            s.push(c2);
+                        }
+                        if !closed {
+                            return Err(err("unterminated triple-quoted string".to_string()));
+                        }
+                        toks.push(Tok::Str(s));
+                        continue;
+                    }
+                    // `''` / `""` empty string.
+                    toks.push(Tok::Str(String::new()));
+                    continue;
+                }
+                let mut s = String::new();
+                loop {
+                    match chars.next() {
+                        None => return Err(err("unterminated string".to_string())),
+                        Some('\\') => match chars.next() {
+                            Some('n') => s.push('\n'),
+                            Some('t') => s.push('\t'),
+                            Some('r') => s.push('\r'),
+                            Some('\\') => s.push('\\'),
+                            Some('\'') => s.push('\''),
+                            Some('"') => s.push('"'),
+                            Some(c2) => {
+                                s.push('\\');
+                                s.push(c2);
+                            }
+                            None => return Err(err("unterminated string".to_string())),
+                        },
+                        Some(c2) if c2 == quote => break,
+                        Some(c2) => s.push(c2),
+                    }
+                }
+                toks.push(Tok::Str(s));
+            }
+            c if c.is_ascii_digit() => {
+                let mut digits = c.to_string();
+                while matches!(chars.peek(), Some(c2) if c2.is_ascii_digit()) {
+                    digits.push(chars.next().unwrap());
+                }
+                let v: i64 = digits
+                    .parse()
+                    .map_err(|_| err(format!("invalid integer literal {digits}")))?;
+                toks.push(Tok::Int(v));
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let mut ident = c.to_string();
+                while matches!(chars.peek(), Some(c2) if c2.is_alphanumeric() || *c2 == '_') {
+                    ident.push(chars.next().unwrap());
+                }
+                toks.push(Tok::Ident(ident));
+            }
+            '+' => {
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    toks.push(Tok::Punct("+="));
+                } else {
+                    toks.push(Tok::Punct("+"));
+                }
+            }
+            '-' => {
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    toks.push(Tok::Punct("-="));
+                } else {
+                    toks.push(Tok::Punct("-"));
+                }
+            }
+            '=' => {
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    toks.push(Tok::Punct("=="));
+                } else {
+                    toks.push(Tok::Punct("="));
+                }
+            }
+            '!' => {
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    toks.push(Tok::Punct("!="));
+                } else {
+                    return Err(err("unexpected character '!'".to_string()));
+                }
+            }
+            '<' => {
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    toks.push(Tok::Punct("<="));
+                } else {
+                    toks.push(Tok::Punct("<"));
+                }
+            }
+            '>' => {
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    toks.push(Tok::Punct(">="));
+                } else {
+                    toks.push(Tok::Punct(">"));
+                }
+            }
+            '(' => toks.push(Tok::Punct("(")),
+            ')' => toks.push(Tok::Punct(")")),
+            '[' => toks.push(Tok::Punct("[")),
+            ']' => toks.push(Tok::Punct("]")),
+            '{' => toks.push(Tok::Punct("{")),
+            '}' => toks.push(Tok::Punct("}")),
+            ',' => toks.push(Tok::Punct(",")),
+            ':' => toks.push(Tok::Punct(":")),
+            '*' => toks.push(Tok::Punct("*")),
+            '/' => toks.push(Tok::Punct("/")),
+            '%' => toks.push(Tok::Punct("%")),
+            '.' => toks.push(Tok::Punct(".")),
+            '?' => toks.push(Tok::Punct("?")),
+            _ => return Err(err(format!("unexpected character {c:?}"))),
+        }
+    }
+    toks.push(Tok::Eof);
+    Ok(toks)
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Expr {
+    Lit(Lit),
+    Var(String),
+    Array(Vec<Expr>),
+    Dict(Vec<(String, Expr)>),
+    Index(Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>, Vec<(String, Expr)>),
+    Method(Box<Expr>, String, Vec<Expr>, Vec<(String, Expr)>),
+    Unary {
+        op: String,
+        expr: Box<Expr>,
+    },
+    BinOp {
+        op: String,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Lit {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Stmt {
+    Assign { name: String, expr: Expr },
+    Expr(Expr),
+    If,
+    Elif,
+    Else,
+    EndIf,
+    Foreach,
+    EndFor,
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    i: usize,
+}
+
+type ArgList = (Vec<Expr>, Vec<(String, Expr)>);
+
+impl Parser {
+    fn new(toks: Vec<Tok>) -> Self {
+        Parser { toks, i: 0 }
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.i.min(self.toks.len() - 1)]
+    }
+
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.i + n).min(self.toks.len() - 1)]
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.i < self.toks.len() - 1 {
+            self.i += 1;
+        }
+        t
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek(), Tok::Newline) {
+            self.next();
+        }
+    }
+
+    fn expect_punct(&mut self, p: &'static str) -> io::Result<()> {
+        match self.next() {
+            Tok::Punct(q) if q == p => Ok(()),
+            t => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected '{p}', found {t:?}"),
+            )),
+        }
+    }
+
+    fn at_ident(&self, name: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(s) if s == name)
+    }
+
+    /// Parse a full file into statements. Block keywords produce
+    /// marker statements; the interpreter ignores them (transparent
+    /// over-approximation).
+    fn parse_file(&mut self) -> io::Result<Vec<Stmt>> {
+        let mut stmts = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek().clone() {
+                Tok::Eof => break,
+                Tok::Newline => {
+                    self.next();
+                }
+                Tok::Ident(ref kw) if kw == "if" || kw == "elif" => {
+                    let is_if = kw == "if";
+                    self.next();
+                    // Condition/iterable expressions are parsed (to keep
+                    // the token stream aligned) but discarded — block
+                    // semantics are not modeled.
+                    let _ = self.parse_expr()?;
+                    stmts.push(if is_if { Stmt::If } else { Stmt::Elif });
+                    self.skip_to_newline();
+                }
+                Tok::Ident(ref kw) if kw == "else" => {
+                    self.next();
+                    stmts.push(Stmt::Else);
+                    self.skip_to_newline();
+                }
+                Tok::Ident(ref kw) if kw == "endif" => {
+                    self.next();
+                    stmts.push(Stmt::EndIf);
+                    self.skip_to_newline();
+                }
+                Tok::Ident(ref kw) if kw == "foreach" => {
+                    self.next();
+                    // `foreach var : iterable` — discard both parts.
+                    let _ = self.next();
+                    self.expect_punct(":")?;
+                    let _ = self.parse_expr()?;
+                    stmts.push(Stmt::Foreach);
+                    self.skip_to_newline();
+                }
+                Tok::Ident(ref kw) if kw == "endforeach" => {
+                    self.next();
+                    stmts.push(Stmt::EndFor);
+                    self.skip_to_newline();
+                }
+                _ => {
+                    // Assignment: `name = expr`, `name += expr`,
+                    // `name -= expr`, `name *= expr`, etc. Compound
+                    // assignments are rewritten as `name = name <op> expr`.
+                    if let Tok::Ident(name) = self.peek().clone() {
+                        let assign = match self.peek_at(1) {
+                            Tok::Punct("=") => Some(("", 1)),
+                            Tok::Punct("+=") => Some(("+", 1)),
+                            Tok::Punct("-=") => Some(("-", 1)),
+                            Tok::Punct("*") | Tok::Punct("/") | Tok::Punct("%")
+                                if matches!(self.peek_at(2), Tok::Punct("=")) =>
+                            {
+                                match self.peek_at(1) {
+                                    Tok::Punct(op) => Some((*op, 2)),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((op, op_tokens)) = assign {
+                            self.next(); // ident
+                            for _ in 0..op_tokens {
+                                self.next(); // op punct(s)
+                            }
+                            let rhs = self.parse_expr()?;
+                            let expr = if op.is_empty() {
+                                rhs
+                            } else {
+                                Expr::BinOp {
+                                    op: op.trim_end_matches('=').to_string(),
+                                    lhs: Box::new(Expr::Var(name.clone())),
+                                    rhs: Box::new(rhs),
+                                }
+                            };
+                            stmts.push(Stmt::Assign { name, expr });
+                            self.skip_to_newline();
+                            continue;
+                        }
+                    }
+                    let expr = self.parse_expr()?;
+                    stmts.push(Stmt::Expr(expr));
+                    self.skip_to_newline();
+                }
+            }
+        }
+        Ok(stmts)
+    }
+
+    /// Skip tokens until a newline or EOF (error-tolerant statement end).
+    fn skip_to_newline(&mut self) {
+        loop {
+            match self.peek() {
+                Tok::Newline | Tok::Eof => break,
+                _ => {
+                    self.next();
+                }
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> io::Result<Expr> {
+        self.parse_ternary()
+    }
+
+    fn parse_ternary(&mut self) -> io::Result<Expr> {
+        let cond = self.parse_or()?;
+        if matches!(self.peek(), Tok::Punct("?")) {
+            self.next();
+            let then = self.parse_expr()?;
+            self.expect_punct(":")?;
+            let otherwise = self.parse_expr()?;
+            Ok(Expr::Ternary {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                otherwise: Box::new(otherwise),
+            })
+        } else {
+            Ok(cond)
+        }
+    }
+
+    fn parse_or(&mut self) -> io::Result<Expr> {
+        let mut lhs = self.parse_and()?;
+        while self.at_ident("or") {
+            self.next();
+            let rhs = self.parse_and()?;
+            lhs = Expr::BinOp {
+                op: "or".to_string(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> io::Result<Expr> {
+        let mut lhs = self.parse_cmp()?;
+        while self.at_ident("and") {
+            self.next();
+            let rhs = self.parse_cmp()?;
+            lhs = Expr::BinOp {
+                op: "and".to_string(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> io::Result<Expr> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct("==") => Some("=="),
+                Tok::Punct("!=") => Some("!="),
+                Tok::Punct("<=") => Some("<="),
+                Tok::Punct(">=") => Some(">="),
+                Tok::Punct("<") => Some("<"),
+                Tok::Punct(">") => Some(">"),
+                Tok::Ident(s) if s == "in" => Some("in"),
+                Tok::Ident(s) if s == "not" => {
+                    if matches!(self.peek_at(1), Tok::Ident(s2) if s2 == "in") {
+                        Some("not in")
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            if op == "not in" {
+                self.next();
+                self.next();
+            } else {
+                self.next();
+            }
+            let rhs = self.parse_add()?;
+            lhs = Expr::BinOp {
+                op: op.to_string(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> io::Result<Expr> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct("+") => "+",
+                Tok::Punct("-") => "-",
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_mul()?;
+            lhs = Expr::BinOp {
+                op: op.to_string(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> io::Result<Expr> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct("*") => "*",
+                Tok::Punct("/") => "/",
+                Tok::Punct("%") => "%",
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_unary()?;
+            lhs = Expr::BinOp {
+                op: op.to_string(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> io::Result<Expr> {
+        if self.at_ident("not") {
+            self.next();
+            let expr = self.parse_unary()?;
+            return Ok(Expr::Unary {
+                op: "not".to_string(),
+                expr: Box::new(expr),
+            });
+        }
+        match self.peek() {
+            Tok::Punct("-") | Tok::Punct("+") => {
+                let op = match self.next() {
+                    Tok::Punct("-") => "-",
+                    _ => "+",
+                };
+                let expr = self.parse_unary()?;
+                Ok(Expr::Unary {
+                    op: op.to_string(),
+                    expr: Box::new(expr),
+                })
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> io::Result<Expr> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Tok::Punct(".") => {
+                    self.next();
+                    let method = match self.next() {
+                        Tok::Ident(m) => m,
+                        t => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("expected method name after '.', found {t:?}"),
+                            ))
+                        }
+                    };
+                    if matches!(self.peek(), Tok::Punct("(")) {
+                        let (args, kwargs) = self.parse_args()?;
+                        expr = Expr::Method(Box::new(expr), method, args, kwargs);
+                    } else {
+                        expr = Expr::Method(Box::new(expr), method, vec![], vec![]);
+                    }
+                }
+                Tok::Punct("[") => {
+                    self.next();
+                    let index = self.parse_expr()?;
+                    self.expect_punct("]")?;
+                    expr = Expr::Index(Box::new(expr), Box::new(index));
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> io::Result<Expr> {
+        match self.next() {
+            Tok::Str(s) => Ok(Expr::Lit(Lit::Str(s))),
+            Tok::Int(v) => Ok(Expr::Lit(Lit::Int(v))),
+            Tok::Ident(s) if s == "true" => Ok(Expr::Lit(Lit::Bool(true))),
+            Tok::Ident(s) if s == "false" => Ok(Expr::Lit(Lit::Bool(false))),
+            Tok::Ident(name) => {
+                if matches!(self.peek(), Tok::Punct("(")) {
+                    let (args, kwargs) = self.parse_args()?;
+                    Ok(Expr::Call(Box::new(Expr::Var(name)), args, kwargs))
+                } else {
+                    Ok(Expr::Var(name))
+                }
+            }
+            Tok::Punct("(") => {
+                let e = self.parse_expr()?;
+                self.expect_punct(")")?;
+                Ok(e)
+            }
+            Tok::Punct("[") => {
+                let mut items = Vec::new();
+                self.skip_newlines();
+                if matches!(self.peek(), Tok::Punct("]")) {
+                    self.next();
+                    return Ok(Expr::Array(items));
+                }
+                loop {
+                    items.push(self.parse_expr()?);
+                    self.skip_newlines();
+                    match self.next() {
+                        Tok::Punct(",") => {
+                            self.skip_newlines();
+                        }
+                        Tok::Punct("]") => break,
+                        t => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("expected ',' or ']' in array, found {t:?}"),
+                            ))
+                        }
+                    }
+                }
+                Ok(Expr::Array(items))
+            }
+            Tok::Punct("{") => {
+                let mut entries = Vec::new();
+                self.skip_newlines();
+                if matches!(self.peek(), Tok::Punct("}")) {
+                    self.next();
+                    return Ok(Expr::Dict(entries));
+                }
+                loop {
+                    let key = match self.next() {
+                        Tok::Ident(k) | Tok::Str(k) => k,
+                        t => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("expected dict key, found {t:?}"),
+                            ))
+                        }
+                    };
+                    self.expect_punct(":")?;
+                    let value = self.parse_expr()?;
+                    entries.push((key, value));
+                    self.skip_newlines();
+                    match self.next() {
+                        Tok::Punct(",") => {
+                            self.skip_newlines();
+                        }
+                        Tok::Punct("}") => break,
+                        t => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("expected ',' or '}}' in dict, found {t:?}"),
+                            ))
+                        }
+                    }
+                }
+                Ok(Expr::Dict(entries))
+            }
+            t => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected expression, found {t:?}"),
+            )),
+        }
+    }
+
+    /// Parse `(args..., kwarg: value, ...)` after the opening paren was
+    /// already consumed? No — caller has NOT consumed '('; this parses
+    /// the parenthesized argument list including parens.
+    fn parse_args(&mut self) -> io::Result<ArgList> {
+        self.expect_punct("(")?;
+        let mut args = Vec::new();
+        let mut kwargs = Vec::new();
+        self.skip_newlines();
+        if matches!(self.peek(), Tok::Punct(")")) {
+            self.next();
+            return Ok((args, kwargs));
+        }
+        loop {
+            self.skip_newlines();
+            // Kwarg: `ident:` or `'string':` — a bare key token directly
+            // followed by ':'.
+            let is_kwarg = matches!(self.peek(), Tok::Ident(_) | Tok::Str(_))
+                && matches!(self.peek_at(1), Tok::Punct(":"));
+            if is_kwarg {
+                let key = match self.next() {
+                    Tok::Ident(k) | Tok::Str(k) => k,
+                    _ => unreachable!(),
+                };
+                self.expect_punct(":")?;
+                let value = self.parse_expr()?;
+                kwargs.push((key, value));
+            } else {
+                args.push(self.parse_expr()?);
+            }
+            self.skip_newlines();
+            match self.next() {
+                Tok::Punct(",") => continue,
+                Tok::Punct(")") => break,
+                t => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected ',' or ')' in arguments, found {t:?}"),
+                    ))
+                }
+            }
+        }
+        Ok((args, kwargs))
+    }
+}
+
+impl std::fmt::Display for Tok {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Tok::Ident(s) | Tok::Str(s) => write!(f, "{s:?}"),
+            Tok::Int(v) => write!(f, "{v}"),
+            Tok::Punct(p) => write!(f, "'{p}'"),
+            Tok::Newline => write!(f, "newline"),
+            Tok::Eof => write!(f, "end of file"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+/// A Meson value after best-effort evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MValue {
+    /// String literal or string-valued expression.
+    Str(String),
+    /// Integer literal.
+    Int(i64),
+    /// Boolean literal or comparison result.
+    Bool(bool),
+    /// Array literal or `files()`/`include_directories()` result.
+    Array(Vec<MValue>),
+    /// Dictionary literal.
+    Dict(BTreeMap<String, MValue>),
+    /// Anything not evaluable in the documented subset.
+    Unknown,
+}
+
+/// Options table: name -> stringified default value.
+type Options = BTreeMap<String, String>;
+
+fn eval(e: &Expr, vars: &BTreeMap<String, MValue>, opts: &Options) -> MValue {
+    match e {
+        Expr::Lit(Lit::Str(s)) => MValue::Str(s.clone()),
+        Expr::Lit(Lit::Int(v)) => MValue::Int(*v),
+        Expr::Lit(Lit::Bool(b)) => MValue::Bool(*b),
+        Expr::Var(name) => vars.get(name).cloned().unwrap_or(MValue::Unknown),
+        Expr::Array(items) => MValue::Array(items.iter().map(|i| eval(i, vars, opts)).collect()),
+        Expr::Dict(entries) => MValue::Dict(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), eval(v, vars, opts)))
+                .collect(),
+        ),
+        Expr::Index(..) => MValue::Unknown,
+        Expr::Unary { op, expr } => {
+            let v = eval(expr, vars, opts);
+            match (op.as_str(), v) {
+                ("not", MValue::Bool(b)) => MValue::Bool(!b),
+                ("-", MValue::Int(i)) => {
+                    i.checked_neg().map(MValue::Int).unwrap_or(MValue::Unknown)
+                }
+                ("+", MValue::Int(i)) => MValue::Int(i),
+                _ => MValue::Unknown,
+            }
+        }
+        Expr::BinOp { op, lhs, rhs } => {
+            let l = eval(lhs, vars, opts);
+            let r = eval(rhs, vars, opts);
+            eval_binop(op, l, r)
+        }
+        Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => match eval(cond, vars, opts) {
+            MValue::Bool(true) => eval(then, vars, opts),
+            MValue::Bool(false) => eval(otherwise, vars, opts),
+            _ => MValue::Unknown,
+        },
+        Expr::Call(func, args, kwargs) => eval_call(func, args, kwargs, vars, opts),
+        Expr::Method(..) => MValue::Unknown,
+    }
+}
+
+fn eval_binop(op: &str, l: MValue, r: MValue) -> MValue {
+    use MValue::*;
+    match (op, &l, &r) {
+        ("+", Str(a), Str(b)) => Str(format!("{a}{b}")),
+        ("+", Array(a), Array(b)) => {
+            let mut out = a.clone();
+            out.extend(b.iter().cloned());
+            Array(out)
+        }
+        ("+", Int(a), Int(b)) => a.checked_add(*b).map(Int).unwrap_or(Unknown),
+        ("-", Int(a), Int(b)) => a.checked_sub(*b).map(Int).unwrap_or(Unknown),
+        ("*", Int(a), Int(b)) => a.checked_mul(*b).map(Int).unwrap_or(Unknown),
+        ("/", Int(a), Int(b)) if *b != 0 => a.checked_div(*b).map(Int).unwrap_or(Unknown),
+        ("%", Int(a), Int(b)) if *b != 0 => a.checked_rem(*b).map(Int).unwrap_or(Unknown),
+        ("==", a, b) => Bool(a == b),
+        ("!=", a, b) => Bool(a != b),
+        ("<", Int(a), Int(b)) => Bool(a < b),
+        ("<=", Int(a), Int(b)) => Bool(a <= b),
+        (">", Int(a), Int(b)) => Bool(a > b),
+        (">=", Int(a), Int(b)) => Bool(a >= b),
+        ("<", Str(a), Str(b)) => Bool(a < b),
+        ("<=", Str(a), Str(b)) => Bool(a <= b),
+        (">", Str(a), Str(b)) => Bool(a > b),
+        (">=", Str(a), Str(b)) => Bool(a >= b),
+        _ => Unknown,
+    }
+}
+
+fn kwarg<'a>(kwargs: &'a [(String, Expr)], name: &str) -> Option<&'a Expr> {
+    kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+fn eval_call(
+    func: &Expr,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    vars: &BTreeMap<String, MValue>,
+    opts: &Options,
+) -> MValue {
+    let Expr::Var(name) = func else {
+        return MValue::Unknown;
+    };
+    match name.as_str() {
+        // List-of-strings producers used for sources and include dirs.
+        "files" | "include_directories" | "incdir" => {
+            MValue::Array(args.iter().map(|a| eval(a, vars, opts)).collect())
+        }
+        "get_option" => {
+            if let Some(Expr::Lit(Lit::Str(n))) = args.first() {
+                opts.get(n)
+                    .map(|v| MValue::Str(v.clone()))
+                    .unwrap_or(MValue::Unknown)
+            } else {
+                MValue::Unknown
+            }
+        }
+        "get_variable" => {
+            if let Some(Expr::Lit(Lit::Str(n))) = args.first() {
+                vars.get(n).cloned().unwrap_or(MValue::Unknown)
+            } else {
+                MValue::Unknown
+            }
+        }
+        // `dependency('name')` evaluates to the dependency name so it
+        // flows through `dependencies:` kwargs as a string.
+        "dependency" => match args.first() {
+            Some(Expr::Lit(Lit::Str(n))) => MValue::Str(n.clone()),
+            _ => MValue::Unknown,
+        },
+        // `configure_file()` returns the output file name.
+        "configure_file" => {
+            let out = kwarg(kwargs, "output").or_else(|| args.get(1));
+            match out.map(|e| eval(e, vars, opts)) {
+                Some(MValue::Str(s)) => MValue::Str(s),
+                _ => MValue::Unknown,
+            }
+        }
+        _ => MValue::Unknown,
+    }
+}
+
+/// Flatten an evaluated value into strings (for sources, include
+/// dirs, dependency names). Arrays flatten one level; non-string
+/// scalars are stringified only for integers.
+fn strings_of(v: &MValue) -> Vec<String> {
+    match v {
+        MValue::Str(s) => vec![s.clone()],
+        MValue::Int(i) => vec![i.to_string()],
+        MValue::Array(items) => items.iter().flat_map(strings_of).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn value_to_string(v: &MValue) -> String {
+    match v {
+        MValue::Str(s) => s.clone(),
+        MValue::Int(i) => i.to_string(),
+        MValue::Bool(b) => b.to_string(),
+        MValue::Array(items) => items
+            .iter()
+            .map(value_to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        MValue::Dict(_) | MValue::Unknown => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter
+// ---------------------------------------------------------------------------
+
+struct Interp<'a> {
+    model: &'a mut MesonModel,
+    options: &'a Options,
+    visited: &'a mut HashSet<PathBuf>,
+}
+
+const MAX_SUBDIR_DEPTH: usize = 32;
+
+impl<'a> Interp<'a> {
+    /// Process one `meson.build` file. `vars` is the incoming scope —
+    /// callers pass a clone for `subdir()` children.
+    fn run_file(
+        &mut self,
+        path: &Path,
+        vars: &mut BTreeMap<String, MValue>,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth > MAX_SUBDIR_DEPTH {
+            return Ok(());
+        }
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if !self.visited.insert(canonical) {
+            return Ok(());
+        }
+        let src = fs::read_to_string(path)?;
+        let toks = lex(&src)?;
+        let mut parser = Parser::new(toks);
+        let stmts = parser.parse_file()?;
+        for stmt in &stmts {
+            self.exec(stmt, path, vars, depth)?;
+        }
+        Ok(())
+    }
+
+    fn exec(
+        &mut self,
+        stmt: &Stmt,
+        file: &Path,
+        vars: &mut BTreeMap<String, MValue>,
+        depth: usize,
+    ) -> io::Result<()> {
+        match stmt {
+            Stmt::Assign { name, expr } => {
+                let v = eval(expr, vars, self.options);
+                vars.insert(name.clone(), v);
+                // `lib = static_library(...)` is the common Meson idiom:
+                // the call still has model side effects, so dispatch it.
+                if let Expr::Call(func, args, kwargs) = expr {
+                    if let Expr::Var(fname) = func.as_ref() {
+                        self.exec_call(fname, args, kwargs, file, vars, depth)?;
+                    }
+                }
+            }
+            // Block markers are transparent: all branches are processed.
+            Stmt::If | Stmt::Elif | Stmt::Else | Stmt::EndIf | Stmt::Foreach | Stmt::EndFor => {}
+            Stmt::Expr(expr) => {
+                if let Expr::Call(func, args, kwargs) = expr {
+                    if let Expr::Var(fname) = func.as_ref() {
+                        self.exec_call(fname, args, kwargs, file, vars, depth)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        file: &Path,
+        vars: &mut BTreeMap<String, MValue>,
+        depth: usize,
+    ) -> io::Result<()> {
+        match name {
+            "project" => {
+                if let Some(Expr::Lit(Lit::Str(n))) = args.first() {
+                    self.model.project_name = Some(n.clone());
+                }
+                self.model.languages = args
+                    .get(1..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|a| match eval(a, vars, self.options) {
+                        MValue::Str(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(v) = kwarg(kwargs, "version") {
+                    self.model.project_version =
+                        Some(value_to_string(&eval(v, vars, self.options)));
+                }
+                if let Some(v) = kwarg(kwargs, "default_options") {
+                    for item in strings_of(&eval(v, vars, self.options)) {
+                        if let Some((k, val)) = item.split_once('=') {
+                            self.model
+                                .default_options
+                                .insert(k.to_string(), val.to_string());
+                        }
+                    }
+                }
+            }
+            "executable" | "library" | "shared_library" | "static_library" | "both_libraries"
+            | "jar" => {
+                self.add_target(name, args, kwargs, file, vars)?;
+            }
+            "custom_target" => {
+                self.add_custom_target(args, kwargs, file, vars)?;
+            }
+            "configure_file" => {
+                let out = kwarg(kwargs, "output")
+                    .or_else(|| args.get(1))
+                    .map(|e| eval(e, vars, self.options));
+                if let Some(MValue::Str(s)) = out {
+                    if !self.model.configure_outputs.contains(&s) {
+                        self.model.configure_outputs.push(s);
+                    }
+                }
+            }
+            "dependency" => {
+                if let Some(Expr::Lit(Lit::Str(n))) = args.first() {
+                    if !self.model.dependencies.contains(n) {
+                        self.model.dependencies.push(n.clone());
+                    }
+                }
+            }
+            "subdir" => {
+                if let Some(Expr::Lit(Lit::Str(d))) = args.first() {
+                    self.model.subdirs.push(d.clone());
+                    let child = file
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(d)
+                        .join("meson.build");
+                    if child.is_file() {
+                        let mut child_vars = vars.clone();
+                        self.run_file(&child, &mut child_vars, depth + 1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn add_target(
+        &mut self,
+        fname: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        file: &Path,
+        vars: &BTreeMap<String, MValue>,
+    ) -> io::Result<()> {
+        let kind = match fname {
+            "executable" => MesonTargetKind::Executable,
+            "library" => MesonTargetKind::Library,
+            "shared_library" => MesonTargetKind::SharedLibrary,
+            "static_library" => MesonTargetKind::StaticLibrary,
+            "both_libraries" => MesonTargetKind::BothLibraries,
+            "jar" => MesonTargetKind::Jar,
+            _ => unreachable!(),
+        };
+        let name = match args.first().map(|e| eval(e, vars, self.options)) {
+            Some(MValue::Str(s)) => s,
+            _ => return Ok(()),
+        };
+        let mut sources = Vec::new();
+        for a in args.get(1..).unwrap_or(&[]) {
+            sources.extend(strings_of(&eval(a, vars, self.options)));
+        }
+        let include_directories = kwarg(kwargs, "include_directories")
+            .map(|e| strings_of(&eval(e, vars, self.options)))
+            .unwrap_or_default();
+        let dependencies = kwarg(kwargs, "dependencies")
+            .map(|e| strings_of(&eval(e, vars, self.options)))
+            .unwrap_or_default();
+        let install = kwarg(kwargs, "install")
+            .map(|e| matches!(eval(e, vars, self.options), MValue::Bool(true)))
+            .unwrap_or(false);
+        self.model.targets.push(MesonTarget {
+            name,
+            kind,
+            sources,
+            include_directories,
+            dependencies,
+            install,
+            outputs: Vec::new(),
+            file: file.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn add_custom_target(
+        &mut self,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        file: &Path,
+        vars: &BTreeMap<String, MValue>,
+    ) -> io::Result<()> {
+        let name = match args.first().map(|e| eval(e, vars, self.options)) {
+            Some(MValue::Str(s)) => s,
+            _ => return Ok(()),
+        };
+        let outputs = kwarg(kwargs, "output")
+            .map(|e| strings_of(&eval(e, vars, self.options)))
+            .unwrap_or_default();
+        let install = kwarg(kwargs, "install")
+            .map(|e| matches!(eval(e, vars, self.options), MValue::Bool(true)))
+            .unwrap_or(false);
+        self.model.targets.push(MesonTarget {
+            name,
+            kind: MesonTargetKind::CustomTarget,
+            sources: Vec::new(),
+            include_directories: Vec::new(),
+            dependencies: Vec::new(),
+            install,
+            outputs,
+            file: file.to_path_buf(),
+        });
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+fn parse_stmts(path: &Path) -> io::Result<Vec<Stmt>> {
+    let src = fs::read_to_string(path)?;
+    let toks = lex(&src)?;
+    Parser::new(toks).parse_file()
+}
+
+/// Parse `meson_options.txt`-style option declarations.
+pub fn parse_options_file(path: &Path) -> io::Result<Vec<MesonOption>> {
+    let stmts = parse_stmts(path)?;
+    let mut options = Vec::new();
+    let vars = BTreeMap::new();
+    let opts = Options::new();
+    for stmt in &stmts {
+        if let Stmt::Expr(Expr::Call(func, args, kwargs)) = stmt {
+            if let Expr::Var(fname) = func.as_ref() {
+                if fname == "option" {
+                    let name = match args.first().map(|e| eval(e, &vars, &opts)) {
+                        Some(MValue::Str(s)) => s,
+                        _ => continue,
+                    };
+                    let kind = kwarg(kwargs, "type")
+                        .map(|e| value_to_string(&eval(e, &vars, &opts)))
+                        .unwrap_or_default();
+                    let value = kwarg(kwargs, "value")
+                        .map(|e| value_to_string(&eval(e, &vars, &opts)))
+                        .unwrap_or_default();
+                    let description =
+                        kwarg(kwargs, "description").and_then(|e| match eval(e, &vars, &opts) {
+                            MValue::Str(s) => Some(s),
+                            _ => None,
+                        });
+                    options.push(MesonOption {
+                        name,
+                        kind,
+                        value,
+                        description,
+                    });
+                }
+            }
+        }
+    }
+    Ok(options)
+}
+
+/// Parse a `meson.build` file (and its sibling `meson_options.txt`)
+/// into a [`MesonModel`].
+pub fn parse_meson(path: &Path) -> io::Result<MesonModel> {
+    // Options live beside the entry meson.build.
+    let options_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("meson_options.txt");
+    let mut options: Options = BTreeMap::new();
+    let mut declared = Vec::new();
+    if options_path.is_file() {
+        declared = parse_options_file(&options_path)?;
+        for o in &declared {
+            options.insert(o.name.clone(), o.value.clone());
+        }
+    }
+
+    let mut model = MesonModel {
+        manifest: path.to_path_buf(),
+        project_name: None,
+        project_version: None,
+        languages: Vec::new(),
+        default_options: BTreeMap::new(),
+        targets: Vec::new(),
+        configure_outputs: Vec::new(),
+        dependencies: Vec::new(),
+        subdirs: Vec::new(),
+        options: declared,
+    };
+    let mut visited = HashSet::new();
+    let mut vars = BTreeMap::new();
+    {
+        let mut interp = Interp {
+            model: &mut model,
+            options: &options,
+            visited: &mut visited,
+        };
+        interp.run_file(path, &mut vars, 0)?;
+    }
+    // Union dependency names collected from target kwargs.
+    let mut deps: Vec<String> = model
+        .targets
+        .iter()
+        .flat_map(|t| t.dependencies.iter().cloned())
+        .collect();
+    deps.extend(model.dependencies.iter().cloned());
+    deps.sort();
+    deps.dedup();
+    model.dependencies = deps;
+    model.subdirs.sort();
+    model.subdirs.dedup();
+    Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(src: &str) -> io::Result<Vec<Stmt>> {
+        Parser::new(lex(src)?).parse_file()
+    }
+
+    fn write_meson(dir: &Path, name: &str, src: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, src).unwrap();
+        path
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strata-meson-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn lexes_strings_comments_and_punct() {
+        let toks = lex("# comment\nx = 'a\\'b' # tail\ny = [1, 2]\n").unwrap();
+        assert!(toks.contains(&Tok::Ident("x".to_string())));
+        assert!(toks.contains(&Tok::Str("a'b".to_string())));
+        assert!(toks.contains(&Tok::Int(1)));
+        assert!(toks.contains(&Tok::Int(2)));
+    }
+
+    #[test]
+    fn parses_assignment_and_call() {
+        let stmts = parse_str("x = 'a' + 'b'\nfoo('n', 's.c', kwarg: [1, 2])\n").unwrap();
+        assert!(matches!(&stmts[0], Stmt::Assign { name, .. } if name == "x"));
+        assert!(matches!(&stmts[1], Stmt::Expr(Expr::Call(..))));
+    }
+
+    #[test]
+    fn parses_block_keywords() {
+        let stmts = parse_str(
+            "if x == 1\n  y = 2\nelif x == 2\nelse\nendif\nforeach i : [1,2]\nendforeach\n",
+        )
+        .unwrap();
+        assert!(matches!(stmts[0], Stmt::If));
+        assert!(matches!(stmts[2], Stmt::Elif));
+        assert!(matches!(stmts[3], Stmt::Else));
+        assert!(matches!(stmts[4], Stmt::EndIf));
+        assert!(matches!(stmts[5], Stmt::Foreach));
+        assert!(matches!(stmts[6], Stmt::EndFor));
+    }
+
+    #[test]
+    fn parses_kwargs_and_nested_calls() {
+        let stmts = parse_str("executable('app', files('a.c', 'b.c'), include_directories: inc, dependencies: dependency('zlib'))\n").unwrap();
+        match &stmts[0] {
+            Stmt::Expr(Expr::Call(_, args, kwargs)) => {
+                assert_eq!(args.len(), 2);
+                assert!(kwargs.iter().any(|(k, _)| k == "include_directories"));
+                assert!(kwargs.iter().any(|(k, _)| k == "dependencies"));
+            }
+            other => panic!("expected call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_project_model() {
+        let dir = temp_dir("full");
+        let src = r#"
+project('demo', 'c', 'cpp', version: '1.2.3', default_options: ['warning_level=3', 'c_std=c11'])
+
+inc = include_directories('include', 'src')
+sources = files('src/main.c', 'src/util.c')
+executable('demo', sources, include_directories: inc, install: true)
+shared_library('core', 'src/core.c', dependencies: dependency('threads'))
+custom_target('gen', output: 'gen.h', command: ['gen.py'])
+configure_file(input: 'config.h.in', output: 'config.h', configuration: [])
+subdir('sub')
+"#;
+        let path = write_meson(&dir, "meson.build", src);
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("meson.build"), "static_library('sub', 'sub.c')\n").unwrap();
+
+        let model = parse_meson(&path).unwrap();
+        assert_eq!(model.project_name.as_deref(), Some("demo"));
+        assert_eq!(model.project_version.as_deref(), Some("1.2.3"));
+        assert_eq!(model.languages, vec!["c", "cpp"]);
+        assert_eq!(
+            model
+                .default_options
+                .get("warning_level")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(model.targets.len(), 4);
+        let exe = model.targets.iter().find(|t| t.name == "demo").unwrap();
+        assert_eq!(exe.kind, MesonTargetKind::Executable);
+        assert_eq!(exe.sources, vec!["src/main.c", "src/util.c"]);
+        assert_eq!(exe.include_directories, vec!["include", "src"]);
+        assert!(exe.install);
+        let lib = model.targets.iter().find(|t| t.name == "core").unwrap();
+        assert_eq!(lib.kind, MesonTargetKind::SharedLibrary);
+        assert_eq!(lib.dependencies, vec!["threads"]);
+        let custom = model.targets.iter().find(|t| t.name == "gen").unwrap();
+        assert_eq!(custom.kind, MesonTargetKind::CustomTarget);
+        assert_eq!(custom.outputs, vec!["gen.h"]);
+        let sublib = model.targets.iter().find(|t| t.name == "sub").unwrap();
+        assert_eq!(sublib.kind, MesonTargetKind::StaticLibrary);
+        assert_eq!(model.configure_outputs, vec!["config.h"]);
+        assert_eq!(model.subdirs, vec!["sub"]);
+        assert!(model.dependencies.contains(&"threads".to_string()));
+    }
+
+    #[test]
+    fn options_file_and_get_option() {
+        let dir = temp_dir("opts");
+        write_meson(
+            &dir,
+            "meson_options.txt",
+            "option('feature_x', type: 'boolean', value: true, description: 'enable x')\noption('mode', type: 'combo', choices: ['a','b'], value: 'a')\n",
+        );
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('p', 'c')\nif get_option('feature_x')\n  executable('x', 'x.c')\nendif\n",
+        );
+        let model = parse_meson(&path).unwrap();
+        assert_eq!(model.options.len(), 2);
+        assert_eq!(model.options[0].name, "feature_x");
+        assert_eq!(model.options[0].kind, "boolean");
+        assert_eq!(model.options[0].value, "true");
+        assert_eq!(model.options[0].description.as_deref(), Some("enable x"));
+        // Transparent if-processing: the executable is collected.
+        assert!(model.targets.iter().any(|t| t.name == "x"));
+    }
+
+    #[test]
+    fn subdir_cycle_is_guarded() {
+        let dir = temp_dir("cycle");
+        write_meson(&dir, "meson.build", "project('p', 'c')\nsubdir('a')\n");
+        let a = dir.join("a");
+        fs::create_dir_all(&a).unwrap();
+        fs::write(
+            a.join("meson.build"),
+            "subdir('..')\nexecutable('a', 'a.c')\n",
+        )
+        .unwrap();
+        let model = parse_meson(&dir.join("meson.build")).unwrap();
+        assert!(model.targets.iter().any(|t| t.name == "a"));
+    }
+
+    #[test]
+    fn variables_and_append() {
+        let dir = temp_dir("vars");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('p', 'c')\nsrcs = files('a.c')\nsrcs += files('b.c')\nexecutable('app', srcs)\n",
+        );
+        let model = parse_meson(&path).unwrap();
+        let exe = &model.targets[0];
+        assert_eq!(exe.sources, vec!["a.c", "b.c"]);
+    }
+
+    #[test]
+    fn unknown_expressions_do_not_panic() {
+        let dir = temp_dir("unknown");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('p', 'c')\nx = run_command('git', 'describe').stdout().strip()\nexecutable('e', x, dependencies: [dependency('foo'), meson.get_compiler('c')])\n",
+        );
+        let model = parse_meson(&path).unwrap();
+        let exe = &model.targets[0];
+        assert_eq!(exe.dependencies, vec!["foo"]);
+    }
+
+    #[test]
+    fn parses_repo_fixture() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/meson-sample/meson.build");
+        let model = parse_meson(&path).unwrap();
+        assert_eq!(model.project_name.as_deref(), Some("meson-sample"));
+        assert_eq!(model.project_version.as_deref(), Some("0.1.0"));
+        assert_eq!(model.languages, vec!["c"]);
+        assert_eq!(
+            model
+                .default_options
+                .get("warning_level")
+                .map(String::as_str),
+            Some("2")
+        );
+
+        let lib = model
+            .targets
+            .iter()
+            .find(|t| t.name == "core")
+            .expect("static_library target");
+        assert_eq!(lib.kind, MesonTargetKind::StaticLibrary);
+        assert_eq!(lib.sources, vec!["src/core.c"]);
+        assert_eq!(lib.include_directories, vec!["include"]);
+        assert_eq!(lib.dependencies, vec!["threads"]);
+        assert!(lib.install);
+
+        let exe = model
+            .targets
+            .iter()
+            .find(|t| t.name == "demo")
+            .expect("executable target");
+        assert_eq!(exe.kind, MesonTargetKind::Executable);
+        assert!(exe.install);
+
+        // `if get_option('extra_tools')` is false → still collected
+        // (transparent branch over-approximation).
+        assert!(model.targets.iter().any(|t| t.name == "tool"));
+
+        // `subdir('sub')` recursion picks up the child target.
+        let sub = model
+            .targets
+            .iter()
+            .find(|t| t.name == "sub")
+            .expect("subdir library target");
+        assert_eq!(sub.kind, MesonTargetKind::Library);
+        assert!(sub.file.ends_with("sub/meson.build"));
+
+        assert_eq!(model.configure_outputs, vec!["config.h"]);
+        assert_eq!(model.subdirs, vec!["sub"]);
+        assert!(model.dependencies.contains(&"threads".to_string()));
+
+        let opt = model
+            .options
+            .iter()
+            .find(|o| o.name == "extra_tools")
+            .expect("meson_options.txt option");
+        assert_eq!(opt.kind, "boolean");
+        assert_eq!(opt.value, "false");
+    }
+}

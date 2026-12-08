@@ -185,7 +185,7 @@ Strata uses multiple connected representations rather than a single universal in
 - Connects to workflow model for build steps
 - Informs language semantic model (compiler options affect semantics)
 
-**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::cargo` and `core::cmake` parse documented Cargo.toml and CMakeLists.txt subsets. Other build systems and configure-time evaluation remain proposed.
+**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::cargo` and `core::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options). Other build systems and configure-time evaluation remain proposed.
 
 **Implementation notes:**
 - Build systems (CMake, Make, shell scripts) are treated as languages with their own frontends

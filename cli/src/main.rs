@@ -11,7 +11,7 @@ use strata_core::dataflow::{
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, cargo, cmake, config, plugin, scan, versions};
+use strata_core::{build, cargo, cmake, config, meson, plugin, scan, versions};
 use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
@@ -43,6 +43,7 @@ fn usage() -> ! {
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
+    eprintln!("  meson <meson.build>       parse a meson.build and print the build model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
@@ -549,6 +550,89 @@ fn main() -> ExitCode {
                         println!("{} subdirectories", model.subdirectories.len());
                         for d in &model.subdirectories {
                             println!("  {d}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("meson") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            match meson::parse_meson(Path::new(&path)) {
+                Ok(model) => {
+                    println!("manifest {}", model.manifest.display());
+                    if let Some(p) = &model.project_name {
+                        println!("project {p}");
+                    }
+                    if let Some(v) = &model.project_version {
+                        println!("version {v}");
+                    }
+                    if !model.languages.is_empty() {
+                        println!("languages {}", model.languages.join(", "));
+                    }
+                    println!("{} targets", model.targets.len());
+                    for t in &model.targets {
+                        println!(
+                            "  {:<15} {:<20} {} sources{}",
+                            t.kind.name(),
+                            t.name,
+                            t.sources.len(),
+                            if t.install { "  [install]" } else { "" }
+                        );
+                        for s in &t.sources {
+                            println!("      {s}");
+                        }
+                        if !t.outputs.is_empty() {
+                            println!("      outputs: {}", t.outputs.join(", "));
+                        }
+                        if !t.include_directories.is_empty() {
+                            println!("      includes: {}", t.include_directories.join(", "));
+                        }
+                        if !t.dependencies.is_empty() {
+                            println!("      deps: {}", t.dependencies.join(", "));
+                        }
+                    }
+                    if !model.configure_outputs.is_empty() {
+                        println!("{} configure_file outputs", model.configure_outputs.len());
+                        for o in &model.configure_outputs {
+                            println!("  {o}");
+                        }
+                    }
+                    if !model.subdirs.is_empty() {
+                        println!("{} subdirs", model.subdirs.len());
+                        for d in &model.subdirs {
+                            println!("  {d}");
+                        }
+                    }
+                    if !model.dependencies.is_empty() {
+                        println!("{} dependencies", model.dependencies.len());
+                        for d in &model.dependencies {
+                            println!("  {d}");
+                        }
+                    }
+                    if !model.options.is_empty() {
+                        println!("{} options", model.options.len());
+                        for o in &model.options {
+                            println!("  {:<20} {:<8} = {}", o.name, o.kind, o.value);
+                        }
+                    }
+                    if !model.default_options.is_empty() {
+                        println!("{} default_options", model.default_options.len());
+                        for (k, v) in &model.default_options {
+                            println!("  {k} = {v}");
                         }
                     }
                     ExitCode::SUCCESS
