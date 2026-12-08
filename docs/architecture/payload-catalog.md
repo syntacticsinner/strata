@@ -114,7 +114,7 @@ persists them as `call_candidate` facts (`caller`, `callee_text`,
 `strata dataflow --json`, `strata search --json`, `strata reach --json`,
 `strata deps --json`, `strata passes --json`,
 and the build-model commands
-(`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`generated --json`) emit
+(`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`cmake-presets`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
 
 - `versions`: `[{name, version, kind, source}]`
@@ -141,7 +141,7 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
   `ConstantFact`, `UnusedVariable`, `UnreachableBlock`)
 - build models: the serialized model verbatim (`BuildModel`,
   `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel`,
-  `CompileDatabase` — all derive `serde::Serialize`)
+  `CompileDatabase`, `CMakePresets` — all derive `serde::Serialize`)
 - `concepts`: the `strata-entities/1` document (versioned)
 - `query`: `{results: [{classification, location, source}]}`
 - `search`: `{db, query, results: [<strata-facts/1 element>]}` — FTS5

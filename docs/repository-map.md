@@ -18,6 +18,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/build/meson.rs` (meson.build-subset parser: `project()` metadata, `executable`/`library`/`shared_library`/`static_library`/`both_libraries`/`jar` targets incl. the `target = fn(...)` idiom with sources/includes/dependencies/install/outputs, `custom_target()`/`configure_file()` outputs, `dependency()`/`subdir()` refs with parent-scope variables + once-per-file cycle guard, `meson_options.txt` `option()` declarations resolved via `get_option()`)
   - `src/build/package_json.rs` (package.json-subset parser: package metadata, `main`/`module`/`types`/`typings` entries, `bin` string/object forms, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag)
   - `src/build/compile_commands.rs` (compile_commands.json database parser: `arguments`/`command` entry forms with a POSIX-ish command splitter, `directory`/`file`/`output` path resolution, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory discovery at `compile_commands.json` or `build/compile_commands.json`)
+  - `src/build/cmake_presets.rs` (CMakePresets.json/CMakeUserPresets.json parser: configure/build/test/workflow presets, `cacheVariables` scalar/`{type,value}` normalization, `inherits` recorded-not-expanded, `CMakePresets.json`-then-`CMakeUserPresets.json` discovery)
   - `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser)
   - `src/versions.rs` (declared language/toolchain version detection)
   - `src/deps.rs` (lockfile/requirements dependency-version detection: `Cargo.lock`/`poetry.lock`/`uv.lock` `[[package]]` tables, `package-lock.json`, `yarn.lock` classic headers, `Pipfile.lock`, `requirements*.txt` specs, `go.sum`; versions + provenance only, no graph resolution)
@@ -43,6 +44,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `build::meson::{parse_meson, MesonModel, MesonTarget, MesonTargetKind, MesonOption}`
   - `build::package_json::{parse_package_json, PackageModel, PackageDependency, DepKind}`
   - `build::compile_commands::{parse_compile_commands, parse_compile_commands_str, find_compile_commands, CompileDatabase, CompileEntry, split_command}`
+  - `build::cmake_presets::{parse_cmake_presets, find_cmake_presets, CMakePresets, ConfigurePreset, BuildPreset, TestPreset, WorkflowPreset}`
   - `fact_store::{FactStore, Fact, Provenance, DefSite, ExportedFact}`
   - `fact_store::FactStore::delete_for_source`
   - `cfgexpr::{CfgPredicate, parse_cfg_expr, variant_from_expr}`
@@ -133,6 +135,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `meson <meson.build>` (Meson build model)
   - `package <package.json|dir>` (npm package.json build model)
   - `compile-commands <compile_commands.json|dir>` (compile_commands.json build model; gated on `build-model`)
+  - `cmake-presets <CMakePresets.json|dir>` (CMakePresets.json/CMakeUserPresets.json preset model; gated on `build-model`)
   - `generated <makefile>`
   - `symbols <file.rs|file.py|file.go|file.c|file.h|file.js>`
   - `dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--cache <dir>]` (data-flow analyses; `--cache` stores lowered CFGs content-addressed so unchanged files skip parse+CFG lowering while analyses rerun fresh; analyses run over Rust, Python, Go, C, or JavaScript CFGs, optionally persisted to a fact store)
@@ -272,6 +275,7 @@ Update this document when:
 2026-12-08 (concept test suites: `core::concept_suite` — TOML `[[cases]]` EntityProfile fixtures with expected match/candidate/rejected/unclassified verdicts, `load_suite`/`load_suites`/`run_suite`/`run_builtin_suites` (builtins + suite-dir `concepts/` definitions); `tests/fixtures/concept-suites/` covers `data-transformer` and file-defined `pipeline-entry`; roadmap 2F/F3)
 2026-12-08 (analysis-pass contract: `core::passes` — `AnalysisPass` metadata (name/version/inputs/outputs/scope/precision/assumptions/resource budget/cache-key inputs/invalidation deps/determinism/limitations) + `PASSES` in-process registry covering all dataflow/callgraph/entities/concepts/diff/versions/deps passes; `strata passes [--json]`; roadmap 2D/D1 first slice)
 2026-12-08 (dependency-version detection: `core::deps` — Cargo/poetry/uv `[[package]]` locks, package-lock `packages`+legacy `dependencies`, yarn.lock classic spec headers with indent-stack nesting, Pipfile.lock, requirements*.txt declared specs, go.sum module versions; `Fact::DependencyVersion`/`dependency_version` fact type; `strata deps <dir> [--db]` gated on `versions` engine; roadmap 2B/B3 first slice)
+2026-12-08 (CMakePresets build model: `core::build::cmake_presets` — configure/build/test/workflow preset parsing, `cacheVariables` normalization, `inherits` recorded-not-expanded, `CMakePresets.json`/`CMakeUserPresets.json` discovery; `strata cmake-presets <file|dir>` gated on `build-model`; `tests/fixtures/cmake-presets-sample/` fixture; roadmap 2B/B4 first slice)
 2026-12-08 (compile_commands.json build model: `core::build::compile_commands` — `arguments`/`command` entry forms, POSIX-ish command splitter, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory/file/output path resolution, `find_compile_commands` discovery; `strata compile-commands <file|dir>` gated on `build-model`; `tests/fixtures/compile-commands-sample/` fixture; roadmap 2B/B2 first slice)
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
 2026-12-08 (Phase 2A/2E/2F: `core::entity` canonical entity keys, fact-store evidence envelope + `FACT_SCHEMA_VERSION` + `MIGRATIONS` registry, `SemanticFile` schema version, `[concepts] paths` config)

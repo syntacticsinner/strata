@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use strata_core::build::{cargo, cmake, compile_commands, meson, package_json};
+use strata_core::build::{cargo, cmake, cmake_presets, compile_commands, meson, package_json};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, constant_propagation,
@@ -51,6 +51,8 @@ fn usage() -> ! {
     eprintln!("  package <package.json|dir> [--json]  parse an npm package.json and print the build model");
     eprintln!("  compile-commands <compile_commands.json|dir> [--json]");
     eprintln!("                           parse a compile_commands.json database and print the build model");
+    eprintln!("  cmake-presets <CMakePresets.json|dir> [--json]");
+    eprintln!("                           parse CMakePresets.json / CMakeUserPresets.json and print the preset model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  deps <dir> [--db <path>] [--variant JSON] [--json]");
@@ -893,6 +895,95 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error parsing {}: {e}", db_path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("cmake-presets") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            let presets_path = match cmake_presets::find_cmake_presets(Path::new(&path)) {
+                Some(p) => p,
+                None => {
+                    eprintln!("error: no CMakePresets.json found at {}", path);
+                    return ExitCode::FAILURE;
+                }
+            };
+            match cmake_presets::parse_cmake_presets(&presets_path) {
+                Ok(presets) => {
+                    if json {
+                        return print_model_json(&presets);
+                    }
+                    println!("presets {}", presets.file.display());
+                    if let Some(v) = presets.version {
+                        println!("  schema version {v}");
+                    }
+                    println!(
+                        "{} configure, {} build, {} test, {} workflow presets, {} skipped",
+                        presets.configure_presets.len(),
+                        presets.build_presets.len(),
+                        presets.test_presets.len(),
+                        presets.workflow_presets.len(),
+                        presets.skipped_entries
+                    );
+                    for p in &presets.configure_presets {
+                        println!("  configure {}", p.name);
+                        if let Some(g) = &p.generator {
+                            println!("    generator {g}");
+                        }
+                        if let Some(b) = &p.binary_dir {
+                            println!("    binaryDir {b}");
+                        }
+                        if !p.cache_variables.is_empty() {
+                            let vars: Vec<String> = p
+                                .cache_variables
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect();
+                            println!("    cacheVariables {}", vars.join(", "));
+                        }
+                        if !p.inherits.is_empty() {
+                            println!("    inherits {}", p.inherits.join(", "));
+                        }
+                    }
+                    for p in &presets.build_presets {
+                        println!(
+                            "  build {} (configurePreset: {}, configuration: {})",
+                            p.name,
+                            p.configure_preset.as_deref().unwrap_or("-"),
+                            p.configuration.as_deref().unwrap_or("-")
+                        );
+                    }
+                    for p in &presets.test_presets {
+                        println!(
+                            "  test {} (configurePreset: {}, configuration: {})",
+                            p.name,
+                            p.configure_preset.as_deref().unwrap_or("-"),
+                            p.configuration.as_deref().unwrap_or("-")
+                        );
+                    }
+                    for p in &presets.workflow_presets {
+                        println!("  workflow {}", p.name);
+                        for s in &p.steps {
+                            println!("    {}: {}", s.kind, s.name);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", presets_path.display());
                     ExitCode::FAILURE
                 }
             }

@@ -797,6 +797,25 @@ fn compile_commands_fixture_parses_both_entry_forms() {
 }
 
 #[test]
+fn cmake_presets_fixture_parses_all_sections() {
+    // `strata cmake-presets` parses CMakePresets.json (roadmap 2B/B4):
+    // configure/build/test/workflow presets with directory discovery.
+    let root = fixture("cmake-presets-sample");
+
+    let found = strata_core::build::cmake_presets::find_cmake_presets(&root).unwrap();
+    assert_eq!(found.file_name().unwrap(), "CMakePresets.json");
+
+    let p = strata_core::build::cmake_presets::parse_cmake_presets(&found).unwrap();
+    assert_eq!(p.version, Some(6));
+    assert_eq!(p.configure_presets.len(), 2);
+    assert_eq!(p.build_presets.len(), 1);
+    assert_eq!(p.test_presets.len(), 1);
+    assert_eq!(p.workflow_presets.len(), 1);
+    assert_eq!(p.workflow_presets[0].steps.len(), 3);
+    assert_eq!(p.skipped_entries, 1);
+}
+
+#[test]
 fn entities_command_extracts_semantic_facts() {
     // 2E/E2: `strata entities` lowers each parseable file to the
     // canonical semantic model and stores semantic_entity/symbol/

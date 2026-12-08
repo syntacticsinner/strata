@@ -23,6 +23,7 @@
 
 pub mod cargo;
 pub mod cmake;
+pub mod cmake_presets;
 pub mod compile_commands;
 pub mod meson;
 pub mod package_json;
