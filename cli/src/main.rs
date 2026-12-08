@@ -47,10 +47,10 @@ fn usage() -> ! {
     eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
     eprintln!("  meson <meson.build>       parse a meson.build and print the build model");
     eprintln!("  package <package.json|dir>  parse an npm package.json and print the build model");
-    eprintln!("  versions <dir> [--db <path>] [--variant JSON]");
+    eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js>  parse a source file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>]"
     );
@@ -746,6 +746,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut json = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -753,6 +754,7 @@ fn main() -> ExitCode {
                         Some(p) => db_path = Some(p),
                         None => usage(),
                     },
+                    "--json" => json = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
                         Err(()) => return variant_arg_error(),
@@ -766,15 +768,36 @@ fn main() -> ExitCode {
             }
             match versions::detect_versions(Path::new(&path)) {
                 Ok(found) => {
-                    println!("{} version declarations", found.len());
-                    for v in &found {
-                        println!(
-                            "  {:<8} {:<24} {:<10} {}",
-                            v.name,
-                            v.version,
-                            v.kind.name(),
-                            v.source.display()
-                        );
+                    if json {
+                        let doc: Vec<_> = found
+                            .iter()
+                            .map(|v| {
+                                serde_json::json!({
+                                    "name": v.name,
+                                    "version": v.version,
+                                    "kind": v.kind.name(),
+                                    "source": v.source,
+                                })
+                            })
+                            .collect();
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing versions: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("{} version declarations", found.len());
+                        for v in &found {
+                            println!(
+                                "  {:<8} {:<24} {:<10} {}",
+                                v.name,
+                                v.version,
+                                v.kind.name(),
+                                v.source.display()
+                            );
+                        }
                     }
                     if let Some(p) = &db_path {
                         match FactStore::open(Path::new(p)) {
@@ -883,6 +906,13 @@ fn main() -> ExitCode {
                 usage();
             };
             let path = Path::new(&path);
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
             let ext = path.extension().and_then(|e| e.to_str());
             let result = match ext {
                 Some("py") => {
@@ -904,8 +934,23 @@ fn main() -> ExitCode {
                     if has_error {
                         eprintln!("warning: {} contains syntax errors", path.display());
                     }
-                    for sym in symbols {
-                        print_symbol(&sym);
+                    if json {
+                        let doc = serde_json::json!({
+                            "file": path.display().to_string(),
+                            "has_error": has_error,
+                            "symbols": symbols,
+                        });
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing symbols: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        for sym in symbols {
+                            print_symbol(&sym);
+                        }
                     }
                     ExitCode::SUCCESS
                 }
