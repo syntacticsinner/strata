@@ -10,7 +10,7 @@ Different bug classes and software concepts require different reasoning techniqu
 
 ### Control-flow and data-flow analysis
 
-**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and reaching-definitions, may-liveness (block granularity), dead-store detection, use-def chains, available-variables (must-analysis; the variable-granularity form of available expressions), and available-definitions (must-analysis over definition sites; the must-counterpart of reaching definitions) engines; `frontends::rust::cfg`, `frontends::python::cfg`, and `frontends::go::cfg` lower documented Rust, Python, and Go function-body subsets to CFGs (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`/`GO_CFG_ASSUMPTIONS`). Variable identity is by name only. Expression-level available expressions, interprocedural analysis, and other languages remain proposed.
+**Status:** Partially implemented — `core::dataflow` provides a language-agnostic per-function CFG and reaching-definitions, may-liveness (block granularity), dead-store detection, use-def chains, available-variables (must-analysis; the variable-granularity form of available expressions), and available-definitions (must-analysis over definition sites; the must-counterpart of reaching definitions) engines; `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg`, and `frontends::js::cfg` lower documented Rust, Python, Go, C, and JavaScript function-body subsets to CFGs (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`/`GO_CFG_ASSUMPTIONS`/`C_CFG_ASSUMPTIONS`/`JS_CFG_ASSUMPTIONS`). Variable identity is by name only. Expression-level available expressions, interprocedural analysis, and other languages remain proposed.
 
 **Purpose:** Build control-flow graphs and track how values flow through the program.
 
@@ -208,7 +208,7 @@ Test not only whether the expected warning appears, but also whether its evidenc
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for Rust, Python, Go, and C (reaching definitions, liveness, dead stores, use-def chains, available variables, and available definitions).
+This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for Rust, Python, Go, C, and JavaScript (reaching definitions, liveness, dead stores, use-def chains, available variables, and available definitions).
 
 ## Last updated
 

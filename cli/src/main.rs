@@ -18,6 +18,10 @@ use strata_frontends::go::cfg::{
     function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
 };
 use strata_frontends::go::GoFile;
+use strata_frontends::js::cfg::{
+    function_graphs_with_variants as js_graphs_with_variants, JS_CFG_ASSUMPTIONS,
+};
+use strata_frontends::js::JsFile;
 use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::python::cfg::{
     function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
@@ -40,14 +44,14 @@ fn usage() -> ! {
     eprintln!("  versions <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h>  parse a source file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions] [--variant JSON]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions] [--variant JSON]"
     );
     eprintln!(
-        "                           run a data-flow analysis on a Rust, Python, Go, or C file"
+        "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
     );
-    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h> [--db <path>] [--callers-of NAME] [--variant JSON]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity>   print stored callers of an entity");
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity");
@@ -683,6 +687,9 @@ fn main() -> ExitCode {
                 Some("c") | Some("h") => {
                     CFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
                 }
+                Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+                    JsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
                 _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
             match result {
@@ -812,8 +819,24 @@ fn main() -> ExitCode {
                         C_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                     )
                 }
+                Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+                    let file = match JsFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("error reading {}: {e}", path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if file.has_error() {
+                        eprintln!("warning: {} contains syntax errors", path.display());
+                    }
+                    (
+                        js_graphs_with_variants(&file),
+                        JS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                    )
+                }
                 _ => {
-                    eprintln!("error: dataflow supports .rs, .py, .go, .c, and .h files only");
+                    eprintln!("error: dataflow supports .rs, .py, .go, .c, .h, and .js files only");
                     return ExitCode::FAILURE;
                 }
             };
@@ -1177,6 +1200,9 @@ fn main() -> ExitCode {
                             Some("go") => ("go-call-graph", calls::GO_CALL_GRAPH_ASSUMPTIONS),
                             Some("c") | Some("h") => {
                                 ("c-call-graph", calls::C_CALL_GRAPH_ASSUMPTIONS)
+                            }
+                            Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+                                ("js-call-graph", calls::JS_CALL_GRAPH_ASSUMPTIONS)
                             }
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };

@@ -9,6 +9,8 @@ pub mod c_project;
 pub mod callgraph;
 pub mod go;
 pub mod go_project;
+pub mod js;
+pub mod js_project;
 pub mod model;
 pub mod project;
 pub mod python;

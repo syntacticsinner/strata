@@ -124,7 +124,7 @@ Strata uses multiple connected representations rather than a single universal in
 - Used by concept model for data-centric concepts
 - Supports analysis engines like abstract interpretation
 
-**Current implementation (partial):** `core::dataflow` implements reaching definitions, may-liveness, dead-store detection, and use-def chains over the shared CFG for documented Rust, Python, and Go subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
+**Current implementation (partial):** `core::dataflow` implements reaching definitions, may-liveness, dead-store detection, and use-def chains over the shared CFG for documented Rust, Python, Go, C, and JavaScript subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
 
 **Implementation notes:**
 - Precision varies by analysis (flow-insensitive vs. flow-sensitive)

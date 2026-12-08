@@ -34,6 +34,8 @@ use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
+use strata_frontends::js::JsFile;
+use strata_frontends::js_project::JsProject;
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
 use strata_frontends::{python::PythonFile, rust::RustFile};
@@ -304,6 +306,44 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
     out
 }
 
+/// Build call-graph evidence for JavaScript files. Each directory
+/// containing `.js`/`.jsx`/`.mjs`/`.cjs` files seeds one [`JsProject`]
+/// from a member file; nested directories get their own project in
+/// addition to any ancestor project that also reaches them.
+fn js_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
+
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in &ctx.repo.files {
+        if file.language == Language::JavaScript {
+            if let Some(parent) = file.absolute_path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let entry = ctx
+            .repo
+            .files
+            .iter()
+            .filter(|f| f.language == Language::JavaScript)
+            .map(|f| f.absolute_path.clone())
+            .find(|p| p.parent() == Some(dir.as_path()));
+        let Some(entry) = entry else { continue };
+        let Ok(project) = JsProject::load(&entry) else {
+            continue;
+        };
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
 /// Merge Python call evidence into the Rust map, unioning call sets.
 fn merge_call_evidence(
     into: &mut BTreeMap<(String, String), CallEvidence>,
@@ -354,6 +394,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
+    merge_call_evidence(&mut call_evidence, js_call_evidence(ctx));
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
@@ -530,6 +571,7 @@ pub(crate) fn semantic_file_for(abs: &Path, language: Language) -> Option<Semant
         Language::Python => PythonFile::parse(abs).ok().map(|f| f.semantic_model()),
         Language::Go => GoFile::parse(abs).ok().map(|f| f.semantic_model()),
         Language::C => CFile::parse(abs).ok().map(|f| f.semantic_model()),
+        Language::JavaScript => JsFile::parse(abs).ok().map(|f| f.semantic_model()),
         _ => None,
     }
 }
@@ -552,6 +594,8 @@ fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool 
         Language::C => symbols
             .iter()
             .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
+        // CommonJS entry-point marker.
+        Language::JavaScript => source.contains("require.main === module"),
         _ => false,
     }
 }

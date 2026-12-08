@@ -402,3 +402,82 @@ fn c_call_graph_resolves_fixture_edges() {
         graph.edges.len()
     );
 }
+
+#[test]
+fn js_call_graph_resolves_fixture_edges() {
+    use strata_cli::calls;
+
+    let entry = fixture("js-sample/main.js");
+    let graph = calls::build_call_graph(&entry).unwrap();
+
+    // Positive: named ESM imports, namespace member calls, and
+    // same-file calls all resolve across the module tree.
+    let resolved: Vec<_> = graph.resolved().collect();
+    for (text, suffix) in [
+        ("transformRecord", "transform.js::transformRecord"),
+        ("formatName", "format.js::formatName"),
+        ("util.decorate", "util.js::decorate"),
+        ("render", "main.js::render"),
+        ("helper", "main.js::helper"),
+    ] {
+        assert!(
+            resolved
+                .iter()
+                .any(|e| e.callee_text == text && e.callee.as_deref().unwrap().ends_with(suffix)),
+            "missing resolved edge {text} -> {suffix}"
+        );
+    }
+
+    // Negative: `console.log`, `missingCall`, and method calls on
+    // unknown receivers stay unresolved.
+    assert!(graph.unresolved().any(|e| e.callee_text == "console.log"));
+    assert!(graph.unresolved().any(|e| e.callee_text == "missingCall"));
+    assert!(graph.unresolved().any(|e| e.callee_text == "s.trim"));
+
+    // Persistence under the js-call-graph producer.
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    calls::store_call_edges(
+        &store,
+        &entry,
+        &graph,
+        "js-call-graph",
+        calls::JS_CALL_GRAPH_ASSUMPTIONS,
+        &Variant::agnostic(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        store.query_by_type("call_edge").unwrap().len(),
+        graph.edges.len()
+    );
+}
+
+#[test]
+fn js_dataflow_and_concepts_cover_fixture() {
+    use strata_frontends::js::cfg::function_graphs;
+    use strata_frontends::js::JsFile;
+
+    // CFG extraction + a data-flow analysis on a JS file.
+    let file = JsFile::parse(&fixture("js-sample/lib/transform.js")).unwrap();
+    let graphs = function_graphs(&file);
+    assert!(graphs.iter().any(|g| g.name == "transformRecord"));
+    let results =
+        reaching_definitions(graphs.iter().find(|g| g.name == "transformRecord").unwrap());
+    assert!(!results.is_empty());
+
+    // Concepts classify JS file and function entities, with call
+    // evidence flowing from the JsProject call graph.
+    let dir = fixture("js-sample");
+    let (classifications, _) = concepts::classify_repository(&dir).unwrap();
+    assert!(classifications
+        .iter()
+        .any(|c| c.entity.id == "function:main.js::main"));
+    let ctx = concepts::load_context(&dir).unwrap();
+    let profiles = concepts::build_profiles(&ctx);
+    let render = profiles
+        .iter()
+        .find(|p| p.entity.id == "function:main.js::render")
+        .expect("render profile");
+    assert!(render.calls.iter().any(|c| c == "transformRecord"));
+    assert!(render.calls.iter().any(|c| c == "decorate"));
+}
