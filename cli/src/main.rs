@@ -423,6 +423,11 @@ fn main() -> ExitCode {
                         }
                         if let Some(p) = &d.patch {
                             suffix.push_str(&format!(" (patch -> {})", source_desc(&p.source)));
+                            match d.patch_version_compatible {
+                                Some(true) => suffix.push_str(", compatible"),
+                                Some(false) => suffix.push_str(", INCOMPATIBLE"),
+                                None => {}
+                            }
                         }
                         println!(
                             "  {:<10} {:<24}{}{}",
@@ -445,6 +450,17 @@ fn main() -> ExitCode {
                                 p.name,
                                 source_desc(&p.source)
                             );
+                        }
+                        if !model.unused_patches.is_empty() {
+                            println!("{} unused patches", model.unused_patches.len());
+                            for p in &model.unused_patches {
+                                println!(
+                                    "  warning: {} {} -> {}",
+                                    p.registry,
+                                    p.name,
+                                    source_desc(&p.source)
+                                );
+                            }
                         }
                     }
                     if !model.profiles.is_empty() {
