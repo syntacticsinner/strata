@@ -26,6 +26,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::fact_store::DefSite;
 
 /// Names of the data-flow analyses, matching the `--analysis` values of
@@ -42,7 +44,7 @@ pub const ANALYSES: &[&str] = &[
 ];
 
 /// A source position: zero-based row and column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourcePos {
     pub row: usize,
     pub col: usize,
@@ -50,7 +52,7 @@ pub struct SourcePos {
 
 /// A unique identifier for a definition site within a function.
 /// Frontends assign these; they only need to be unique per function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub usize);
 
 /// A compile-time constant a definition may assign.
@@ -60,7 +62,7 @@ pub struct DefId(pub usize);
 /// [`DefValue::Const`], bare identifier references become
 /// [`DefValue::Var`] (enabling copy propagation), and everything else
 /// is `None`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConstValue {
     /// Integer literal.
     Int(i64),
@@ -82,7 +84,7 @@ impl std::fmt::Display for ConstValue {
 
 /// The summarized right-hand side of a definition, when the frontend
 /// could determine it syntactically.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum DefValue {
     /// The definition assigns a literal constant.
     Const(ConstValue),
@@ -91,7 +93,7 @@ pub enum DefValue {
 }
 
 /// A variable definition at a program point.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     pub id: DefId,
     /// Variable name being defined.
@@ -107,7 +109,7 @@ pub struct Definition {
 }
 
 /// A variable use at a program point.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct VariableUse {
     /// Variable name being used.
     pub variable: String,
@@ -120,14 +122,14 @@ pub struct VariableUse {
 /// Uses are observed before the statement's definitions take effect,
 /// which correctly models statements like `x = x + 1` and
 /// `let x = x.trim()` (RHS evaluated before the new binding exists).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Statement {
     pub uses: Vec<VariableUse>,
     pub defs: Vec<Definition>,
 }
 
 /// A basic block: an ordered statement list plus successor edges.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BasicBlock {
     /// Block index into `FunctionGraph::blocks`.
     pub id: usize,
@@ -137,7 +139,7 @@ pub struct BasicBlock {
 }
 
 /// A function lowered to a control-flow graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FunctionGraph {
     /// Function name (for reporting).
     pub name: String,

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_variables, constant_propagation, dead_stores, liveness,
     reaching_definitions, use_def_chains,
@@ -46,7 +48,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|constant-propagation] [--variant JSON]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|constant-propagation] [--variant JSON] [--cache <dir>]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -713,12 +715,17 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut cache_dir: Option<String> = None;
             let mut analysis = "reaching-definitions".to_string();
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--cache" => match args.next() {
+                        Some(d) => cache_dir = Some(d),
                         None => usage(),
                     },
                     "--variant" => match parse_variant_arg(args.next()) {
@@ -751,96 +758,131 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let ext = path.extension().and_then(|e| e.to_str());
-            let (graphs, assumptions) = match ext {
-                Some("rs") => {
-                    let file = match RustFile::parse(path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            eprintln!("error reading {}: {e}", path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if file.has_error() {
-                        eprintln!("warning: {} contains syntax errors", path.display());
-                    }
-                    (
-                        function_graphs_with_variants(&file),
-                        CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
-                    )
-                }
-                Some("py") => {
-                    let file = match PythonFile::parse(path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            eprintln!("error reading {}: {e}", path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if file.has_error() {
-                        eprintln!("warning: {} contains syntax errors", path.display());
-                    }
-                    (
-                        python_function_graphs(&file)
-                            .into_iter()
-                            .map(|graph| (graph, Variant::agnostic()))
-                            .collect(),
-                        PYTHON_CFG_ASSUMPTIONS
-                            .iter()
-                            .map(|s| s.to_string())
-                            .collect(),
-                    )
-                }
-                Some("go") => {
-                    let file = match GoFile::parse(path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            eprintln!("error reading {}: {e}", path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if file.has_error() {
-                        eprintln!("warning: {} contains syntax errors", path.display());
-                    }
-                    (
-                        go_graphs_with_variants(&file),
-                        GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
-                    )
-                }
-                Some("c") | Some("h") => {
-                    let file = match CFile::parse(path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            eprintln!("error reading {}: {e}", path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if file.has_error() {
-                        eprintln!("warning: {} contains syntax errors", path.display());
-                    }
-                    (
-                        c_graphs_with_variants(&file),
-                        C_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
-                    )
-                }
+            let assumptions: Vec<String> = match ext {
+                Some("rs") => CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                Some("py") => PYTHON_CFG_ASSUMPTIONS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                Some("go") => GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                Some("c") | Some("h") => C_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                 Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
-                    let file = match JsFile::parse(path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            eprintln!("error reading {}: {e}", path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if file.has_error() {
-                        eprintln!("warning: {} contains syntax errors", path.display());
-                    }
-                    (
-                        js_graphs_with_variants(&file),
-                        JS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
-                    )
+                    JS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
                 }
                 _ => {
                     eprintln!("error: dataflow supports .rs, .py, .go, .c, .h, and .js files only");
                     return ExitCode::FAILURE;
+                }
+            };
+
+            // Optional content-addressed CFG cache (`--cache <dir>`):
+            // the key covers language tag, file name, and source
+            // bytes; cached entries skip parse + CFG lowering but
+            // analyses still run fresh on every invocation.
+            let cache = match &cache_dir {
+                Some(d) => match ContentCache::open(d) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("error opening cache dir {}: {e}", d);
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let cache_key = cache.as_ref().and_then(|_| {
+                fs::read(path).ok().map(|bytes| {
+                    ContentCache::graphs_key(
+                        ext.unwrap_or(""),
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        &bytes,
+                    )
+                })
+            });
+            let cached = cache_key
+                .as_ref()
+                .and_then(|k| cache.as_ref().unwrap().get_graphs(k));
+
+            let warn_syntax = |had_error: bool| {
+                if had_error {
+                    eprintln!("warning: {} contains syntax errors", path.display());
+                }
+            };
+            let graphs: Vec<(strata_core::dataflow::FunctionGraph, Variant)> = match cached {
+                Some((had_error, graphs)) => {
+                    warn_syntax(had_error);
+                    graphs
+                }
+                None => {
+                    let (graphs, had_error) = match ext {
+                        Some("rs") => {
+                            let file = match RustFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            (function_graphs_with_variants(&file), he)
+                        }
+                        Some("py") => {
+                            let file = match PythonFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            (
+                                python_function_graphs(&file)
+                                    .into_iter()
+                                    .map(|graph| (graph, Variant::agnostic()))
+                                    .collect(),
+                                he,
+                            )
+                        }
+                        Some("go") => {
+                            let file = match GoFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            (go_graphs_with_variants(&file), he)
+                        }
+                        Some("c") | Some("h") => {
+                            let file = match CFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            (c_graphs_with_variants(&file), he)
+                        }
+                        _ => {
+                            let file = match JsFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            (js_graphs_with_variants(&file), he)
+                        }
+                    };
+                    warn_syntax(had_error);
+                    if let (Some(c), Some(k)) = (&cache, &cache_key) {
+                        // Best-effort: a failed write must not fail
+                        // the analysis.
+                        let _ = c.put_graphs(k, had_error, &graphs);
+                    }
+                    graphs
                 }
             };
 
