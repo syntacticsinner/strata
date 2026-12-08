@@ -96,8 +96,9 @@ view: `Reference{kind: call|import, text, range}` records for every
 call site and import in source order. Resolution and unresolved-target
 candidates are project-layer concerns — `CallEdge.candidates` (added
 same day) records same-named function entity ids on unresolved call
-edges (name-match heuristic, capped at 8, in-memory `CallGraph` only;
-not yet persisted to `call_edge` facts).
+edges (name-match heuristic, capped at 8); `strata calls --db`
+persists them as `call_candidate` facts (`caller`, `callee_text`,
+`candidate`, position, provenance) — hints, never resolutions.
 
 ## CLI `--json` outputs (unversioned)
 

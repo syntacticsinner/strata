@@ -241,8 +241,9 @@ diagnostics` carrying frontend `Diagnostic`s — the
 `UnsupportedConstruct` kind exists but no frontend emits it yet).
 Item 3 is partially landed: `SemanticFile::references()` derives the
 declaration/reference view and `CallEdge.candidates` records
-same-name target hints on unresolved edges (in-memory only; not yet
-persisted to `call_edge` facts, no external-symbol candidates).
+same-name target hints on unresolved edges, persisted as
+`call_candidate` facts by `strata calls --db` (no external-symbol
+candidates yet).
 Item 4 is partially landed via `CallEdge.candidates`; receiver type
 hints and dynamic-call flags remain. Items 7–8 remain open.
 

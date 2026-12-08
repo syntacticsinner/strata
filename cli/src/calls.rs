@@ -219,6 +219,23 @@ pub fn store_call_edges(
             },
             &edge_variant,
         )?;
+        // Unresolved-target candidates persist as separate
+        // `call_candidate` facts (2E/E2): name-match hints, never
+        // resolutions. They share the edge's variant since they are
+        // derived from the same call site.
+        for candidate in &edge.candidates {
+            store.insert_with_variant(
+                &Fact::CallCandidate {
+                    caller: edge.caller.clone(),
+                    callee_text: edge.callee_text.clone(),
+                    candidate: candidate.clone(),
+                    row: edge.row,
+                    col: edge.col,
+                    provenance: provenance.clone(),
+                },
+                &edge_variant,
+            )?;
+        }
     }
     Ok(())
 }

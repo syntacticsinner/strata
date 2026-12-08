@@ -441,6 +441,22 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// A low-confidence target candidate for an unresolved call edge
+    /// (roadmap 2A/A4, 2E/E2): a same-named function entity that might
+    /// be the call's target. Candidates are name-match hints recorded
+    /// by `CallGraph::attach_unresolved_candidates`, never resolutions.
+    CallCandidate {
+        /// Caller entity id (same form as `call_edge.caller`).
+        caller: String,
+        /// Callee as written at the call site.
+        callee_text: String,
+        /// Candidate target entity id.
+        candidate: String,
+        /// Call-site position (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A declared language or toolchain version (roadmap 2.7).
     LanguageVersion {
         /// Language or tool name (e.g., `rust`, `python`, `go`).
@@ -1108,6 +1124,24 @@ impl FactStore {
                     "caller": caller,
                     "callee_text": callee_text,
                     "callee": callee,
+                    "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::CallCandidate {
+                caller,
+                callee_text,
+                candidate,
+                row,
+                col,
+                provenance,
+            } => (
+                "call_candidate",
+                serde_json::json!({
+                    "caller": caller,
+                    "callee_text": callee_text,
+                    "candidate": candidate,
                     "position": { "row": row, "col": col }
                 })
                 .to_string(),
@@ -2274,6 +2308,31 @@ impl FactStore {
                     provenance,
                 })
             }
+            "call_candidate" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse call_candidate fact: {}", e))?;
+                Ok(Fact::CallCandidate {
+                    caller: value["caller"]
+                        .as_str()
+                        .ok_or("missing caller")?
+                        .to_string(),
+                    callee_text: value["callee_text"]
+                        .as_str()
+                        .ok_or("missing callee_text")?
+                        .to_string(),
+                    candidate: value["candidate"]
+                        .as_str()
+                        .ok_or("missing candidate")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
             "language_version" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse language_version fact: {}", e))?;
@@ -3168,11 +3227,22 @@ mod tests {
                 provenance: provenance.clone(),
             })
             .unwrap();
+        store
+            .insert(&Fact::CallCandidate {
+                caller: "src/lib.rs::f".to_string(),
+                callee_text: "g".to_string(),
+                candidate: "src/lib.rs::g".to_string(),
+                row: 1,
+                col: 2,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
 
         let exported = store.export_facts().unwrap();
-        assert_eq!(exported.len(), 2);
+        assert_eq!(exported.len(), 3);
         assert_eq!(exported[0].fact_type, "symbol");
         assert_eq!(exported[1].fact_type, "call_edge");
+        assert_eq!(exported[2].fact_type, "call_candidate");
         assert_eq!(
             exported[0].provenance.configuration,
             Some("PROFILE=debug".to_string())
@@ -3181,10 +3251,11 @@ mod tests {
         // Import into a fresh store and verify identical query results.
         let other = temp_store();
         let n = other.import_facts(&exported).unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
         assert_eq!(other.export_facts().unwrap(), exported);
         assert_eq!(other.query_by_type("symbol").unwrap().len(), 1);
         assert_eq!(other.query_by_type("call_edge").unwrap().len(), 1);
+        assert_eq!(other.query_by_type("call_candidate").unwrap().len(), 1);
     }
 
     #[test]
