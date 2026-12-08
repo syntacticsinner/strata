@@ -72,7 +72,7 @@ use super::{node_text, PythonFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
-    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def bodies are not analyzed; def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
+    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def bodies lower to their own graphs (skipped within the enclosing function's CFG); def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
     "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",

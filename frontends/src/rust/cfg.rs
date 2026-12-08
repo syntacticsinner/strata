@@ -11,7 +11,12 @@
 //!   expressions
 //! - Control flow: `if`/`else if`/`else`, `if let`/`while let`, `match`
 //!   (incl. guards), `for`, `while`, `loop` (incl. `'a:` labels),
-//!   `break`/`continue` (incl. labels), `return`
+//!   `break`/`continue` (incl. labels), `return`; `if let`/
+//!   `while let` conditions include `&&`-chained let conditions
+//!   (`let_chain`), whose pattern bindings are modeled
+//! - Match-arm guards (`match_pattern`'s `condition` field):
+//!   control-flow guards lower to real branches, `let`/`let_chain`
+//!   guards bind their patterns, other guards are flat uses
 //! - `?` (`try_expression`): the evaluated expression's uses stay in
 //!   the current block, which branches to a shared per-graph dead-end
 //!   exit block (early return) and a continuation receiving the
@@ -24,11 +29,18 @@
 //!   (parameters are entry definitions; captured variables are uses
 //!   without definitions and are not uses of the enclosing function
 //!   either). `async` blocks lower to their own `<async@LINE:COL>`
-//!   graphs the same way. Async closures and nested item bodies are
-//!   not analyzed; identifiers inside them are not uses of the
-//!   enclosing function
-//! - `?` inside macro token trees is not detected (token trees are
-//!   unparsed, so `?` there is not a `try_expression` node). `?` in
+//!   graphs the same way. `async` closures share `closure_expression`
+//!   and lower to `<closure@LINE:COL>` graphs like plain closures;
+//!   nested items lower to their own graphs via the top-level walk
+//!   and bind their names in the enclosing scope, and `use`
+//!   declarations bind
+//!   their imported names (leaf identifiers, `as` aliases, `self`
+//!   items; wildcards bind nothing)
+//! - `?` inside macro token trees is detected as an unparsed `"?"`
+//!   token and splits like a `try_expression` (all token-tree uses
+//!   stay in the pre-split block — uses after the `?` are not
+//!   separated); `?` used as attribute-macro syntax is skipped with
+//!   the attribute. `?` in
 //!   `return`/`break`/`continue` operands splits like anywhere else:
 //!   for `break`/`continue` only the success continuation edges to
 //!   the loop target — the `?` failure exits the function, not the
@@ -54,7 +66,7 @@
 //!   their arms reach the join — including `block` expressions, whose
 //!   bindings ignore block scoping (name-only identity). Control-flow
 //!   expressions nested inside other expressions (call arguments,
-//!   binary operands, literals, match guards) and `?`-wrapped values
+//!   binary operands, literals) and `?`-wrapped values
 //!   stay straight-line uses
 //! - Variable identity is by name only (see `core::dataflow`)
 
@@ -72,8 +84,8 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; async closures and nested item bodies are not analyzed",
-    "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target); `?` inside macro token trees is not modeled",
+    "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; nested items lower to their own graphs while binding only their names in the enclosing scope, and use declarations bind imported names (leaf/as-alias/self items; wildcards bind nothing)",
+    "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target) and inside macro token trees (detected as unparsed `?` tokens; attribute `?` syntax skipped)",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
@@ -104,8 +116,10 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
                     function_variant(file, &node),
                 ));
             }
-            // `move`/non-`move` closures share `closure_expression`;
-            // async closures stay unanalyzed.
+            // `move`/non-`move`/`async` closures share
+            // `closure_expression` (tree-sitter-rust has no distinct
+            // async-closure node), so async closures lower to
+            // `<closure@LINE:COL>` graphs like plain closures.
             "closure_expression" => {
                 graphs.push((
                     build_closure(&file.source, node),
@@ -440,12 +454,71 @@ impl<'a> CfgBuilder<'a> {
             "break_expression" | "continue_expression" => self.gen_jump(node),
             "assignment_expression" => self.gen_assign(node),
             "block" => self.gen_seq(node),
-            k if is_item_or_comment(k) => {}
+            k if is_item_or_comment(k) => self.gen_item(node),
             _ => {
                 // Tail expression or other statement-level expression.
                 let uses = self.uses_of(node);
                 self.emit_with_try(uses, vec![], contains_try(node));
             }
+        }
+    }
+
+    /// Nested items bind their name in the enclosing scope; the item
+    /// bodies themselves lower to their own graphs via the top-level
+    /// walk in [`function_graphs_with_variants`]. `use` declarations
+    /// bind their imported names and `extern crate` binds its alias
+    /// (or crate name); `impl` blocks, `macro_rules!`, and comments
+    /// bind no modeled definition.
+    fn gen_item(&mut self, node: Node) {
+        if node.kind() == "use_declaration" {
+            let mut names = Vec::new();
+            if let Some(arg) = node.child_by_field_name("argument") {
+                use_bound_names(arg, self.source, &mut names);
+            }
+            let defs: Vec<Definition> = names
+                .iter()
+                .map(|(name, pos)| self.def(name, *pos))
+                .collect();
+            if !defs.is_empty() {
+                self.emit(Statement { uses: vec![], defs });
+            }
+            return;
+        }
+        if node.kind() == "extern_crate_declaration" {
+            // `extern crate a as b;` binds `b`; otherwise `a`.
+            let name_node = node
+                .child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name"));
+            if let Some(name) = name_node {
+                let d = self.def(node_text(&name, self.source), pos_of(&name));
+                self.emit(Statement {
+                    uses: vec![],
+                    defs: vec![d],
+                });
+            }
+            return;
+        }
+        let binds = matches!(
+            node.kind(),
+            "function_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "trait_item"
+                | "mod_item"
+                | "const_item"
+                | "static_item"
+                | "type_item"
+        );
+        if !binds {
+            return;
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            let d = self.def(node_text(&name, self.source), pos_of(&name));
+            self.emit(Statement {
+                uses: vec![],
+                defs: vec![d],
+            });
         }
     }
 
@@ -468,9 +541,9 @@ impl<'a> CfgBuilder<'a> {
                     .find(|c| c.kind() == "token_tree")
                     .map(|tt| self.uses_of(tt))
                     .unwrap_or_default();
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit_with_try(uses, vec![], contains_try(expr));
             }
-            "closure_expression" | "async_block" | "async_closure_expression" => {
+            "closure_expression" | "async_block" => {
                 // Deferred execution contexts: not analyzed as part of
                 // this function's CFG.
             }
@@ -926,14 +999,23 @@ impl<'a> CfgBuilder<'a> {
 
                 self.current = Some(arm_b);
                 if let Some(pat) = arm.child_by_field_name("pattern") {
-                    let defs = self.pattern_defs(pat);
-                    if !defs.is_empty() {
-                        self.emit(Statement { uses: vec![], defs });
+                    // `match_pattern` wraps the `_pattern` plus an
+                    // optional `if` guard in its `condition` field;
+                    // only the pattern child binds names.
+                    let guard = pat.child_by_field_name("condition");
+                    let mut cur = pat.walk();
+                    let pat_node = pat
+                        .named_children(&mut cur)
+                        .find(|c| Some(c.id()) != guard.map(|g| g.id()));
+                    if let Some(p) = pat_node {
+                        let defs = self.pattern_defs(p);
+                        if !defs.is_empty() {
+                            self.emit(Statement { uses: vec![], defs });
+                        }
                     }
-                }
-                if let Some(guard) = arm.child_by_field_name("condition") {
-                    let uses = self.uses_of(guard);
-                    self.emit_with_try(uses, vec![], contains_try(guard));
+                    if let Some(guard) = guard {
+                        self.gen_guard(guard);
+                    }
                 }
                 if let Some(val) = arm.child_by_field_name("value") {
                     self.gen_expr(val);
@@ -945,6 +1027,63 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         self.current = Some(join);
+    }
+
+    /// A match-arm guard (`match_pattern`'s `condition` field). A
+    /// control-flow guard (`pat if if ..`, `pat if match ..`) lowers
+    /// to real branches so bindings inside its arms are modeled
+    /// before the arm body. `let` guards (`let_condition`, and
+    /// `let_chain` for `&&`-chained let guards) bind their pattern
+    /// names and use their value expressions; everything else is a
+    /// flat use.
+    fn gen_guard(&mut self, guard: Node) {
+        match guard.kind() {
+            "let_condition" => self.gen_let_condition(guard),
+            "let_chain" => {
+                let mut cur = guard.walk();
+                for c in guard.named_children(&mut cur) {
+                    match c.kind() {
+                        "let_condition" => self.gen_let_condition(c),
+                        _ => {
+                            if let Some(g) = value_expr(c) {
+                                self.gen_expr(g);
+                            } else {
+                                let uses = self.uses_of(c);
+                                self.emit_with_try(uses, vec![], contains_try(c));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(g) = value_expr(guard) {
+                    self.gen_expr(g);
+                } else {
+                    let uses = self.uses_of(guard);
+                    self.emit_with_try(uses, vec![], contains_try(guard));
+                }
+            }
+        }
+    }
+
+    /// `let Pat = expr` inside a guard position: emit pattern defs,
+    /// then the value expression's uses (a control-flow value lowers
+    /// to real branches).
+    fn gen_let_condition(&mut self, node: Node) {
+        if let Some(pat) = node.child_by_field_name("pattern") {
+            let defs = self.pattern_defs(pat);
+            if !defs.is_empty() {
+                self.emit(Statement { uses: vec![], defs });
+            }
+        }
+        if let Some(val) = node.child_by_field_name("value") {
+            if let Some(g) = value_expr(val) {
+                self.gen_expr(g);
+            } else {
+                let uses = self.uses_of(val);
+                self.emit_with_try(uses, vec![], contains_try(val));
+            }
+        }
     }
 
     /// `return [expr]`: a control-flow operand (`return if ..`,
@@ -1036,6 +1175,26 @@ impl<'a> CfgBuilder<'a> {
                 .map(|p| self.pattern_defs(p))
                 .unwrap_or_default();
             (uses, defs, has_try)
+        } else if cond.kind() == "let_chain" {
+            // `if let A = x && let B = y` (let-chains): each
+            // `let_condition` contributes pattern defs and value
+            // uses; plain expressions contribute uses.
+            let mut uses = Vec::new();
+            let mut defs = Vec::new();
+            let mut cursor = cond.walk();
+            for c in cond.named_children(&mut cursor) {
+                if c.kind() == "let_condition" {
+                    if let Some(v) = c.child_by_field_name("value") {
+                        uses.extend(self.uses_of(v));
+                    }
+                    if let Some(p) = c.child_by_field_name("pattern") {
+                        defs.extend(self.pattern_defs(p));
+                    }
+                } else {
+                    uses.extend(self.uses_of(c));
+                }
+            }
+            (uses, defs, has_try)
         } else {
             (self.uses_of(cond), vec![], has_try)
         }
@@ -1076,15 +1235,19 @@ fn label_name(node: Node, source: &str) -> Option<String> {
 }
 
 /// Whether `node`'s subtree contains a `?` operator
-/// (`try_expression`). Subtrees that lower to separate graphs
+/// (`try_expression`). Inside macro token trees the `?` is an
+/// unparsed anonymous token (kind `"?"`), which is also detected —
+/// `foo!(bar()?)` applies `?` to the enclosing function once the
+/// macro expands. Subtrees that lower to separate graphs
 /// (closures, async blocks, nested items) are not descended into:
 /// their `?` returns from their own function, not this one.
+/// Attribute token trees are skipped: `?` there is attribute
+/// syntax, not the try operator.
 fn contains_try(node: Node) -> bool {
     match node.kind() {
-        "try_expression" => return true,
+        "try_expression" | "?" => return true,
         "closure_expression"
         | "async_block"
-        | "async_closure_expression"
         | "label"
         | "function_item"
         | "struct_item"
@@ -1097,11 +1260,13 @@ fn contains_try(node: Node) -> bool {
         | "const_item"
         | "static_item"
         | "type_item"
-        | "macro_definition" => return false,
+        | "macro_definition"
+        | "attribute_item"
+        | "inner_attribute_item" => return false,
         _ => {}
     }
     let mut cursor = node.walk();
-    let found = node.named_children(&mut cursor).any(contains_try);
+    let found = node.children(&mut cursor).any(contains_try);
     found
 }
 
@@ -1131,6 +1296,75 @@ fn value_expr(node: Node) -> Option<Node> {
             | "block"
     )
     .then_some(n)
+}
+
+/// Names bound by a `use` declaration's argument tree: leaf
+/// identifiers, `as` aliases, and `self` items (which bind the
+/// enclosing path's last segment). Wildcards (`*`), `crate`/`self`/
+/// `super` path keywords, and `super` final segments bind nothing.
+fn use_bound_names(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(alias) = node.child_by_field_name("alias") {
+                out.push((node_text(&alias, source).to_string(), pos_of(&alias)));
+            }
+        }
+        "use_wildcard" | "crate" | "self" | "super" | "metavariable" => {}
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                use_bound_names(child, source, out);
+            }
+        }
+        "scoped_use_list" => {
+            // `path::{items}`: a `self` item binds the path's last
+            // segment (`use a::b::{self}` binds `b`).
+            let self_name = node
+                .child_by_field_name("path")
+                .and_then(|p| path_last_segment(p, source));
+            if let Some(list) = node.child_by_field_name("list") {
+                let mut cursor = list.walk();
+                for child in list.named_children(&mut cursor) {
+                    if child.kind() == "self" {
+                        if let Some(name) = &self_name {
+                            out.push((name.clone(), pos_of(&child)));
+                        }
+                    } else {
+                        use_bound_names(child, source, out);
+                    }
+                }
+            }
+        }
+        "scoped_identifier" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if name.kind() == "identifier" {
+                    out.push((node_text(&name, source).to_string(), pos_of(&name)));
+                }
+            }
+        }
+        "identifier" => {
+            out.push((node_text(&node, source).to_string(), pos_of(&node)));
+        }
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                use_bound_names(child, source, out);
+            }
+        }
+    }
+}
+
+/// Last segment name of a use path (`a::b::c` -> `c`, `a` -> `a`);
+/// `None` for `crate`/`self`/`super` roots.
+fn path_last_segment(node: Node, source: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(&node, source).to_string()),
+        "scoped_identifier" => node
+            .child_by_field_name("name")
+            .filter(|n| n.kind() == "identifier")
+            .map(|n| node_text(&n, source).to_string()),
+        _ => None,
+    }
 }
 
 fn is_item_or_comment(kind: &str) -> bool {
@@ -1170,22 +1404,11 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             }
             return;
         }
-        "closure_expression"
-        | "async_block"
-        | "async_closure_expression"
-        | "label"
-        | "function_item"
-        | "struct_item"
-        | "enum_item"
-        | "union_item"
-        | "trait_item"
-        | "impl_item"
-        | "mod_item"
-        | "use_declaration"
-        | "const_item"
-        | "static_item"
-        | "type_item"
-        | "macro_definition" => return,
+        "closure_expression" | "async_block" | "label" | "function_item" | "struct_item"
+        | "enum_item" | "union_item" | "trait_item" | "impl_item" | "mod_item"
+        | "use_declaration" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
+            return
+        }
         "string_literal" | "raw_string_literal" => {
             if in_format_macro(&node, source) {
                 let mut cursor = node.walk();
@@ -1637,6 +1860,119 @@ fn f(v: Option<i32>) -> i32 {
         assert_eq!(n_defs.len(), 1);
         assert!(all_uses(&g).contains(&"v"));
         assert!(all_uses(&g).contains(&"n"));
+    }
+
+    #[test]
+    fn value_position_guard_lowers_branches() {
+        let src = r#"
+fn f(c: bool, p: bool, q: bool) -> i32 {
+    match 1 {
+        _ if if c { p } else { q } => 1,
+        _ => 0,
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The guard's `if` lowers to real branches: `p` and `q` are
+        // used in different blocks, both reached from the `c` block.
+        let c_blk = block_with_use(&g, "c").id;
+        let p_blk = block_with_use(&g, "p").id;
+        let q_blk = block_with_use(&g, "q").id;
+        assert_ne!(p_blk, q_blk);
+        assert!(g.blocks[c_blk].successors.contains(&p_blk));
+        assert!(g.blocks[c_blk].successors.contains(&q_blk));
+    }
+
+    #[test]
+    fn let_chain_guard_binds_pattern_and_uses_value() {
+        let src = r#"
+fn f(o: Option<i32>) -> i32 {
+    match 1 {
+        _ if let Some(z) = o && z > 0 => z,
+        _ => 0,
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The let-chain guard binds `z` (not a use) and uses `o`;
+        // `z` is then used by the arm value.
+        assert!(all_defs(&g).contains(&"z"));
+        assert!(all_uses(&g).contains(&"o"));
+        assert!(all_uses(&g).contains(&"z"));
+    }
+
+    #[test]
+    fn nested_item_binds_name_definition() {
+        let src = r#"
+fn outer() {
+    fn inner(x: i32) -> i32 { x + 1 }
+    struct Local;
+    let y = inner(2);
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        // `inner` lowers to its own graph and binds a definition in
+        // `outer`; `Local` binds too. Both names reach the `inner`
+        // call site.
+        let outer = graphs.iter().find(|g| g.name == "outer").unwrap();
+        let defs: Vec<&str> = all_defs(outer);
+        assert!(defs.contains(&"inner") && defs.contains(&"Local"));
+        assert!(graphs.iter().any(|g| g.name == "inner"));
+        assert_eq!(reaching_rows(outer, "inner", 4), vec![2]);
+    }
+
+    #[test]
+    fn let_chain_condition_binds_patterns() {
+        let src = r#"
+fn f(x: Option<i32>, y: Option<i32>) -> i32 {
+    if let Some(a) = x && let Some(b) = y {
+        a + b
+    } else {
+        0
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // Each `let_condition` in the chain binds its pattern; the
+        // scrutinees are uses.
+        for name in ["a", "b"] {
+            assert!(all_defs(&g).contains(&name), "missing def {name}");
+        }
+        assert!(all_uses(&g).contains(&"x") && all_uses(&g).contains(&"y"));
+        assert_eq!(reaching_rows(&g, "a", 3), vec![2]);
+        assert_eq!(reaching_rows(&g, "b", 3), vec![2]);
+    }
+
+    #[test]
+    fn use_declaration_binds_imported_names() {
+        let src = r#"
+fn f() {
+    extern crate alloc as al;
+    use a::helper;
+    use b::{c as d, e::{self, f}, g::*};
+    helper();
+    d();
+    e();
+    f();
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // Leaf names, `as` aliases, and `self` items (binding the
+        // parent path's last segment) all bind; the `*` wildcard
+        // binds nothing.
+        for name in ["helper", "d", "e", "f", "al"] {
+            assert!(all_defs(&g).contains(&name), "missing def {name}");
+        }
+        assert!(!all_defs(&g).contains(&"alloc"));
+        assert!(!all_defs(&g).contains(&"g"));
+        assert!(!all_defs(&g).contains(&"b"));
+        assert_eq!(reaching_rows(&g, "helper", 5), vec![3]);
+        assert_eq!(reaching_rows(&g, "e", 7), vec![4]);
     }
 
     #[test]
@@ -2412,5 +2748,37 @@ fn f() {
                     .any(|s| g.blocks[*s].successors.contains(&post_loop)),
             "continuation should reach the loop exit"
         );
+    }
+
+    #[test]
+    fn try_operator_inside_macro_token_tree_splits() {
+        let src = "fn f() -> Option<i32> {\n    let x = foo!(bar()?);\n    baz(x)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // `?` inside the token tree is an unparsed `"?"` token; it
+        // still splits the path like a parsed `try_expression`.
+        let pre = block_with_use(&g, "bar");
+        assert_eq!(pre.successors.len(), 2);
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1, "expected one exit edge");
+        let cont = pre
+            .successors
+            .iter()
+            .copied()
+            .find(|s| *s != exits[0])
+            .unwrap();
+        let cont_block = &g.blocks[cont];
+        assert!(
+            cont_block
+                .statements
+                .iter()
+                .any(|s| s.defs.iter().any(|d| d.variable == "x")),
+            "x def must land on the success continuation"
+        );
+        assert!(cont_block
+            .statements
+            .iter()
+            .any(|s| s.uses.iter().any(|u| u.variable == "x")));
     }
 }

@@ -8,7 +8,8 @@
 //! # Supported subset
 //!
 //! - Declarations: local `declaration`s (one statement per declarator)
-//!   — bound names are definitions, initializer expressions are uses;
+//!   — bound names are definitions, initializer expressions and
+//!   array bound expressions (VLA bounds) are uses;
 //!   function-prototype declarators and `typedef`s bind nothing
 //! - Assignments: `=` and op-assign (`+=`, `-=`, ...) via
 //!   `assignment_expression`'s `operator` field, `++`/`--` via
@@ -49,8 +50,13 @@
 //!   before the first `case` run in the head; GNU `case lo ... hi`
 //!   ranges are not specially modeled — the `... hi` tail parses as an
 //!   `ERROR` node but its identifiers still count as label uses
-//! - `longjmp`/`setjmp`, `alloca`, variable-length
-//!   arrays, and statement expressions are not modeled
+//! - GNU statement expressions `({ ... })` in value position lower
+//!   their inner statements in order, but bindings ignore the
+//!   statement expression's block scope (name-only identity)
+//! - Array bound expressions (`int a[n]`, multi-dimensional, pointer
+//!   to array) count as uses — VLA semantics beyond that are not
+//!   modeled; `longjmp`/`setjmp`, `alloca`, and true variable-length
+//!   array behavior are not modeled
 //! - `goto` kills fallthrough; labels in dead code revive the path
 //!   only when targeted by a `goto` (labels inside dead nested
 //!   blocks may over-approximate reachability)
@@ -82,6 +88,8 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
+    "GNU statement expressions ({ ... }) in value position lower their inner statements in order; bindings ignore the statement expression's block scope",
+    "array bound expressions (incl. VLA bounds) count as uses; variable-length array semantics are not modeled",
     "variable identity is by name only",
 ];
 
@@ -342,6 +350,14 @@ impl<'a> CfgBuilder<'a> {
                 if let Some(right) = n.child_by_field_name("right") {
                     self.gen_value(right);
                 }
+            }
+            "compound_statement" => {
+                // GNU statement expression `({ ... })`: the inner
+                // statements lower in order. Bindings ignore the
+                // statement expression's block scope (name-only
+                // identity — the same approximation as Rust `block`
+                // expressions in value position).
+                self.gen_seq(n);
             }
             _ if short_circuit_value(n) && self.current.is_some() => {
                 let join = self.new_block();
@@ -937,6 +953,18 @@ impl<'a> CfgBuilder<'a> {
             return;
         }
 
+        // Array bound expressions (`int a[n]`, VLA) are evaluated
+        // uses; they precede the initializer.
+        let mut sizes = Vec::new();
+        collect_array_sizes(declarator, &mut sizes);
+        let size_uses: Vec<VariableUse> = sizes.iter().flat_map(|s| self.node_uses(*s)).collect();
+        if !size_uses.is_empty() {
+            self.emit(Statement {
+                uses: size_uses,
+                defs: vec![],
+            });
+        }
+
         let mut uses = Vec::new();
         let mut defs = Vec::new();
         if declarator.kind() == "init_declarator" {
@@ -1004,6 +1032,39 @@ impl<'a> CfgBuilder<'a> {
     }
 }
 
+/// Collect the `size` expressions of `array_declarator`s in a
+/// declarator chain (`int a[n]`, `int a[2][m]`, `int (*p)[k]`).
+/// Function declarators and their parameter lists are a different
+/// scope and are not descended into; `[*]` inferred sizes and
+/// initializer values contribute nothing here.
+fn collect_array_sizes<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    match node.kind() {
+        "array_declarator" => {
+            if let Some(size) = node.child_by_field_name("size") {
+                if size.is_named() {
+                    out.push(size);
+                }
+            }
+            if let Some(d) = node.child_by_field_name("declarator") {
+                collect_array_sizes(d, out);
+            }
+            return;
+        }
+        "init_declarator" => {
+            if let Some(d) = node.child_by_field_name("declarator") {
+                collect_array_sizes(d, out);
+            }
+            return;
+        }
+        "function_declarator" | "parameter_declaration" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_array_sizes(child, out);
+    }
+}
+
 /// `&&`/`||` operator token of a `binary_expression`, if it is a
 /// logical operator (other binary operators stay flat).
 fn logical_operator(node: Node) -> Option<&'static str> {
@@ -1065,11 +1126,12 @@ fn short_circuit_value(node: Node) -> bool {
 }
 
 /// Whether a value-position expression has real control-flow
-/// structure: top-level comma sequencing or a short-circuit
-/// operator spine (looking through parentheses).
+/// structure: top-level comma sequencing, a GNU statement
+/// expression `({ ... })`, or a short-circuit operator spine
+/// (looking through parentheses).
 fn structured_value(node: Node) -> bool {
     let n = unparen(node);
-    n.kind() == "comma_expression" || short_circuit_value(n)
+    n.kind() == "comma_expression" || n.kind() == "compound_statement" || short_circuit_value(n)
 }
 
 /// Node kinds that can appear as statements (or statement containers)
@@ -1835,5 +1897,54 @@ int f(int la, int lb) {
         let b_blk = block_using(g, "lb");
         assert_ne!(a_blk, b_blk);
         assert!(g.blocks[a_blk].successors.contains(&b_blk));
+    }
+
+    #[test]
+    fn gnu_statement_expression_lowers_inner_statements() {
+        let src = r#"
+int f(int a) {
+    int x = ({ int t = a + 1; t * 2; });
+    return x;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // The inner declaration binds `t` and the inner statements
+        // lower in order: the `t * 2` use on row 2 sees the `t = ..`
+        // definition (also row 2), which a flattened single
+        // statement could not express.
+        block_defining_row(g, "t", 2);
+        let rows = reaching_rows(g, "t", 2);
+        assert!(rows.contains(&2), "reaching defs for t: {rows:?}");
+        block_using(g, "a");
+        block_defining_row(g, "x", 2);
+    }
+
+    #[test]
+    fn array_bound_expressions_are_uses() {
+        let src = r#"
+int f(int n) {
+    int a[n];
+    int b[3];
+    int c[2][n];
+    return a[0];
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // VLA bounds `n` (rows 2 and 4) are uses reaching the `n`
+        // parameter def; the constant bound `3` contributes nothing.
+        let n_uses: Vec<_> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter())
+            .filter(|u| u.variable == "n")
+            .map(|u| u.pos.row)
+            .collect();
+        assert_eq!(n_uses, vec![2, 4]);
+        assert!(all_defs(g).contains(&"a") && all_defs(g).contains(&"c"));
     }
 }
