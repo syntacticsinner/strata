@@ -37,7 +37,10 @@ Every frontend lowers *all* branches of conditional compilation (`#[cfg]`, `#ifd
 
 **Risk:** As type-aware and interprocedural analyses arrive, "which platforms does this entity apply to" becomes unanswerable, and per-OS false positives/negatives accumulate silently.
 
-**Direction (not decided):** Introduce a `Variant`/`Config` dimension in `core` — platform, feature flags, build type, *and* language/tool version as attributes of one variant value. Facts get tagged with the variant(s) they hold under; analyses run per-variant on demand or platform-agnostically (union). Do **not** eagerly enumerate OS×arch×feature combinations — that explodes state. The blueprint's "configurations" row in the build model is the natural home.
+**Direction (not decided):** Introduce a `Variant`/`Config` dimension in `core` — platform, feature flags, build type, *and* language/tool version as attributes of one variant value.
+Facts get tagged with the variant(s) they hold under; analyses run per-variant on demand or platform-agnostically (union).
+Do **not** eagerly enumerate OS×arch×feature combinations — that explodes state.
+The blueprint's "configurations" row in the build model is the natural home.
 
 **On "all OSes simultaneously":** desirable for a knowledge-graph tool — the valuable output is *platform-tagged facts* ("this call exists on Windows and Linux but not macOS"), not N parallel analyses. Simultaneity should mean a shared variant lattice, not N runs.
 
