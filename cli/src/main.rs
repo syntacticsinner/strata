@@ -1164,13 +1164,19 @@ fn main() -> ExitCode {
                     eprintln!("warning: {} contains syntax errors", path.display());
                 }
             };
-            let graphs: Vec<(strata_core::dataflow::FunctionGraph, Variant)> = match cached {
+            // `parse_diags` holds structured syntax diagnostics
+            // (roadmap 2E/E3). Cache hits skip re-parsing, so they
+            // yield no diagnostics — a known limitation of `--cache`.
+            let (graphs, parse_diags): (
+                Vec<(strata_core::dataflow::FunctionGraph, Variant)>,
+                Vec<strata_core::diagnostics::Diagnostic>,
+            ) = match cached {
                 Some((had_error, graphs)) => {
                     warn_syntax(had_error);
-                    graphs
+                    (graphs, Vec::new())
                 }
                 None => {
-                    let (graphs, had_error) = match ext {
+                    let (graphs, had_error, diags) = match ext {
                         Some("rs") => {
                             let file = match RustFile::parse(path) {
                                 Ok(f) => f,
@@ -1180,7 +1186,8 @@ fn main() -> ExitCode {
                                 }
                             };
                             let he = file.has_error();
-                            (function_graphs_with_variants(&file), he)
+                            let diags = file.diagnostics();
+                            (function_graphs_with_variants(&file), he, diags)
                         }
                         Some("py") => {
                             let file = match PythonFile::parse(path) {
@@ -1191,12 +1198,14 @@ fn main() -> ExitCode {
                                 }
                             };
                             let he = file.has_error();
+                            let diags = file.diagnostics();
                             (
                                 python_function_graphs(&file)
                                     .into_iter()
                                     .map(|graph| (graph, Variant::agnostic()))
                                     .collect(),
                                 he,
+                                diags,
                             )
                         }
                         Some("go") => {
@@ -1208,7 +1217,8 @@ fn main() -> ExitCode {
                                 }
                             };
                             let he = file.has_error();
-                            (go_graphs_with_variants(&file), he)
+                            let diags = file.diagnostics();
+                            (go_graphs_with_variants(&file), he, diags)
                         }
                         Some("c") | Some("h") => {
                             let file = match CFile::parse(path) {
@@ -1219,7 +1229,8 @@ fn main() -> ExitCode {
                                 }
                             };
                             let he = file.has_error();
-                            (c_graphs_with_variants(&file), he)
+                            let diags = file.diagnostics();
+                            (c_graphs_with_variants(&file), he, diags)
                         }
                         _ => {
                             let file = match JsFile::parse(path) {
@@ -1230,7 +1241,8 @@ fn main() -> ExitCode {
                                 }
                             };
                             let he = file.has_error();
-                            (js_graphs_with_variants(&file), he)
+                            let diags = file.diagnostics();
+                            (js_graphs_with_variants(&file), he, diags)
                         }
                     };
                     warn_syntax(had_error);
@@ -1239,7 +1251,7 @@ fn main() -> ExitCode {
                         // the analysis.
                         let _ = c.put_graphs(k, had_error, &graphs);
                     }
-                    graphs
+                    (graphs, diags)
                 }
             };
 
@@ -1270,6 +1282,28 @@ fn main() -> ExitCode {
                 if let Err(e) = s.delete_for_source(&provenance.producer, &provenance.source) {
                     eprintln!("error invalidating prior facts: {e}");
                     return ExitCode::FAILURE;
+                }
+                // Parse diagnostics are file-level facts under a
+                // dedicated producer so any dataflow run replaces the
+                // previous set regardless of --analysis (2E/E3).
+                const DIAG_PRODUCER: &str = "dataflow.parse";
+                if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &provenance.source) {
+                    eprintln!("error invalidating prior diagnostics: {e}");
+                    return ExitCode::FAILURE;
+                }
+                for d in &parse_diags {
+                    let fact = Fact::Diagnostic {
+                        diagnostic: d.clone(),
+                        provenance: Provenance {
+                            producer: DIAG_PRODUCER.to_string(),
+                            certainty: Certainty::Certain,
+                            ..provenance.clone()
+                        },
+                    };
+                    if let Err(e) = s.insert_with_variant(&fact, &variant) {
+                        eprintln!("error storing diagnostic: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
 
@@ -1841,6 +1875,7 @@ fn main() -> ExitCode {
                     "analysis": analysis,
                     "total": json_total,
                     "functions": json_functions,
+                    "diagnostics": parse_diags,
                 });
                 match serde_json::to_string_pretty(&doc) {
                     Ok(s) => println!("{s}"),

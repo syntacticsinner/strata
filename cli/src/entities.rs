@@ -26,7 +26,7 @@ use strata_core::scan;
 use strata_core::semantic_model::{SemanticFile, SymbolKind, SEMANTIC_SCHEMA_VERSION};
 use strata_core::variant::Variant;
 
-use crate::concepts::semantic_file_for;
+use crate::concepts::semantic_file_and_diagnostics_for;
 
 /// Provenance producer tag for entity-extraction facts.
 pub const PRODUCER: &str = "strata entities";
@@ -77,7 +77,9 @@ pub fn extract_entities(
 
     let mut summary = EntitiesSummary::default();
     for file in &repo.files {
-        let Some(sf) = semantic_file_for(&file.absolute_path, file.language) else {
+        let Some((sf, diags)) =
+            semantic_file_and_diagnostics_for(&file.absolute_path, file.language)
+        else {
             continue;
         };
         summary.files += 1;
@@ -90,7 +92,26 @@ pub fn extract_entities(
             store
                 .delete_for_source(PRODUCER, &rel)
                 .map_err(io::Error::other)?;
+            // Parse diagnostics live under their own producer so they
+            // are replaced independently of entity facts (2E/E3).
+            const DIAG_PRODUCER: &str = "entities.parse";
+            store
+                .delete_for_source(DIAG_PRODUCER, &rel)
+                .map_err(io::Error::other)?;
             let provenance = file_provenance(&rel, cfg);
+            for d in &diags {
+                let fact = Fact::Diagnostic {
+                    diagnostic: d.clone(),
+                    provenance: Provenance {
+                        producer: DIAG_PRODUCER.to_string(),
+                        certainty: Certainty::Certain,
+                        ..provenance.clone()
+                    },
+                };
+                store
+                    .insert_with_variant(&fact, variant)
+                    .map_err(io::Error::other)?;
+            }
             let facts = entity_facts(&rel, &sf, call_count, &provenance);
             for fact in &facts {
                 store
