@@ -17,8 +17,123 @@ use serde::{Deserialize, Serialize};
 use crate::dataflow::{Expr, ExprRecompute};
 use crate::variant::Variant;
 
-/// Provenance information for a fact.
+/// Certainty category for a derived fact, per the evidence-first
+/// contract (`docs/planning/integration-contracts.md` §2).
+///
+/// Producers should set the strongest category they can justify:
+/// `Certain` for directly observed declarations, `Likely` for
+/// syntax-directed approximations, `Possible` for speculative results.
+/// `Unknown` is the default for facts whose certainty has not been
+/// assessed; `Conflicting`/`NotAnalyzed`/`Failed` are reserved for
+/// analyses that detected contradictions, skipped scopes, or errors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Certainty {
+    /// Directly observed or declared; no approximation.
+    Certain,
+    /// Derived by a documented approximation (e.g. syntax-directed
+    /// resolution without type information).
+    Likely,
+    /// Speculative; may not hold.
+    Possible,
+    /// Certainty not assessed (default).
+    #[default]
+    Unknown,
+    /// Sources disagree; the fact may be wrong.
+    Conflicting,
+    /// The producing analysis did not cover this fact's scope.
+    NotAnalyzed,
+    /// The producing analysis failed for this fact's scope.
+    Failed,
+}
+
+impl Certainty {
+    /// Parse a stored certainty string; unknown values map to
+    /// [`Certainty::Unknown`].
+    pub fn parse(s: &str) -> Certainty {
+        match s {
+            "certain" => Certainty::Certain,
+            "likely" => Certainty::Likely,
+            "possible" => Certainty::Possible,
+            "conflicting" => Certainty::Conflicting,
+            "not_analyzed" => Certainty::NotAnalyzed,
+            "failed" => Certainty::Failed,
+            _ => Certainty::Unknown,
+        }
+    }
+
+    /// Canonical storage/display string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Certainty::Certain => "certain",
+            Certainty::Likely => "likely",
+            Certainty::Possible => "possible",
+            Certainty::Unknown => "unknown",
+            Certainty::Conflicting => "conflicting",
+            Certainty::NotAnalyzed => "not_analyzed",
+            Certainty::Failed => "failed",
+        }
+    }
+}
+
+/// Where a fact's `source` came from (evidence envelope `source_kind`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// A repository source or data file.
+    RepositoryFile,
+    /// A generated file or build artifact.
+    GeneratedFile,
+    /// A build manifest or project file (Makefile, Cargo.toml, ...).
+    Manifest,
+    /// Compiler/toolchain output.
+    CompilerOutput,
+    /// User-supplied input (config, overrides).
+    UserInput,
+    /// Plugin-produced data.
+    Plugin,
+    /// Anything else, stored verbatim.
+    Other(String),
+}
+
+impl SourceKind {
+    /// Parse a stored source-kind string; unrecognized values become
+    /// [`SourceKind::Other`].
+    pub fn parse(s: &str) -> SourceKind {
+        match s {
+            "repository_file" => SourceKind::RepositoryFile,
+            "generated_file" => SourceKind::GeneratedFile,
+            "manifest" => SourceKind::Manifest,
+            "compiler_output" => SourceKind::CompilerOutput,
+            "user_input" => SourceKind::UserInput,
+            "plugin" => SourceKind::Plugin,
+            other => SourceKind::Other(other.to_string()),
+        }
+    }
+
+    /// Canonical storage string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            SourceKind::RepositoryFile => "repository_file",
+            SourceKind::GeneratedFile => "generated_file",
+            SourceKind::Manifest => "manifest",
+            SourceKind::CompilerOutput => "compiler_output",
+            SourceKind::UserInput => "user_input",
+            SourceKind::Plugin => "plugin",
+            SourceKind::Other(s) => s.as_str(),
+        }
+    }
+}
+
+/// Provenance/evidence envelope for a fact.
+///
+/// Extends the original source/producer/configuration/assumptions core
+/// with the evidence-envelope fields from
+/// `docs/planning/integration-contracts.md` §2. All added fields are
+/// optional and default to "unspecified" so existing producers keep
+/// working; databases written before these columns existed read back
+/// with defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     /// Source file or origin (e.g., file path, build system).
     pub source: String,
@@ -28,7 +143,66 @@ pub struct Provenance {
     pub configuration: Option<String>,
     /// Assumptions made in deriving this fact.
     pub assumptions: Vec<String>,
+    /// Kind of the fact's source, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<SourceKind>,
+    /// Revision or content hash the fact was derived under, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Certainty of the derived fact.
+    #[serde(default)]
+    pub certainty: Certainty,
+    /// Version of the producing pass/tool. When `None` at insert time,
+    /// [`FactStore`] stamps the strata crate version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_version: Option<String>,
+    /// Entity/fact ids this fact was derived from (derivation links for
+    /// composed analyses). Stored as a JSON array.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_from: Vec<String>,
 }
+
+impl Provenance {
+    /// Rebuild provenance from storage columns. `NULL`/missing values
+    /// map to the "unspecified" defaults so rows written before the
+    /// evidence-envelope columns existed read back cleanly.
+    #[allow(clippy::too_many_arguments)]
+    fn from_columns(
+        source: String,
+        producer: String,
+        configuration: Option<String>,
+        assumptions_json: &str,
+        source_kind: Option<String>,
+        revision: Option<String>,
+        certainty: Option<String>,
+        producer_version: Option<String>,
+        derived_from_json: Option<&str>,
+    ) -> Provenance {
+        Provenance {
+            source,
+            producer,
+            configuration,
+            assumptions: serde_json::from_str(assumptions_json).unwrap_or_default(),
+            source_kind: source_kind.map(|s| SourceKind::parse(&s)),
+            revision,
+            certainty: certainty.map(|s| Certainty::parse(&s)).unwrap_or_default(),
+            producer_version,
+            derived_from: derived_from_json
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Current schema version for all fact families this build writes.
+///
+/// Fact payloads are versioned per family: when a family's JSON shape
+/// changes incompatibly, bump its entry in
+/// [`FactStore::fact_schema_version`] and add a migration rule for old
+/// payloads. Version 1 covers every family written so far; rows stored
+/// before the `schema_version` column existed read back as 1, which is
+/// correct for all pre-versioning payloads.
+pub const FACT_SCHEMA_VERSION: u32 = 1;
 
 /// A definition site reported by a data-flow analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +422,10 @@ pub struct ExportedFact {
     /// Canonical variant string the fact was extracted under
     /// (`"{}"` for variant-agnostic). `None` on legacy exports.
     pub variant: Option<String>,
+    /// Schema version of the fact family the payload conforms to.
+    /// `None` on exports predating schema versioning; treated as
+    /// [`FACT_SCHEMA_VERSION`] on import.
+    pub schema_version: Option<u32>,
     pub provenance: Provenance,
 }
 
@@ -314,6 +492,23 @@ impl FactStore {
         if !columns.iter().any(|c| c == "variant") {
             self.conn
                 .execute("ALTER TABLE facts ADD COLUMN variant TEXT", [])?;
+        }
+        // Migrate stores created before the evidence-envelope columns
+        // (planning 2A / integration-contracts §2–3) existed. All are
+        // additive and nullable/defaulted so old rows read back with
+        // "unspecified" provenance.
+        for (column, decl) in [
+            ("certainty", "TEXT"),
+            ("producer_version", "TEXT"),
+            ("revision", "TEXT"),
+            ("source_kind", "TEXT"),
+            ("derived_from", "TEXT"),
+            ("schema_version", "INTEGER NOT NULL DEFAULT 1"),
+        ] {
+            if !columns.iter().any(|c| c == column) {
+                self.conn
+                    .execute(&format!("ALTER TABLE facts ADD COLUMN {column} {decl}"), [])?;
+            }
         }
         // Migrate stores created before the call-edge endpoint columns
         // existed, then backfill them from the JSON payloads.
@@ -707,10 +902,17 @@ impl FactStore {
             (None, None)
         };
         let function = function_column(&data);
+        let derived_from_json = serde_json::to_string(&provenance.derived_from).unwrap_or_default();
+        // Stamp the producing strata version when the producer did not
+        // supply one (evidence envelope `producer_version`).
+        let producer_version = provenance
+            .producer_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
         self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 fact_type,
                 data,
@@ -723,33 +925,54 @@ impl FactStore {
                 callee,
                 function,
                 created_at,
+                provenance.certainty.as_str(),
+                producer_version,
+                provenance.revision,
+                provenance.source_kind.as_ref().map(|k| k.as_str().to_string()),
+                derived_from_json,
+                Self::fact_schema_version(fact_type),
             ],
         )?;
 
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Schema version for a fact family.
+    ///
+    /// All families this build writes currently share
+    /// [`FACT_SCHEMA_VERSION`]; per-family bumps land here as payloads
+    /// evolve. See the [`FACT_SCHEMA_VERSION`] docs for the migration
+    /// contract (`docs/planning/integration-contracts.md` §3).
+    pub fn fact_schema_version(_fact_type: &str) -> u32 {
+        FACT_SCHEMA_VERSION
+    }
+
     /// Export every stored fact, ordered by insertion id.
     pub fn export_facts(&self) -> SqliteResult<Vec<ExportedFact>> {
         let mut stmt = self.conn.prepare(
-            "SELECT fact_type, data, source, producer, configuration, assumptions, variant
+            "SELECT fact_type, data, source, producer, configuration, assumptions, variant,
+                    certainty, producer_version, revision, source_kind, derived_from, schema_version
              FROM facts ORDER BY id",
         )?;
         let rows = stmt
             .query_map([], |row| {
-                let assumptions_json: String = row.get(5)?;
-                let assumptions: Vec<String> =
-                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+                let derived_from: Option<String> = row.get(11)?;
                 Ok(ExportedFact {
                     fact_type: row.get(0)?,
                     data: row.get(1)?,
                     variant: row.get(6)?,
-                    provenance: Provenance {
-                        source: row.get(2)?,
-                        producer: row.get(3)?,
-                        configuration: row.get(4)?,
-                        assumptions,
-                    },
+                    schema_version: row.get(12)?,
+                    provenance: Provenance::from_columns(
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        &row.get::<_, String>(5)?,
+                        row.get(10)?,
+                        row.get(9)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        derived_from.as_deref(),
+                    ),
                 })
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -786,9 +1009,11 @@ impl FactStore {
                 (None, None)
             };
             let function = function_column(&fact.data);
+            let derived_from_json =
+                serde_json::to_string(&fact.provenance.derived_from).unwrap_or_default();
             self.conn.execute(
-                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     fact.fact_type,
                     fact.data,
@@ -801,6 +1026,15 @@ impl FactStore {
                     callee,
                     function,
                     created_at,
+                    fact.provenance.certainty.as_str(),
+                    fact.provenance.producer_version,
+                    fact.provenance.revision,
+                    fact.provenance
+                        .source_kind
+                        .as_ref()
+                        .map(|k| k.as_str().to_string()),
+                    derived_from_json,
+                    fact.schema_version.unwrap_or(FACT_SCHEMA_VERSION),
                 ],
             )?;
             count += 1;
@@ -965,27 +1199,28 @@ impl FactStore {
     /// for fact types that carry no function column.
     pub fn facts_for_function(&self, fact_type: &str, function: &str) -> SqliteResult<Vec<Fact>> {
         let mut stmt = self.conn.prepare(
-            "SELECT data, source, producer, configuration, assumptions, variant
+            "SELECT data, source, producer, configuration, assumptions, variant,
+                    certainty, producer_version, revision, source_kind, derived_from
              FROM facts
              WHERE fact_type = ?1 AND function = ?2",
         )?;
         let rows = stmt
             .query_map(params![fact_type, function], |row| {
                 let data: String = row.get(0)?;
-                let source: String = row.get(1)?;
-                let producer: String = row.get(2)?;
-                let configuration: Option<String> = row.get(3)?;
-                let assumptions_json: String = row.get(4)?;
-                let assumptions: Vec<String> =
-                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+                let derived_from: Option<String> = row.get(10)?;
                 Ok((
                     data,
-                    Provenance {
-                        source,
-                        producer,
-                        configuration,
-                        assumptions,
-                    },
+                    Provenance::from_columns(
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        &row.get::<_, String>(4)?,
+                        row.get(9)?,
+                        row.get(8)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        derived_from.as_deref(),
+                    ),
                 ))
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -1012,7 +1247,8 @@ impl FactStore {
         }
         let condition = format!("{column} = ?1 OR {column} LIKE ?2 ESCAPE '\\'");
         let sql = format!(
-            "SELECT data, source, producer, configuration, assumptions, variant
+            "SELECT data, source, producer, configuration, assumptions, variant,
+                    certainty, producer_version, revision, source_kind, derived_from
              FROM facts
              WHERE fact_type = 'call_edge' AND {condition}"
         );
@@ -1020,20 +1256,20 @@ impl FactStore {
         let rows = stmt
             .query_map(params![entity, pattern], |row| {
                 let data: String = row.get(0)?;
-                let source: String = row.get(1)?;
-                let producer: String = row.get(2)?;
-                let configuration: Option<String> = row.get(3)?;
-                let assumptions_json: String = row.get(4)?;
-                let assumptions: Vec<String> =
-                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+                let derived_from: Option<String> = row.get(10)?;
                 Ok((
                     data,
-                    Provenance {
-                        source,
-                        producer,
-                        configuration,
-                        assumptions,
-                    },
+                    Provenance::from_columns(
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        &row.get::<_, String>(4)?,
+                        row.get(9)?,
+                        row.get(8)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        derived_from.as_deref(),
+                    ),
                 ))
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -1061,7 +1297,8 @@ impl FactStore {
         variant: Option<&str>,
     ) -> SqliteResult<Vec<(String, Provenance, Option<String>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT data, source, producer, configuration, assumptions, variant
+            "SELECT data, source, producer, configuration, assumptions, variant,
+                    certainty, producer_version, revision, source_kind, derived_from
              FROM facts
              WHERE fact_type = ?1
                AND (?2 IS NULL OR variant = ?2
@@ -1072,20 +1309,19 @@ impl FactStore {
         let facts = stmt
             .query_map(params![fact_type, variant, agnostic], |row| {
                 let data: String = row.get(0)?;
-                let source: String = row.get(1)?;
-                let producer: String = row.get(2)?;
-                let configuration: Option<String> = row.get(3)?;
-                let assumptions_json: String = row.get(4)?;
-                let assumptions: Vec<String> =
-                    serde_json::from_str(&assumptions_json).unwrap_or_default();
                 let stored_variant: Option<String> = row.get(5)?;
-
-                let provenance = Provenance {
-                    source,
-                    producer,
-                    configuration,
-                    assumptions,
-                };
+                let derived_from: Option<String> = row.get(10)?;
+                let provenance = Provenance::from_columns(
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    &row.get::<_, String>(4)?,
+                    row.get(9)?,
+                    row.get(8)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    derived_from.as_deref(),
+                );
 
                 Ok((data, provenance, stored_variant))
             })?
@@ -1532,6 +1768,7 @@ mod tests {
             producer: "strata scan".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
 
         store
@@ -1561,6 +1798,7 @@ mod tests {
             producer: "rust-frontend".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
 
         store
@@ -1592,6 +1830,7 @@ mod tests {
             producer: "build-parser".to_string(),
             configuration: Some("PROFILE=debug".to_string()),
             assumptions: vec!["make variables expanded".to_string()],
+            ..Default::default()
         };
 
         store
@@ -1623,6 +1862,7 @@ mod tests {
             producer: "reaching-definitions".to_string(),
             configuration: None,
             assumptions: vec!["field accesses excluded".to_string()],
+            ..Default::default()
         };
 
         store
@@ -1673,6 +1913,7 @@ mod tests {
             producer: "concept-engine".to_string(),
             configuration: None,
             assumptions: vec!["heuristic rules".to_string()],
+            ..Default::default()
         };
 
         store
@@ -1717,6 +1958,7 @@ mod tests {
             producer: "use-def-chains".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
 
         store
@@ -1776,6 +2018,7 @@ mod tests {
             producer: "dead-stores".to_string(),
             configuration: None,
             assumptions: vec!["may-liveness over CFG subset".to_string()],
+            ..Default::default()
         };
 
         store
@@ -1819,6 +2062,7 @@ mod tests {
             producer: "available-variables".to_string(),
             configuration: None,
             assumptions: vec!["must-analysis over CFG subset".to_string()],
+            ..Default::default()
         };
 
         store
@@ -1862,6 +2106,7 @@ mod tests {
             producer: "available-definitions".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         store
             .insert(&Fact::AvailableDefinitions {
@@ -1920,6 +2165,7 @@ mod tests {
             producer: "available-expressions".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         let expr = crate::dataflow::Expr::Binary {
             op: crate::dataflow::BinOp::Add,
@@ -1975,6 +2221,7 @@ mod tests {
             producer: "version-detection".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
 
         store
@@ -2031,6 +2278,7 @@ mod tests {
             producer: "rust-call-graph".to_string(),
             configuration: Some("PROFILE=debug".to_string()),
             assumptions: vec!["syntax-directed".to_string()],
+            ..Default::default()
         };
         store
             .insert(&Fact::Symbol {
@@ -2078,6 +2326,7 @@ mod tests {
             producer: "rust-call-graph".to_string(),
             configuration: None,
             assumptions: vec!["syntax-directed resolution".to_string()],
+            ..Default::default()
         };
 
         store
@@ -2132,6 +2381,7 @@ mod tests {
             producer: "rust-call-graph".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         store
             .insert(&Fact::CallEdge {
@@ -2235,6 +2485,7 @@ mod tests {
             producer: "rust-call-graph".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         other
             .insert(&Fact::CallEdge {
@@ -2260,6 +2511,7 @@ mod tests {
             producer: "rust-frontend".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         let linux = Variant::platform("x86_64-unknown-linux-gnu").with_feature("serde");
         let windows = Variant::platform("x86_64-pc-windows-msvc");
@@ -2322,6 +2574,7 @@ mod tests {
             producer: "rust-frontend".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         let insert = |name: &str, variant: &Variant| {
             store
@@ -2421,6 +2674,7 @@ mod tests {
                         producer: "rust-frontend".to_string(),
                         configuration: None,
                         assumptions: vec![],
+                        ..Default::default()
                     },
                 },
                 &Variant::agnostic(),
@@ -2483,6 +2737,86 @@ mod tests {
     }
 
     #[test]
+    fn migrates_stores_without_evidence_envelope_columns() {
+        // Simulate a store created before the evidence-envelope columns
+        // (certainty/producer_version/revision/source_kind/derived_from/
+        // schema_version) existed: it has variant + endpoint columns but
+        // none of the envelope fields.
+        let path =
+            std::env::temp_dir().join(format!("strata-migrate-env-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_type TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    configuration TEXT,
+                    assumptions TEXT,
+                    variant TEXT,
+                    caller TEXT,
+                    callee TEXT,
+                    function TEXT,
+                    created_at INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('file', '{\"path\":\"a.rs\",\"language\":\"Rust\"}', 'scan', 'strata scan', NULL, '[]', '{}', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = FactStore::open(&path).unwrap();
+        let facts = store.query_by_type("file").unwrap();
+        assert_eq!(facts.len(), 1);
+        let Fact::File { provenance, .. } = &facts[0] else {
+            panic!("expected file fact");
+        };
+        // Legacy rows read back with unspecified envelope fields.
+        assert_eq!(provenance.certainty, Certainty::Unknown);
+        assert_eq!(provenance.producer_version, None);
+        assert_eq!(provenance.revision, None);
+        assert_eq!(provenance.source_kind, None);
+        assert!(provenance.derived_from.is_empty());
+        // New inserts stamp the strata version and current schema.
+        store
+            .insert(&Fact::File {
+                path: "b.rs".to_string(),
+                language: "Rust".to_string(),
+                provenance: Provenance {
+                    source: "scan".to_string(),
+                    producer: "strata scan".to_string(),
+                    configuration: None,
+                    assumptions: vec![],
+                    certainty: Certainty::Likely,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let exported = store.export_facts().unwrap();
+        let new_row = exported
+            .iter()
+            .find(|f| f.fact_type == "file" && f.data.contains("b.rs"))
+            .unwrap();
+        assert_eq!(new_row.schema_version, Some(FACT_SCHEMA_VERSION));
+        assert_eq!(new_row.provenance.certainty, Certainty::Likely);
+        assert!(new_row.provenance.producer_version.is_some());
+        // Export/import round-trips the envelope fields.
+        let dst = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        dst.import_facts(&exported).unwrap();
+        let re = dst.export_facts().unwrap();
+        assert_eq!(re.len(), exported.len());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn fact_types_lists_distinct_types() {
         let store = temp_store();
         assert!(store.fact_types().unwrap().is_empty());
@@ -2491,6 +2825,7 @@ mod tests {
             producer: "rust-frontend".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         store
             .insert(&Fact::File {
@@ -2516,11 +2851,13 @@ mod tests {
             fact_type: "file".to_string(),
             data: r#"{"path":"a.rs","language":"Rust"}"#.to_string(),
             variant: Some("not json".to_string()),
+            schema_version: None,
             provenance: Provenance {
                 source: "s".to_string(),
                 producer: "p".to_string(),
                 configuration: None,
                 assumptions: vec![],
+                ..Default::default()
             },
         };
         assert!(store.import_facts(&[bad]).is_err());
@@ -2531,11 +2868,13 @@ mod tests {
             fact_type: "file".to_string(),
             data: r#"{"path":"a.rs","language":"Rust"}"#.to_string(),
             variant: Some(r#"{"features":["b","a"],"platform":"linux"}"#.to_string()),
+            schema_version: None,
             provenance: Provenance {
                 source: "s".to_string(),
                 producer: "p".to_string(),
                 configuration: None,
                 assumptions: vec![],
+                ..Default::default()
             },
         };
         store.import_facts(&[good]).unwrap();
@@ -2554,6 +2893,7 @@ mod tests {
             producer: "rust-frontend".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         let variant = Variant::platform("linux").with_build_type("release");
         store
@@ -2598,6 +2938,7 @@ mod tests {
                 producer: producer.to_string(),
                 configuration: None,
                 assumptions: vec![],
+                ..Default::default()
             },
         }
     }
@@ -2761,6 +3102,7 @@ mod tests {
             producer: "rust-dataflow".to_string(),
             configuration: None,
             assumptions: vec![],
+            ..Default::default()
         };
         store
             .insert(&Fact::ConstantPropagation {

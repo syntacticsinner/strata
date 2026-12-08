@@ -5,7 +5,7 @@
 //! verbatim, so a store can be moved between machines or archived without
 //! depending on this build's fact-type knowledge.
 
-use strata_core::fact_store::{ExportedFact, FactStore, Provenance};
+use strata_core::fact_store::{Certainty, ExportedFact, FactStore, Provenance, SourceKind};
 
 /// Serialize every fact in `store` as a pretty-printed JSON array.
 pub fn export_json(store: &FactStore) -> Result<String, String> {
@@ -26,7 +26,13 @@ fn exported_to_json(fact: &ExportedFact) -> serde_json::Value {
         "producer": fact.provenance.producer,
         "configuration": fact.provenance.configuration,
         "assumptions": fact.provenance.assumptions,
+        "source_kind": fact.provenance.source_kind.as_ref().map(|k| k.as_str()),
+        "revision": fact.provenance.revision,
+        "certainty": fact.provenance.certainty.as_str(),
+        "producer_version": fact.provenance.producer_version,
+        "derived_from": fact.provenance.derived_from,
         "variant": fact.variant,
+        "schema_version": fact.schema_version,
     })
 }
 
@@ -77,15 +83,51 @@ fn json_to_exported(value: &serde_json::Value) -> Result<ExportedFact, String> {
         serde_json::Value::String(s) => Some(s.clone()),
         _ => return Err("invalid 'variant'".to_string()),
     };
+    // `schema_version` is absent in exports predating fact schema
+    // versioning; `None` lets the store apply the current version.
+    let schema_version = match &value["schema_version"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => n.as_u64().map(|v| v as u32),
+        _ => return Err("invalid 'schema_version'".to_string()),
+    };
+    // Evidence-envelope fields (integration-contracts §2) are absent in
+    // older exports; missing values become the unspecified defaults.
+    let opt_str = |key: &str| -> Result<Option<String>, String> {
+        match &value[key] {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(format!("invalid '{key}'")),
+        }
+    };
+    let source_kind = opt_str("source_kind")?.map(|s| SourceKind::parse(&s));
+    let certainty = match &value["certainty"] {
+        serde_json::Value::Null => Certainty::default(),
+        serde_json::Value::String(s) => Certainty::parse(s),
+        _ => return Err("invalid 'certainty'".to_string()),
+    };
+    let derived_from = value["derived_from"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(ExportedFact {
         fact_type,
         data,
         variant,
+        schema_version,
         provenance: Provenance {
             source: str_field("source")?,
             producer: str_field("producer")?,
             configuration,
             assumptions,
+            source_kind,
+            revision: opt_str("revision")?,
+            certainty,
+            producer_version: opt_str("producer_version")?,
+            derived_from,
         },
     })
 }
@@ -102,6 +144,7 @@ mod tests {
             producer: "build-parser".to_string(),
             configuration: None,
             assumptions: vec!["expanded".to_string()],
+            ..Default::default()
         };
         store
             .insert(&Fact::BuildTarget {

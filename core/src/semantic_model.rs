@@ -184,10 +184,21 @@ pub struct Import {
     pub range: TextRange,
 }
 
+/// Current schema version for serialized [`SemanticFile`] payloads.
+///
+/// Bump when the serialized shape changes in a way consumers must detect.
+/// Payloads written before versioning existed deserialize with
+/// `schema_version == 0` (unspecified).
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 1;
+
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticFile {
+    /// Schema version of the serialized model; `0` when deserialized from
+    /// a payload written before versioning existed.
+    #[serde(default)]
+    pub schema_version: u32,
     /// Language of the parsed file.
     pub language: Language,
     /// Symbol declarations in source order.
@@ -209,6 +220,7 @@ pub struct SemanticFile {
 impl Default for SemanticFile {
     fn default() -> Self {
         SemanticFile {
+            schema_version: SEMANTIC_SCHEMA_VERSION,
             language: Language::Unknown,
             symbols: Vec::new(),
             imports: Vec::new(),

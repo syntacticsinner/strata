@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use strata_core::cache::ContentCache;
 use strata_core::config::ProjectConfig;
-use strata_core::fact_store::{Fact, FactStore, Provenance};
+use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
@@ -201,6 +201,8 @@ pub fn store_call_edges(
         producer: producer.to_string(),
         configuration: None,
         assumptions: all_assumptions,
+        certainty: Certainty::Likely,
+        ..Default::default()
     };
     for edge in &graph.edges {
         let Some(edge_variant) = variant.merge(&edge.variant) else {

@@ -10,7 +10,7 @@ use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, constant_propagation,
     dead_stores, liveness, reaching_definitions, use_def_chains,
 };
-use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
+use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_core::{build, config, plugin, scan, versions};
 use strata_frontends::c::cfg::{
@@ -808,6 +808,8 @@ fn main() -> ExitCode {
                                             producer: "version-detection".to_string(),
                                             configuration: None,
                                             assumptions,
+                                            certainty: Certainty::Certain,
+                                            ..Default::default()
                                         },
                                     };
                                     if let Err(e) = store.insert_with_variant(&fact, &variant) {
@@ -1104,6 +1106,8 @@ fn main() -> ExitCode {
                 producer: analysis.clone(),
                 configuration: None,
                 assumptions,
+                certainty: Certainty::Likely,
+                ..Default::default()
             };
             if let Some(c) = &cfg {
                 provenance.assumptions.push(c.provenance_assumption());
