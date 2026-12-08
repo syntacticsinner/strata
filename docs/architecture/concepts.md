@@ -19,7 +19,7 @@ This document describes the concept system for representing higher-level roles, 
 
 - Human verdict overrides via `strata confirm <facts.db> <entity> <concept> --verdict V [--note TEXT]` / `strata overrides <facts.db>`: stored as `concept_override` facts — a fact family separate from inferred `concept_classification` facts — with `user_input` source kind and `certain` certainty (planning 2F/F5)
 
-Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 relations, scope/configuration conditioning, concept discovery and per-concept test suites, and builtin override/disable. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
+Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 relations, scope/configuration conditioning, concept discovery, and builtin override/disable. Per-concept test suites exist as TOML case files evaluated by `core::concept_suite` (`tests/fixtures/concept-suites/`); version-migration tracking is still proposed. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
 ## Predicate vocabulary v1
 
@@ -125,6 +125,8 @@ Each concept definition should have a dedicated test suite including:
 - **Version migration tests:** How classification changes across definition versions
 
 This prevents a concept catalog from becoming a collection of untested intuitions.
+
+**Current implementation (partial):** `core::concept_suite` loads TOML suite files — `concept`/`version` plus `[[cases]]` entries carrying an `EntityProfile` description (`entity_kind`, `entity_name`, `language`, `doc`, `source`, `symbol_kinds`, `stages`, `depends_on`, `required_by`, `generated`, `entry_point`, `calls`, `called_by`) and an `expect` verdict (`match`/`candidate`/`rejected`/`unclassified`). `run_builtin_suites` evaluates a directory of suites against the built-in catalog plus file-defined concepts in a sibling `concepts/` subdirectory; fixtures live at `tests/fixtures/concept-suites/`. Version-migration cases are not yet modeled.
 
 ## Concept categories
 

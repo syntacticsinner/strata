@@ -1,0 +1,111 @@
+# Per-concept test suite for the built-in `data-transformer` concept
+# (roadmap 2F/F3; docs/architecture/concepts.md "Concept testing").
+# Run by `core::concept_suite::run_builtin_suites` in integration
+# tests against builtin_definitions().
+concept = "data-transformer"
+version = 3
+
+# --- Positive cases: should classify as match ---
+
+[[cases]]
+name = "rust transform_records parses stdin and prints"
+expect = "match"
+entity_kind = "function"
+entity_name = "transform_records"
+language = "Rust"
+source = "let v: Value = serde_json::from_str(line).unwrap(); println!(\"{}\", out);"
+symbol_kinds = ["function"]
+stages = ["build"]
+called_by = ["main"]
+
+[[cases]]
+name = "python format_name splits input and calls emit"
+expect = "match"
+entity_kind = "function"
+entity_name = "format_name"
+language = "Python"
+doc = "Formats a display name for reports."
+source = "parts = raw_input.split(',')"
+symbol_kinds = ["function"]
+calls = ["emit_line"]
+called_by = ["report"]
+
+[[cases]]
+name = "file entity src/report.py declares functions"
+expect = "match"
+entity_kind = "file"
+entity_name = "src/report.py"
+language = "Python"
+source = "import json\nprint(json.dumps(rows))"
+symbol_kinds = ["function", "class"]
+stages = ["report"]
+
+[[cases]]
+name = "go EncodeRecord marshals and prints"
+expect = "match"
+entity_kind = "function"
+entity_name = "EncodeRecord"
+language = "Go"
+source = "b, _ := json.Marshal(rec)\nfmt.Println(string(b))"
+symbol_kinds = ["function"]
+calls = ["parse_header"]
+
+# --- Negative cases: required evidence missing -> rejected ---
+
+[[cases]]
+name = "compute_hash has no role signal"
+expect = "rejected"
+entity_kind = "function"
+entity_name = "compute_hash"
+language = "Rust"
+source = "let h = sha256(input);"
+symbol_kinds = ["function"]
+
+[[cases]]
+name = "data-only file has no function symbols or role name"
+expect = "rejected"
+entity_kind = "file"
+entity_name = "src/data.py"
+language = "Python"
+source = "TABLE = {}"
+symbol_kinds = []
+
+# --- Ambiguous cases: required evidence present, weak support ---
+
+[[cases]]
+name = "convert_path has one supporting hit"
+expect = "candidate"
+entity_kind = "function"
+entity_name = "convert_path"
+language = "Rust"
+source = "let p = input_path;"
+symbol_kinds = ["function"]
+
+[[cases]]
+name = "normalize_id has no supporting evidence"
+expect = "candidate"
+entity_kind = "function"
+entity_name = "normalize_id"
+language = "Python"
+source = "return ident.strip()"
+symbol_kinds = ["function"]
+
+# --- Counterexample: counterevidence forces rejection ---
+
+[[cases]]
+name = "transform_data in cfg(test) module is test code"
+expect = "rejected"
+entity_kind = "function"
+entity_name = "transform_data"
+language = "Rust"
+source = "#[cfg(test)] mod tests { fn t() { transform_data(x); } }"
+symbol_kinds = ["function"]
+stages = ["build"]
+
+# --- Boundary: entity kinds outside applies_to are unclassified ---
+
+[[cases]]
+name = "module entity is not classified"
+expect = "unclassified"
+entity_kind = "module"
+entity_name = "transformers"

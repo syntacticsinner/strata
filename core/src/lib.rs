@@ -8,6 +8,7 @@ pub mod build;
 pub mod cache;
 pub mod cfgexpr;
 pub mod concept_file;
+pub mod concept_suite;
 pub mod concepts;
 pub mod config;
 pub mod dataflow;

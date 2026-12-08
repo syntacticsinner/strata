@@ -28,6 +28,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, dead-store, use-def-chain, available-variables, available-definitions, available-expressions, constant-propagation, unused-variable, and unreachable-block engines; `Definition.value`/`DefValue`/`ConstValue`/`Expr` carry frontend-summarized RHS constants/expressions for the last)
   - `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query)
   - `src/concept_file.rs` (versioned TOML concept definition files: `op`-tagged predicate tables, `parse_text`/`parse_definition`/`load_paths`)
+  - `src/concept_suite.rs` (per-concept TOML test suites: `[[cases]]` EntityProfile fixtures with expected verdicts, `load_suite`/`load_suites`/`run_suite`/`run_builtin_suites`; roadmap 2F/F3)
   - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization; `Symbol.container`/`qualified_name()` carry syntactic scope qualifiers for canonical entity ids)
   - `src/variant.rs` (canonical configuration-variant type)
   - `src/config.rs` (per-project `strata.toml` discovery/parsing, `[analysis] enabled` engine gating via `engine_enabled`)
@@ -172,6 +173,11 @@ This document provides an atlas of the repository's directories and subsystems. 
 - **Purpose:** CMake-layout `build/compile_commands.json` exercising `core::build::compile_commands` — `command` and `arguments` entry forms, `-D`/`-I`/`-isystem`/`-std` flag extraction, `output` paths, and a skipped malformed entry
 - **Maturity:** Implemented
 
+### `tests/fixtures/concept-suites/`
+
+- **Purpose:** Per-concept TOML test suites (2F/F3) — `data-transformer.toml` covers the built-in concept with positive/negative/ambiguous/counterexample/unclassified cases across Rust/Python/Go/file entities; `pipeline-entry.toml` exercises a file-defined concept whose definition lives in the sibling `concepts/` subdir
+- **Maturity:** Implemented
+
 ### `tests/fixtures/go-sample/`
 
 - **Purpose:** Small Go module exercising the Go frontend and call graph — `go.mod` module mapping, a `main` package calling into `internal/transform` via an import binding, a struct method, and stdlib calls that stay unresolved
@@ -263,6 +269,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-08 (concept test suites: `core::concept_suite` — TOML `[[cases]]` EntityProfile fixtures with expected match/candidate/rejected/unclassified verdicts, `load_suite`/`load_suites`/`run_suite`/`run_builtin_suites` (builtins + suite-dir `concepts/` definitions); `tests/fixtures/concept-suites/` covers `data-transformer` and file-defined `pipeline-entry`; roadmap 2F/F3)
 2026-12-08 (analysis-pass contract: `core::passes` — `AnalysisPass` metadata (name/version/inputs/outputs/scope/precision/assumptions/resource budget/cache-key inputs/invalidation deps/determinism/limitations) + `PASSES` in-process registry covering all dataflow/callgraph/entities/concepts/diff/versions/deps passes; `strata passes [--json]`; roadmap 2D/D1 first slice)
 2026-12-08 (dependency-version detection: `core::deps` — Cargo/poetry/uv `[[package]]` locks, package-lock `packages`+legacy `dependencies`, yarn.lock classic spec headers with indent-stack nesting, Pipfile.lock, requirements*.txt declared specs, go.sum module versions; `Fact::DependencyVersion`/`dependency_version` fact type; `strata deps <dir> [--db]` gated on `versions` engine; roadmap 2B/B3 first slice)
 2026-12-08 (compile_commands.json build model: `core::build::compile_commands` — `arguments`/`command` entry forms, POSIX-ish command splitter, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory/file/output path resolution, `find_compile_commands` discovery; `strata compile-commands <file|dir>` gated on `build-model`; `tests/fixtures/compile-commands-sample/` fixture; roadmap 2B/B2 first slice)

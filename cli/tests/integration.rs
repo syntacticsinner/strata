@@ -741,6 +741,29 @@ fn package_json_fixture_models_workspace_and_bins() {
 }
 
 #[test]
+fn concept_suites_pass_for_builtin_and_file_defined_concepts() {
+    // 2F/F3: per-concept test suites (positive/negative/ambiguous/
+    // counterexample cases) run against builtins plus file-defined
+    // concepts loaded from the suite dir's concepts/ subdir.
+    let reports =
+        strata_core::concept_suite::run_builtin_suites(&fixture("concept-suites")).unwrap();
+    assert_eq!(reports.len(), 2);
+    for r in &reports {
+        let failed: Vec<_> = r
+            .results
+            .as_ref()
+            .map(|rs| {
+                rs.iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| c.case.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(r.passed(), "suite {} failed cases: {failed:?}", r.concept);
+    }
+}
+
+#[test]
 fn compile_commands_fixture_parses_both_entry_forms() {
     // `strata compile-commands` parses a compile_commands.json
     // database (roadmap 2B/B2): `command` and `arguments` entry
