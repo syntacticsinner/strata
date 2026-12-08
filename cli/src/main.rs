@@ -59,8 +59,8 @@ fn usage() -> ! {
     );
     eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
     eprintln!("                           build the call graph and print call edges");
-    eprintln!("  callers <facts.db> <entity>   print stored callers of an entity (canonical id or ::suffix)");
-    eprintln!("  callees <facts.db> <entity>   print stored callees of an entity (canonical id or ::suffix)");
+    eprintln!("  callers <facts.db> <entity> [--json]   print stored callers of an entity (canonical id or ::suffix)");
+    eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT]");
@@ -1756,8 +1756,12 @@ fn main() -> ExitCode {
             let Some(entity) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
@@ -1777,7 +1781,48 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            calls::print_stored_call_edges(&entity, &edges, callers);
+            if json {
+                let values: Vec<serde_json::Value> = edges
+                    .iter()
+                    .filter_map(|f| {
+                        if let Fact::CallEdge {
+                            caller,
+                            callee_text,
+                            callee,
+                            row,
+                            col,
+                            provenance,
+                        } = f
+                        {
+                            Some(serde_json::json!({
+                                "caller": caller,
+                                "callee_text": callee_text,
+                                "callee": callee,
+                                "row": row,
+                                "col": col,
+                                "source": provenance.source,
+                            }))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let doc = serde_json::json!({
+                    "db": db,
+                    "entity": entity,
+                    "direction": if callers { "callers" } else { "callees" },
+                    "edges": values,
+                });
+                match serde_json::to_string_pretty(&doc) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing call edges: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                calls::print_stored_call_edges(&entity, &edges, callers);
+            }
             ExitCode::SUCCESS
         }
         Some("confirm") => {
