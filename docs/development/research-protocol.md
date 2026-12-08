@@ -182,7 +182,7 @@ This suggests that deep Rust lifetime analysis through MIR integration is high-r
 3. Consider contributing to Rust if we need stable APIs
 
 ## Date
-2026-12-06
+2026-12-08
 
 ## Related decisions
 - [ ] Create decision record: Rust frontend lifetime analysis approach
@@ -256,4 +256,4 @@ This document is based on knowledge management best practices. It is a research 
 
 ## Last updated
 
-2026-12-06
+2026-12-08

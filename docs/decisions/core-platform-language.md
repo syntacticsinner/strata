@@ -157,4 +157,4 @@ This decision is based on the technical blueprint's recommendation and is now va
 
 ## Last updated
 
-2026-12-06
+2026-12-08

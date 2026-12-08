@@ -175,4 +175,4 @@ This document is based on the accompanying technical blueprint. Adjacent impleme
 
 ## Last updated
 
-2026-12-06
+2026-12-08

@@ -1,6 +1,6 @@
 # Handoff — 2026-12-07 — Phase 2 increments: CFG value-position control flow (Rust/C), async blocks, `?` jump operands, lambda walrus scope, variant-scoped invalidation
 
-## Task summary
+## Task Summary
 
 **What was the task?**
 Autonomous session per `docs/development/agent-kickoff-prompt.md`: continue Phase 2 roadmap work in small verified increments, committing locally, opening PRs at coherent boundaries, and merging once CI passes. User asked for extra-long autonomous work across multiple tasks.
@@ -17,7 +17,7 @@ One PR (**#98**, branch `feature/phase2-cfg-storage-increments`), six increments
 
 **Status:** PR #98 open; CI pending at handoff time. Phase 2 remains "Started" overall.
 
-### What you inspected
+### What You Inspected
 
 - Startup docs: `AGENTS.md`, `CONTRIBUTING.md`, `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, `docs/risks-and-unknowns.md`, prior handoffs
 - `frontends/src/rust/cfg.rs`, `frontends/src/c/cfg.rs`, `frontends/src/python/cfg.rs` (full lowering + test modules)
@@ -25,7 +25,7 @@ One PR (**#98**, branch `feature/phase2-cfg-storage-increments`), six increments
 - tree-sitter-rust 0.24.2 `node-types.json` (`async_block` children = `block`; no `async_closure_expression` type exists)
 - CPython semantics check for lambda walrus scoping (`python3 -c ...`)
 
-### What you changed
+### What You Changed
 
 - `frontends/src/rust/cfg.rs` — `value_expr` + value-position lowering across let/assign/return/jump/for/match/conditions; `build_async_block`; `emit_with_try` in `gen_return`/`gen_jump`; ~200 lines of new tests; module docs + `CFG_ASSUMPTIONS`
 - `frontends/src/c/cfg.rs` — `gen_value`, `unparen`/`short_circuit_value`/`structured_value`/`first_named_child`, rewired gen_expression/gen_assignment/gen_declarator/gen_node(return)/gen_switch; 4 new/updated tests; docs + `C_CFG_ASSUMPTIONS`
@@ -34,7 +34,7 @@ One PR (**#98**, branch `feature/phase2-cfg-storage-increments`), six increments
 - `cli/src/main.rs` — `strata versions` uses variant-scoped delete
 - Docs: `project-status.md`, `repository-map.md`, `implementation-roadmap.md`
 
-### What remains
+### What Remains
 
 **Unfinished work (roadmap, earliest first):**
 - 2.1: type information / Tier 4+ for all languages (large)
@@ -53,7 +53,7 @@ One PR (**#98**, branch `feature/phase2-cfg-storage-increments`), six increments
 - [ ] C statement expressions `({ .. })` — GNU extension; defs inside are block-scoped (name-only identity caveat applies)
 - [ ] Cargo patch version-req compat — `apply_patches` at `core/src/cargo.rs` ~line 210
 
-### Where to look
+### Where to Look
 
 - Rust value-position: `rust::cfg::value_expr` + call sites in `gen_let`/`gen_assign`/`gen_return`/`gen_jump`/`gen_for`/`gen_match`/`gen_if`/`gen_while`
 - Rust async/`?`: `rust::cfg::build_async_block`, `try_split`/`emit_with_try`/`exit_block`, `contains_try`
@@ -61,7 +61,7 @@ One PR (**#98**, branch `feature/phase2-cfg-storage-increments`), six increments
 - Storage: `core::fact_store::delete_for_source_and_variant` vs `delete_for_source` — choice rule documented on both methods (single-variant producers vs full-variant-set producers)
 - Python lambda walrus: `python::cfg::build_lambda` + `walrus_defs_of`/`collect_walrus`
 
-### Verification performed
+### Verification Performed
 
 ```bash
 cargo build --workspace --all-targets

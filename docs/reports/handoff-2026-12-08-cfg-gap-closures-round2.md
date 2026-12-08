@@ -1,6 +1,6 @@
 # Handoff — 2026-12-08 — Phase 2 increments round 2: Rust guard/item/use/let-chain/macro-`?` fixes, C statement expressions + array bounds
 
-## Task summary
+## Task Summary
 
 **What was the task?**
 Continuation of the autonomous session per `docs/development/agent-kickoff-prompt.md` (user: "continue"): keep closing Phase 2 CFG-lowering gaps in small verified increments on `feature/phase2-next-increments`, then PR/merge/handoff.
@@ -19,7 +19,7 @@ One PR (**#99**, branch `feature/phase2-next-increments`), 10 commits:
 
 **Status:** PR #99 open; CI pending at handoff time.
 
-### What you inspected
+### What You Inspected
 
 - `frontends/src/rust/cfg.rs` (`gen_match` arm loop, `gen_guard`, `gen_item`, `use_bound_names`, `condition_parts`, `contains_try`, `value_expr`), `frontends/src/c/cfg.rs` (`gen_declarator`, `collect_array_sizes`, `gen_value`), `frontends/src/python/cfg.rs` (assumptions)
 - tree-sitter-rust 0.24.2 `node-types.json`: `match_arm` fields = `pattern`+`value` only; `match_pattern` has `condition` (`_expression`/`let_chain`/`let_condition`) + required `_pattern` child; no `async_closure_expression`/`use_tree` types; `let_chain` children = `_expression`/`let_condition`; `use_declaration.argument` + `use_as_clause`/`use_list`/`scoped_use_list`/`use_wildcard`/`scoped_identifier` fields
@@ -27,14 +27,14 @@ One PR (**#99**, branch `feature/phase2-next-increments`), 10 commits:
 - Verified via `strata dataflow` on `/tmp` fixtures: nested `fn` items get own graphs; async closures → `<closure@LINE:COL>`; nested Python `def` → own graph + enclosing def; `use`/`extern crate`/let-chain/`?`-in-macro/VLA all produce expected defs/uses
 - `docs/audits/findings-index.md`, `gh issue list` (empty), roadmap status sections
 
-### What you changed
+### What You Changed
 
 - `frontends/src/rust/cfg.rs` — `gen_guard`/`gen_let_condition`, `gen_item` (+`use_bound_names`/`path_last_condition`... see `path_last_segment`), `condition_parts` let_chain arm, `contains_try` all-children `"?"` scan + attribute skip, `macro_invocation`→`emit_with_try`, dead `async_closure_expression` strings removed, module docs + `CFG_ASSUMPTIONS`, ~12 new tests
 - `frontends/src/c/cfg.rs` — `collect_array_sizes` + `gen_declarator` size-use emission, module docs + `C_CFG_ASSUMPTIONS`, 1 new test
 - `frontends/src/python/cfg.rs` — `PYTHON_CFG_ASSUMPTIONS` wording only
 - Docs: `project-status.md`, `repository-map.md` (6 new "Last updated" entries), `implementation-roadmap.md`
 
-### What remains
+### What Remains
 
 **Unfinished work (roadmap, earliest first):**
 - 2.1 type information / Tier 4+ (large)
@@ -55,7 +55,7 @@ One PR (**#99**, branch `feature/phase2-next-increments`), 10 commits:
 - [ ] Mid-expression control-flow lowering (call args, binary operands) — the largest remaining CFG gap; `value_expr`/`gen_expr` recursion is the template but needs per-subexpression block threading
 - [ ] Cargo `[patch]` version-req compat — needs `core::cargo` semver matcher + patch manifest resolution
 
-### Where to look
+### Where to Look
 
 - Rust guards: `rust::cfg::gen_match` arm loop (~line 945) + `gen_guard`/`gen_let_condition` (~line 1010); `match_pattern.condition` field is the key grammar fact
 - Rust items/use: `rust::cfg::gen_item`, `use_bound_names`, `path_last_segment` (~line 460-530, 1290+)

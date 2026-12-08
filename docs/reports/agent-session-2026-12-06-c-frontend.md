@@ -6,7 +6,7 @@
 
 ## What was done
 
-### PR #49 — `feat(frontends): add C frontend Tier 1-2`
+### PR #49 — `feat(frontends): add C frontend Tier 1–2`
 
 - New `frontends/src/c.rs` (`strata_frontends::c::CFile`, tree-sitter-c 0.24.2):
   `parse`, `symbols`, `comments`, `imports` (`#include` → canonical `Import`),

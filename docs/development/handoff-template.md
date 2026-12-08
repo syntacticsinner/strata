@@ -10,7 +10,12 @@ A good handoff enables the next person to continue efficiently without rereading
 
 ## Handoff template
 
-### Task summary
+**Formatting conventions:**
+- Section headers use title case (e.g., "Task Summary", "What You Inspected", "Verification Performed")
+- Handoffs are written in second-person perspective ("What you inspected", "What you changed") since they are for the next agent
+- Use en-dash (–) for ranges (e.g., "Tier 1–3", "Phase 2–3")
+
+### Task Summary
 
 **What was the task?**
 [Brief description of what you were asked to do]
@@ -23,7 +28,7 @@ A good handoff enables the next person to continue efficiently without rereading
 - [ ] Partially complete (describe what remains)
 - [ ] Blocked (describe blocker)
 
-### What you inspected
+### What You Inspected
 
 **Files examined:**
 - [ ] File path — [why examined]
@@ -37,7 +42,7 @@ A good handoff enables the next person to continue efficiently without rereading
 - [ ] Area/subsystem — [what you learned]
 - [ ] Area/subsystem — [what you learned]
 
-### What you changed
+### What You Changed
 
 **Files created:**
 - `path/to/file` — [purpose]
@@ -56,7 +61,7 @@ A good handoff enables the next person to continue efficiently without rereading
 **Configuration changes:**
 - [Config file] — [what changed, why]
 
-### What remains
+### What Remains
 
 **Unfinished work:**
 - [ ] Task — [why not finished, what's needed]
@@ -72,7 +77,7 @@ A good handoff enables the next person to continue efficiently without rereading
 - [ ] Task — [priority, context]
 - [ ] Task — [priority, context]
 
-### Where to look
+### Where to Look
 
 **For the next person working on this:**
 - Start here: [file or documentation]
@@ -86,7 +91,7 @@ A good handoff enables the next person to continue efficiently without rereading
 - Architecture: [link to relevant architecture docs]
 - Prior work: [link to related code or issues]
 
-### Verification performed
+### Verification Performed
 
 **Tests run:**
 ```bash
@@ -104,7 +109,7 @@ A good handoff enables the next person to continue efficiently without rereading
 - [ ] Check 1 — result
 - [ ] Check 2 — result
 
-### What you learned
+### What You Learned
 
 **Surprises or discoveries:**
 - [Discovery] — [why it was surprising, implications]
@@ -134,7 +139,7 @@ A good handoff enables the next person to continue efficiently without rereading
 **Existing risks this affects:**
 - Risk — [how this change affects it]
 
-### Documentation updates
+### Documentation Updates
 
 **Documentation created:**
 - `path/to/doc` — [purpose]
@@ -158,7 +163,7 @@ A good handoff enables the next person to continue efficiently without rereading
 
 ## Example handoff
 
-### Task summary
+### Task Summary
 
 **What was the task?**
 Implement a basic Python frontend with Tier 1 (syntax parsing) and Tier 2 (local semantics) support.
@@ -169,7 +174,7 @@ Implemented Python frontend using Tree-sitter for parsing and a simple name reso
 **Status:**
 - [x] Complete
 
-### What you inspected
+### What You Inspected
 
 **Files examined:**
 - `docs/architecture/frontend-model.md` — To understand frontend tier requirements
@@ -184,7 +189,7 @@ Implemented Python frontend using Tree-sitter for parsing and a simple name reso
 - Tree-sitter Rust bindings — Confirmed they provide the APIs we need
 - Python name resolution rules — Researducted scoping rules for implementation
 
-### What you changed
+### What You Changed
 
 **Files created:**
 - `frontends/python/Cargo.toml` — Python frontend crate definition
@@ -202,7 +207,7 @@ Implemented Python frontend using Tree-sitter for parsing and a simple name reso
 - `tree-sitter` — Rust bindings for Tree-sitter
 - `tree-sitter-python` — Python grammar for Tree-sitter
 
-### What remains
+### What Remains
 
 **Unfinished work:**
 - [ ] Tier 3 (project semantics, cross-file resolution) — deferred to future work
@@ -219,7 +224,7 @@ Implemented Python frontend using Tree-sitter for parsing and a simple name reso
 - [ ] Add support for Python 3.10+ pattern matching
 - [ ] Improve import resolution accuracy
 
-### Where to look
+### Where to Look
 
 **For the next person working on this:**
 - Start here: `frontends/python/src/lib.rs` — main entry point
@@ -231,7 +236,7 @@ Implemented Python frontend using Tree-sitter for parsing and a simple name reso
 - Background: `docs/architecture/frontend-model.md`
 - Architecture: `docs/architecture/representations.md` (source and semantic models)
 
-### Verification performed
+### Verification Performed
 
 **Tests run:**
 ```bash
@@ -248,7 +253,7 @@ cargo test --package frontend-python
 - [x] Verified symbol resolution for simple cases
 - [ ] Not yet tested on large codebases
 
-### What you learned
+### What You Learned
 
 **Surprises or discoveries:**
 - Tree-sitter's error recovery is better than expected; handles incomplete files well
@@ -275,7 +280,7 @@ cargo test --package frontend-python
 **Risks introduced:**
 - Import resolution may be inaccurate for complex package structures — low likelihood, medium impact, mitigate by adding more test cases
 
-### Documentation updates
+### Documentation Updates
 
 **Documentation created:**
 - None (updated existing docs instead)
@@ -318,4 +323,4 @@ This document is based on collaboration best practices. It is a handoff template
 
 ## Last updated
 
-2026-12-06
+2026-12-08

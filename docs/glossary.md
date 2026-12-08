@@ -116,7 +116,7 @@ Testing that a semantics-preserving transformation (e.g., renaming a variable) d
 
 A collection of real projects used for testing and evaluation. The corpus should be diverse in languages, sizes, and domains.
 
-### Tier 0-5 (frontend)
+### Tier 0–5 (frontend)
 
 See "Tier" above. Detailed in [`frontend-model.md`](../architecture/frontend-model.md).
 

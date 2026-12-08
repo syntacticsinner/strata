@@ -220,4 +220,4 @@ stability, and `[analysis] enabled` parsing/gating semantics.
 
 ## Last updated
 
-2026-12-06
+2026-12-08

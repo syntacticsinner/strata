@@ -2,7 +2,7 @@
 
 This document provides an atlas of the repository's directories and subsystems. As the repository grows, this will serve as a navigable index to important files and their roles.
 
-**Current status:** Phase 1 vertical slice complete and Phase 2 expansion underway. The Rust workspace, CI, scanner, build-model parsers, fact store, graph/data-flow libraries, Rust/Python/Go/C frontends, call graphs, concepts/query, semantic diff, version detection, variants, and `strata.toml` config exist; deeper tiers, additional languages, and most proposed subsystems remain future work.
+**Current status:** Phase 1 vertical slice complete and Phase 2 started. The Rust workspace, CI, scanner, build-model parsers, fact store, graph/data-flow libraries, Rust/Python/Go/C frontends, call graphs, concepts/query, semantic diff, version detection, variants, and `strata.toml` config exist; deeper tiers, additional languages, and most proposed subsystems remain future work.
 
 ## Implemented subsystems
 

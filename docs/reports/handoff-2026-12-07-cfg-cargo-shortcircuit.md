@@ -1,6 +1,6 @@
 # Handoff — 2026-12-07 — CFG gap closures (Rust `?`, Python def names, C short-circuit) + Cargo workspace.package
 
-## Task summary
+## Task Summary
 
 **What was the task?**
 Autonomous session per `docs/development/agent-kickoff-prompt.md`: continue Phase 2 roadmap work in small verified increments, committing locally, opening PRs at coherent boundaries, and merging once CI passes.
@@ -17,19 +17,19 @@ Two PRs, both merged to `main`:
 
 **Status:** Complete for this session's increments. Phase 2 remains "Started" overall.
 
-### What you inspected
+### What You Inspected
 
 - `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, prior handoffs
 - `frontends/src/rust/cfg.rs`, `frontends/src/python/cfg.rs`, `frontends/src/c/cfg.rs` (full lowering + test modules)
 - `core/src/dataflow.rs` (`FunctionGraph`/`BasicBlock`/`Statement` shape), `core/src/fact_store.rs` (index audit — concluded a composite `(fact_type, variant)` index would NOT help `query_by_type_for_variant`'s OR-clause SQL), `core/src/cargo.rs` (`package_inherited`, `apply_patches`)
 
-### What you changed
+### What You Changed
 
 - `frontends/src/rust/cfg.rs`, `frontends/src/python/cfg.rs`, `frontends/src/c/cfg.rs` — CFG lowering + tests
 - `core/src/cargo.rs` — `render_value` + `package_inherited` population
 - Docs: `docs/decisions/rust-try-cfg-edges.md` (new), `implementation-roadmap.md` §2.2/§2.4, `project-status.md`, `repository-map.md`
 
-### What remains
+### What Remains
 
 **Unfinished work (roadmap, earliest first):**
 - 2.1: type information / Tier 4+ for all languages (large)
@@ -45,14 +45,14 @@ Two PRs, both merged to `main`:
 - [ ] Cargo patch version-req compat — needs a semver-ish version-req matcher; `apply_patches` at `core/src/cargo.rs` ~line 210.
 - [ ] CMake `target_compile_options`/directory scopes — `core/src/cmake.rs`.
 
-### Where to look
+### Where to Look
 
 - Rust `?`: `rust::cfg::try_split`/`emit_with_try`/`exit_block`/`contains_try`; decision `docs/decisions/rust-try-cfg-edges.md`
 - Python def names: `python::cfg::gen_function_stmt`/`function_def_uses`/`class_stmt_uses`/`decorator_uses`
 - C short-circuit: `c::cfg::gen_cond` + `logical_operator`/`is_logical_not`; call sites in `gen_if`/`gen_for`/`gen_while`/`gen_do_while` (target blocks are created *before* `gen_cond` so edges can be wired during decomposition)
 - Cargo: `core::cargo::render_value`, `package_inherited` fill site ~line 646
 
-### Verification performed
+### Verification Performed
 
 ```bash
 cargo build --workspace --all-targets

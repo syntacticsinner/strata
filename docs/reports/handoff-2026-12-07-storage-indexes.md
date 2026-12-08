@@ -16,7 +16,7 @@ All three increments were implemented, tested, documented, and merged via PR #74
 **Status:**
 - [x] Complete (this increment)
 
-## What I Inspected
+## What You Inspected
 
 **Files examined:**
 - `core/src/fact_store.rs` — fact store schema and indexing structure
@@ -34,7 +34,7 @@ All three increments were implemented, tested, documented, and merged via PR #74
 - `core::fact_store` — existing indexes (fact_type, source, caller, callee) and schema structure
 - Phase 2.3 roadmap item — identified "broader graph indexes" as the next actionable increment
 
-## What I Changed
+## What You Changed
 
 **Files created:**
 - `docs/reports/handoff-2026-12-07-storage-indexes.md` — this handoff document
@@ -103,7 +103,7 @@ cargo fmt --all -- --check
 - [x] Verified existing databases migrate correctly (IF NOT EXISTS)
 - [x] Confirmed no behavioral changes to existing queries
 
-## What I Learned
+## What You Learned
 
 **Surprises or discoveries:**
 - The fact store already had indexes on fact_type, source, caller, and callee — the new indexes complement these for additional filtering patterns
