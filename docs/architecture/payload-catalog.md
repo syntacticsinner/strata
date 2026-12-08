@@ -16,7 +16,7 @@ Rules:
 | --- | --- | --- | --- |
 | `strata-entities/1` | `strata concepts --export` | `strata plugin run --input`, external tools | stable |
 | `strata-facts/1` | `strata export <facts.db>` | `strata import <facts.db>` | stable (see note) |
-| `strata-semantic-file/1` | `SemanticFile` serde (`SEMANTIC_SCHEMA_VERSION`) | caches, future frontends | stable |
+| `strata-semantic-file/1` | `SemanticFile` serde (`SEMANTIC_SCHEMA_VERSION`) | `entities --cache` artifacts (`SemanticCacheEntry` adds `diagnostics`), future frontends | stable |
 | plugin protocol v1 | `strata plugin run` | plugins | stable (see `decisions/plugin-runtime.md`) |
 | CLI `--json` outputs | all `--json` commands (`plugin run` emits protocol JSON natively) | scripts, agents | **unversioned — see below** |
 

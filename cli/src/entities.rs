@@ -26,7 +26,7 @@ use strata_core::scan;
 use strata_core::semantic_model::{SemanticFile, SymbolKind, SEMANTIC_SCHEMA_VERSION};
 use strata_core::variant::Variant;
 
-use crate::concepts::semantic_file_and_diagnostics_for;
+use crate::concepts::semantic_file_and_diagnostics_cached;
 
 /// Provenance producer tag for entity-extraction facts.
 pub const PRODUCER: &str = "strata entities";
@@ -71,6 +71,7 @@ pub fn extract_entities(
     store: Option<&FactStore>,
     variant: &Variant,
     cfg: Option<&ProjectConfig>,
+    cache: Option<&strata_core::cache::ContentCache>,
 ) -> io::Result<EntitiesSummary> {
     let opts = cfg.map(|c| c.scan_options()).unwrap_or_default();
     let repo = scan::scan_repository_opts(root, &opts)?;
@@ -78,7 +79,7 @@ pub fn extract_entities(
     let mut summary = EntitiesSummary::default();
     for file in &repo.files {
         let Some((sf, diags)) =
-            semantic_file_and_diagnostics_for(&file.absolute_path, file.language)
+            semantic_file_and_diagnostics_cached(&file.absolute_path, file.language, cache)
         else {
             continue;
         };
