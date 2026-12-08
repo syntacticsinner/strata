@@ -7,14 +7,15 @@
 //! positions, comments, and formatting are excluded.
 //!
 //! Known limitations (recorded for callers):
-//! - Function *bodies* are not part of the semantic model; a change that
-//!   only alters a body is invisible. Signature (parameters + return type)
-//!   changes are detected.
+//! - `body_fingerprint` covers the symbol's whole declaration span
+//!   (signature + body) with comments masked and whitespace collapsed:
+//!   body-only changes are reported as modified, while comment- and
+//!   formatting-only edits inside the span stay invisible.
 //! - Symbol identity is `(file, kind, name)`; same-named symbols of the
 //!   same kind in one file merge.
 //! - Symbol extraction covers the implemented frontends (Rust, Python,
-//!   Go); other languages contribute file-level entities only through
-//!   build/concept records.
+//!   Go, C, JavaScript); other languages contribute file-level entities
+//!   only through build/concept records.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,19 +34,26 @@ pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
     let ctx = load_context(root)?;
     let mut snap = SemanticSnapshot::default();
 
-    // Symbols from files the language frontends can parse.
+    // Symbols from files the language frontends can parse. The source
+    // text is re-read for body fingerprints (comment-masked,
+    // whitespace-collapsed FNV-1a over each symbol's declaration span).
     for file in &ctx.repo.files {
         let Some(sf) = semantic_file_for(&file.absolute_path, file.language) else {
             continue;
         };
-        for sym in sf.symbols {
+        let source = std::fs::read_to_string(&file.absolute_path).ok();
+        let comments = sf.comments.clone();
+        for sym in &sf.symbols {
             snap.symbols.push(SymbolRecord {
                 id: format!("{}::{}:{}", file.path, sym.kind.name(), sym.name),
-                name: sym.name,
+                name: sym.name.clone(),
                 kind: sym.kind.name().to_string(),
                 file: file.path.clone(),
-                signature: sym.signature,
-                detail: sym.detail,
+                signature: sym.signature.clone(),
+                detail: sym.detail.clone(),
+                body_fingerprint: source
+                    .as_deref()
+                    .and_then(|src| body_fingerprint(src, sym, &comments)),
             });
         }
     }
@@ -117,6 +125,51 @@ pub fn diff_directories(before: &Path, after: &Path) -> io::Result<SemanticDiff>
     let before_snap = snapshot_repository(before)?;
     let after_snap = snapshot_repository(after)?;
     Ok(strata_core::diff::diff_snapshots(&before_snap, &after_snap))
+}
+
+/// FNV-1a fingerprint of a symbol's declaration span with comment bytes
+/// masked and all whitespace collapsed — stable across formatting and
+/// comment-only edits, sensitive to body changes the signature misses.
+fn body_fingerprint(
+    source: &str,
+    sym: &strata_core::semantic_model::Symbol,
+    comments: &[strata_core::semantic_model::Comment],
+) -> Option<String> {
+    let range = sym.range;
+    let text = source.get(range.start_byte..range.end_byte)?;
+    if text.is_empty() {
+        return None;
+    }
+    // Mask comment bytes intersecting the span (clamped to it).
+    let mut spans: Vec<(usize, usize)> = comments
+        .iter()
+        .map(|c| (c.range.start_byte, c.range.end_byte))
+        .filter(|(s, e)| *s < range.end_byte && *e > range.start_byte)
+        .map(|(s, e)| (s.max(range.start_byte), e.min(range.end_byte)))
+        .collect();
+    spans.sort_unstable();
+    let mut masked = String::with_capacity(text.len());
+    let mut cursor = range.start_byte;
+    for (s, e) in spans {
+        if s > cursor {
+            masked.push_str(&source[cursor..s]);
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < range.end_byte {
+        masked.push_str(&source[cursor..range.end_byte]);
+    }
+    let normalized = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(format!("{:016x}", fnv1a(normalized.as_bytes())))
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// Print a semantic diff in a stable, readable form.
@@ -219,5 +272,40 @@ mod tests {
             .changes
             .iter()
             .any(|c| { c.domain == "classification" && c.id.contains("transform_records") }));
+    }
+
+    #[test]
+    fn diff_detects_body_only_changes() {
+        // A body-only edit (same signature) is reported via the body
+        // fingerprint; comment/formatting-only edits inside the span
+        // stay invisible.
+        let base = std::env::temp_dir().join(format!("strata-diff-body-{}", std::process::id()));
+        let a = base.join("a");
+        let b = base.join("b");
+        let c = base.join("c");
+        for d in [&a, &b, &c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let src_a = "fn f() -> i32 {\n    1 // one\n}\nfn main() {}\n";
+        let src_b = "fn f() -> i32 {\n    2\n}\nfn main() {}\n";
+        // Same tokens as `a`, different comment placement/formatting.
+        let src_c = "fn f() -> i32 {\n    // moved comment\n    1\n}\nfn main() {}\n";
+        std::fs::write(a.join("main.rs"), src_a).unwrap();
+        std::fs::write(b.join("main.rs"), src_b).unwrap();
+        std::fs::write(c.join("main.rs"), src_c).unwrap();
+
+        let diff_ab = diff_directories(&a, &b).unwrap();
+        assert!(diff_ab.changes.iter().any(|c| {
+            c.kind == ChangeKind::Modified
+                && c.domain == "symbol"
+                && c.id.contains("::function:f")
+                && c.detail.contains("body changed")
+        }));
+
+        // Comment-only edit: no changes at all.
+        let diff_ac = diff_directories(&a, &c).unwrap();
+        assert!(diff_ac.changes.is_empty(), "{:?}", diff_ac.changes);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

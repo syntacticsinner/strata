@@ -7,10 +7,12 @@
 //! classifications — captured from one revision. [`diff_snapshots`]
 //! reports added, removed, and modified entities.
 //!
-//! This is deliberately *not* a text diff: positions, comments, and
-//! formatting are excluded. Function bodies are not yet part of the
-//! semantic model, so body-only changes are invisible (documented
-//! limitation; see `docs/development/implementation-roadmap.md` 1.10).
+//! This is deliberately *not* a text diff: positions and formatting are
+//! excluded. [`SymbolRecord::body_fingerprint`] captures each symbol's
+//! comment-masked, whitespace-normalized source span, so body-only
+//! changes surface as modified symbols while comment- and
+//! formatting-only edits stay invisible (see
+//! `docs/development/implementation-roadmap.md` 1.10).
 
 use std::collections::BTreeMap;
 
@@ -28,6 +30,11 @@ pub struct SymbolRecord {
     pub signature: String,
     /// Kind-specific detail (impl self type, use path, ...).
     pub detail: String,
+    /// FNV-1a fingerprint (hex) of the symbol's source span with
+    /// comments masked and whitespace collapsed — captures body-level
+    /// changes the signature does not. `None` when the source text was
+    /// unavailable at snapshot time.
+    pub body_fingerprint: Option<String>,
 }
 
 /// A build target at one revision.
@@ -216,6 +223,12 @@ pub fn diff_snapshots(before: &SemanticSnapshot, after: &SemanticSnapshot) -> Se
                     truncate(&b.detail),
                     truncate(&a.detail)
                 ));
+            }
+            // Report a body change only when nothing else differs, so a
+            // signature edit does not also read as a body edit (the
+            // fingerprint covers the whole declaration span).
+            if parts.is_empty() && b.body_fingerprint != a.body_fingerprint {
+                parts.push("body changed".to_string());
             }
             parts.join("; ")
         },
@@ -454,6 +467,7 @@ mod tests {
             file: "src/lib.rs".to_string(),
             signature: sig.to_string(),
             detail: String::new(),
+            body_fingerprint: None,
         }
     }
 
