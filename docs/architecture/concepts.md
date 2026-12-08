@@ -13,8 +13,9 @@ This document describes the concept system for representing higher-level roles, 
 - `EntityLocation`/`SourceRange` on profiles plus `query`/`QueryFilter`: concept-to-code navigation returning classifications joined with source locations and evidence
 - `core::concept_file`: versioned TOML concept definition files — `name`/`version`/`applies_to`/`min_supporting` plus `op`-tagged predicate tables mapping 1:1 onto `Predicate`; loaded via `--definitions <file-or-dir>` on `strata concepts`/`strata query`, composed additively with builtins (duplicate names are errors), with the definition path recorded in fact provenance
 - Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>] [--definitions <path>]...` and `strata query <dir> [--definitions <path>]...` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go/C/JavaScript call-graph evidence
+- Project-local concept paths via `strata.toml` `[concepts] paths = [...]` (relative to the config directory): directories of `*.toml` definitions or individual files, combined with `--definitions` paths when loading definitions for `concepts`/`query`
 
-Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery and per-concept test suites, `strata.toml`-declared concept paths, builtin override/disable, `strata diff` participation for file-defined concepts, and module/class entity coverage. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
+Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery and per-concept test suites, builtin override/disable, `strata diff` participation for file-defined concepts, and module/class entity coverage. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
 ## Overview
 

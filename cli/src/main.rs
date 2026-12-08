@@ -1652,6 +1652,10 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
+            let cfg = discover_config(Path::new(&path));
+            if let Some(cfg) = &cfg {
+                definition_paths.extend(cfg.concept_definition_paths());
+            }
             let definitions = match concepts::load_definitions(&definition_paths) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1659,7 +1663,6 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "concepts") {
                 return ExitCode::SUCCESS;
             }
@@ -1753,6 +1756,9 @@ fn main() -> ExitCode {
                     },
                     _ => usage(),
                 }
+            }
+            if let Some(cfg) = discover_config(Path::new(&path)) {
+                definition_paths.extend(cfg.concept_definition_paths());
             }
             let definitions = match concepts::load_definitions(&definition_paths) {
                 Ok(d) => d,

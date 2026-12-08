@@ -124,6 +124,10 @@ pub struct ProjectConfig {
     /// `[scan] generated_dirs` patterns, verbatim: gitignore-style globs
     /// marking matching files as generated.
     pub scan_generated_dirs: Vec<String>,
+    /// `[concepts] paths` entries, verbatim: directories (or files)
+    /// containing project-local concept definition files, relative to
+    /// the config's directory unless absolute. Project configs only.
+    pub concept_paths: Vec<String>,
     /// `[analysis] default_variant`, already validated.
     pub analysis_default_variant: Option<Variant>,
     /// `[analysis] enabled` engine whitelist, verbatim. `None` means all
@@ -301,6 +305,32 @@ impl ProjectConfig {
             }
         }
 
+        let mut concept_paths = Vec::new();
+        if let Some(concepts) = table.get("concepts") {
+            let concepts = concepts
+                .as_table()
+                .ok_or_else(|| ConfigError::Parse("[concepts] must be a table".into()))?;
+            for key in concepts.keys() {
+                if key != "paths" {
+                    warnings.push(format!("unknown [concepts] key '{key}' (ignored)"));
+                }
+            }
+            if let Some(v) = concepts.get("paths") {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| ConfigError::Parse("concepts.paths must be an array".into()))?;
+                for item in arr {
+                    concept_paths.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                ConfigError::Parse("concepts.paths entries must be strings".into())
+                            })?
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
         let mut analysis_default_variant = None;
         let mut analysis_enabled = None;
         if let Some(analysis) = table.get("analysis") {
@@ -369,6 +399,7 @@ impl ProjectConfig {
             scan_include_generated,
             scan_include_generated_set,
             scan_generated_dirs,
+            concept_paths,
             analysis_default_variant,
             analysis_enabled,
             warnings,
@@ -405,6 +436,23 @@ impl ProjectConfig {
     /// themselves (e.g. [`crate::scan::scan_repository_filtered`]).
     pub fn matcher(&self) -> &Gitignore {
         &self.matcher
+    }
+
+    /// Resolve `[concepts] paths` to filesystem paths: absolute entries
+    /// pass through; relative entries resolve against the config's
+    /// directory (`root`).
+    pub fn concept_definition_paths(&self) -> Vec<PathBuf> {
+        self.concept_paths
+            .iter()
+            .map(|p| {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.root.join(pb)
+                }
+            })
+            .collect()
     }
 
     /// The compiled matcher for `[scan] generated_dirs` patterns.
@@ -490,6 +538,7 @@ impl ProjectConfig {
             scan_include_generated: true,
             scan_include_generated_set: false,
             scan_generated_dirs: Vec::new(),
+            concept_paths: Vec::new(),
             analysis_default_variant: self.analysis_default_variant.clone(),
             analysis_enabled: self.analysis_enabled.clone(),
             warnings,
@@ -546,6 +595,11 @@ fn global_scope_warnings(g: &ProjectConfig, label: &str) -> Vec<String> {
     if !g.scan_generated_dirs.is_empty() {
         out.push(format!(
             "{label}: [scan] generated_dirs applies only to project configs (ignored)"
+        ));
+    }
+    if !g.concept_paths.is_empty() {
+        out.push(format!(
+            "{label}: [concepts] paths applies only to project configs (ignored)"
         ));
     }
     out
@@ -782,6 +836,32 @@ default_variant = { platform = "linux", build_type = "debug", features = ["serde
         write_config(&root, "[scan]\ninclude_generated = \"yes\"\n");
         assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
         write_config(&root, "[scan]\ngenerated_dirs = \"out/\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_concepts_paths() {
+        let root = temp_dir("concepts");
+        write_config(
+            &root,
+            "schema_version = 1\n\n[concepts]\npaths = [\"concepts/\", \"/abs/defs\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(
+            cfg.concept_paths,
+            vec!["concepts/".to_string(), "/abs/defs".to_string()]
+        );
+        let resolved = cfg.concept_definition_paths();
+        assert_eq!(resolved[0], root.join("concepts/"));
+        assert_eq!(resolved[1], PathBuf::from("/abs/defs"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_concepts_paths_type() {
+        let root = temp_dir("concepts-bad");
+        write_config(&root, "[concepts]\npaths = \"defs/\"\n");
         assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
