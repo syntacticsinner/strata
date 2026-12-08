@@ -344,6 +344,17 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// An unreachable-block analysis result: a basic block no path
+    /// from the function entry reaches.
+    UnreachableBlock {
+        /// Analysis that produced this fact (e.g., "unreachable-blocks").
+        analysis: String,
+        /// Function containing the block.
+        function: String,
+        /// Block index within the function CFG.
+        block: usize,
+        provenance: Provenance,
+    },
     /// A constant-propagation result: a variable use whose value is a
     /// single known constant on every path reaching it.
     ConstantPropagation {
@@ -882,6 +893,21 @@ impl FactStore {
                     "function": function,
                     "variable": variable,
                     "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::UnreachableBlock {
+                analysis,
+                function,
+                block,
+                provenance,
+            } => (
+                "unreachable_block",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "block": block
                 })
                 .to_string(),
                 provenance,
@@ -1713,6 +1739,22 @@ impl FactStore {
                     col: value["position"]["col"]
                         .as_u64()
                         .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "unreachable_block" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse unreachable_block fact: {}", e))?;
+                Ok(Fact::UnreachableBlock {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    block: value["block"].as_u64().ok_or("missing block")? as usize,
                     provenance,
                 })
             }
