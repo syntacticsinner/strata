@@ -481,3 +481,35 @@ fn js_dataflow_and_concepts_cover_fixture() {
     assert!(render.calls.iter().any(|c| c == "transformRecord"));
     assert!(render.calls.iter().any(|c| c == "decorate"));
 }
+
+#[test]
+fn constant_propagation_reports_literal_and_copy_uses() {
+    use std::path::PathBuf;
+    use strata_core::dataflow::{constant_propagation, ConstValue};
+    use strata_frontends::js::cfg::function_graphs;
+    use strata_frontends::js::JsFile;
+
+    let file = JsFile::parse_str(
+        PathBuf::from("t.js"),
+        "function f(c) {\n\
+         \tconst x = 5;\n\
+         \tlet y = x;\n\
+         \tlet z = x + 1;\n\
+         \tif (c) { y = 5; } else { y = 5; }\n\
+         \treturn x + y + z;\n\
+         }\n"
+        .to_string(),
+    );
+    let graphs = function_graphs(&file);
+    let g = graphs.iter().find(|g| g.name == "f").unwrap();
+    let facts = constant_propagation(g);
+    let by_var: std::collections::HashMap<&str, &ConstValue> = facts
+        .iter()
+        .map(|f| (f.variable.as_str(), &f.value))
+        .collect();
+    // x is 5 everywhere; y converges to 5 on both branches; z is
+    // overdefined (`x + 1` is not evaluated).
+    assert_eq!(by_var.get("x"), Some(&&ConstValue::Int(5)));
+    assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
+    assert!(!by_var.contains_key("z"));
+}

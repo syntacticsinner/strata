@@ -5,8 +5,8 @@
 //! - A language-agnostic CFG representation (`FunctionGraph`) that
 //!   frontends produce from function bodies
 //! - Data-flow analyses: `reaching_definitions`, `liveness`,
-//!   `dead_stores`, `use_def_chains`, `available_variables`, and
-//!   `available_definitions`
+//!   `dead_stores`, `use_def_chains`, `available_variables`,
+//!   `available_definitions`, and `constant_propagation`
 //!
 //! The CFG is a standard basic-block graph: each block holds an ordered
 //! list of statements, each statement records variable uses (observed
@@ -38,6 +38,7 @@ pub const ANALYSES: &[&str] = &[
     "use-def-chains",
     "available-variables",
     "available-definitions",
+    "constant-propagation",
 ];
 
 /// A source position: zero-based row and column.
@@ -52,6 +53,43 @@ pub struct SourcePos {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub usize);
 
+/// A compile-time constant a definition may assign.
+///
+/// Frontends populate [`Definition::value`] only for right-hand sides
+/// they can summarize syntactically: literals become
+/// [`DefValue::Const`], bare identifier references become
+/// [`DefValue::Var`] (enabling copy propagation), and everything else
+/// is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConstValue {
+    /// Integer literal.
+    Int(i64),
+    /// Boolean literal.
+    Bool(bool),
+    /// String/character literal (quotes stripped, escapes unprocessed).
+    Str(String),
+}
+
+impl std::fmt::Display for ConstValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConstValue::Int(i) => write!(f, "{i}"),
+            ConstValue::Bool(b) => write!(f, "{b}"),
+            ConstValue::Str(s) => write!(f, "{s:?}"),
+        }
+    }
+}
+
+/// The summarized right-hand side of a definition, when the frontend
+/// could determine it syntactically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefValue {
+    /// The definition assigns a literal constant.
+    Const(ConstValue),
+    /// The definition copies another variable (`x = y`).
+    Var(String),
+}
+
 /// A variable definition at a program point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
@@ -60,6 +98,12 @@ pub struct Definition {
     pub variable: String,
     /// Where the definition occurs.
     pub pos: SourcePos,
+    /// Summarized assigned value, when the frontend could determine it
+    /// (`let x = 5` → `Const(Int(5))`, `x = y` → `Var("y")`). `None`
+    /// means "assigned something not summarizable" — parameters,
+    /// destructuring bindings, call results, and arithmetic all land
+    /// here.
+    pub value: Option<DefValue>,
 }
 
 /// A variable use at a program point.
@@ -662,6 +706,163 @@ pub fn available_definitions(func: &FunctionGraph) -> Vec<BlockAvailableDefs> {
         .collect()
 }
 
+/// A constant-propagation result: a variable use whose value is a
+/// single known constant on every path reaching it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstantFact {
+    /// Function the result belongs to.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// The constant value the variable holds at the use.
+    pub value: ConstValue,
+}
+
+/// Per-variable lattice for constant propagation. `Const` is a known
+/// constant; `Overdefined` means the variable is not a single constant
+/// on every path (it varies, is undefined, or was assigned a
+/// non-summarizable expression). Variables absent from an environment
+/// are the top element (no information) and act as the meet identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConstLat {
+    Const(ConstValue),
+    Overdefined,
+}
+
+impl ConstLat {
+    /// Lattice meet: equal constants keep the constant, everything
+    /// else collapses to `Overdefined`.
+    fn meet(&self, other: &ConstLat) -> ConstLat {
+        match (self, other) {
+            (ConstLat::Const(a), ConstLat::Const(b)) if a == b => ConstLat::Const(a.clone()),
+            _ => ConstLat::Overdefined,
+        }
+    }
+}
+
+/// Evaluate a definition's summarized value against the incoming
+/// environment. Definitions without a summarized value
+/// ([`Definition::value`] `None`) are `Overdefined`: the variable was
+/// assigned something that is not a known constant.
+fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) -> ConstLat {
+    match &def.value {
+        Some(DefValue::Const(c)) => ConstLat::Const(c.clone()),
+        Some(DefValue::Var(u)) => match env.get(u) {
+            Some(ConstLat::Const(c)) => ConstLat::Const(c.clone()),
+            _ => ConstLat::Overdefined,
+        },
+        // `env.get` returns `Option<&ConstLat>`; `Const` copies through,
+        // `Overdefined` and absent (undefined on this path) do not.
+        None => ConstLat::Overdefined,
+    }
+}
+
+/// Run constant propagation over a function CFG.
+///
+/// Forward must-analysis over the per-variable lattice
+/// {constant, overdefined} (variables absent from an environment are
+/// the top/unknown element): `in[b]` is the meet of
+/// predecessors' `out` environments; each statement's uses are
+/// observed against the pre-statement environment (matching the
+/// [`Statement`] contract) and each definition updates its variable
+/// via [`const_transfer`]. Only uses whose variable is `Const` on
+/// every reaching path are reported.
+///
+/// This is deliberately syntactic: it propagates literal constants
+/// and bare-variable copies recorded by the frontend in
+/// [`Definition::value`]. It does not evaluate arithmetic, Boolean
+/// operators, or comparisons, does not fold branches, and treats any
+/// non-summarizable assignment as `Overdefined`.
+pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
+    // predecessors
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    // Blocks unreachable from the entry never execute: exclude them
+    // from the fixpoint and the result pass so their environments
+    // cannot pollute reachable joins.
+    let mut reachable = vec![false; func.blocks.len()];
+    let mut worklist = vec![func.entry];
+    reachable[func.entry] = true;
+    while let Some(b) = worklist.pop() {
+        for &s in &func.blocks[b].successors {
+            if s < reachable.len() && !reachable[s] {
+                reachable[s] = true;
+                worklist.push(s);
+            }
+        }
+    }
+
+    // in[b] / out[b]: variable -> lattice value
+    let mut ins: Vec<HashMap<String, ConstLat>> = vec![HashMap::new(); func.blocks.len()];
+    let mut outs: Vec<HashMap<String, ConstLat>> = vec![HashMap::new(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            if !reachable[block.id] {
+                continue;
+            }
+            let mut new_in: HashMap<String, ConstLat> = HashMap::new();
+            for &p in &preds[block.id] {
+                for (var, val) in &outs[p] {
+                    new_in
+                        .entry(var.clone())
+                        .and_modify(|e| *e = e.meet(val))
+                        .or_insert_with(|| val.clone());
+                }
+            }
+            let mut new_out = new_in.clone();
+            for stmt in &block.statements {
+                for def in &stmt.defs {
+                    new_out.insert(def.variable.clone(), const_transfer(def, &new_out));
+                }
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    // Result pass: replay each reachable block, recording uses whose
+    // variable is a known constant.
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut env = ins[block.id].clone();
+        for stmt in &block.statements {
+            for u in &stmt.uses {
+                if let Some(ConstLat::Const(c)) = env.get(&u.variable) {
+                    results.push(ConstantFact {
+                        function: func.name.clone(),
+                        variable: u.variable.clone(),
+                        use_pos: u.pos,
+                        value: c.clone(),
+                    });
+                }
+            }
+            for def in &stmt.defs {
+                env.insert(def.variable.clone(), const_transfer(def, &env));
+            }
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +876,7 @@ mod tests {
             id: DefId(id),
             variable: var.to_string(),
             pos: pos(row),
+            value: None,
         }
     }
 
@@ -1512,5 +1714,200 @@ mod tests {
         // (the zero-iteration path never defines it).
         assert_eq!(exit.available_in.len(), 1);
         assert_eq!(exit.available_in[0].variable, "a");
+    }
+
+    fn def_val(id: usize, var: &str, row: usize, value: Option<DefValue>) -> Definition {
+        Definition {
+            id: DefId(id),
+            variable: var.to_string(),
+            pos: pos(row),
+            value,
+        }
+    }
+
+    #[test]
+    fn const_prop_straight_line_constants_and_copies() {
+        // x = 5; y = x; use x, y -> both Const(5)
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    ),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "y", 1, Some(DefValue::Var("x".into())))],
+                    ),
+                    stmt(vec![use_("x", 2), use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let facts = constant_propagation(&func);
+        assert_eq!(facts.len(), 2);
+        assert!(facts.iter().all(|f| f.value == ConstValue::Int(5)));
+    }
+
+    #[test]
+    fn const_prop_join_of_differing_constants_is_overdefined() {
+        // if c { x = 1 } else { x = 2 }; use x -> no fact
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![use_("c", 0)], vec![])],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(1))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            2,
+                            Some(DefValue::Const(ConstValue::Int(2))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(constant_propagation(&func).is_empty());
+    }
+
+    #[test]
+    fn const_prop_same_constant_on_all_paths_survives() {
+        // if c { x = 7 } else { x = 7 }; use x -> Const(7)
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![use_("c", 0)], vec![])],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(7))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            2,
+                            Some(DefValue::Const(ConstValue::Int(7))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let facts = constant_propagation(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].value, ConstValue::Int(7));
+    }
+
+    #[test]
+    fn const_prop_unsummarized_def_is_overdefined() {
+        // x = f() (value None); use x -> no fact
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![use_("g", 0)], vec![def_val(1, "x", 0, None)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+        };
+        assert!(constant_propagation(&func).is_empty());
+    }
+
+    #[test]
+    fn const_prop_unreachable_block_ignored() {
+        // Block 1 is unreachable; its x = 9 must not leak into block 2.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![
+                        stmt(
+                            vec![],
+                            vec![def_val(
+                                1,
+                                "x",
+                                1,
+                                Some(DefValue::Const(ConstValue::Int(9))),
+                            )],
+                        ),
+                        stmt(vec![use_("x", 2)], vec![]),
+                    ],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(constant_propagation(&func).is_empty());
     }
 }

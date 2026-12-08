@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use strata_core::dataflow::{
-    available_definitions, available_variables, dead_stores, liveness, reaching_definitions,
-    use_def_chains,
+    available_definitions, available_variables, constant_propagation, dead_stores, liveness,
+    reaching_definitions, use_def_chains,
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -46,7 +46,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions] [--variant JSON]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|constant-propagation] [--variant JSON]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -736,6 +736,9 @@ fn main() -> ExitCode {
                         Some("available-definitions") => {
                             analysis = "available-definitions".to_string()
                         }
+                        Some("constant-propagation") => {
+                            analysis = "constant-propagation".to_string()
+                        }
                         _ => usage(),
                     },
                     _ => usage(),
@@ -1091,6 +1094,44 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("{} blocks with available definitions", total);
+            } else if analysis == "constant-propagation" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let facts = constant_propagation(graph);
+                    if facts.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for f in &facts {
+                        total += 1;
+                        println!(
+                            "  use '{}' at {}:{} = {}",
+                            f.variable,
+                            f.use_pos.row + 1,
+                            f.use_pos.col,
+                            f.value
+                        );
+                        if let Some(s) = &store {
+                            let fact = Fact::ConstantPropagation {
+                                analysis: analysis.clone(),
+                                function: f.function.clone(),
+                                variable: f.variable.clone(),
+                                use_row: f.use_pos.row,
+                                use_col: f.use_pos.col,
+                                value: f.value.to_string(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{} constant uses", total);
             } else {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
