@@ -18,7 +18,7 @@ Rules:
 | `strata-facts/1` | `strata export <facts.db>` | `strata import <facts.db>` | stable (see note) |
 | `strata-semantic-file/1` | `SemanticFile` serde (`SEMANTIC_SCHEMA_VERSION`) | caches, future frontends | stable |
 | plugin protocol v1 | `strata plugin run` | plugins | stable (see `decisions/plugin-runtime.md`) |
-| CLI `--json` outputs | all `--json` commands except `plugin run` | scripts, agents | **unversioned — see below** |
+| CLI `--json` outputs | all `--json` commands (`plugin run` emits protocol JSON natively) | scripts, agents | **unversioned — see below** |
 
 ## `strata-entities/1`
 
@@ -106,9 +106,12 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `concepts`: the `strata-entities/1` document (versioned)
 - `query`: `{results: [{classification, location, source}]}`
 
-These are candidates for `strata-cli-output/1` envelopes once G1
-coverage is complete (`plugin run` output still pending). Until then
-treat field names as semi-stable.
+`strata plugin run` needs no `--json` flag: stdout is already the
+plugin's protocol-v1 `output` value (arbitrary JSON, schema-validated
+against the manifest's command spec when declared); failures are
+reported on stderr with a non-zero exit code. 2G/G1 coverage is
+otherwise complete. Until envelopes land, treat the field names above
+as semi-stable.
 
 ## Reserved / planned
 
