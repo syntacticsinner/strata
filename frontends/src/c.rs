@@ -27,8 +27,10 @@
 //!   (function pointers, parenthesized expressions) record their trimmed
 //!   source text as a path. `sizeof`/`alignof` are distinct node kinds and
 //!   are not recorded as calls.
-//! - `imports` covers `#include`/`#include_next` directives; `module` is
-//!   the unquoted header path whether written `"..."` or `<...>`.
+//! - `imports` covers `#include` directives (`#include_next` parses as
+//!   `preproc_call` and is reported as an unsupported construct in
+//!   `SemanticFile::diagnostics` instead); `module` is the unquoted
+//!   header path whether written `"..."` or `<...>`.
 //! - Preprocessor conditionals (`#if`, `#ifdef`, `#ifndef`, `#elif`,
 //!   `#else`) are not evaluated during parsing — all branches parse
 //!   unconditionally — but [`preproc::variant_for`] derives a
@@ -161,6 +163,43 @@ impl CFile {
         out
     }
 
+    /// Diagnostics for constructs the frontend recognizes but does not
+    /// model (roadmap 2A/A4, B5): `#include_next` directives parse as
+    /// `preproc_call` (not `preproc_include`), so they are neither
+    /// recorded as imports nor resolved — consumers should treat the
+    /// include closure as incomplete where they appear.
+    fn unsupported_construct_diagnostics(&self) -> Vec<strata_core::diagnostics::Diagnostic> {
+        use strata_core::diagnostics::{Diagnostic, DiagnosticKind, Severity};
+        let mut out = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "preproc_call"
+                && node
+                    .child_by_field_name("directive")
+                    .is_some_and(|d| node_text(&d, &self.source).trim() == "#include_next")
+            {
+                let r = range_of(&node);
+                out.push(Diagnostic {
+                    kind: DiagnosticKind::UnsupportedConstruct,
+                    severity: Severity::Unknown,
+                    message: "#include_next is not modeled: not recorded as an import and not resolved by the C project layer".to_string(),
+                    file: self.path.display().to_string(),
+                    row: r.start_row,
+                    col: r.start_col,
+                    end_row: Some(r.end_row),
+                    end_col: Some(r.end_col),
+                    snippet: None,
+                    producer: "c".to_string(),
+                });
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
     /// Lower this file into the canonical [`SemanticFile`] semantic model:
     /// symbols, imports, call sites, comments, and derived documentation.
     pub fn semantic_model(&self) -> SemanticFile {
@@ -183,7 +222,11 @@ impl CFile {
             file_doc,
             symbol_docs,
             extensions,
-            diagnostics: self.diagnostics(),
+            diagnostics: {
+                let mut d = self.diagnostics();
+                d.extend(self.unsupported_construct_diagnostics());
+                d
+            },
         }
     }
 
@@ -985,5 +1028,26 @@ mod tests {
         assert_eq!(model.file_doc, "File docs.\nAdd sums.");
         let add_idx = model.symbols.iter().position(|s| s.name == "add").unwrap();
         assert_eq!(model.symbol_docs[add_idx].as_deref(), Some("Add sums."));
+    }
+
+    #[test]
+    fn semantic_model_reports_include_next_as_unsupported() {
+        let src = "#include_next <foo.h>\nint f(void) { return 0; }\n";
+        let f = CFile::parse_str(PathBuf::from("t.c"), src.to_string());
+        let model = f.semantic_model();
+        assert!(model
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == strata_core::diagnostics::DiagnosticKind::UnsupportedConstruct));
+        // Ordinary includes produce no unsupported-construct diagnostics.
+        let f = CFile::parse_str(
+            PathBuf::from("t.c"),
+            "#include <stdio.h>\nint f(void) { return 0; }\n".to_string(),
+        );
+        assert!(!f
+            .semantic_model()
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == strata_core::diagnostics::DiagnosticKind::UnsupportedConstruct));
     }
 }

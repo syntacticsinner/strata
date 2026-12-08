@@ -237,8 +237,9 @@ Suggested additions, in order of value:
 
 Landed: items 1 (`schema_version`, now 2), 2 (`Symbol.container` +
 `qualified_name()`), 5 (`extensions` map), and 6 (`SemanticFile.
-diagnostics` carrying frontend `Diagnostic`s — the
-`UnsupportedConstruct` kind exists but no frontend emits it yet).
+diagnostics` carrying frontend `Diagnostic`s; the C frontend emits
+`UnsupportedConstruct` for `#include_next` — other frontends do not
+yet emit that kind).
 Item 3 is partially landed: `SemanticFile::references()` derives the
 declaration/reference view and `CallEdge.candidates` records
 same-name target hints on unresolved edges, persisted as

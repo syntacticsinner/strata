@@ -89,8 +89,11 @@ types, inline `mod` names, enclosing function names) matching
 
 `SemanticFile.diagnostics` (added 2026-12-08, roadmap 2A/A4, schema
 version 2) carries the frontend's structured
-`core::diagnostics::Diagnostic`s (parse errors, missing tokens;
-`UnsupportedConstruct` is reserved for frontend-emitted cases).
+`core::diagnostics::Diagnostic`s (parse errors, missing tokens). The
+C frontend is the first to emit `UnsupportedConstruct`: `#include_next`
+directives (which parse as `preproc_call`, outside `imports()`)
+produce an `Unknown`-severity diagnostic since they are neither
+recorded nor resolved.
 `SemanticFile::references()` derives the declaration-vs-reference
 view: `Reference{kind: call|import, text, range}` records for every
 call site and import in source order. Resolution and unresolved-target
