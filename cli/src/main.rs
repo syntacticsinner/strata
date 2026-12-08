@@ -1720,14 +1720,32 @@ fn main() -> ExitCode {
                             }
                             for e in &entries {
                                 match &e.manifest {
-                                    Ok(m) => println!(
-                                        "{:<24} {:<8} protocol {}  {} -> {}",
-                                        m.name,
-                                        m.version,
-                                        m.protocol,
-                                        e.dir.display(),
-                                        m.command.join(" ")
-                                    ),
+                                    Ok(m) => {
+                                        println!(
+                                            "{:<24} {:<8} protocol {}  {} -> {}",
+                                            m.name,
+                                            m.version,
+                                            m.protocol,
+                                            e.dir.display(),
+                                            m.command.join(" ")
+                                        );
+                                        if let Some(d) = &m.description {
+                                            println!("    {d}");
+                                        }
+                                        for (cmd, spec) in &m.commands {
+                                            let mut line = format!("    command {cmd}");
+                                            if let Some(d) = &spec.description {
+                                                line.push_str(&format!(": {d}"));
+                                            }
+                                            if spec.input.is_some() {
+                                                line.push_str(" [input schema]");
+                                            }
+                                            if spec.output.is_some() {
+                                                line.push_str(" [output schema]");
+                                            }
+                                            println!("{line}");
+                                        }
+                                    }
                                     Err(err) => {
                                         println!("{}  INVALID: {}", e.dir.display(), err)
                                     }

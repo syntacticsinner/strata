@@ -65,9 +65,16 @@ Rules:
 - `protocol` must equal `PROTOCOL_VERSION` (1) in both directions;
   mismatches are errors, not silent degradation.
 - `command` is a manifest-declared capability; the host does not
-  interpret `input`/`output` payloads — they are opaque JSON owned by
-  the command's definition. This keeps the runtime stable while command
-  schemas evolve.
+  interpret `input`/`output` payloads beyond optional schema checks —
+  they are JSON owned by the command's definition. This keeps the
+  runtime stable while command schemas evolve.
+- Manifests may declare per-command specs under `[commands.<name>]`
+  (added 2026-12-08): `description`, plus `input`/`output` schemas in a
+  documented JSON-Schema subset (`type`, `required`, `properties`,
+  `items`, `enum`; additional properties allowed). The host validates
+  the request `input` before spawning and the response `output` before
+  returning it; violations are protocol errors. Spec names must be a
+  subset of `capabilities` when `capabilities` is non-empty.
 - Exactly one request and one response per invocation; no streaming in
   v1.
 
@@ -120,10 +127,9 @@ Rules:
   protocol; "sandboxing" is isolation + timeout, not a security
   boundary against a malicious plugin reading the user's files — v1
   plugins are trusted-local-code, documented as such.
-- `input`/`output` schemas are deliberately unspecified at the runtime
-  layer; command-level schemas (e.g. a `facts` command carrying
-  serialized entities) are defined by the commands that need them, not
-  by this decision.
+- `input`/`output` payload semantics remain command-defined; the
+  manifest schema subset covers shape checking only (no references,
+  composition, or format assertions).
 
 ## Evidence or research links
 

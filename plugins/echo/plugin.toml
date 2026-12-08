@@ -4,3 +4,12 @@ protocol = 1
 command = ["python3", "echo.py"]
 description = "Example Strata plugin: protocol liveness check and JSON echo"
 capabilities = ["ping", "echo"]
+
+[commands.ping]
+description = "Liveness check; input must carry a token"
+input = { type = "object", required = ["token"] }
+output = { type = "object", required = ["pong"], properties = { pong = { type = "boolean" } } }
+
+[commands.echo]
+description = "Echo the request input back under the 'echo' key"
+output = { type = "object", required = ["echo"] }
