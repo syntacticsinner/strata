@@ -18,7 +18,7 @@ Rules:
 | `strata-facts/1` | `strata export <facts.db>` | `strata import <facts.db>` | stable (see note) |
 | `strata-semantic-file/1` | `SemanticFile` serde (`SEMANTIC_SCHEMA_VERSION`) | caches, future frontends | stable |
 | plugin protocol v1 | `strata plugin run` | plugins | stable (see `decisions/plugin-runtime.md`) |
-| CLI `--json` outputs | `versions`, `symbols`, `calls`, `diff` | scripts, agents | **unversioned — see below** |
+| CLI `--json` outputs | all `--json` commands except `plugin run` | scripts, agents | **unversioned — see below** |
 
 ## `strata-entities/1`
 
@@ -79,7 +79,9 @@ it; caches and (future) A4 extension payloads key off it.
 `strata scan --json`, `strata calls --json`,
 `strata callers`/`callees --json`, `strata concepts --json`,
 `strata query --json`, `strata diff --json`, `strata entities --json`,
-`strata plugin list --json`, and the build-model commands
+`strata plugin list --json`, `strata config --json`,
+`strata confirm --json`, `strata overrides --json`,
+`strata dataflow --json`, and the build-model commands
 (`build`/`cargo`/`cmake`/`meson`/`package`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
 
@@ -90,6 +92,14 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `entities`: `{root, db, files, entities, symbols, imports, calls}`
 - `callers`/`callees`: `{db, entity, direction, edges}`
 - `plugin list`: `{dir, plugins: [{dir, manifest | error}]}`
+- `config`: the serialized `ProjectConfig` (compiled matchers omitted)
+- `confirm`: `{db, concept, entity, verdict, note}` acknowledgement
+- `overrides`: `{db, overrides: [{concept, entity, verdict, note}]}`
+- `dataflow`: `{file, analysis, total, functions: [{function, results}]}`
+  where `results` are the serialized per-analysis result structs
+  (`ReachingDefinition`, `UseDefChain`, `DeadStore`, `BlockLiveness`,
+  `BlockAvailable`, `BlockAvailableDefs`, `BlockAvailableExprs`,
+  `ConstantFact`, `UnusedVariable`, `UnreachableBlock`)
 - build models: the serialized model verbatim (`BuildModel`,
   `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel` — all derive
   `serde::Serialize`)
@@ -97,9 +107,8 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `query`: `{results: [{classification, location, source}]}`
 
 These are candidates for `strata-cli-output/1` envelopes once G1
-coverage is complete (`dataflow` results, `plugin run`, `config`, and
-`overrides`/`confirm` listing still pending). Until then treat field
-names as semi-stable.
+coverage is complete (`plugin run` output still pending). Until then
+treat field names as semi-stable.
 
 ## Reserved / planned
 
