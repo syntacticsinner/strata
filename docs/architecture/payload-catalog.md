@@ -76,22 +76,35 @@ it; caches and (future) A4 extension payloads key off it.
 ## CLI `--json` outputs (unversioned)
 
 `strata versions --json`, `strata symbols --json`,
-`strata calls --json`, and `strata diff --json` emit structured JSON
-but carry **no `schema` marker yet**. Shapes:
+`strata scan --json`, `strata calls --json`,
+`strata callers`/`callees --json`, `strata concepts --json`,
+`strata query --json`, `strata diff --json`, `strata entities --json`,
+`strata plugin list --json`, and the build-model commands
+(`build`/`cargo`/`cmake`/`meson`/`package`/`generated --json`) emit
+structured JSON but carry **no `schema` marker yet**. Shapes:
 
 - `versions`: `[{name, version, kind, source}]`
 - `symbols`: `{file, has_error, symbols: [Symbol]}`
 - `calls`: `{root, callers_of, graph: CallGraph}`
 - `diff`: `{from, to, diff: SemanticDiff}`
+- `entities`: `{root, db, files, entities, symbols, imports, calls}`
+- `callers`/`callees`: `{db, entity, direction, edges}`
+- `plugin list`: `{dir, plugins: [{dir, manifest | error}]}`
+- build models: the serialized model verbatim (`BuildModel`,
+  `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel` — all derive
+  `serde::Serialize`)
+- `concepts`: the `strata-entities/1` document (versioned)
+- `query`: `{results: [{classification, location, source}]}`
 
 These are candidates for `strata-cli-output/1` envelopes once G1
-coverage is complete (scan, dataflow, concepts/query, build models,
-plugin run/list still pending). Until then treat field names as
-semi-stable.
+coverage is complete (`dataflow` results, `plugin run`, `config`, and
+`overrides`/`confirm` listing still pending). Until then treat field
+names as semi-stable.
 
 ## Reserved / planned
 
 - `strata-query-result/1` — structured `strata query` output (G1).
 - `strata-diagnostics/1` — parse/unsupported-construct diagnostics (E3).
-- `strata-build-model/1` — `strata build`/`cargo`/`cmake`/`meson`/
-  `package` model output (G1).
+- `strata-build-model/1` — reserved name for a future versioned envelope
+  around the build-model `--json` output (currently the raw serialized
+  model).

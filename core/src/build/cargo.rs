@@ -38,13 +38,14 @@
 //! faster than this parser, and partial models are more useful than hard
 //! failures. Fields that *are* modeled but malformed produce an error.
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// A Cargo build target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CargoTarget {
     pub kind: TargetKind,
     pub name: String,
@@ -56,7 +57,7 @@ pub struct CargoTarget {
 }
 
 /// Kind of Cargo target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum TargetKind {
     Lib,
     Bin,
@@ -78,7 +79,7 @@ impl TargetKind {
 }
 
 /// Which dependency table a dependency came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum DepKind {
     Normal,
     Dev,
@@ -96,7 +97,7 @@ impl DepKind {
 }
 
 /// Where a dependency is sourced from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DepSource {
     /// crates.io version requirement (the `version` field).
     Registry(String),
@@ -110,7 +111,7 @@ pub enum DepSource {
 }
 
 /// A single dependency entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Dependency {
     /// Dependency key — the local name the crate is imported under.
     pub name: String,
@@ -142,7 +143,7 @@ pub struct Dependency {
 }
 
 /// A `[patch.<registry>]` entry overriding where a dependency resolves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Patch {
     /// Registry being patched (`crates-io` or a registry URL).
     pub registry: String,
@@ -153,7 +154,7 @@ pub struct Patch {
 }
 
 /// Parsed Cargo manifest.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CargoModel {
     pub manifest: PathBuf,
     /// `[package]` name and version, when present.

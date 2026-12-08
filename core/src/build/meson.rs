@@ -42,13 +42,14 @@
 //!   `summary()`, `message()`, `warning()`, `error()`, `assert()`,
 //!   `vcs_tag()`, etc.) are ignored.
 
+use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// A parsed Meson option declaration from `meson_options.txt`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MesonOption {
     /// Option name.
     pub name: String,
@@ -62,7 +63,7 @@ pub struct MesonOption {
 }
 
 /// The kind of a Meson build target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum MesonTargetKind {
     /// `executable()`.
     Executable,
@@ -96,7 +97,7 @@ impl MesonTargetKind {
 }
 
 /// A build target declared in a `meson.build` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MesonTarget {
     /// Target name (first positional argument).
     pub name: String,
@@ -118,7 +119,7 @@ pub struct MesonTarget {
 }
 
 /// The parsed Meson build model.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MesonModel {
     /// The entry `meson.build` path.
     pub manifest: PathBuf,

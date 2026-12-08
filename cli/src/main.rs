@@ -41,15 +41,17 @@ fn usage() -> ! {
     eprintln!("commands:");
     eprintln!("  scan <path> [--json]        scan a repository and print a file inventory");
     eprintln!("  config <dir>             show the discovered strata.toml project config");
-    eprintln!("  build <makefile> [--set K=V]...");
+    eprintln!("  build <makefile> [--set K=V]... [--json]");
     eprintln!("                           parse a Makefile and print the build model");
-    eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
-    eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
-    eprintln!("  meson <meson.build>       parse a meson.build and print the build model");
-    eprintln!("  package <package.json|dir>  parse an npm package.json and print the build model");
+    eprintln!("  cargo <manifest.toml> [--json]  parse a Cargo manifest and print the build model");
+    eprintln!(
+        "  cmake <CMakeLists.txt> [--json]  parse a CMakeLists.txt and print the build model"
+    );
+    eprintln!("  meson <meson.build> [--json]  parse a meson.build and print the build model");
+    eprintln!("  package <package.json|dir> [--json]  parse an npm package.json and print the build model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           detect declared language/toolchain versions");
-    eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
+    eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>]"
@@ -98,6 +100,21 @@ fn parse_variant_arg(value: Option<String>) -> Result<Variant, ()> {
 fn variant_arg_error() -> ExitCode {
     eprintln!("error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'");
     ExitCode::FAILURE
+}
+
+/// Print a parsed build model as pretty JSON (`--json` on the
+/// build-model commands).
+fn print_model_json<T: serde::Serialize>(model: &T) -> ExitCode {
+    match serde_json::to_string_pretty(model) {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error serializing model: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Variant from the nearest `strata.toml` `[analysis] default_variant`,
@@ -328,9 +345,12 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut overrides = BTreeMap::new();
+            let mut json = false;
             let mut rest = args.peekable();
             while let Some(arg) = rest.next() {
-                if arg == "--set" {
+                if arg == "--json" {
+                    json = true;
+                } else if arg == "--set" {
                     match rest.next().as_deref().and_then(|kv| kv.split_once('=')) {
                         Some((k, v)) => {
                             overrides.insert(k.to_string(), v.to_string());
@@ -347,6 +367,9 @@ fn main() -> ExitCode {
             }
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
                     println!("makefile {}", model.makefile.display());
                     println!(
                         "{} variables, {} targets",
@@ -381,8 +404,12 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "build-model") {
@@ -390,6 +417,9 @@ fn main() -> ExitCode {
             }
             match cargo::parse_cargo_toml(Path::new(&path)) {
                 Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
                     println!("manifest {}", model.manifest.display());
                     match (&model.package_name, &model.package_version) {
                         (Some(n), Some(v)) => println!("package {n} v{v}"),
@@ -527,8 +557,12 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "build-model") {
@@ -536,6 +570,9 @@ fn main() -> ExitCode {
             }
             match cmake::parse_cmake(Path::new(&path)) {
                 Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
                     println!("manifest {}", model.manifest.display());
                     if let Some(v) = &model.min_version {
                         println!("cmake_minimum_required {v}");
@@ -595,8 +632,12 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "build-model") {
@@ -604,6 +645,9 @@ fn main() -> ExitCode {
             }
             match meson::parse_meson(Path::new(&path)) {
                 Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
                     println!("manifest {}", model.manifest.display());
                     if let Some(p) = &model.project_name {
                         println!("project {p}");
@@ -678,8 +722,12 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "build-model") {
@@ -687,6 +735,9 @@ fn main() -> ExitCode {
             }
             match package_json::parse_package_json(Path::new(&path)) {
                 Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
                     println!("manifest {}", model.manifest.display());
                     match (&model.name, &model.version) {
                         (Some(n), Some(v)) => println!("package {n} v{v}"),
@@ -888,12 +939,22 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
             let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "build-model") {
                 return ExitCode::SUCCESS;
             }
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
                     println!("makefile {}", model.makefile.display());
                     println!("{} generated artifacts", model.generated_artifacts.len());
                     for artifact in &model.generated_artifacts {

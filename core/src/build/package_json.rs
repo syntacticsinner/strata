@@ -29,13 +29,14 @@
 //! - Lifecycle scripts (`preinstall`, `prepare`, ...) live in `scripts`
 //!   like any other entry; no script is executed or interpreted.
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// Which dependency section a [`PackageDependency`] came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum DepKind {
     /// `dependencies`
     Normal,
@@ -59,7 +60,7 @@ impl DepKind {
 }
 
 /// One dependency entry: package name -> version spec.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PackageDependency {
     pub name: String,
     /// Version spec exactly as written (`^1.0.0`, `workspace:*`, ...).
@@ -68,7 +69,7 @@ pub struct PackageDependency {
 }
 
 /// A parsed package.json manifest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PackageModel {
     /// Path of the parsed manifest.
     pub manifest: PathBuf,

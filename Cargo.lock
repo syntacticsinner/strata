@@ -507,6 +507,7 @@ name = "strata-cli"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde",
  "serde_json",
  "strata-core",
  "strata-frontends",

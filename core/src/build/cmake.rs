@@ -56,13 +56,14 @@
 //!   when undefined.
 //! - Unknown commands are ignored.
 
+use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// A CMake build target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CMakeTarget {
     pub name: String,
     pub kind: TargetKind,
@@ -74,7 +75,7 @@ pub struct CMakeTarget {
 }
 
 /// Kind of CMake target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum TargetKind {
     Executable,
     Library,
@@ -92,7 +93,7 @@ impl TargetKind {
 }
 
 /// A file produced by `add_custom_command`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CMakeGenerated {
     /// Declared OUTPUT path(s), first entry is the primary output.
     pub outputs: Vec<String>,
@@ -103,7 +104,7 @@ pub struct CMakeGenerated {
 }
 
 /// A parsed CMake project model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CMakeModel {
     pub manifest: PathBuf,
     pub min_version: Option<String>,
