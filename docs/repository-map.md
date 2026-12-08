@@ -134,6 +134,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-08 (Rust CFG let-chains: `rust::cfg::condition_parts` handles `let_chain` conditions on `if`/`while` — each `let_condition` contributes pattern defs and value uses, plain expressions contribute uses; previously the whole chain fell back to `uses_of`, losing pattern bindings and counting bound names as uses)
 2026-12-07 (Rust CFG `use` declarations: `rust::cfg::use_bound_names`/`path_last_segment` bind imported names in the enclosing scope — leaf identifiers, `as` aliases, `self` items (binding the parent path's last segment), nested `use_list`/`scoped_use_list` recursion; `use_wildcard` and `crate`/`self`/`super` path keywords bind nothing)
 2026-12-07 (Rust CFG `?` in macro token trees: `rust::cfg::contains_try` now scans all children (not just named) for the anonymous `"?"` token inside `token_tree`s, so `foo!(bar()?)`/`println!("{}", opt?)` split to the shared dead-end exit like parsed `try_expression`s; attribute token trees are skipped (`?` there is attribute syntax); the `macro_invocation` gen path now uses `emit_with_try`; all token-tree uses stay in the pre-split block)
 2026-12-07 (C CFG array bounds: `c::cfg::collect_array_sizes` collects `array_declarator` `size` expressions in declarator chains (`int a[n]`, `int a[2][m]`, `int (*p)[k]`) as uses emitted before the initializer — VLA bounds were previously dropped entirely; function declarators/parameter lists are a different scope and are skipped, `[*]` inferred sizes contribute nothing; VLA semantics beyond the uses stay unmodeled)

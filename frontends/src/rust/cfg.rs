@@ -11,7 +11,9 @@
 //!   expressions
 //! - Control flow: `if`/`else if`/`else`, `if let`/`while let`, `match`
 //!   (incl. guards), `for`, `while`, `loop` (incl. `'a:` labels),
-//!   `break`/`continue` (incl. labels), `return`
+//!   `break`/`continue` (incl. labels), `return`; `if let`/
+//!   `while let` conditions include `&&`-chained let conditions
+//!   (`let_chain`), whose pattern bindings are modeled
 //! - Match-arm guards (`match_pattern`'s `condition` field):
 //!   control-flow guards lower to real branches, `let`/`let_chain`
 //!   guards bind their patterns, other guards are flat uses
@@ -1158,6 +1160,26 @@ impl<'a> CfgBuilder<'a> {
                 .map(|p| self.pattern_defs(p))
                 .unwrap_or_default();
             (uses, defs, has_try)
+        } else if cond.kind() == "let_chain" {
+            // `if let A = x && let B = y` (let-chains): each
+            // `let_condition` contributes pattern defs and value
+            // uses; plain expressions contribute uses.
+            let mut uses = Vec::new();
+            let mut defs = Vec::new();
+            let mut cursor = cond.walk();
+            for c in cond.named_children(&mut cursor) {
+                if c.kind() == "let_condition" {
+                    if let Some(v) = c.child_by_field_name("value") {
+                        uses.extend(self.uses_of(v));
+                    }
+                    if let Some(p) = c.child_by_field_name("pattern") {
+                        defs.extend(self.pattern_defs(p));
+                    }
+                } else {
+                    uses.extend(self.uses_of(c));
+                }
+            }
+            (uses, defs, has_try)
         } else {
             (self.uses_of(cond), vec![], has_try)
         }
@@ -1885,6 +1907,29 @@ fn outer() {
         assert!(defs.contains(&"inner") && defs.contains(&"Local"));
         assert!(graphs.iter().any(|g| g.name == "inner"));
         assert_eq!(reaching_rows(outer, "inner", 4), vec![2]);
+    }
+
+    #[test]
+    fn let_chain_condition_binds_patterns() {
+        let src = r#"
+fn f(x: Option<i32>, y: Option<i32>) -> i32 {
+    if let Some(a) = x && let Some(b) = y {
+        a + b
+    } else {
+        0
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // Each `let_condition` in the chain binds its pattern; the
+        // scrutinees are uses.
+        for name in ["a", "b"] {
+            assert!(all_defs(&g).contains(&name), "missing def {name}");
+        }
+        assert!(all_uses(&g).contains(&"x") && all_uses(&g).contains(&"y"));
+        assert_eq!(reaching_rows(&g, "a", 3), vec![2]);
+        assert_eq!(reaching_rows(&g, "b", 3), vec![2]);
     }
 
     #[test]
