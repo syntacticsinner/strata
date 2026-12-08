@@ -14,7 +14,7 @@ pub fn export_json(store: &FactStore) -> Result<String, String> {
     serde_json::to_string_pretty(&serde_json::Value::Array(values)).map_err(|e| e.to_string())
 }
 
-fn exported_to_json(fact: &ExportedFact) -> serde_json::Value {
+pub fn exported_to_json(fact: &ExportedFact) -> serde_json::Value {
     // Embed the payload as structured JSON when possible; fall back to the
     // raw string so export never fails on unexpected data.
     let data = serde_json::from_str::<serde_json::Value>(&fact.data)
