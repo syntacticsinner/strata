@@ -466,8 +466,9 @@ impl<'a> CfgBuilder<'a> {
     /// Nested items bind their name in the enclosing scope; the item
     /// bodies themselves lower to their own graphs via the top-level
     /// walk in [`function_graphs_with_variants`]. `use` declarations
-    /// bind their imported names; `impl` blocks, `macro_rules!`, and
-    /// comments bind no modeled definition.
+    /// bind their imported names and `extern crate` binds its alias
+    /// (or crate name); `impl` blocks, `macro_rules!`, and comments
+    /// bind no modeled definition.
     fn gen_item(&mut self, node: Node) {
         if node.kind() == "use_declaration" {
             let mut names = Vec::new();
@@ -480,6 +481,20 @@ impl<'a> CfgBuilder<'a> {
                 .collect();
             if !defs.is_empty() {
                 self.emit(Statement { uses: vec![], defs });
+            }
+            return;
+        }
+        if node.kind() == "extern_crate_declaration" {
+            // `extern crate a as b;` binds `b`; otherwise `a`.
+            let name_node = node
+                .child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name"));
+            if let Some(name) = name_node {
+                let d = self.def(node_text(&name, self.source), pos_of(&name));
+                self.emit(Statement {
+                    uses: vec![],
+                    defs: vec![d],
+                });
             }
             return;
         }
@@ -1936,6 +1951,7 @@ fn f(x: Option<i32>, y: Option<i32>) -> i32 {
     fn use_declaration_binds_imported_names() {
         let src = r#"
 fn f() {
+    extern crate alloc as al;
     use a::helper;
     use b::{c as d, e::{self, f}, g::*};
     helper();
@@ -1949,13 +1965,14 @@ fn f() {
         // Leaf names, `as` aliases, and `self` items (binding the
         // parent path's last segment) all bind; the `*` wildcard
         // binds nothing.
-        for name in ["helper", "d", "e", "f"] {
+        for name in ["helper", "d", "e", "f", "al"] {
             assert!(all_defs(&g).contains(&name), "missing def {name}");
         }
+        assert!(!all_defs(&g).contains(&"alloc"));
         assert!(!all_defs(&g).contains(&"g"));
         assert!(!all_defs(&g).contains(&"b"));
-        assert_eq!(reaching_rows(&g, "helper", 4), vec![2]);
-        assert_eq!(reaching_rows(&g, "e", 6), vec![3]);
+        assert_eq!(reaching_rows(&g, "helper", 5), vec![3]);
+        assert_eq!(reaching_rows(&g, "e", 7), vec![4]);
     }
 
     #[test]
