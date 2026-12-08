@@ -58,8 +58,8 @@ fn usage() -> ! {
     );
     eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON]");
     eprintln!("                           build the call graph and print call edges");
-    eprintln!("  callers <facts.db> <entity>   print stored callers of an entity");
-    eprintln!("  callees <facts.db> <entity>   print stored callees of an entity");
+    eprintln!("  callers <facts.db> <entity>   print stored callers of an entity (canonical id or ::suffix)");
+    eprintln!("  callees <facts.db> <entity>   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");

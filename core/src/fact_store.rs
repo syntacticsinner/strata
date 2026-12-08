@@ -192,7 +192,9 @@ pub enum Fact {
     },
     /// A call-graph edge: one call site and its resolution.
     CallEdge {
-        /// Caller entity id (`{file}::{fn}` or `{file}::{Type}::{method}`).
+        /// Caller entity id (`function:{file}::{fn}` or
+        /// `function:{file}::{Type}::{method}`; canonical form per
+        /// `core::entity`).
         caller: String,
         /// Callee as written at the call site.
         callee_text: String,
@@ -940,17 +942,21 @@ impl FactStore {
     }
 
     /// Call edges where `entity` is the resolved callee, across all
-    /// variants. Uses the normalized `callee` column index; edges with
-    /// unresolved callees never match. Returns [`Fact::CallEdge`] rows.
+    /// variants. `entity` may be a full canonical entity id
+    /// (`function:{file}::{name}`) or an entity suffix (`name`,
+    /// `Type::method`) matched against the id's `::{suffix}` tail —
+    /// the same convention as `CallGraph::callers_of`. Uses the
+    /// normalized `callee` column index; edges with unresolved callees
+    /// never match. Returns [`Fact::CallEdge`] rows.
     pub fn callers_of(&self, entity: &str) -> SqliteResult<Vec<Fact>> {
-        self.call_edges_where("callee = ?1", entity)
+        self.call_edges_on_column("callee", entity)
     }
 
     /// Call edges where `entity` is the caller, across all variants.
-    /// Uses the normalized `caller` column index. Returns
-    /// [`Fact::CallEdge`] rows.
+    /// Same matching convention as [`FactStore::callers_of`]. Uses the
+    /// normalized `caller` column index. Returns [`Fact::CallEdge`] rows.
     pub fn callees_of(&self, entity: &str) -> SqliteResult<Vec<Fact>> {
-        self.call_edges_where("caller = ?1", entity)
+        self.call_edges_on_column("caller", entity)
     }
 
     /// Facts of `fact_type` produced for `function` (the normalized
@@ -991,7 +997,20 @@ impl FactStore {
             .collect()
     }
 
-    fn call_edges_where(&self, condition: &str, entity: &str) -> SqliteResult<Vec<Fact>> {
+    /// Shared implementation for [`FactStore::callers_of`] /
+    /// [`FactStore::callees_of`]: exact canonical-id match OR
+    /// `::{entity}` suffix match on the given endpoint column. The
+    /// column name is a fixed internal literal, never user input.
+    fn call_edges_on_column(&self, column: &str, entity: &str) -> SqliteResult<Vec<Fact>> {
+        let mut pattern = String::with_capacity(entity.len() + 3);
+        pattern.push_str("%::");
+        for ch in entity.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        let condition = format!("{column} = ?1 OR {column} LIKE ?2 ESCAPE '\\'");
         let sql = format!(
             "SELECT data, source, producer, configuration, assumptions, variant
              FROM facts
@@ -999,7 +1018,7 @@ impl FactStore {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![entity], |row| {
+            .query_map(params![entity, pattern], |row| {
                 let data: String = row.get(0)?;
                 let source: String = row.get(1)?;
                 let producer: String = row.get(2)?;

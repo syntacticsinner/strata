@@ -23,8 +23,8 @@
 //!   is recorded as an unresolved call site.
 //!
 //! Function entities are named `name` for free functions and
-//! `SelfType::name` for impl methods; entity ids are
-//! `{file_display}::{entity}`.
+//! `SelfType::name` for impl methods; entity ids are the canonical
+//! `function:{file}::{entity}` form from `core::entity`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,9 @@ use crate::rust::{Callee, RustFile, TextRange};
 /// A resolved or unresolved call site in the crate.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallEdge {
-    /// Caller entity id: `{file}::{name}` or `{file}::{Type}::{method}`.
+    /// Caller entity id: `function:{file}::{name}` or
+    /// `function:{file}::{Type}::{method}` (canonical form per
+    /// `core::entity`).
     pub caller: String,
     pub caller_file: PathBuf,
     /// Callee as written at the call site (e.g. `crate::format::format_name`).
@@ -62,22 +64,17 @@ pub struct CallEdge {
 
 impl CallEdge {
     /// Entity portion of the caller id (`name` or `Type::method`).
-    pub fn caller_entity(&self) -> &str {
-        entity_part(&self.caller, &self.caller_file)
+    pub fn caller_entity(&self) -> Option<&str> {
+        strata_core::entity::entity_qualifier(&self.caller, &self.caller_file)
     }
 
     /// Entity portion of the resolved callee id, when resolved.
     pub fn callee_entity(&self) -> Option<&str> {
         let file = self.callee_file.as_ref()?;
-        self.callee.as_deref().map(|c| entity_part(c, file))
+        self.callee
+            .as_deref()
+            .and_then(|c| strata_core::entity::entity_qualifier(c, file))
     }
-}
-
-/// Strip the `{file}::` prefix from an entity id, returning the entity
-/// portion (`name` or `Type::method`).
-fn entity_part<'a>(id: &'a str, file: &Path) -> &'a str {
-    let prefix = format!("{}::", file.display());
-    id.strip_prefix(&prefix).unwrap_or(id)
 }
 
 /// The crate call graph: all function entities plus one edge per call
@@ -103,7 +100,7 @@ impl CallGraph {
     }
 
     /// All callers of a function entity. `callee` may be a full entity
-    /// id (`{file}::{entity}`) or an entity suffix (`name`,
+    /// id (`function:{file}::{entity}`) or an entity suffix (`name`,
     /// `Type::method`) matched against the id's `::{suffix}` tail.
     pub fn callers_of(&self, callee: &str) -> Vec<&CallEdge> {
         let suffix = format!("::{callee}");
@@ -330,7 +327,7 @@ impl RustProject {
 }
 
 fn entity_id(file: &Path, entity: &str) -> String {
-    format!("{}::{}", file.display(), entity)
+    strata_core::entity::function_entity_id(file, entity)
 }
 
 fn callee_text(callee: &Callee) -> String {
@@ -457,12 +454,9 @@ mod tests {
             "lib.rs::transform_record",
             "crate::format::format_name",
         );
-        let expected = format!(
-            "{}::format_name",
-            fixture("app/src/format.rs")
-                .canonicalize()
-                .unwrap()
-                .display()
+        let expected = strata_core::entity::function_entity_id(
+            fixture("app/src/format.rs").canonicalize().unwrap(),
+            "format_name",
         );
         assert_eq!(e.callee.as_deref(), Some(expected.as_str()));
     }
@@ -524,12 +518,9 @@ fn caller() { make(); }
     fn callers_of_finds_incoming_edges() {
         let project = RustProject::load(&fixture("app/src/lib.rs")).unwrap();
         let graph = project.call_graph();
-        let target = format!(
-            "{}::format_name",
-            fixture("app/src/format.rs")
-                .canonicalize()
-                .unwrap()
-                .display()
+        let target = strata_core::entity::function_entity_id(
+            fixture("app/src/format.rs").canonicalize().unwrap(),
+            "format_name",
         );
         let callers = graph.callers_of(&target);
         assert_eq!(callers.len(), 1);

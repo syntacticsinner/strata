@@ -26,6 +26,7 @@ use strata_core::concepts::{
     QueryFilter, SourceRange, Verdict,
 };
 use strata_core::config::ProjectConfig;
+use strata_core::entity::EntityKey;
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::scan::{self, Language, Repository};
 use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
@@ -364,14 +365,14 @@ fn collect_call_evidence(
     out: &mut BTreeMap<(String, String), CallEvidence>,
 ) {
     for edge in &graph.edges {
-        let (Some(caller_rel), Some(callee_entity), Some(callee_file)) = (
+        let (Some(caller_rel), Some(callee_entity), Some(callee_file), Some(caller_entity)) = (
             rel_of(&edge.caller_file),
             edge.callee_entity(),
             edge.callee_file.as_ref(),
+            edge.caller_entity(),
         ) else {
             continue;
         };
-        let caller_entity = edge.caller_entity();
         let caller_key = (caller_rel, fn_name(caller_entity));
         out.entry(caller_key)
             .or_default()
@@ -431,7 +432,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
         profiles.push(EntityProfile {
             entity: EntityRef {
                 kind: EntityKind::File,
-                id: format!("file:{rel}"),
+                id: EntityKey::file(&rel).to_string(),
                 name: rel.clone(),
             },
             language: Some(file.language.name().to_string()),
@@ -467,13 +468,15 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             .enumerate()
             .filter(|(_, s)| s.kind == SymbolKind::Function)
         {
-            let base_id = format!("function:{rel}::{}", sym.name);
+            let base_id = EntityKey::function(&rel, &sym.name).to_string();
             let count = seen.entry(base_id.clone()).or_insert(0);
             *count += 1;
             let id = if *count == 1 {
                 base_id
             } else {
-                format!("{base_id}#{}", sym.range.start_row)
+                EntityKey::function(&rel, &sym.name)
+                    .with_disambiguator(sym.range.start_row.to_string())
+                    .to_string()
             };
 
             let fn_doc = sf
@@ -663,7 +666,8 @@ pub fn export_entities(
 }
 
 /// Per-entity [`Variant`]s for `concept_classification` facts, keyed by
-/// entity id (`file:{rel}` / `function:{rel}::{name}[#{row}]`).
+/// canonical entity id (`file:{rel}` / `function:{rel}::{name}[#{row}]`,
+/// per `core::entity`).
 ///
 /// Go entities carry the file's `//go:build`/filename variant; Rust
 /// function entities carry their `#[cfg]` variant and file entities the
@@ -686,7 +690,7 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
                 if v.is_agnostic() {
                     continue;
                 }
-                out.insert(format!("file:{rel}"), v.clone());
+                out.insert(EntityKey::file(rel).to_string(), v.clone());
                 for_each_function_entity(rel, &f.symbols(), |id, _| {
                     out.insert(id, v.clone());
                 });
@@ -697,7 +701,7 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
                 };
                 let fv = strata_frontends::rust::cfg::file_variant(&f);
                 if !fv.is_agnostic() {
-                    out.insert(format!("file:{rel}"), fv);
+                    out.insert(EntityKey::file(rel).to_string(), fv);
                 }
                 let symbols = f.symbols();
                 for_each_function_entity(rel, &symbols, |id, sym| {
@@ -739,13 +743,15 @@ fn for_each_function_entity(
 ) {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for sym in symbols.iter().filter(|s| s.kind == SymbolKind::Function) {
-        let base = format!("function:{rel}::{}", sym.name);
+        let base = EntityKey::function(rel, &sym.name).to_string();
         let count = seen.entry(base.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 {
             base
         } else {
-            format!("{base}#{}", sym.range.start_row)
+            EntityKey::function(rel, &sym.name)
+                .with_disambiguator(sym.range.start_row.to_string())
+                .to_string()
         };
         f(id, sym);
     }

@@ -300,7 +300,7 @@ fn c_entity_variant(files: &BTreeMap<PathBuf, CFile>, file: &Path, name: &str) -
 }
 
 fn entity_id(file: &Path, entity: &str) -> String {
-    format!("{}::{}", file.display(), entity)
+    strata_core::entity::function_entity_id(file, entity)
 }
 
 /// Whether `text` is a plain C identifier — the only `Path` callees

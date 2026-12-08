@@ -26,8 +26,24 @@ use strata_core::diff::{
     ArtifactRecord, ClassificationRecord, ConfigRecord, SemanticDiff, SemanticSnapshot,
     SymbolRecord, TargetRecord,
 };
+use strata_core::entity::{EntityKey, EntityKind};
+use strata_core::semantic_model::Symbol as SemanticSymbol;
 
 use crate::concepts::{build_profiles, load_context, semantic_file_for};
+
+/// Canonical entity id for a semantic-model symbol (`core::entity`).
+/// Function/module/class symbols map to their dedicated kinds; all
+/// other symbol kinds serialize under their kind name.
+fn symbol_entity_id(file: &str, sym: &SemanticSymbol) -> String {
+    use strata_core::semantic_model::SymbolKind as SK;
+    let kind = match sym.kind {
+        SK::Function => EntityKind::Function,
+        SK::Module => EntityKind::Module,
+        SK::Class => EntityKind::Class,
+        other => EntityKind::Other(other.name().to_string()),
+    };
+    EntityKey::qualified(kind, file, &sym.name).to_string()
+}
 
 /// Build a semantic snapshot of the repository at `root`.
 pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
@@ -45,7 +61,7 @@ pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
         let comments = sf.comments.clone();
         for sym in &sf.symbols {
             snap.symbols.push(SymbolRecord {
-                id: format!("{}::{}:{}", file.path, sym.kind.name(), sym.name),
+                id: symbol_entity_id(&file.path, sym),
                 name: sym.name.clone(),
                 kind: sym.kind.name().to_string(),
                 file: file.path.clone(),
@@ -298,7 +314,7 @@ mod tests {
         assert!(diff_ab.changes.iter().any(|c| {
             c.kind == ChangeKind::Modified
                 && c.domain == "symbol"
-                && c.id.contains("::function:f")
+                && c.id == "function:main.rs::f"
                 && c.detail.contains("body changed")
         }));
 
