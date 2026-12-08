@@ -339,6 +339,35 @@ mod tests {
     }
 
     #[test]
+    fn nested_and_same_name_entities_disambiguate() {
+        // Nested functions and same-name entities in one file stay
+        // distinct: the qualified path separates scopes, and the
+        // disambiguator separates true collisions.
+        let outer = EntityKey::function("src/lib.rs", "Outer::inner");
+        let sibling = EntityKey::function("src/lib.rs", "inner");
+        assert_ne!(outer.to_canonical_string(), sibling.to_canonical_string());
+        let first = EntityKey::function("src/lib.rs", "helper").with_disambiguator("10");
+        let second = EntityKey::function("src/lib.rs", "helper").with_disambiguator("42");
+        assert_ne!(first.to_canonical_string(), second.to_canonical_string());
+        // Same qualified name in different files stays distinct.
+        let a = EntityKey::function("src/a.rs", "helper");
+        let b = EntityKey::function("src/b.rs", "helper");
+        assert_ne!(a.to_canonical_string(), b.to_canonical_string());
+    }
+
+    #[test]
+    fn generated_file_paths_are_ordinary_files() {
+        // Generated sources are identified by path like any other file;
+        // no special identity handling is required at this layer.
+        let k = EntityKey::function("target/generated/bindings.rs", "init");
+        assert_eq!(
+            k.to_canonical_string(),
+            "function:target/generated/bindings.rs::init"
+        );
+        assert_eq!(EntityKey::parse(&k.to_canonical_string()), Some(k));
+    }
+
+    #[test]
     fn windows_separators_normalize() {
         let k = EntityKey::function("app\\src\\lib.rs", "f");
         assert_eq!(k.to_canonical_string(), "function:app/src/lib.rs::f");

@@ -53,6 +53,7 @@ Each decision record should contain:
 | [`python-variant-agnostic.md`](python-variant-agnostic.md) | Accepted | 2026-12-07 | Python facts remain agnostically variant-tagged |
 | [`nested-strata-config.md`](nested-strata-config.md) | Accepted | 2026-12-07 | Per-directory nested `strata.toml` configs |
 | [`concept-definition-files.md`](concept-definition-files.md) | Accepted | 2026-12-08 | Versioned TOML concept definition files |
+| [`entity-identity.md`](entity-identity.md) | Accepted | 2026-12-06 | Snapshot-local entity keys now, durable UIDs later |
 
 ## Creating a decision record
 
