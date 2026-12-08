@@ -66,7 +66,7 @@ fn usage() -> ! {
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT]");
     eprintln!("                           record a human concept verdict override (2F/F5)");
     eprintln!("  overrides <facts.db>      list stored concept overrides");
-    eprintln!("  entities <dir> [--db <path>] [--variant JSON]");
+    eprintln!("  entities <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--definitions <path>]...");
@@ -75,7 +75,7 @@ fn usage() -> ! {
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
-    eprintln!("  plugin list <dir>         list discovered plugins (plugin.toml manifests)");
+    eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
     eprintln!(
         "                           invoke a plugin over the protocol-v1 JSON stdio protocol"
@@ -1929,6 +1929,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut json = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -1936,6 +1937,7 @@ fn main() -> ExitCode {
                         Some(p) => db_path = Some(p),
                         None => usage(),
                     },
+                    "--json" => json = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
                         Err(()) => return variant_arg_error(),
@@ -1960,13 +1962,32 @@ fn main() -> ExitCode {
             };
             match entities::extract_entities(path, store.as_ref(), &variant, cfg.as_ref()) {
                 Ok(summary) => {
-                    println!("{} files", summary.files);
-                    println!(
-                        "{} entities, {} symbols, {} imports, {} call sites",
-                        summary.entities, summary.symbols, summary.imports, summary.calls
-                    );
-                    if let Some(p) = &db_path {
-                        println!("facts stored in {p}");
+                    if json {
+                        let doc = serde_json::json!({
+                            "root": path.display().to_string(),
+                            "db": db_path,
+                            "files": summary.files,
+                            "entities": summary.entities,
+                            "symbols": summary.symbols,
+                            "imports": summary.imports,
+                            "calls": summary.calls,
+                        });
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing summary: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("{} files", summary.files);
+                        println!(
+                            "{} entities, {} symbols, {} imports, {} call sites",
+                            summary.entities, summary.symbols, summary.imports, summary.calls
+                        );
+                        if let Some(p) = &db_path {
+                            println!("facts stored in {p}");
+                        }
                     }
                     ExitCode::SUCCESS
                 }
@@ -2290,8 +2311,42 @@ fn main() -> ExitCode {
                     let Some(dir) = args.next() else {
                         usage();
                     };
+                    let mut json = false;
+                    for arg in args.by_ref() {
+                        match arg.as_str() {
+                            "--json" => json = true,
+                            _ => usage(),
+                        }
+                    }
                     match plugin::discover_plugins(Path::new(&dir)) {
                         Ok(entries) => {
+                            if json {
+                                let values: Vec<serde_json::Value> = entries
+                                    .iter()
+                                    .map(|e| match &e.manifest {
+                                        Ok(m) => serde_json::json!({
+                                            "dir": e.dir.display().to_string(),
+                                            "manifest": m,
+                                        }),
+                                        Err(err) => serde_json::json!({
+                                            "dir": e.dir.display().to_string(),
+                                            "error": err,
+                                        }),
+                                    })
+                                    .collect();
+                                let doc = serde_json::json!({
+                                    "dir": dir,
+                                    "plugins": values,
+                                });
+                                match serde_json::to_string_pretty(&doc) {
+                                    Ok(s) => println!("{s}"),
+                                    Err(e) => {
+                                        eprintln!("error serializing plugins: {e}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                                return ExitCode::SUCCESS;
+                            }
                             if entries.is_empty() {
                                 println!("no plugins found in {dir}");
                             }
