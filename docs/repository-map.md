@@ -19,19 +19,20 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/build/package_json.rs` (package.json-subset parser: package metadata, `main`/`module`/`types`/`typings` entries, `bin` string/object forms, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag)
   - `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser)
   - `src/versions.rs` (declared language/toolchain version detection)
-  - `src/fact_store.rs` (SQLite fact store with provenance, variant tags, call-edge endpoint columns/indexes, a `function` column + index on analysis facts backing `facts_for_function`, producer/configuration/created_at indexes, `callers_of`/`callees_of` queries, a `(producer, source)` composite index backing invalidation, and `delete_for_source`/`delete_for_source_and_variant` scoped invalidation)
+  - `src/fact_store.rs` (SQLite fact store with provenance + evidence-envelope fields (certainty/revision/source_kind/producer_version/derived_from), `FACT_SCHEMA_VERSION` on exports, variant tags, call-edge endpoint columns/indexes, a `function` column + index on analysis facts backing `facts_for_function`, producer/configuration/created_at indexes, `callers_of`/`callees_of` queries, a `(producer, source)` composite index backing invalidation, `delete_for_source`/`delete_for_source_and_variant` scoped invalidation, and a `PRAGMA user_version`-tracked `MIGRATIONS` registry replacing ad-hoc `ALTER TABLE` steps)
+  - `src/entity.rs` (canonical snapshot-local entity identity: `EntityKey`/`EntityKind` serializing to `file:`/`module:`/`function:`/`class:` ids with `#disambiguator`, used by call edges, concept classifications, and semantic diff)
   - `src/graph.rs` (directed graph + traversal)
   - `src/cache.rs` (content-addressed on-disk cache: FNV-1a keys over language tag + file name + source bytes or `tree_key` project-tree fingerprints, atomic JSON writes, `get_graphs`/`put_graphs` for lowered CFGs plus generic `get_entry`/`put_entry`)
   - `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, dead-store, use-def-chain, available-variables, available-definitions, available-expressions, and constant-propagation engines; `Definition.value`/`DefValue`/`ConstValue`/`Expr` carry frontend-summarized RHS constants/expressions for the last)
   - `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query)
   - `src/concept_file.rs` (versioned TOML concept definition files: `op`-tagged predicate tables, `parse_text`/`parse_definition`/`load_paths`)
-  - `src/semantic_model.rs` (canonical cross-language semantic model)
+  - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization)
   - `src/variant.rs` (canonical configuration-variant type)
   - `src/config.rs` (per-project `strata.toml` discovery/parsing, `[analysis] enabled` engine gating via `engine_enabled`)
   - `src/diff.rs` (semantic snapshots and entity-level diff)
   - `src/plugin.rs` (plugin runtime: `plugin.toml` manifests with per-command `[commands.<name>]` specs (`CommandSpec`/`JsonSchema` — `type`/`required`/`properties`/`items`/`enum` subset validated host-side on request input and response output), protocol-v1 JSON stdio request/response, `run_plugin` child-process host with timeout/capability enforcement/bounded stderr/schema checks, `discover_plugins`)
 - **Key symbols:** `scan::{scan_repository, scan_repository_filtered, Repository, FileEntry, Language, detect_language}`
-  - `config::{ProjectConfig, ConfigError, CONFIG_FILE_NAME}`
+  - `config::{ProjectConfig, ConfigError, CONFIG_FILE_NAME}` (`[concepts] paths` project-local concept definition dirs via `concept_definition_paths`)
   - `build::parse_makefile`, `build::BuildModel`, `build::BuildTarget`, `build::Variable`
   - `build::cargo::{parse_cargo_toml, CargoModel, CargoTarget, TargetKind, Dependency, DepKind, DepSource}`
   - `build::cmake::{parse_cmake, CMakeModel}`
@@ -249,6 +250,7 @@ Update this document when:
 ## Last updated
 
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
+2026-12-08 (Phase 2A/2E/2F: `core::entity` canonical entity keys, fact-store evidence envelope + `FACT_SCHEMA_VERSION` + `MIGRATIONS` registry, `SemanticFile` schema version, `[concepts] paths` config)
 2026-12-08 (build-model parsers grouped under `core::build`: `src/build.rs` → `src/build/mod.rs` keeps the Makefile parser at `core::build::*`; `cargo`/`cmake`/`meson`/`package_json` moved to `core::build::{cargo,cmake,meson,package_json}`; `cli`/`versions` consumers updated)
 2026-12-08 (semantic diff body fingerprints: `SymbolRecord::body_fingerprint` detects body-only symbol changes; `cli::diff` computes comment-masked whitespace-collapsed FNV-1a over each symbol's declaration span)
 2026-12-08 (package.json build model: `core::package_json` — metadata, entry points, `bin`, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag; `strata package <package.json|dir>` gated on `build-model`; `tests/fixtures/package-json-sample/` workspace fixture)
