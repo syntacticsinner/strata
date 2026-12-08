@@ -343,7 +343,45 @@ pub struct Classification {
     /// Other concepts that also produced a non-rejected verdict for this
     /// entity. Filled in by the runner, not by [`evaluate`].
     pub alternatives: Vec<String>,
+    /// Explanations produced by concept-to-concept relations
+    /// ([`ConceptDefinition::relations`]): verdict downgrades and
+    /// informational notes. Filled in by [`classify`], not [`evaluate`].
+    #[serde(default)]
+    pub relation_notes: Vec<String>,
     pub provenance: Provenance,
+}
+
+/// A relationship from one concept to another (planning 2F/F4).
+/// Relations are evaluated as a post-pass in [`classify`]: they can
+/// downgrade a `Match` to `Candidate` and always leave an explanatory
+/// [`Classification::relation_notes`] entry. They never promote a
+/// verdict and never reject outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKind {
+    /// This concept is a specialization of `concept`: a non-rejected
+    /// self-classification whose target classifies the same entity as
+    /// `Rejected` is downgraded to `Candidate`.
+    SubconceptOf,
+    /// This concept and `concept` cannot both be `Match` on the same
+    /// entity: the weaker classification (fewer supporting hits, then
+    /// lexicographically greater name) is downgraded to `Candidate`.
+    MutuallyExclusiveWith,
+    /// `concept` is an alternative label for the same role; matching
+    /// both is informational only.
+    AlternativeTo,
+    /// This concept requires `concept` to also classify the entity
+    /// non-rejected: a `Match` self-classification is downgraded to
+    /// `Candidate` when the target is missing or `Rejected`.
+    Requires,
+}
+
+/// One declared relationship between concepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConceptRelation {
+    pub relation: RelationKind,
+    /// Name of the related concept.
+    pub concept: String,
 }
 
 /// An executable concept definition.
@@ -373,6 +411,9 @@ pub struct ConceptDefinition {
     pub source_links: Vec<String>,
     /// Assumptions baked into the rule set, recorded in provenance.
     pub assumptions: Vec<String>,
+    /// Relationships to other concepts, applied as a post-pass by
+    /// [`classify`] (planning 2F/F4).
+    pub relations: Vec<ConceptRelation>,
 }
 
 /// Apply `def` to `profile`.
@@ -451,6 +492,7 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
         absent_required,
         required,
         alternatives: Vec::new(),
+        relation_notes: Vec::new(),
         provenance: Provenance {
             source: def.name.clone(),
             producer: PRODUCER.to_string(),
@@ -488,7 +530,95 @@ pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<C
             .collect();
         out[i].alternatives = alts;
     }
+    apply_relations(defs, &mut out);
     out
+}
+
+/// Apply declared concept relations as a post-pass over `out`
+/// (planning 2F/F4). Relations only ever downgrade `Match` to
+/// `Candidate` and append [`Classification::relation_notes`]; see
+/// [`RelationKind`] for per-relation semantics.
+fn apply_relations(defs: &[ConceptDefinition], out: &mut [Classification]) {
+    let def_by_name: std::collections::BTreeMap<&str, &ConceptDefinition> =
+        defs.iter().map(|d| (d.name.as_str(), d)).collect();
+
+    for i in 0..out.len() {
+        let (entity_id, concept_name) = (out[i].entity.id.clone(), out[i].concept.clone());
+        let Some(def) = def_by_name.get(concept_name.as_str()).copied() else {
+            continue;
+        };
+        for rel in &def.relations {
+            let target = out
+                .iter()
+                .position(|c| c.entity.id == entity_id && c.concept == rel.concept);
+            let target_verdict = target.map(|j| out[j].verdict);
+            let downgrade = |c: &mut Classification, note: String| {
+                if c.verdict == Verdict::Match {
+                    c.verdict = Verdict::Candidate;
+                }
+                c.relation_notes.push(note);
+            };
+            match rel.relation {
+                RelationKind::Requires => {
+                    let satisfied = matches!(
+                        target_verdict,
+                        Some(Verdict::Match) | Some(Verdict::Candidate)
+                    );
+                    if !satisfied {
+                        downgrade(
+                            &mut out[i],
+                            format!(
+                                "requires concept \"{}\" to classify this entity",
+                                rel.concept
+                            ),
+                        );
+                    }
+                }
+                RelationKind::MutuallyExclusiveWith => {
+                    if out[i].verdict == Verdict::Match && target_verdict == Some(Verdict::Match) {
+                        let j = target.unwrap();
+                        // Weaker supporting evidence loses; ties go to
+                        // the lexicographically smaller concept name.
+                        let i_weaker = out[i].supporting_hits < out[j].supporting_hits
+                            || (out[i].supporting_hits == out[j].supporting_hits
+                                && out[i].concept > out[j].concept);
+                        if i_weaker {
+                            downgrade(
+                                &mut out[i],
+                                format!("conflicts with \"{}\" (mutually exclusive)", rel.concept),
+                            );
+                        } else {
+                            downgrade(
+                                &mut out[j],
+                                format!("conflicts with \"{}\" (mutually exclusive)", concept_name),
+                            );
+                        }
+                    }
+                }
+                RelationKind::SubconceptOf => {
+                    if target_verdict == Some(Verdict::Rejected) {
+                        downgrade(
+                            &mut out[i],
+                            format!(
+                                "subconcept of \"{}\" which rejected this entity",
+                                rel.concept
+                            ),
+                        );
+                    }
+                }
+                RelationKind::AlternativeTo => {
+                    if matches!(
+                        target_verdict,
+                        Some(Verdict::Match) | Some(Verdict::Candidate)
+                    ) {
+                        out[i]
+                            .relation_notes
+                            .push(format!("alternative to \"{}\"", rel.concept));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Filters for concept-to-code queries.
@@ -648,6 +778,7 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
              evidence"
                 .to_string(),
         ],
+        relations: vec![],
     }]
 }
 
@@ -861,6 +992,7 @@ mod tests {
                 min_supporting: 0,
                 source_links: vec![],
                 assumptions: vec![],
+                relations: vec![],
             },
             ConceptDefinition {
                 name: "b".to_string(),
@@ -872,6 +1004,7 @@ mod tests {
                 min_supporting: 0,
                 source_links: vec![],
                 assumptions: vec![],
+                relations: vec![],
             },
         ];
         let p = profile("function", "f");
@@ -881,5 +1014,106 @@ mod tests {
         // so each lists the other as an alternative.
         assert_eq!(results[0].alternatives, vec!["b".to_string()]);
         assert_eq!(results[1].alternatives, vec!["a".to_string()]);
+    }
+
+    fn bare_def(name: &str, relations: Vec<ConceptRelation>) -> ConceptDefinition {
+        ConceptDefinition {
+            name: name.to_string(),
+            version: 1,
+            applies_to: vec!["function".to_string()],
+            required: vec![],
+            supporting: vec![],
+            counterevidence: vec![],
+            min_supporting: 0,
+            source_links: vec![],
+            assumptions: vec![],
+            relations,
+        }
+    }
+
+    fn rel(kind: RelationKind, concept: &str) -> ConceptRelation {
+        ConceptRelation {
+            relation: kind,
+            concept: concept.to_string(),
+        }
+    }
+
+    #[test]
+    fn requires_relation_downgrades_when_target_rejected() {
+        // `a` matches trivially; `b` has an unsatisfiable required
+        // predicate so it rejects. `a` requires `b` -> Candidate.
+        let mut b = bare_def("b", vec![]);
+        b.required = vec![Predicate::NameContains("zzz".to_string())];
+        let defs = vec![bare_def("a", vec![rel(RelationKind::Requires, "b")]), b];
+        let results = classify(&defs, &[profile("function", "f")]);
+        let a = results.iter().find(|c| c.concept == "a").unwrap();
+        assert_eq!(a.verdict, Verdict::Candidate);
+        assert!(a
+            .relation_notes
+            .iter()
+            .any(|n| n.contains("requires concept \"b\"")));
+    }
+
+    #[test]
+    fn requires_relation_keeps_match_when_target_matches() {
+        let defs = vec![
+            bare_def("a", vec![rel(RelationKind::Requires, "b")]),
+            bare_def("b", vec![]),
+        ];
+        let results = classify(&defs, &[profile("function", "f")]);
+        let a = results.iter().find(|c| c.concept == "a").unwrap();
+        assert_eq!(a.verdict, Verdict::Match);
+        assert!(a.relation_notes.is_empty());
+    }
+
+    #[test]
+    fn mutually_exclusive_downgrades_weaker_match() {
+        // Both match with equal support; the lexicographically greater
+        // name ("b") loses.
+        let defs = vec![
+            bare_def("a", vec![rel(RelationKind::MutuallyExclusiveWith, "b")]),
+            bare_def("b", vec![]),
+        ];
+        let results = classify(&defs, &[profile("function", "f")]);
+        let a = results.iter().find(|c| c.concept == "a").unwrap();
+        let b = results.iter().find(|c| c.concept == "b").unwrap();
+        assert_eq!(a.verdict, Verdict::Match);
+        assert_eq!(b.verdict, Verdict::Candidate);
+        assert!(b
+            .relation_notes
+            .iter()
+            .any(|n| n.contains("mutually exclusive")));
+    }
+
+    #[test]
+    fn subconcept_of_downgrades_when_parent_rejected() {
+        let mut parent = bare_def("parent", vec![]);
+        parent.required = vec![Predicate::NameContains("zzz".to_string())];
+        let defs = vec![
+            bare_def("child", vec![rel(RelationKind::SubconceptOf, "parent")]),
+            parent,
+        ];
+        let results = classify(&defs, &[profile("function", "f")]);
+        let child = results.iter().find(|c| c.concept == "child").unwrap();
+        assert_eq!(child.verdict, Verdict::Candidate);
+        assert!(child
+            .relation_notes
+            .iter()
+            .any(|n| n.contains("subconcept of \"parent\"")));
+    }
+
+    #[test]
+    fn alternative_to_is_informational() {
+        let defs = vec![
+            bare_def("a", vec![rel(RelationKind::AlternativeTo, "b")]),
+            bare_def("b", vec![]),
+        ];
+        let results = classify(&defs, &[profile("function", "f")]);
+        let a = results.iter().find(|c| c.concept == "a").unwrap();
+        assert_eq!(a.verdict, Verdict::Match);
+        assert!(a
+            .relation_notes
+            .iter()
+            .any(|n| n.contains("alternative to \"b\"")));
     }
 }
