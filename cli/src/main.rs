@@ -77,6 +77,8 @@ fn usage() -> ! {
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
+    eprintln!("  search <facts.db> <query> [--limit N] [--json]");
+    eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
     eprintln!(
@@ -2586,6 +2588,67 @@ fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("error importing facts: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("search") => {
+            let (Some(db), Some(query)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut limit = 20usize;
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => limit = n,
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            match FactStore::open(Path::new(&db)) {
+                Ok(store) => match store.search(&query, limit) {
+                    Ok(hits) => {
+                        if json {
+                            let values: Vec<serde_json::Value> =
+                                hits.iter().map(facts::exported_to_json).collect();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "db": db,
+                                    "query": query,
+                                    "results": values,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        } else {
+                            println!("{} result(s) for \"{query}\"", hits.len());
+                            for h in &hits {
+                                let snippet: String = h
+                                    .data
+                                    .chars()
+                                    .take(120)
+                                    .collect::<String>()
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                println!(
+                                    "  {:<24} {:<40} {}",
+                                    h.fact_type, h.provenance.source, snippet
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error searching fact store {db}: {e}");
                         ExitCode::FAILURE
                     }
                 },

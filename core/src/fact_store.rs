@@ -569,6 +569,7 @@ const MIGRATIONS: &[Migration] = &[
     add_evidence_envelope_columns,
     add_call_edge_endpoint_columns,
     add_function_column,
+    create_search_fts,
 ];
 
 /// Migrate stores created before the variant column existed.
@@ -642,6 +643,18 @@ fn add_function_column(conn: &Connection) -> SqliteResult<()> {
         }
     }
     Ok(())
+}
+
+/// Create the FTS5 search index (roadmap 2E/E4). The index is a flat
+/// `(rowid = facts.id, text)` table reconciled lazily by
+/// [`FactStore::sync_search_index`]; external-content FTS5 is avoided
+/// so deletes and backfills stay simple.
+fn create_search_fts(conn: &Connection) -> SqliteResult<()> {
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(text)",
+        [],
+    )
+    .map(|_| ())
 }
 
 /// The fact store.
@@ -1186,7 +1199,18 @@ impl FactStore {
             ],
         )?;
 
-        Ok(self.conn.last_insert_rowid())
+        let rowid = self.conn.last_insert_rowid();
+        // Best-effort FTS5 entry (roadmap 2E/E4): sync_search_index
+        // reconciles the index lazily, so an index failure must not
+        // fail the fact write.
+        let _ = self.conn.execute(
+            "INSERT INTO search_fts(rowid, text) VALUES (?1, ?2)",
+            params![
+                rowid,
+                search_text(fact_type, &data, &provenance.source, &provenance.producer)
+            ],
+        );
+        Ok(rowid)
     }
 
     /// Schema version for a fact family.
@@ -1197,6 +1221,100 @@ impl FactStore {
     /// contract (`docs/planning/integration-contracts.md` §3).
     pub fn fact_schema_version(_fact_type: &str) -> u32 {
         FACT_SCHEMA_VERSION
+    }
+
+    /// Reconcile the FTS5 search index with the facts table
+    /// (roadmap 2E/E4): drop entries whose fact row is gone and index
+    /// facts that predate the index or whose eager index write was
+    /// skipped. Called automatically by [`FactStore::search`].
+    fn sync_search_index(&self) -> SqliteResult<()> {
+        self.conn.execute(
+            "DELETE FROM search_fts WHERE rowid NOT IN (SELECT id FROM facts)",
+            [],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, fact_type, source, producer, data FROM facts
+             WHERE id NOT IN (SELECT rowid FROM search_fts)",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        for (id, fact_type, source, producer, data) in rows {
+            self.conn.execute(
+                "INSERT INTO search_fts(rowid, text) VALUES (?1, ?2)",
+                params![id, search_text(&fact_type, &data, &source, &producer)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Full-text search over all stored facts (roadmap 2E/E4).
+    ///
+    /// `query` is an FTS5 `MATCH` expression (bare words, phrases,
+    /// `AND`/`OR`/`NOT`, prefixes); results are ranked by bm25 and
+    /// capped at `limit`. Returns [`ExportedFact`]s so hits on fact
+    /// types this build cannot deserialize are still accessible.
+    /// The index is reconciled before querying, so results always
+    /// reflect the current facts table.
+    pub fn search(&self, query: &str, limit: usize) -> SqliteResult<Vec<ExportedFact>> {
+        self.sync_search_index()?;
+        match self.search_rows(query, limit) {
+            Ok(rows) => Ok(rows),
+            Err(e) => {
+                // FTS5 query syntax is strict (`a.rs`, stray quotes, etc.
+                // are errors). Fall back to a conservative AND of
+                // alphanumeric terms so plain-text queries always work.
+                let safe = sanitize_fts5_query(query);
+                if safe.is_empty() {
+                    return Ok(Vec::new());
+                }
+                self.search_rows(&safe, limit).map_err(|_| e)
+            }
+        }
+    }
+
+    fn search_rows(&self, query: &str, limit: usize) -> SqliteResult<Vec<ExportedFact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.fact_type, f.data, f.source, f.producer, f.configuration, f.assumptions,
+                    f.variant, f.certainty, f.producer_version, f.revision, f.source_kind,
+                    f.derived_from, f.schema_version
+             FROM facts f
+             JOIN search_fts ON search_fts.rowid = f.id
+             WHERE search_fts MATCH ?1
+             ORDER BY search_fts.rank
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![query, limit as i64], |row| {
+                let derived_from: Option<String> = row.get(11)?;
+                Ok(ExportedFact {
+                    fact_type: row.get(0)?,
+                    data: row.get(1)?,
+                    variant: row.get(6)?,
+                    schema_version: row.get(12)?,
+                    provenance: Provenance::from_columns(
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        &row.get::<_, String>(5)?,
+                        row.get(10)?,
+                        row.get(9)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        derived_from.as_deref(),
+                    ),
+                })
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Export every stored fact, ordered by insertion id.
@@ -1308,6 +1426,15 @@ impl FactStore {
     /// replaces facts stored under every variant for that scope.
     pub fn delete_for_source(&self, producer: &str, source: &str) -> SqliteResult<usize> {
         let (source, pattern) = source_scope_params(source);
+        // Keep the FTS5 index in step (roadmap 2E/E4); sync_search_index
+        // would also reconcile lazily, but eager cleanup keeps the index
+        // small between searches.
+        self.conn.execute(
+            "DELETE FROM search_fts WHERE rowid IN (
+                SELECT id FROM facts
+                WHERE producer = ?1 AND (source = ?2 OR source LIKE ?3 ESCAPE '\\'))",
+            params![producer, source, pattern],
+        )?;
         self.conn.execute(
             "DELETE FROM facts
              WHERE producer = ?1
@@ -1339,6 +1466,14 @@ impl FactStore {
         let (source, pattern) = source_scope_params(source);
         let canonical = variant.to_canonical_string();
         let agnostic = Variant::agnostic().to_canonical_string();
+        self.conn.execute(
+            "DELETE FROM search_fts WHERE rowid IN (
+                SELECT id FROM facts
+                WHERE producer = ?1
+                  AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')
+                  AND (variant = ?4 OR (variant IS NULL AND ?4 = ?5)))",
+            params![producer, source, pattern, canonical, agnostic],
+        )?;
         self.conn.execute(
             "DELETE FROM facts
              WHERE producer = ?1
@@ -2113,6 +2248,27 @@ impl FactStore {
     }
 }
 
+/// Text indexed into `search_fts` for one fact (roadmap 2E/E4). The
+/// FTS5 unicode61 tokenizer splits on punctuation, so the raw JSON
+/// payload is searchable without a schema-aware extractor; fact type,
+/// source, and producer are prepended as plain terms.
+fn search_text(fact_type: &str, data: &str, source: &str, producer: &str) -> String {
+    format!("{fact_type} {source} {producer} {data}")
+}
+
+/// Rewrite a free-text query into a conservative FTS5 MATCH
+/// expression: each whitespace-separated term is stripped to
+/// alphanumeric/underscore characters and ANDed as a quoted token.
+/// Returns an empty string when nothing searchable remains.
+fn sanitize_fts5_query(query: &str) -> String {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|term| !term.is_empty())
+        .map(|term| format!("\"{term}\""))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// `(exact source, LIKE pattern)` pair for source-scoped deletes:
 /// exact match for file sources, `source/%` prefix match for
 /// directory sources, with LIKE wildcards escaped.
@@ -2166,6 +2322,72 @@ mod tests {
             }
             _ => panic!("expected file fact"),
         }
+    }
+
+    #[test]
+    fn search_finds_facts_by_text() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/main.rs".to_string(),
+            producer: "rust-frontend".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::Symbol {
+                id: "src/main.rs::main".to_string(),
+                name: "main".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/main.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::File {
+                path: "src/lib.rs".to_string(),
+                language: "Rust".to_string(),
+                provenance: Provenance {
+                    source: "src/lib.rs".to_string(),
+                    ..provenance
+                },
+            })
+            .unwrap();
+
+        let hits = store.search("main", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].fact_type, "symbol");
+        assert!(hits[0].data.contains("\"main\""));
+
+        // Producer/source terms are indexed too.
+        assert_eq!(store.search("rust-frontend", 10).unwrap().len(), 2);
+        assert!(store.search("nonexistentterm", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_index_survives_delete_and_backfill() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "a.rs".to_string(),
+            producer: "p".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::File {
+                path: "a.rs".to_string(),
+                language: "Rust".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        // Simulate a pre-index row: remove its fts entry, then confirm
+        // sync_search_index backfills it on the next search.
+        store.conn.execute("DELETE FROM search_fts", []).unwrap();
+        assert_eq!(store.search("a.rs", 10).unwrap().len(), 1);
+        // Deletion removes the index entry eagerly.
+        store.delete_for_source("p", "a.rs").unwrap();
+        assert!(store.search("a.rs", 10).unwrap().is_empty());
     }
 
     #[test]
