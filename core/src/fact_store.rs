@@ -330,6 +330,20 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// An unused-variable analysis result: a binding (local or
+    /// parameter) whose variable is never read in the function.
+    UnusedVariable {
+        /// Analysis that produced this fact (e.g., "unused-variables").
+        analysis: String,
+        /// Function containing the binding.
+        function: String,
+        /// Variable name being bound.
+        variable: String,
+        /// Position of the definition (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A constant-propagation result: a variable use whose value is a
     /// single known constant on every path reaching it.
     ConstantPropagation {
@@ -845,6 +859,24 @@ impl FactStore {
                 provenance,
             } => (
                 "dead_store",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::UnusedVariable {
+                analysis,
+                function,
+                variable,
+                row,
+                col,
+                provenance,
+            } => (
+                "unused_variable",
                 serde_json::json!({
                     "analysis": analysis,
                     "function": function,
@@ -1638,6 +1670,31 @@ impl FactStore {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse dead_store fact: {}", e))?;
                 Ok(Fact::DeadStore {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "unused_variable" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse unused_variable fact: {}", e))?;
+                Ok(Fact::UnusedVariable {
                     analysis: value["analysis"]
                         .as_str()
                         .ok_or("missing analysis")?

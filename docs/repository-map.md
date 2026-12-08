@@ -23,7 +23,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/entity.rs` (canonical snapshot-local entity identity: `EntityKey`/`EntityKind` serializing to `file:`/`module:`/`function:`/`class:` ids with `#disambiguator`, used by call edges, concept classifications, and semantic diff)
   - `src/graph.rs` (directed graph + traversal)
   - `src/cache.rs` (content-addressed on-disk cache: FNV-1a keys over language tag + file name + source bytes or `tree_key` project-tree fingerprints, atomic JSON writes, `get_graphs`/`put_graphs` for lowered CFGs plus generic `get_entry`/`put_entry`)
-  - `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, dead-store, use-def-chain, available-variables, available-definitions, available-expressions, and constant-propagation engines; `Definition.value`/`DefValue`/`ConstValue`/`Expr` carry frontend-summarized RHS constants/expressions for the last)
+  - `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, dead-store, use-def-chain, available-variables, available-definitions, available-expressions, constant-propagation, and unused-variable engines; `Definition.value`/`DefValue`/`ConstValue`/`Expr` carry frontend-summarized RHS constants/expressions for the last)
   - `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query)
   - `src/concept_file.rs` (versioned TOML concept definition files: `op`-tagged predicate tables, `parse_text`/`parse_definition`/`load_paths`)
   - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization)
@@ -43,7 +43,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `cfgexpr::{CfgPredicate, parse_cfg_expr, variant_from_expr}`
   - `variant::Variant`
   - `graph::Graph`
-  - `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, BlockLiveness, BlockAvailable, BlockAvailableDefs, BlockAvailableExprs, ExprRecompute, DeadStore, UseDefChain, reaching_definitions, liveness, dead_stores, use_def_chains, available_variables, available_definitions, available_expressions}`
+  - `dataflow::{FunctionGraph, BasicBlock, Statement, Definition, VariableUse, SourcePos, DefId, ReachingDefinition, BlockLiveness, BlockAvailable, BlockAvailableDefs, BlockAvailableExprs, ExprRecompute, DeadStore, UnusedVariable, UseDefChain, reaching_definitions, liveness, dead_stores, unused_variables, use_def_chains, available_variables, available_definitions, available_expressions}`
   - `concepts::{ConceptDefinition, EntityProfile, EntityLocation, SourceRange, Predicate, Classification, Verdict, QueryFilter, QueryHit, PRODUCER, evaluate, classify, query, builtin_definitions}`
   - `semantic_model::SemanticFile`
   - `diff::{SemanticSnapshot, SemanticDiff, SymbolRecord, TargetRecord, ArtifactRecord, ClassificationRecord, Change, ChangeKind, DiffSummary, diff_snapshots}`
