@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
-    available_definitions, available_variables, constant_propagation, dead_stores, liveness,
-    reaching_definitions, use_def_chains,
+    available_definitions, available_expressions, available_variables, constant_propagation,
+    dead_stores, liveness, reaching_definitions, use_def_chains,
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -48,7 +48,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js>  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|constant-propagation] [--variant JSON] [--cache <dir>]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation] [--variant JSON] [--cache <dir>]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -759,6 +759,9 @@ fn main() -> ExitCode {
                         Some("available-definitions") => {
                             analysis = "available-definitions".to_string()
                         }
+                        Some("available-expressions") => {
+                            analysis = "available-expressions".to_string()
+                        }
                         Some("constant-propagation") => {
                             analysis = "constant-propagation".to_string()
                         }
@@ -1152,6 +1155,60 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("{} blocks with available definitions", total);
+            } else if analysis == "available-expressions" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let avail_blocks: Vec<_> = available_expressions(graph)
+                        .into_iter()
+                        .filter(|b| {
+                            !b.available_in.is_empty()
+                                || !b.available_out.is_empty()
+                                || !b.recomputed.is_empty()
+                        })
+                        .collect();
+                    if avail_blocks.is_empty() {
+                        continue;
+                    }
+                    println!("function {}", graph.name);
+                    for b in &avail_blocks {
+                        total += 1;
+                        let fmt = |exprs: &[strata_core::dataflow::Expr]| {
+                            exprs
+                                .iter()
+                                .map(|e| e.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        println!(
+                            "  block {}: avail-expr-in {{{}}} avail-expr-out {{{}}}",
+                            b.block,
+                            fmt(&b.available_in),
+                            fmt(&b.available_out)
+                        );
+                        for r in &b.recomputed {
+                            println!("    recomputed '{}' at {}:{}", r.expr, r.row + 1, r.col);
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::AvailableExpressions {
+                                analysis: analysis.clone(),
+                                function: graph.name.clone(),
+                                block: b.block,
+                                available_in: b.available_in.clone(),
+                                available_out: b.available_out.clone(),
+                                recomputed: b.recomputed.clone(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{} blocks with available expressions", total);
             } else if analysis == "constant-propagation" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {

@@ -104,7 +104,7 @@ pub enum DefValue {
 /// binary operators over them. Only pure operators are represented —
 /// calls, indexing, field access, and anything else stays `None` at
 /// the [`DefValue`] level.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Expr {
     /// Literal constant.
     Const(ConstValue),
@@ -129,7 +129,7 @@ pub enum Expr {
 }
 
 /// Unary operators supported in [`Expr`].
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnOp {
     /// Arithmetic negation (`-x`).
     Neg,
@@ -138,7 +138,7 @@ pub enum UnOp {
 }
 
 /// Binary operators supported in [`Expr`].
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BinOp {
     /// `+`.
     Add,
@@ -230,6 +230,40 @@ fn eval_binop(op: BinOp, l: ConstValue, r: ConstValue) -> Option<ConstValue> {
         (BinOp::And, Bool(a), Bool(b)) => Some(Bool(*a && *b)),
         (BinOp::Or, Bool(a), Bool(b)) => Some(Bool(*a || *b)),
         _ => None,
+    }
+}
+
+impl std::fmt::Display for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expr::Const(c) => write!(f, "{c}"),
+            Expr::Var(v) => write!(f, "{v}"),
+            Expr::Unary { op, expr } => {
+                let sym = match op {
+                    UnOp::Neg => "-",
+                    UnOp::Not => "!",
+                };
+                write!(f, "{sym}{expr}")
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Rem => "%",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::And => "&&",
+                    BinOp::Or => "||",
+                };
+                write!(f, "{lhs} {sym} {rhs}")
+            }
+        }
     }
 }
 
@@ -845,6 +879,181 @@ pub fn available_definitions(func: &FunctionGraph) -> Vec<BlockAvailableDefs> {
             block: b.id,
             available_in: to_sites(&ins[b.id]),
             available_out: to_sites(&outs[b.id]),
+        })
+        .collect()
+}
+
+/// A definition that recomputes an expression already available at
+/// that point — a common-subexpression candidate.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ExprRecompute {
+    /// The expression recomputed by the definition.
+    pub expr: Expr,
+    /// Row of the recomputing definition (zero-based).
+    pub row: usize,
+    /// Column of the recomputing definition (zero-based).
+    pub col: usize,
+}
+
+/// Available-expressions results for one basic block: compound
+/// expressions computed on *every* path to block entry/exit (a
+/// must-analysis, the expression-granularity counterpart of
+/// [`available_variables`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockAvailableExprs {
+    /// Index into `FunctionGraph::blocks`.
+    pub block: usize,
+    /// Expressions available at block entry, sorted.
+    pub available_in: Vec<Expr>,
+    /// Expressions available at block exit, sorted.
+    pub available_out: Vec<Expr>,
+    /// Definitions in this block that recompute an expression already
+    /// available at that point, in statement order.
+    pub recomputed: Vec<ExprRecompute>,
+}
+
+/// The compound expression a definition computes, when the frontend
+/// recorded one. Only `Unary`/`Binary` [`Expr`] trees count —
+/// constants and bare variable references are trivial and excluded.
+fn compound_expr(value: &Option<DefValue>) -> Option<Expr> {
+    match value {
+        Some(DefValue::Expr(e @ (Expr::Unary { .. } | Expr::Binary { .. }))) => Some(e.clone()),
+        _ => None,
+    }
+}
+
+/// All variable names an expression reads.
+fn expr_vars<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
+    match expr {
+        Expr::Const(_) => {}
+        Expr::Var(v) => {
+            out.insert(v.as_str());
+        }
+        Expr::Unary { expr, .. } => expr_vars(expr, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_vars(lhs, out);
+            expr_vars(rhs, out);
+        }
+    }
+}
+
+/// Whether an expression reads `var` anywhere.
+fn expr_reads_var(expr: &Expr, var: &str) -> bool {
+    let mut vars = BTreeSet::new();
+    expr_vars(expr, &mut vars);
+    vars.contains(var)
+}
+
+/// Statement-ordered transfer for one block: starting from `in_set`,
+/// each definition kills tracked expressions that read the defined
+/// variable, then contributes its own compound right-hand-side
+/// expression — unless the expression reads the variable being
+/// defined, in which case the fresh operands make it unavailable
+/// (e.g. `x = x + 1` does not make `x + 1` available). Definitions
+/// whose right-hand side is already available are recorded as
+/// recomputations.
+fn block_expr_transfer(
+    block: &BasicBlock,
+    in_set: &BTreeSet<Expr>,
+) -> (BTreeSet<Expr>, Vec<ExprRecompute>) {
+    let mut avail = in_set.clone();
+    let mut recomputed = Vec::new();
+    for stmt in &block.statements {
+        for def in &stmt.defs {
+            avail.retain(|e| !expr_reads_var(e, &def.variable));
+            if let Some(e) = compound_expr(&def.value) {
+                if avail.contains(&e) {
+                    recomputed.push(ExprRecompute {
+                        expr: e.clone(),
+                        row: def.pos.row,
+                        col: def.pos.col,
+                    });
+                }
+                if !expr_reads_var(&e, &def.variable) {
+                    avail.insert(e);
+                }
+            }
+        }
+    }
+    (avail, recomputed)
+}
+
+/// Run available-expressions analysis over a function CFG.
+///
+/// Standard forward must-analysis over the compound [`Expr`] trees
+/// recorded in [`Definition::value`]: `in[b]` is the *intersection* of
+/// `out` sets of predecessors (an expression is available only when
+/// every path computes it); `out[b]` is the block transfer of `in[b]`.
+/// `in[entry]` is empty; unreachable blocks (no predecessors) get the
+/// universe of all tracked expressions, the standard must-analysis
+/// boundary. Only expressions the frontends could summarize
+/// syntactically participate — calls, indexing, and other opaque
+/// right-hand sides contribute kills (via their target variable) but
+/// no generated expressions.
+pub fn available_expressions(func: &FunctionGraph) -> Vec<BlockAvailableExprs> {
+    // Universe: every compound expression computed anywhere.
+    let mut universe = BTreeSet::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                if let Some(e) = compound_expr(&def.value) {
+                    universe.insert(e);
+                }
+            }
+        }
+    }
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    // Must-analyses iterate from the top (universe): intersection can
+    // only shrink sets, so starting empty would under-approximate.
+    let mut ins: Vec<BTreeSet<Expr>> = vec![universe.clone(); func.blocks.len()];
+    let mut outs: Vec<BTreeSet<Expr>> = vec![universe.clone(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let new_in = if block.id == func.entry {
+                BTreeSet::new()
+            } else if preds[block.id].is_empty() {
+                universe.clone()
+            } else {
+                let mut it = preds[block.id].iter();
+                let mut inter = outs[*it.next().unwrap()].clone();
+                for &p in it {
+                    inter = inter.intersection(&outs[p]).cloned().collect();
+                }
+                inter
+            };
+            let (new_out, _) = block_expr_transfer(block, &new_in);
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    // Final pass with converged inputs to collect recomputations.
+    func.blocks
+        .iter()
+        .map(|b| {
+            let (out, recomputed) = block_expr_transfer(b, &ins[b.id]);
+            debug_assert_eq!(out, outs[b.id]);
+            BlockAvailableExprs {
+                block: b.id,
+                available_in: ins[b.id].iter().cloned().collect(),
+                available_out: outs[b.id].iter().cloned().collect(),
+                recomputed,
+            }
         })
         .collect()
 }
@@ -2145,5 +2354,193 @@ mod tests {
             ],
         };
         assert!(constant_propagation(&func).is_empty());
+    }
+
+    fn expr_def(id: usize, var: &str, row: usize, expr: Expr) -> Definition {
+        def_val(id, var, row, Some(DefValue::Expr(expr)))
+    }
+
+    fn x_plus_y() -> Expr {
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Var("y".to_string())),
+        }
+    }
+
+    /// Both branches compute `x + y`; it is available at the join.
+    #[test]
+    fn avail_exprs_available_on_all_paths() {
+        // 0 entry -> 1,2 ; 1,2 -> 3 join
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![expr_def(1, "a", 1, x_plus_y())])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![expr_def(2, "b", 2, x_plus_y())])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let results = available_expressions(&func);
+        let join = results.iter().find(|b| b.block == 3).unwrap();
+        assert_eq!(join.available_in, vec![x_plus_y()]);
+        assert_eq!(join.available_out, vec![x_plus_y()]);
+    }
+
+    /// Only one branch computes `x + y`; it is not available at the join.
+    #[test]
+    fn avail_exprs_not_available_on_one_path() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![expr_def(1, "a", 1, x_plus_y())])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        let results = available_expressions(&func);
+        let join = results.iter().find(|b| b.block == 3).unwrap();
+        assert!(join.available_in.is_empty());
+    }
+
+    /// Redefining an operand kills the expression.
+    #[test]
+    fn avail_exprs_killed_by_operand_redefinition() {
+        // 0: a = x + y ; x = 1 ; -> 1 uses nothing
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![expr_def(1, "a", 0, x_plus_y())]),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(1))),
+                        )],
+                    ),
+                ],
+                successors: vec![],
+            }],
+        };
+        let results = available_expressions(&func);
+        assert!(results[0].available_out.is_empty());
+    }
+
+    /// `x = x + 1` does not leave `x + 1` available (operand changed).
+    #[test]
+    fn avail_exprs_self_referential_def_not_available() {
+        let inc = || Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+        };
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![stmt(vec![], vec![expr_def(1, "x", 0, inc())])],
+                successors: vec![],
+            }],
+        };
+        let results = available_expressions(&func);
+        assert!(results[0].available_out.is_empty());
+    }
+
+    /// A later definition recomputing an available expression is
+    /// reported; a first-time computation is not.
+    #[test]
+    fn avail_exprs_reports_recomputation() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![expr_def(1, "a", 0, x_plus_y())]),
+                    stmt(vec![], vec![expr_def(2, "b", 1, x_plus_y())]),
+                    stmt(vec![], vec![expr_def(3, "c", 2, x_plus_y())]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let results = available_expressions(&func);
+        assert_eq!(results[0].available_out, vec![x_plus_y()]);
+        // Second and third defs recompute the already-available expr.
+        let rows: Vec<usize> = results[0].recomputed.iter().map(|r| r.row).collect();
+        assert_eq!(rows, vec![1, 2]);
+    }
+
+    /// Constants, bare variables, and unsummarized defs are ignored.
+    #[test]
+    fn avail_exprs_ignores_trivial_values() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "a",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    ),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "b", 1, Some(DefValue::Var("a".to_string())))],
+                    ),
+                    stmt(vec![], vec![def(3, "c", 2)]),
+                ],
+                successors: vec![],
+            }],
+        };
+        let results = available_expressions(&func);
+        assert!(results[0].available_in.is_empty());
+        assert!(results[0].available_out.is_empty());
+        assert!(results[0].recomputed.is_empty());
     }
 }
