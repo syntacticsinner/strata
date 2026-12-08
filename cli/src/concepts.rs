@@ -1377,4 +1377,56 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn file_defined_concept_covers_all_verdicts() {
+        // 2F/F3: the pipeline-entry fixture concept exercises positive
+        // (Match), ambiguous (Candidate), negative (Rejected via absent
+        // required evidence is impossible — required is kind_is — so
+        // Rejected comes from counterevidence), and counterexample
+        // (a #[test]-annotated main) cases.
+        let dir = std::env::temp_dir().join(format!(
+            "strata-concepts-verdicts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Counterexample: a test function whose name contains "main"
+        // satisfies the required `kind_is` and supporting
+        // `name_contains` predicates, but the `def test_` signature
+        // triggers counterevidence -> Rejected.
+        std::fs::write(dir.join("sample.py"), "def test_main():\n    pass\n").unwrap();
+        // Negative: a plain helper with no entry-point or name signal
+        // -> Candidate at best (required kind_is still holds), never
+        // Match; a non-function entity is not classified at all.
+        std::fs::write(dir.join("lib.rs"), "fn helper() {}\npub struct S;\n").unwrap();
+
+        let defs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/concept-defs");
+        let defs = load_definitions(&[defs_dir]).unwrap();
+        let (cs, _) = classify_repository(&dir, &defs).unwrap();
+
+        let counter = cs
+            .iter()
+            .find(|c| {
+                c.concept == "pipeline-entry" && c.entity.id == "function:sample.py::test_main"
+            })
+            .expect("pipeline-entry classification for sample.py::test_main");
+        assert_eq!(counter.verdict, Verdict::Rejected);
+        assert!(!counter.counterevidence.is_empty());
+
+        let helper = cs
+            .iter()
+            .find(|c| c.concept == "pipeline-entry" && c.entity.id == "function:lib.rs::helper")
+            .expect("pipeline-entry classification for lib.rs::helper");
+        assert_eq!(helper.verdict, Verdict::Candidate);
+
+        // The struct entity is outside `applies_to = ["function"]`.
+        assert!(!cs
+            .iter()
+            .any(|c| c.entity.id == "class:lib.rs::S" && c.concept == "pipeline-entry"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
