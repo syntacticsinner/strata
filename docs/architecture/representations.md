@@ -185,7 +185,7 @@ Strata uses multiple connected representations rather than a single universal in
 - Connects to workflow model for build steps
 - Informs language semantic model (compiler options affect semantics)
 
-**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::cargo` and `core::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options). Other build systems and configure-time evaluation remain proposed.
+**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::cargo` and `core::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options), and `core::package_json` parses a documented `package.json` subset (metadata, entry points, `bin`, `scripts`, dependency sections, `workspaces` resolution, `engines`). Other build systems and configure-time evaluation remain proposed.
 
 **Implementation notes:**
 - Build systems (CMake, Make, shell scripts) are treated as languages with their own frontends
@@ -323,7 +323,7 @@ The fabric allows climbing up from code to concepts and drilling down from conce
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint plus the current implementation: canonical language semantic model, CFG/data-flow subset, Makefile/Cargo/CMake build models, concept classifications/query, and semantic diff. Most other representations remain proposed.
+This document is based on the accompanying technical blueprint plus the current implementation: canonical language semantic model, CFG/data-flow subset, Makefile/Cargo/CMake/Meson/package.json build models, concept classifications/query, and semantic diff. Most other representations remain proposed.
 
 ## Last updated
 

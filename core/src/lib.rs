@@ -17,6 +17,7 @@ pub mod diff;
 pub mod fact_store;
 pub mod graph;
 pub mod meson;
+pub mod package_json;
 pub mod plugin;
 pub mod scan;
 pub mod semantic_model;

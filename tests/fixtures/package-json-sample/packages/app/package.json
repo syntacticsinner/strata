@@ -1,0 +1,17 @@
+{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "fixture-app": "./bin/app.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@fixture/lib": "workspace:*",
+    "react": "^18.2.0"
+  }
+}
