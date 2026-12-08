@@ -453,6 +453,20 @@ pub enum Fact {
         source_file: String,
         provenance: Provenance,
     },
+    /// A dependency version detected in a lockfile or requirements
+    /// file (roadmap 2B/B3). Records versions and provenance only —
+    /// not a resolved dependency graph.
+    DependencyVersion {
+        /// Package or module name.
+        name: String,
+        /// Version or version spec as written in the file.
+        version: String,
+        /// Ecosystem: `cargo`, `npm`, `python`, or `go`.
+        ecosystem: String,
+        /// Lockfile/requirements file the record came from.
+        source_file: String,
+        provenance: Provenance,
+    },
     /// A concept classification result for one entity.
     ConceptClassification {
         /// Concept name (e.g., "data-transformer").
@@ -1111,6 +1125,23 @@ impl FactStore {
                     "name": name,
                     "version": version,
                     "kind": kind,
+                    "source_file": source_file
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::DependencyVersion {
+                name,
+                version,
+                ecosystem,
+                source_file,
+                provenance,
+            } => (
+                "dependency_version",
+                serde_json::json!({
+                    "name": name,
+                    "version": version,
+                    "ecosystem": ecosystem,
                     "source_file": source_file
                 })
                 .to_string(),
@@ -2260,6 +2291,26 @@ impl FactStore {
                     provenance,
                 })
             }
+            "dependency_version" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse dependency_version fact: {}", e))?;
+                Ok(Fact::DependencyVersion {
+                    name: value["name"].as_str().ok_or("missing name")?.to_string(),
+                    version: value["version"]
+                        .as_str()
+                        .ok_or("missing version")?
+                        .to_string(),
+                    ecosystem: value["ecosystem"]
+                        .as_str()
+                        .ok_or("missing ecosystem")?
+                        .to_string(),
+                    source_file: value["source_file"]
+                        .as_str()
+                        .ok_or("missing source_file")?
+                        .to_string(),
+                    provenance,
+                })
+            }
             "concept_classification" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse concept_classification fact: {}", e))?;
@@ -3045,6 +3096,46 @@ mod tests {
                 assert_eq!(version, "1.80.0");
             }
             _ => panic!("expected language_version fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_dependency_version_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Cargo.lock".to_string(),
+            producer: "dependency-detection".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::DependencyVersion {
+                name: "serde".to_string(),
+                version: "1.0.0".to_string(),
+                ecosystem: "cargo".to_string(),
+                source_file: "Cargo.lock".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("dependency_version").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::DependencyVersion {
+                name,
+                version,
+                ecosystem,
+                source_file,
+                provenance: p,
+            } => {
+                assert_eq!(name, "serde");
+                assert_eq!(version, "1.0.0");
+                assert_eq!(ecosystem, "cargo");
+                assert_eq!(source_file, "Cargo.lock");
+                assert_eq!(p.producer, "dependency-detection");
+            }
+            _ => panic!("expected dependency_version fact"),
         }
     }
 

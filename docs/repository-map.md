@@ -20,6 +20,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/build/compile_commands.rs` (compile_commands.json database parser: `arguments`/`command` entry forms with a POSIX-ish command splitter, `directory`/`file`/`output` path resolution, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory discovery at `compile_commands.json` or `build/compile_commands.json`)
   - `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser)
   - `src/versions.rs` (declared language/toolchain version detection)
+  - `src/deps.rs` (lockfile/requirements dependency-version detection: `Cargo.lock`/`poetry.lock`/`uv.lock` `[[package]]` tables, `package-lock.json`, `yarn.lock` classic headers, `Pipfile.lock`, `requirements*.txt` specs, `go.sum`; versions + provenance only, no graph resolution)
   - `src/fact_store.rs` (SQLite fact store with provenance + evidence-envelope fields (certainty/revision/source_kind/producer_version/derived_from), `FACT_SCHEMA_VERSION` on exports, variant tags, call-edge endpoint columns/indexes, a `function` column + index on analysis facts backing `facts_for_function`, producer/configuration/created_at indexes, `callers_of`/`callees_of` queries, a `(producer, source)` composite index backing invalidation, `delete_for_source`/`delete_for_source_and_variant` scoped invalidation, and a `PRAGMA user_version`-tracked `MIGRATIONS` registry replacing ad-hoc `ALTER TABLE` steps)
   - `src/entity.rs` (canonical snapshot-local entity identity: `EntityKey`/`EntityKind` serializing to `file:`/`module:`/`function:`/`class:` ids with `#disambiguator`, used by call edges, concept classifications, and semantic diff)
   - `src/graph.rs` (directed graph + traversal)
@@ -139,6 +140,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `concepts <dir> [--db <path>] [--definitions <path>]... [--export <file.json>]` (concept classification over builtins plus TOML definition files/dirs via `load_definitions`; `--export` writes the `strata-entities/1` profiles+classifications payload; optionally persisted with replace-on-rerun invalidation: `store_classifications` stamps facts with the repo root as provenance `source` and deletes prior `concept-engine` facts for the scope)
   - `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...` (concept-to-code navigation with evidence chain)
   - `versions <dir> [--db <path>]` (declared language/toolchain version detection, optionally persisted as `language_version` facts)
+  - `deps <dir> [--db <path>]` (dependency versions in lockfiles/requirements files, optionally persisted as `dependency_version` facts; gated on `versions` engine)
   - `diff <dir-a> <dir-b>` (semantic diff between revisions)
   - `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores)
   - `plugin list <dir>`/`plugin run <dir> <command> [--input file.json] [--timeout secs]` (protocol-v1 plugin runtime: manifest discovery and child-process invocation)
@@ -259,6 +261,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-08 (dependency-version detection: `core::deps` — Cargo/poetry/uv `[[package]]` locks, package-lock `packages`+legacy `dependencies`, yarn.lock classic spec headers with indent-stack nesting, Pipfile.lock, requirements*.txt declared specs, go.sum module versions; `Fact::DependencyVersion`/`dependency_version` fact type; `strata deps <dir> [--db]` gated on `versions` engine; roadmap 2B/B3 first slice)
 2026-12-08 (compile_commands.json build model: `core::build::compile_commands` — `arguments`/`command` entry forms, POSIX-ish command splitter, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory/file/output path resolution, `find_compile_commands` discovery; `strata compile-commands <file|dir>` gated on `build-model`; `tests/fixtures/compile-commands-sample/` fixture; roadmap 2B/B2 first slice)
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
 2026-12-08 (Phase 2A/2E/2F: `core::entity` canonical entity keys, fact-store evidence envelope + `FACT_SCHEMA_VERSION` + `MIGRATIONS` registry, `SemanticFile` schema version, `[concepts] paths` config)

@@ -13,7 +13,7 @@ use strata_core::dataflow::{
 };
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, config, plugin, scan, versions};
+use strata_core::{build, config, deps, plugin, scan, versions};
 use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
@@ -53,6 +53,10 @@ fn usage() -> ! {
     eprintln!("                           parse a compile_commands.json database and print the build model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           detect declared language/toolchain versions");
+    eprintln!("  deps <dir> [--db <path>] [--variant JSON] [--json]");
+    eprintln!(
+        "                           detect dependency versions in lockfiles/requirements files"
+    );
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
     eprintln!(
@@ -983,6 +987,119 @@ fn main() -> ExitCode {
                                         provenance: Provenance {
                                             source: v.source.display().to_string(),
                                             producer: "version-detection".to_string(),
+                                            configuration: None,
+                                            assumptions,
+                                            certainty: Certainty::Certain,
+                                            ..Default::default()
+                                        },
+                                    };
+                                    if let Err(e) = store.insert_with_variant(&fact, &variant) {
+                                        eprintln!("error storing fact: {e}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                                eprintln!("facts stored in {p}");
+                            }
+                            Err(e) => {
+                                eprintln!("error opening fact store {p}: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error scanning {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("deps") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            let mut json = false;
+            let mut variant = configured_variant(Path::new(&path));
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "versions") {
+                return ExitCode::SUCCESS;
+            }
+            match deps::detect_dependencies(Path::new(&path)) {
+                Ok(found) => {
+                    if json {
+                        let doc: Vec<_> = found
+                            .iter()
+                            .map(|d| {
+                                serde_json::json!({
+                                    "name": d.name,
+                                    "version": d.version,
+                                    "ecosystem": d.ecosystem,
+                                    "source": d.source,
+                                })
+                            })
+                            .collect();
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing dependencies: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("{} dependency versions", found.len());
+                        for d in &found {
+                            println!(
+                                "  {:<8} {:<28} {:<24} {}",
+                                d.ecosystem,
+                                d.name,
+                                d.version,
+                                d.source.display()
+                            );
+                        }
+                    }
+                    if let Some(p) = &db_path {
+                        match FactStore::open(Path::new(p)) {
+                            Ok(store) => {
+                                let root = Path::new(&path);
+                                // Replace-on-rerun, variant-scoped —
+                                // same policy as `strata versions`.
+                                if let Err(e) = store.delete_for_source_and_variant(
+                                    "dependency-detection",
+                                    &path,
+                                    &variant,
+                                ) {
+                                    eprintln!("error invalidating prior facts: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                                for d in &found {
+                                    let mut assumptions =
+                                        vec![format!("detected in repository {}", root.display())];
+                                    if let Some(c) = &cfg {
+                                        assumptions.push(c.provenance_assumption());
+                                    }
+                                    let fact = Fact::DependencyVersion {
+                                        name: d.name.clone(),
+                                        version: d.version.clone(),
+                                        ecosystem: d.ecosystem.to_string(),
+                                        source_file: d.source.display().to_string(),
+                                        provenance: Provenance {
+                                            source: d.source.display().to_string(),
+                                            producer: "dependency-detection".to_string(),
                                             configuration: None,
                                             assumptions,
                                             certainty: Certainty::Certain,
