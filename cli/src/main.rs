@@ -907,7 +907,7 @@ fn main() -> ExitCode {
             };
             let path = Path::new(&path);
             let mut json = false;
-            while let Some(arg) = args.next() {
+            for arg in args.by_ref() {
                 match arg.as_str() {
                     "--json" => json = true,
                     _ => usage(),
