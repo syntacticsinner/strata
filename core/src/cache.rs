@@ -13,8 +13,15 @@
 //! assumptions, invocation variant) is always fresh.
 //!
 //! Entries are written atomically (temp file + rename) as JSON under
-//! `<dir>/graphs-<key>.json`. The cache is opt-in via `--cache` and
+//! `<dir>/<kind>-<key>.json`. The cache is opt-in via `--cache` and
 //! safe to delete at any time.
+//!
+//! Keys are content-addressed and salted with [`CACHE_FORMAT_VERSION`]
+//! plus the producing crate version, so entries written by older
+//! strata builds or payload formats are never reused after an upgrade
+//! (roadmap 2E/E6 key contract: content + producer version). Callers
+//! needing config/variant sensitivity fold those into the `seed`/key
+//! inputs themselves (e.g. [`ContentCache::tree_key`]).
 
 use std::fs;
 use std::io;
@@ -24,6 +31,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::dataflow::FunctionGraph;
 use crate::variant::Variant;
+
+/// Bumped when cached payload shapes or key derivation change in a
+/// way that would make old entries unsafe to reuse.
+const CACHE_FORMAT_VERSION: &str = "1";
 
 /// An on-disk content-addressed cache directory.
 pub struct ContentCache {
@@ -53,17 +64,19 @@ impl ContentCache {
         Ok(ContentCache { dir })
     }
 
-    /// Cache key for a file's lowered CFGs: FNV-1a over the language
-    /// tag, file name (Go filename-implied build constraints make the
-    /// name semantically relevant), and source bytes.
+    /// Cache key for a file's lowered CFGs: FNV-1a over the cache
+    /// format version, producer (crate) version, language tag, file
+    /// name (Go filename-implied build constraints make the name
+    /// semantically relevant), and source bytes.
     pub fn graphs_key(language: &str, file_name: &str, content: &[u8]) -> String {
-        let mut h = Fnv1a::new();
-        h.write(language.as_bytes());
-        h.write(&[0]);
-        h.write(file_name.as_bytes());
-        h.write(&[0]);
-        h.write(content);
-        format!("{:016x}", h.finish())
+        file_content_key("graphs", language, file_name, content)
+    }
+
+    /// Cache key for a file's lowered [`SemanticFile`] plus parse
+    /// diagnostics (roadmap 2E/E6): same inputs as
+    /// [`ContentCache::graphs_key`] under a distinct kind seed.
+    pub fn semantic_key(language: &str, file_name: &str, content: &[u8]) -> String {
+        file_content_key("semantic", language, file_name, content)
     }
 
     fn entry_path(&self, key: &str) -> PathBuf {
@@ -140,6 +153,11 @@ impl ContentCache {
     pub fn tree_key(seed: &str, roots: &[PathBuf], exts: &[&str]) -> String {
         let mut h = Fnv1a::new();
         h.write(seed.as_bytes());
+        h.write(&[0]);
+        h.write(CACHE_FORMAT_VERSION.as_bytes());
+        h.write(&[0]);
+        h.write(env!("CARGO_PKG_VERSION").as_bytes());
+        h.write(&[0]);
         for root in roots {
             let root = root.canonicalize().unwrap_or_else(|_| root.clone());
             let mut files = Vec::new();
@@ -158,6 +176,25 @@ impl ContentCache {
         }
         format!("{:016x}", h.finish())
     }
+}
+
+/// Shared key derivation for per-file artifacts: FNV-1a over the kind
+/// seed, cache format version, producer crate version, language tag,
+/// file name, and content bytes.
+fn file_content_key(kind: &str, language: &str, file_name: &str, content: &[u8]) -> String {
+    let mut h = Fnv1a::new();
+    h.write(kind.as_bytes());
+    h.write(&[0]);
+    h.write(CACHE_FORMAT_VERSION.as_bytes());
+    h.write(&[0]);
+    h.write(env!("CARGO_PKG_VERSION").as_bytes());
+    h.write(&[0]);
+    h.write(language.as_bytes());
+    h.write(&[0]);
+    h.write(file_name.as_bytes());
+    h.write(&[0]);
+    h.write(content);
+    format!("{:016x}", h.finish())
 }
 
 /// Directory names pruned from [`ContentCache::tree_key`] walks.

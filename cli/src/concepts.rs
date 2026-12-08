@@ -599,6 +599,52 @@ pub(crate) fn semantic_file_and_diagnostics_for(
     }
 }
 
+/// Cached semantic-file artifact (roadmap 2E/E6): the lowered model
+/// plus its parse diagnostics, keyed by content + producer version.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SemanticCacheEntry {
+    pub semantic_file: SemanticFile,
+    pub diagnostics: Vec<strata_core::diagnostics::Diagnostic>,
+}
+
+/// [`semantic_file_and_diagnostics_for`] with an optional
+/// [`ContentCache`] artifact store (roadmap 2E/E6). Cache keys cover
+/// language, file name, and content bytes plus the cache format and
+/// producer versions, so stale entries are never reused across
+/// upgrades. Cache failures degrade to a plain parse.
+pub(crate) fn semantic_file_and_diagnostics_cached(
+    abs: &Path,
+    language: Language,
+    cache: Option<&strata_core::cache::ContentCache>,
+) -> Option<(SemanticFile, Vec<strata_core::diagnostics::Diagnostic>)> {
+    let cache_key = cache.and_then(|_| {
+        let bytes = std::fs::read(abs).ok()?;
+        let name = abs.file_name()?.to_str()?;
+        Some(strata_core::cache::ContentCache::semantic_key(
+            language.name(),
+            name,
+            &bytes,
+        ))
+    });
+    if let (Some(c), Some(k)) = (cache, &cache_key) {
+        if let Some(entry) = c.get_entry::<SemanticCacheEntry>("semantic", k) {
+            return Some((entry.semantic_file, entry.diagnostics));
+        }
+    }
+    let (sf, diags) = semantic_file_and_diagnostics_for(abs, language)?;
+    if let (Some(c), Some(k)) = (cache, &cache_key) {
+        let _ = c.put_entry(
+            "semantic",
+            k,
+            &SemanticCacheEntry {
+                semantic_file: sf.clone(),
+                diagnostics: diags.clone(),
+            },
+        );
+    }
+    Some((sf, diags))
+}
+
 /// Whether a file is a pipeline entry point.
 fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool {
     match language {
@@ -1446,6 +1492,42 @@ mod tests {
         assert!(!cs
             .iter()
             .any(|c| c.entity.id == "class:lib.rs::S" && c.concept == "pipeline-entry"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn semantic_file_artifact_cache_round_trips() {
+        // 2E/E6: `--cache` stores the lowered SemanticFile + diagnostics;
+        // a second lookup returns identical content from the cache.
+        let dir = std::env::temp_dir().join(format!("strata-sem-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.py");
+        std::fs::write(&file, "def main():\n    return 1\n").unwrap();
+        let cache = strata_core::cache::ContentCache::open(&dir).unwrap();
+
+        let (sf1, d1) =
+            semantic_file_and_diagnostics_cached(&file, Language::Python, Some(&cache)).unwrap();
+        let (sf2, d2) =
+            semantic_file_and_diagnostics_cached(&file, Language::Python, Some(&cache)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&sf1).unwrap(),
+            serde_json::to_string(&sf2).unwrap()
+        );
+        assert_eq!(d1.len(), d2.len());
+
+        // Content change -> different key -> fresh parse (no stale hit).
+        std::fs::write(
+            &file,
+            "def main():\n    return 1\n\ndef extra():\n    pass\n",
+        )
+        .unwrap();
+        let (sf3, _) =
+            semantic_file_and_diagnostics_cached(&file, Language::Python, Some(&cache)).unwrap();
+        assert_ne!(
+            serde_json::to_string(&sf1).unwrap(),
+            serde_json::to_string(&sf3).unwrap()
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

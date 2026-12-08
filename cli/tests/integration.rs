@@ -746,9 +746,14 @@ fn entities_command_extracts_semantic_facts() {
     // canonical semantic model and stores semantic_entity/symbol/
     // import facts with canonical entity ids.
     let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
-    let summary =
-        strata_cli::entities::extract_entities(&vs(), Some(&store), &Variant::agnostic(), None)
-            .unwrap();
+    let summary = strata_cli::entities::extract_entities(
+        &vs(),
+        Some(&store),
+        &Variant::agnostic(),
+        None,
+        None,
+    )
+    .unwrap();
     assert!(
         summary.files >= 4,
         "expected parsed files, got {}",

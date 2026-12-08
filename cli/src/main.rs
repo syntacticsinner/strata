@@ -70,7 +70,7 @@ fn usage() -> ! {
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT] [--json]");
     eprintln!("                           record a human concept verdict override (2F/F5)");
     eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
-    eprintln!("  entities <dir> [--db <path>] [--variant JSON] [--json]");
+    eprintln!("  entities <dir> [--db <path>] [--cache <dir>] [--variant JSON] [--json]");
     eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--definitions <path>]...");
@@ -2296,12 +2296,17 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut cache_dir: Option<String> = None;
             let mut json = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--cache" => match args.next() {
+                        Some(d) => cache_dir = Some(d),
                         None => usage(),
                     },
                     "--json" => json = true,
@@ -2317,6 +2322,16 @@ fn main() -> ExitCode {
             if engine_disabled(&cfg, "entities") {
                 return ExitCode::SUCCESS;
             }
+            let cache = match &cache_dir {
+                Some(d) => match ContentCache::open(d) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("error opening cache dir {d}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let store = match &db_path {
                 Some(p) => match FactStore::open(Path::new(p)) {
                     Ok(s) => Some(s),
@@ -2327,7 +2342,13 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
-            match entities::extract_entities(path, store.as_ref(), &variant, cfg.as_ref()) {
+            match entities::extract_entities(
+                path,
+                store.as_ref(),
+                &variant,
+                cfg.as_ref(),
+                cache.as_ref(),
+            ) {
                 Ok(summary) => {
                     if json {
                         let doc = serde_json::json!({
