@@ -53,6 +53,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::Serialize;
 
 use crate::variant::Variant;
 
@@ -102,7 +103,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// A parsed `strata.toml` plus its compiled exclusion matcher.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct ProjectConfig {
     /// Absolute path to the `strata.toml` file.
     pub path: PathBuf,
@@ -141,10 +142,13 @@ pub struct ProjectConfig {
     /// defaults were applied, when one was found.
     pub global_source: Option<(PathBuf, u64)>,
     /// Compiled gitignore matcher for `scan_extra_excludes`.
+    #[serde(skip)]
     matcher: Gitignore,
     /// Compiled gitignore matcher for `scan_generated_dirs`.
+    #[serde(skip)]
     generated_matcher: Gitignore,
     /// FNV-1a 64-bit fingerprint of the file contents, for provenance.
+    #[serde(skip)]
     fingerprint: u64,
 }
 

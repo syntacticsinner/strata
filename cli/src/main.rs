@@ -40,7 +40,7 @@ fn usage() -> ! {
     eprintln!();
     eprintln!("commands:");
     eprintln!("  scan <path> [--json]        scan a repository and print a file inventory");
-    eprintln!("  config <dir>             show the discovered strata.toml project config");
+    eprintln!("  config <dir> [--json]        show the discovered strata.toml project config");
     eprintln!("  build <makefile> [--set K=V]... [--json]");
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  cargo <manifest.toml> [--json]  parse a Cargo manifest and print the build model");
@@ -290,11 +290,25 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             match config::ProjectConfig::discover(Path::new(&path)) {
                 Ok(Some(c)) => {
+                    if json {
+                        match serde_json::to_string_pretty(&c) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing config: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                        return ExitCode::SUCCESS;
+                    }
                     println!("config {}", c.path.display());
                     println!("  root: {}", c.root.display());
                     if let Some((gpath, _)) = &c.global_source {
