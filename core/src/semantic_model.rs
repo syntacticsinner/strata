@@ -29,6 +29,8 @@
 //!   `file_doc` collects all doc comments in the file; Python additionally
 //!   prepends the module docstring (computed by the frontend).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::scan::Language;
@@ -215,6 +217,14 @@ pub struct SemanticFile {
     /// Documentation attached to each entry of `symbols`, aligned by
     /// index; `None` when the symbol has no doc block.
     pub symbol_docs: Vec<Option<String>>,
+    /// Namespaced, language-specific extension payloads (roadmap
+    /// 2A/A4). Keys follow `"<language>.<name>"` (e.g.
+    /// `"rust.parse_error"`, `"python.decorators"`); values are opaque
+    /// JSON owned by the producing frontend. Consumers must ignore
+    /// namespaces they do not recognize. Additive: payloads written
+    /// before this field existed deserialize with an empty map.
+    #[serde(default)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for SemanticFile {
@@ -228,6 +238,7 @@ impl Default for SemanticFile {
             comments: Vec::new(),
             file_doc: String::new(),
             symbol_docs: Vec::new(),
+            extensions: BTreeMap::new(),
         }
     }
 }

@@ -73,6 +73,12 @@ Produced by `cli::concepts::export_entities`; consumed by plugins via
 comments, CFG/analysis extension points. Language frontends produce
 it; caches and (future) A4 extension payloads key off it.
 
+`SemanticFile.extensions` (added 2026-12-08, roadmap 2A/A4) is a
+namespaced map `"<language>.<name>" → JSON` for language-specific
+details; consumers must ignore unrecognized namespaces. All five
+frontends currently populate `"<lang>.parse_error"` (bool) so the
+parse-error signal survives lowering into the semantic model.
+
 ## CLI `--json` outputs (unversioned)
 
 `strata versions --json`, `strata symbols --json`,

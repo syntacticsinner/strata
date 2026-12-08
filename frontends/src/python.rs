@@ -165,6 +165,11 @@ impl PythonFile {
                 format!("{module_doc}\n{file_doc}")
             };
         }
+        let mut extensions = std::collections::BTreeMap::new();
+        extensions.insert(
+            "python.parse_error".to_string(),
+            serde_json::json!(self.has_error()),
+        );
         SemanticFile {
             schema_version: SEMANTIC_SCHEMA_VERSION,
             language: Language::Python,
@@ -174,6 +179,7 @@ impl PythonFile {
             comments,
             file_doc,
             symbol_docs,
+            extensions,
         }
     }
 
