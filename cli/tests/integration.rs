@@ -507,9 +507,9 @@ fn constant_propagation_reports_literal_and_copy_uses() {
         .iter()
         .map(|f| (f.variable.as_str(), &f.value))
         .collect();
-    // x is 5 everywhere; y converges to 5 on both branches; z is
-    // overdefined (`x + 1` is not evaluated).
+    // x is 5 everywhere; y converges to 5 on both branches; z folds
+    // `x + 1` to 6 via expression evaluation.
     assert_eq!(by_var.get("x"), Some(&&ConstValue::Int(5)));
     assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
-    assert!(!by_var.contains_key("z"));
+    assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
 }

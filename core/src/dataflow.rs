@@ -90,6 +90,147 @@ pub enum DefValue {
     Const(ConstValue),
     /// The definition copies another variable (`x = y`).
     Var(String),
+    /// The definition assigns a simple expression over constants and
+    /// variable references (arithmetic, comparisons, logical
+    /// operators) that the frontend could summarize syntactically.
+    /// Evaluated against the incoming environment during constant
+    /// propagation; unevaluable subexpressions make the definition
+    /// `Overdefined`.
+    Expr(Expr),
+}
+
+/// A simple expression tree recorded in [`DefValue::Expr`]. Leaves
+/// are constants or variable references; internal nodes are unary or
+/// binary operators over them. Only pure operators are represented —
+/// calls, indexing, field access, and anything else stays `None` at
+/// the [`DefValue`] level.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    /// Literal constant.
+    Const(ConstValue),
+    /// Variable reference (evaluated against the environment).
+    Var(String),
+    /// Unary operator application.
+    Unary {
+        /// The operator.
+        op: UnOp,
+        /// Operand.
+        expr: Box<Expr>,
+    },
+    /// Binary operator application.
+    Binary {
+        /// The operator.
+        op: BinOp,
+        /// Left operand.
+        lhs: Box<Expr>,
+        /// Right operand.
+        rhs: Box<Expr>,
+    },
+}
+
+/// Unary operators supported in [`Expr`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    /// Arithmetic negation (`-x`).
+    Neg,
+    /// Logical/bitwise not (`!x`, `not x`).
+    Not,
+}
+
+/// Binary operators supported in [`Expr`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    /// `+`.
+    Add,
+    /// `-`.
+    Sub,
+    /// `*`.
+    Mul,
+    /// `/` (integer division; division by zero is unevaluable).
+    Div,
+    /// `%` (remainder; division by zero is unevaluable).
+    Rem,
+    /// `==`.
+    Eq,
+    /// `!=`.
+    Ne,
+    /// `<`.
+    Lt,
+    /// `<=`.
+    Le,
+    /// `>`.
+    Gt,
+    /// `>=`.
+    Ge,
+    /// `&&` / `and`.
+    And,
+    /// `||` / `or`.
+    Or,
+}
+
+impl Expr {
+    /// Evaluate the expression against a constant-propagation
+    /// environment. Returns `None` when any leaf is not a known
+    /// constant on this path or an operator cannot be applied
+    /// (type mismatch, division by zero, overflow).
+    pub(crate) fn eval(&self, env: &HashMap<String, ConstLat>) -> Option<ConstValue> {
+        match self {
+            Expr::Const(c) => Some(c.clone()),
+            Expr::Var(u) => match env.get(u) {
+                Some(ConstLat::Const(c)) => Some(c.clone()),
+                _ => None,
+            },
+            Expr::Unary { op, expr } => {
+                let v = expr.eval(env)?;
+                match (op, v) {
+                    (UnOp::Neg, ConstValue::Int(i)) => i.checked_neg().map(ConstValue::Int),
+                    (UnOp::Not, ConstValue::Bool(b)) => Some(ConstValue::Bool(!b)),
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let l = lhs.eval(env)?;
+                let r = rhs.eval(env)?;
+                eval_binop(*op, l, r)
+            }
+        }
+    }
+}
+
+/// Apply a binary operator to two constant values. Integer arithmetic
+/// uses checked operations (overflow → `None`); comparisons on
+/// integers produce booleans; `==`/`!=` also work on strings;
+/// ordering comparisons require integers; `&&`/`||` require booleans.
+fn eval_binop(op: BinOp, l: ConstValue, r: ConstValue) -> Option<ConstValue> {
+    use ConstValue::*;
+    match (op, &l, &r) {
+        (BinOp::Add, Int(a), Int(b)) => a.checked_add(*b).map(Int),
+        (BinOp::Sub, Int(a), Int(b)) => a.checked_sub(*b).map(Int),
+        (BinOp::Mul, Int(a), Int(b)) => a.checked_mul(*b).map(Int),
+        (BinOp::Div, Int(a), Int(b)) => {
+            if *b == 0 {
+                None
+            } else {
+                a.checked_div(*b).map(Int)
+            }
+        }
+        (BinOp::Rem, Int(a), Int(b)) => {
+            if *b == 0 {
+                None
+            } else {
+                a.checked_rem(*b).map(Int)
+            }
+        }
+        (BinOp::Eq, a, b) => Some(Bool(a == b)),
+        (BinOp::Ne, a, b) => Some(Bool(a != b)),
+        (BinOp::Lt, Int(a), Int(b)) => Some(Bool(a < b)),
+        (BinOp::Le, Int(a), Int(b)) => Some(Bool(a <= b)),
+        (BinOp::Gt, Int(a), Int(b)) => Some(Bool(a > b)),
+        (BinOp::Ge, Int(a), Int(b)) => Some(Bool(a >= b)),
+        (BinOp::And, Bool(a), Bool(b)) => Some(Bool(*a && *b)),
+        (BinOp::Or, Bool(a), Bool(b)) => Some(Bool(*a || *b)),
+        _ => None,
+    }
 }
 
 /// A variable definition at a program point.
@@ -728,7 +869,7 @@ pub struct ConstantFact {
 /// non-summarizable expression). Variables absent from an environment
 /// are the top element (no information) and act as the meet identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ConstLat {
+pub(crate) enum ConstLat {
     Const(ConstValue),
     Overdefined,
 }
@@ -754,6 +895,10 @@ fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) -> ConstLat
         Some(DefValue::Var(u)) => match env.get(u) {
             Some(ConstLat::Const(c)) => ConstLat::Const(c.clone()),
             _ => ConstLat::Overdefined,
+        },
+        Some(DefValue::Expr(e)) => match e.eval(env) {
+            Some(c) => ConstLat::Const(c),
+            None => ConstLat::Overdefined,
         },
         // `env.get` returns `Option<&ConstLat>`; `Const` copies through,
         // `Overdefined` and absent (undefined on this path) do not.
@@ -1757,6 +1902,95 @@ mod tests {
         let facts = constant_propagation(&func);
         assert_eq!(facts.len(), 2);
         assert!(facts.iter().all(|f| f.value == ConstValue::Int(5)));
+    }
+
+    #[test]
+    fn const_prop_evaluates_expr_definitions() {
+        use crate::dataflow::{BinOp, Expr, UnOp};
+        // x = 2 + 3 * 4 -> 14; y = x > 10 -> true; z = !y -> false;
+        // w = x / 0 -> overdefined (no fact).
+        let expr = |op: BinOp, l: Expr, r: Expr| Expr::Binary {
+            op,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+        };
+        let lit = |i: i64| Expr::Const(ConstValue::Int(i));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            0,
+                            Some(DefValue::Expr(expr(
+                                BinOp::Add,
+                                lit(2),
+                                expr(BinOp::Mul, lit(3), lit(4)),
+                            ))),
+                        )],
+                    ),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "y",
+                            1,
+                            Some(DefValue::Expr(expr(
+                                BinOp::Gt,
+                                Expr::Var("x".into()),
+                                lit(10),
+                            ))),
+                        )],
+                    ),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            3,
+                            "z",
+                            2,
+                            Some(DefValue::Expr(Expr::Unary {
+                                op: UnOp::Not,
+                                expr: Box::new(Expr::Var("y".into())),
+                            })),
+                        )],
+                    ),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            4,
+                            "w",
+                            3,
+                            Some(DefValue::Expr(expr(
+                                BinOp::Div,
+                                Expr::Var("x".into()),
+                                lit(0),
+                            ))),
+                        )],
+                    ),
+                    stmt(
+                        vec![use_("x", 4), use_("y", 4), use_("z", 4), use_("w", 4)],
+                        vec![],
+                    ),
+                ],
+                successors: vec![],
+            }],
+        };
+        let facts = constant_propagation(&func);
+        let val = |var: &str| {
+            facts
+                .iter()
+                .find(|f| f.variable == var)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(val("x"), Some(ConstValue::Int(14)));
+        assert_eq!(val("y"), Some(ConstValue::Bool(true)));
+        assert_eq!(val("z"), Some(ConstValue::Bool(false)));
+        assert_eq!(val("w"), None);
     }
 
     #[test]
