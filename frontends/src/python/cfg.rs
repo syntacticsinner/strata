@@ -63,7 +63,8 @@
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use strata_core::dataflow::{
-    BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
+    BasicBlock, ConstValue, DefId, DefValue, Definition, FunctionGraph, SourcePos, Statement,
+    VariableUse,
 };
 use tree_sitter::{Node, Tree};
 
@@ -257,6 +258,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             id: DefId(id),
             variable: variable.to_string(),
             pos,
+            value: None,
         }
     }
 
@@ -407,6 +409,21 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             } else {
                 uses.extend(self.uses_of(right));
                 defs.extend(self.walrus_defs_of(right));
+            }
+        }
+        // `x = <literal|ident>` (incl. `x: T = e`): record the
+        // summarized RHS for constant propagation — simple identifier
+        // targets with a single resulting definition only.
+        if !augmented && defs.len() == 1 {
+            if let (Some(l), Some(r)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                if l.kind() == "identifier"
+                    && !matches!(r.kind(), "assignment" | "augmented_assignment")
+                {
+                    defs[0].value = rhs_value(r, self.source);
+                }
             }
         }
         (uses, defs)
@@ -1406,6 +1423,71 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     }
 }
 
+/// Summarize an assignment right-hand side for constant propagation:
+/// literals become [`DefValue::Const`], bare identifiers become
+/// [`DefValue::Var`] copies, parenthesized expressions unwrap, unary
+/// `-`/`+` on integer literals negates; everything else (calls,
+/// arithmetic, floats, `None`, f-strings) is `None`.
+fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .and_then(|inner| rhs_value(inner, source)),
+        "integer" => py_int(node_text(&node, source)).map(|i| DefValue::Const(ConstValue::Int(i))),
+        "string" => {
+            let text = node_text(&node, source);
+            let quote = text.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                return None;
+            }
+            let inner = text
+                .strip_prefix(quote)
+                .and_then(|t| t.strip_suffix(quote))
+                .unwrap_or(text);
+            Some(DefValue::Const(ConstValue::Str(inner.to_string())))
+        }
+        "true" => Some(DefValue::Const(ConstValue::Bool(true))),
+        "false" => Some(DefValue::Const(ConstValue::Bool(false))),
+        "identifier" | "keyword_identifier" => {
+            Some(DefValue::Var(node_text(&node, source).to_string()))
+        }
+        "unary_operator" => {
+            let op = node.child_by_field_name("operator")?;
+            let arg = node.child_by_field_name("argument")?;
+            let sign: i64 = match node_text(&op, source) {
+                "-" => -1,
+                "+" => 1,
+                _ => return None,
+            };
+            if arg.kind() != "integer" {
+                return None;
+            }
+            py_int(node_text(&arg, source)).map(|i| DefValue::Const(ConstValue::Int(sign * i)))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a Python `integer` literal as `i64`: decimal/`0x`/`0b`/`0o`
+/// radixes and `_` separators.
+fn py_int(text: &str) -> Option<i64> {
+    let t = text.replace('_', "");
+    let (radix, digits) = if let Some(h) = t.strip_prefix("0x") {
+        (16, h)
+    } else if let Some(b) = t.strip_prefix("0b") {
+        (2, b)
+    } else if let Some(o) = t.strip_prefix("0o") {
+        (8, o)
+    } else {
+        (10, t.as_str())
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    i64::from_str_radix(digits, radix).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1982,5 +2064,42 @@ def f(x):
         let stores = dead_stores(&g);
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].variable, "x");
+    }
+
+    #[test]
+    fn constant_values_recorded_and_propagated() {
+        use strata_core::dataflow::constant_propagation;
+        let f = parse_str(
+            "def f():\n\
+            \tx = 5\n\
+            \ty = x\n\
+            \tz = x + 1\n\
+            \tn = -3\n\
+            \treturn x + y + z + n\n",
+        );
+        let g = function_graphs(&f).remove(0);
+
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Int(5))));
+        assert_eq!(def_value("y"), Some(DefValue::Var("x".into())));
+        assert_eq!(def_value("z"), None);
+        assert_eq!(def_value("n"), Some(DefValue::Const(ConstValue::Int(-3))));
+
+        let facts = constant_propagation(&g);
+        let by_var: std::collections::HashMap<&str, &ConstValue> = facts
+            .iter()
+            .map(|f| (f.variable.as_str(), &f.value))
+            .collect();
+        assert_eq!(by_var.get("x"), Some(&&ConstValue::Int(5)));
+        assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
+        assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
+        assert!(!by_var.contains_key("z"));
     }
 }

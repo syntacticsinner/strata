@@ -74,7 +74,8 @@ use std::collections::HashMap;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
-    BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
+    BasicBlock, ConstValue, DefId, DefValue, Definition, FunctionGraph, SourcePos, Statement,
+    VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -346,6 +347,7 @@ impl<'a> CfgBuilder<'a> {
             id: DefId(id),
             variable: variable.to_string(),
             pos,
+            value: None,
         }
     }
 
@@ -558,10 +560,18 @@ impl<'a> CfgBuilder<'a> {
 
     fn gen_let(&mut self, node: Node) {
         let value = node.child_by_field_name("value");
-        let defs = node
-            .child_by_field_name("pattern")
-            .map(|p| self.pattern_defs(p))
-            .unwrap_or_default();
+        let pattern = node.child_by_field_name("pattern");
+        let mut defs = pattern.map(|p| self.pattern_defs(p)).unwrap_or_default();
+        // `let x = <literal|ident>` (incl. `mut`/`ref` wrappers):
+        // record the summarized RHS for constant propagation.
+        if defs.len() == 1 {
+            if let (Some(p), Some(v)) = (pattern, value) {
+                if simple_pattern_name(p, self.source).as_deref() == Some(defs[0].variable.as_str())
+                {
+                    defs[0].value = rhs_value(v, self.source);
+                }
+            }
+        }
 
         // A control-flow value (`let x = if ..`, `let x = match ..`,
         // `let x = { .. }`) lowers to real branches; the pattern
@@ -686,6 +696,15 @@ impl<'a> CfgBuilder<'a> {
         uses.extend(read_uses);
         if let Some(r) = right {
             uses.extend(self.uses_of(r));
+        }
+        // `x = <literal|ident>`: record the summarized RHS for
+        // constant propagation (plain identifier targets only).
+        if !compound && defs.len() == 1 {
+            if let (Some(l), Some(r)) = (left, right) {
+                if l.kind() == "identifier" {
+                    defs[0].value = rhs_value(r, self.source);
+                }
+            }
         }
         self.emit_with_try(uses, defs, contains_try(node));
     }
@@ -1628,6 +1647,119 @@ fn collect_pattern_bindings(node: Node, source: &str, out: &mut Vec<(String, Sou
     for child in node.named_children(&mut cursor) {
         collect_pattern_bindings(child, source, out);
     }
+}
+
+/// The bound name of a simple `let` pattern, unwrapping `mut`/`ref`/
+/// parenthesized wrappers. Returns `None` for destructuring and other
+/// compound patterns.
+fn simple_pattern_name(mut node: Node, source: &str) -> Option<String> {
+    loop {
+        match node.kind() {
+            "identifier" => return Some(node_text(&node, source).to_string()),
+            "mutable_pattern" | "ref_pattern" | "parenthesized_pattern" => {
+                node = node.named_children(&mut node.walk()).next()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Summarize an assignment/`let` right-hand side for constant
+/// propagation: literals become [`DefValue::Const`], bare identifiers
+/// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
+/// unary `-`/`+` on integer literals negates; everything else
+/// (calls, arithmetic, floats, paths like `Foo::BAR`) is `None`.
+fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .and_then(|inner| rhs_value(inner, source)),
+        "integer_literal" => {
+            rust_int(node_text(&node, source)).map(|i| DefValue::Const(ConstValue::Int(i)))
+        }
+        // `-<int>` / `+<int>`: `negative_literal` only appears in
+        // patterns, so expression negation is a `unary_expression`.
+        "unary_expression" => {
+            let op = node
+                .children(&mut node.walk())
+                .find(|c| !c.is_named())
+                .map(|c| node_text(&c, source));
+            let mut arg = node.named_children(&mut node.walk()).next()?;
+            while arg.kind() == "parenthesized_expression" {
+                arg = arg.named_children(&mut arg.walk()).next()?;
+            }
+            if arg.kind() != "integer_literal" {
+                return None;
+            }
+            let v = rust_int(node_text(&arg, source))?;
+            match op {
+                Some("-") => Some(DefValue::Const(ConstValue::Int(-v))),
+                Some("+") => Some(DefValue::Const(ConstValue::Int(v))),
+                _ => None,
+            }
+        }
+        "boolean_literal" => Some(DefValue::Const(ConstValue::Bool(
+            node_text(&node, source) == "true",
+        ))),
+        "string_literal" | "char_literal" => {
+            let text = node_text(&node, source);
+            let inner = text
+                .strip_prefix('"')
+                .or_else(|| text.strip_prefix('\''))
+                .and_then(|t| t.strip_suffix(|c| c == '"' || c == '\''))
+                .unwrap_or(text);
+            Some(DefValue::Const(ConstValue::Str(inner.to_string())))
+        }
+        "raw_string_literal" => {
+            let text = node_text(&node, source);
+            let start = text.find('"')?;
+            let end = text.rfind('"')?;
+            if end <= start {
+                return None;
+            }
+            Some(DefValue::Const(ConstValue::Str(
+                text[start + 1..end].to_string(),
+            )))
+        }
+        "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
+        _ => None,
+    }
+}
+
+/// Parse a Rust `integer_literal` as `i64`: decimal/`0x`/`0b`/`0o`
+/// radixes, `_` separators, and integer type suffixes (`u32`, `i64`,
+/// `usize`, ...). Floats and out-of-range values return `None`.
+fn rust_int(text: &str) -> Option<i64> {
+    let t = text.replace('_', "");
+    // Candidate digit strings: the literal itself plus, when a known
+    // integer type suffix is present, the literal minus that suffix.
+    let mut candidates = vec![t.as_str()];
+    for suffix in [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ] {
+        if let Some(stripped) = t.strip_suffix(suffix) {
+            candidates.push(stripped);
+        }
+    }
+    for cand in candidates {
+        let (radix, digits) = if let Some(h) = cand.strip_prefix("0x") {
+            (16, h)
+        } else if let Some(b) = cand.strip_prefix("0b") {
+            (2, b)
+        } else if let Some(o) = cand.strip_prefix("0o") {
+            (8, o)
+        } else {
+            (10, cand)
+        };
+        if digits.is_empty() || digits.contains(['.', 'e', 'E']) {
+            continue;
+        }
+        if let Ok(v) = i64::from_str_radix(digits, radix) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2780,5 +2912,47 @@ fn f() {
             .statements
             .iter()
             .any(|s| s.uses.iter().any(|u| u.variable == "x")));
+    }
+
+    #[test]
+    fn constant_values_recorded_and_propagated() {
+        use strata_core::dataflow::constant_propagation;
+        let src = r#"
+fn f() -> i64 {
+    let x = 5;
+    let mut y = x;
+    y = 0x10;
+    let z = x + 1;
+    let n = -3i64;
+    x + y + z + n
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Int(5))));
+        assert_eq!(def_value("y"), Some(DefValue::Var("x".into())));
+        assert_eq!(def_value("z"), None);
+        assert_eq!(def_value("n"), Some(DefValue::Const(ConstValue::Int(-3))));
+
+        // The tail expression uses x (5), y (overwritten to 0x10=16),
+        // z (overdefined), n (-3).
+        let facts = constant_propagation(&g);
+        let by_var: std::collections::HashMap<&str, &ConstValue> = facts
+            .iter()
+            .map(|f| (f.variable.as_str(), &f.value))
+            .collect();
+        assert_eq!(by_var.get("x"), Some(&&ConstValue::Int(5)));
+        assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(16)));
+        assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
+        assert!(!by_var.contains_key("z"));
     }
 }

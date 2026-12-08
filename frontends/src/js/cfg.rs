@@ -54,7 +54,8 @@
 use std::collections::HashMap;
 
 use strata_core::dataflow::{
-    BasicBlock, DefId, Definition, FunctionGraph, SourcePos, Statement, VariableUse,
+    BasicBlock, ConstValue, DefId, DefValue, Definition, FunctionGraph, SourcePos, Statement,
+    VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -215,6 +216,7 @@ impl<'a> CfgBuilder<'a> {
             id: DefId(id),
             variable: variable.to_string(),
             pos,
+            value: None,
         }
     }
 
@@ -349,6 +351,15 @@ impl<'a> CfgBuilder<'a> {
             }
             if let Some(value) = decl.child_by_field_name("value") {
                 uses.extend(self.node_uses(value));
+                // `let x = <literal|ident>`: record the summarized RHS
+                // for constant propagation (simple bindings only).
+                if defs.len() == 1
+                    && decl
+                        .child_by_field_name("name")
+                        .is_some_and(|n| n.kind() == "identifier")
+                {
+                    defs[0].value = rhs_value(value, self.source);
+                }
             }
             if !uses.is_empty() || !defs.is_empty() {
                 self.emit(Statement { uses, defs });
@@ -369,6 +380,18 @@ impl<'a> CfgBuilder<'a> {
             let (u, d) = self.assign_target_parts(left, is_augmented);
             uses.extend(u);
             defs.extend(d);
+        }
+        // `x = <literal|ident>`: record the summarized RHS for
+        // constant propagation (plain identifier targets only).
+        if !is_augmented && defs.len() == 1 {
+            if let (Some(l), Some(r)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                if l.kind() == "identifier" {
+                    defs[0].value = rhs_value(r, self.source);
+                }
+            }
         }
         self.emit(Statement { uses, defs });
     }
@@ -1031,6 +1054,78 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     }
 }
 
+/// Summarize an assignment/declaration right-hand side for constant
+/// propagation: literals become [`DefValue::Const`], bare identifiers
+/// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
+/// unary `-`/`+` on integer literals negates; everything else
+/// (calls, arithmetic, templates, `null`, floats, bigints) is `None`.
+fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .and_then(|inner| rhs_value(inner, source)),
+        "number" => js_int(node_text(&node, source)).map(|i| DefValue::Const(ConstValue::Int(i))),
+        "string" => {
+            let text = node_text(&node, source);
+            let inner = text
+                .strip_prefix('"')
+                .or_else(|| text.strip_prefix('\''))
+                .and_then(|t| t.strip_suffix(|c| c == '"' || c == '\''))
+                .unwrap_or(text);
+            Some(DefValue::Const(ConstValue::Str(inner.to_string())))
+        }
+        "true" => Some(DefValue::Const(ConstValue::Bool(true))),
+        "false" => Some(DefValue::Const(ConstValue::Bool(false))),
+        "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
+        "unary_expression" => unary_int(node, source),
+        _ => None,
+    }
+}
+
+/// `-<int>` / `+<int>` in `unary_expression` position.
+fn unary_int(node: Node, source: &str) -> Option<DefValue> {
+    let op = node.child_by_field_name("operator")?;
+    let arg = node.child_by_field_name("argument")?;
+    let sign: i64 = match node_text(&op, source) {
+        "-" => -1,
+        "+" => 1,
+        _ => return None,
+    };
+    let inner = if arg.kind() == "parenthesized_expression" {
+        arg.named_children(&mut arg.walk()).next()?
+    } else {
+        arg
+    };
+    if inner.kind() != "number" {
+        return None;
+    }
+    js_int(node_text(&inner, source)).map(|i| DefValue::Const(ConstValue::Int(sign * i)))
+}
+
+/// Parse a JavaScript `number` literal as `i64`: decimal, `0x`/`0b`/
+/// `0o` radixes, `_` separators. Floats (`.`, `e`), bigints (`n`),
+/// and out-of-range values return `None`.
+fn js_int(text: &str) -> Option<i64> {
+    let t = text.replace('_', "");
+    if t.ends_with('n') {
+        return None;
+    }
+    let (radix, digits) = if let Some(h) = t.strip_prefix("0x") {
+        (16, h)
+    } else if let Some(b) = t.strip_prefix("0b") {
+        (2, b)
+    } else if let Some(o) = t.strip_prefix("0o") {
+        (8, o)
+    } else {
+        (10, t.as_str())
+    };
+    if digits.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    i64::from_str_radix(digits, radix).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,5 +1456,48 @@ mod tests {
         for v in ["c", "g", "h", "v"] {
             assert!(uses.contains(&v), "missing use {v}: {uses:?}");
         }
+    }
+
+    #[test]
+    fn constant_values_recorded_and_propagated() {
+        use strata_core::dataflow::constant_propagation;
+        let f = parse_str(
+            "function f() {\n\
+            \tconst x = 5;\n\
+            \tlet y = x;\n\
+            \tlet z = x + 1;\n\
+            \tlet n = -3;\n\
+            \treturn x + y + z + n;\n\
+            }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        // Definition summaries: literals and bare-identifier copies.
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Int(5))));
+        assert_eq!(def_value("y"), Some(DefValue::Var("x".into())));
+        assert_eq!(def_value("z"), None);
+        assert_eq!(def_value("n"), Some(DefValue::Const(ConstValue::Int(-3))));
+
+        // Uses in `return`: x and y see Const(5), n sees Const(-3);
+        // z (assigned `x + 1`) is overdefined and absent.
+        let facts = constant_propagation(g);
+        let by_var: std::collections::HashMap<&str, &ConstValue> = facts
+            .iter()
+            .map(|f| (f.variable.as_str(), &f.value))
+            .collect();
+        assert_eq!(by_var.len(), 3);
+        assert_eq!(by_var["x"], &ConstValue::Int(5));
+        assert_eq!(by_var["y"], &ConstValue::Int(5));
+        assert_eq!(by_var["n"], &ConstValue::Int(-3));
+        assert!(!by_var.contains_key("z"));
     }
 }

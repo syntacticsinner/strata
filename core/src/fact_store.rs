@@ -153,6 +153,22 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// A constant-propagation result: a variable use whose value is a
+    /// single known constant on every path reaching it.
+    ConstantPropagation {
+        /// Analysis that produced this fact (e.g., "constant-propagation").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Rendered constant value (`42`, `true`, `"abc"`).
+        value: String,
+        provenance: Provenance,
+    },
     /// A call-graph edge: one call site and its resolution.
     CallEdge {
         /// Caller entity id (`{file}::{fn}` or `{file}::{Type}::{method}`).
@@ -515,6 +531,26 @@ impl FactStore {
                     "function": function,
                     "variable": variable,
                     "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::ConstantPropagation {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                value,
+                provenance,
+            } => (
+                "constant_propagation",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "value": value
                 })
                 .to_string(),
                 provenance,
@@ -1180,6 +1216,28 @@ impl FactStore {
                     col: value["position"]["col"]
                         .as_u64()
                         .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "constant_propagation" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse constant_propagation fact: {}", e))?;
+                Ok(Fact::ConstantPropagation {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    value: value["value"].as_str().ok_or("missing value")?.to_string(),
                     provenance,
                 })
             }
