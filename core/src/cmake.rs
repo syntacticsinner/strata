@@ -13,13 +13,27 @@
 //!
 //! - Commands are `name(arg arg ...)` with nested parentheses,
 //!   double-quoted strings, and `#` comments handled.
-//! - `if`/`else`/`endif`, `foreach`, `function`/`macro` blocks are
-//!   processed transparently: every branch's commands are collected
-//!   (an over-approximation — CMake configure-time evaluation is not
-//!   modeled).
+//! - `if`/`elseif`/`else`/`endif` conditions are evaluated at parse
+//!   time over a documented subset (see [`eval_condition`]): constants,
+//!   variable truthiness, `NOT`, parenthesized sub-expressions,
+//!   `DEFINED`/`EXISTS`/`IS_*` unary tests, and `STREQUAL`/`STRLESS`/
+//!   `STRGREATER`/numeric/`IN_LIST`/`IS_NEWER_THAN` binary tests, with
+//!   CMake's precedence (parens > unary > binary > `NOT` > `AND`/`OR`
+//!   left-to-right). `AND`/`OR` do not short-circuit. Conditions that
+//!   cannot be decided (unknown commands like `MATCHES`, `COMMAND`,
+//!   `POLICY`, `TARGET`, `VERSION_*` comparisons, platform variables
+//!   such as `WIN32`/`UNIX`/`APPLE`/`MSVC`/`CMAKE_*`) are treated as
+//!   unknown and every branch's commands are collected — the same
+//!   over-approximation as before.
+//! - `foreach`, `while`, `function`/`macro` blocks are processed
+//!   transparently: every iteration's commands are collected once
+//!   (an over-approximation — loop and function semantics are not
+//!   modeled). `return()` stops processing of the current file,
+//!   including when nested inside a taken `if` branch.
 //! - Generator expressions (`$<...>`), lists with `;` separators are
-//!   preserved as single strings; `ENV{...}` references are left
-//!   unexpanded.
+//!   preserved as single strings; `ENV{...}` references are expanded
+//!   from the process environment where the evaluation context
+//!   requires a value.
 //! - `include()` files that exist on disk are processed recursively,
 //!   resolved relative to the including file's directory first and then
 //!   each entry of `CMAKE_MODULE_PATH` (semicolon-separated; relative
@@ -31,9 +45,15 @@
 //!   modules) are recorded but not followed. `module()` files are
 //!   ignored. `list(APPEND var ...)` updates variables
 //!   (semicolon-separated); other `list` subcommands are ignored.
-//!   Directory scopes are not modeled: subdirectory contents
-//!   merge into the parent's variable/target namespace (an
-//!   over-approximation, consistent with `if`/`foreach` handling).
+//! - Directory scopes are modeled for `add_subdirectory()`: the child
+//!   inherits a copy of the parent's variables, `set()` inside the
+//!   child does not leak back, and `set(... PARENT_SCOPE ...)` writes
+//!   are applied to the enclosing scope when the child finishes.
+//!   `include()` shares the includer's scope. `CACHE` variables are
+//!   not modeled: `set(... CACHE ...)` behaves like a plain `set()`
+//!   in the current scope, and `DEFINED CACHE{...}` is unknown.
+//!   `option(VAR doc [value])` sets `VAR` to `value` (default `OFF`)
+//!   when undefined.
 //! - Unknown commands are ignored.
 
 use std::collections::{BTreeMap, HashSet};
@@ -180,6 +200,24 @@ pub fn parse_cmake(path: &Path) -> Result<CMakeModel, CMakeError> {
     Ok(model)
 }
 
+/// Processing context for one CMake file (or included file). `dir`
+/// is the directory used to resolve relative paths in `EXISTS` and
+/// friends. `parent_writes` collects `set(... PARENT_SCOPE ...)`
+/// writes while a subdirectory file is being processed; it is `None`
+/// at directory top level and inside `include()`d files that are not
+/// themselves inside a subdirectory (where `PARENT_SCOPE` degrades to
+/// a normal `set` — a documented approximation).
+struct Processor<'a> {
+    model: &'a mut CMakeModel,
+    dir: PathBuf,
+    visited: &'a mut HashSet<PathBuf>,
+    parent_writes: Option<&'a mut Vec<(String, String)>>,
+    /// Whether `include()`/`add_subdirectory()` references are
+    /// followed on disk (`parse_cmake_str` sets this false — there is
+    /// no meaningful filesystem context for in-memory source).
+    follow_files: bool,
+}
+
 /// Process one CMake file's commands into `model`, recursing into
 /// resolvable `include()`/`add_subdirectory()` targets. `visited`
 /// holds canonical paths already processed (each file runs at most
@@ -188,6 +226,17 @@ fn process_file(
     path: &Path,
     model: &mut CMakeModel,
     visited: &mut HashSet<PathBuf>,
+) -> Result<(), CMakeError> {
+    process_file_scoped(path, model, visited, None)
+}
+
+/// `process_file` with an optional `PARENT_SCOPE` write sink used
+/// when the file is a subdirectory's CMakeLists.txt.
+fn process_file_scoped(
+    path: &Path,
+    model: &mut CMakeModel,
+    visited: &mut HashSet<PathBuf>,
+    parent_writes: Option<&mut Vec<(String, String)>>,
 ) -> Result<(), CMakeError> {
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canon) {
@@ -198,75 +247,252 @@ fn process_file(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    for cmd in commands(&text)? {
-        apply_command(model, &cmd.name, &cmd.args);
-        match cmd.name.as_str() {
-            "include" => {
-                if let Some(f) = cmd.args.first() {
-                    follow_include(model, &dir, f, visited)?;
+    let cmds = commands(&text)?;
+    let mut proc = Processor {
+        model,
+        dir,
+        visited,
+        parent_writes,
+        follow_files: true,
+    };
+    proc.process_commands(&cmds)?;
+    Ok(())
+}
+
+impl Processor<'_> {
+    /// Process a command list, handling `if`/`elseif`/`else`/`endif`
+    /// branches and `return()`. Returns `Ok(true)` when a `return()`
+    /// command was hit, so callers can propagate it to the enclosing
+    /// file scope.
+    fn process_commands(&mut self, cmds: &[Command]) -> Result<bool, CMakeError> {
+        let mut i = 0usize;
+        while i < cmds.len() {
+            let cmd = &cmds[i];
+            i += 1;
+            if cmd.name == "if" {
+                let (branches, next) = collect_if_branches(cmds, i, cmd.args.clone());
+                i = next;
+                // `taken` records a definitely-true branch; unknown
+                // conditions still have their bodies processed
+                // (over-approximation).
+                let mut taken = false;
+                for branch in &branches {
+                    if taken {
+                        break;
+                    }
+                    // Evaluate the condition once: `Some(true)` takes the
+                    // branch, `Some(false)` skips it, `None` (unknown)
+                    // processes it without marking the chain decided.
+                    let mut cond_true = false;
+                    match &branch.cond {
+                        None => {}
+                        Some(cond) => match self.eval_condition(cond) {
+                            Some(true) => cond_true = true,
+                            Some(false) => continue,
+                            None => {}
+                        },
+                    }
+                    if self.process_commands(&cmds[branch.start..branch.end])? {
+                        return Ok(true);
+                    }
+                    if branch.cond.is_none() || cond_true {
+                        taken = true;
+                    }
+                }
+                continue;
+            }
+            self.apply_command(&cmd.name, &cmd.args);
+            match cmd.name.as_str() {
+                "return" => return Ok(true),
+                "include" if self.follow_files => {
+                    if let Some(f) = cmd.args.first() {
+                        self.follow_include(f)?;
+                    }
+                }
+                "add_subdirectory" if self.follow_files => {
+                    if let Some(d) = cmd.args.first() {
+                        self.follow_subdirectory(d)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// One arm of an `if`/`elseif`/`else` chain. `cond` is `None` for
+/// the `else` arm.
+struct IfBranch {
+    cond: Option<Vec<String>>,
+    start: usize,
+    end: usize,
+}
+
+/// Collect the arms of an `if` command whose condition args are
+/// `if_args`, scanning `cmds` from index `start` (just past the `if`)
+/// to the matching `endif`. Returns the arms and the index just past
+/// `endif` (or `cmds.len()` when unclosed — the remainder is treated
+/// as the final arm's body).
+fn collect_if_branches(
+    cmds: &[Command],
+    start: usize,
+    if_args: Vec<String>,
+) -> (Vec<IfBranch>, usize) {
+    let mut branches = Vec::new();
+    let mut depth = 1i32;
+    let mut cond = Some(if_args);
+    let mut body_start = start;
+    let mut j = start;
+    while j < cmds.len() {
+        match cmds[j].name.as_str() {
+            "if" => depth += 1,
+            "endif" => {
+                depth -= 1;
+                if depth == 0 {
+                    branches.push(IfBranch {
+                        cond,
+                        start: body_start,
+                        end: j,
+                    });
+                    return (branches, j + 1);
                 }
             }
-            "add_subdirectory" => {
-                if let Some(d) = cmd.args.first() {
-                    follow_subdirectory(model, &dir, d, visited)?;
-                }
+            "elseif" if depth == 1 => {
+                branches.push(IfBranch {
+                    cond,
+                    start: body_start,
+                    end: j,
+                });
+                cond = Some(cmds[j].args.clone());
+                body_start = j + 1;
+            }
+            "else" if depth == 1 => {
+                branches.push(IfBranch {
+                    cond,
+                    start: body_start,
+                    end: j,
+                });
+                cond = None;
+                body_start = j + 1;
             }
             _ => {}
         }
+        j += 1;
     }
-    Ok(())
+    branches.push(IfBranch {
+        cond,
+        start: body_start,
+        end: cmds.len(),
+    });
+    (branches, cmds.len())
 }
 
-/// Follow an `include(file)` reference. Resolution order matches
-/// CMake: the including file's directory first, then each entry of
-/// `CMAKE_MODULE_PATH` (semicolon-separated; relative entries resolve
-/// against the including file's directory). The first match wins.
-fn follow_include(
-    model: &mut CMakeModel,
-    dir: &Path,
-    arg: &str,
-    visited: &mut HashSet<PathBuf>,
-) -> Result<(), CMakeError> {
-    let expanded = model.expand(arg);
-    let candidate = dir.join(&expanded);
-    if candidate.is_file() {
-        return process_file(&candidate, model, visited);
-    }
-    let module_path = model.variables.get("CMAKE_MODULE_PATH").cloned();
-    if let Some(module_path) = module_path {
-        for entry in module_path.split(';').filter(|e| !e.is_empty()) {
-            let candidate = dir.join(entry).join(&expanded);
-            if candidate.is_file() {
-                return process_file(&candidate, model, visited);
+impl Processor<'_> {
+    /// Follow an `include(file)` reference. Resolution order matches
+    /// CMake: the including file's directory first, then each entry of
+    /// `CMAKE_MODULE_PATH` (semicolon-separated; relative entries
+    /// resolve against the including file's directory). The first
+    /// match wins. Included files share the current variable scope.
+    fn follow_include(&mut self, arg: &str) -> Result<(), CMakeError> {
+        let expanded = self.model.expand(arg);
+        let candidate = self.dir.join(&expanded);
+        if candidate.is_file() {
+            let canon = candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.clone());
+            if self.visited.insert(canon) {
+                let text = fs::read_to_string(&candidate)?;
+                let dir = candidate
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let cmds = commands(&text)?;
+                let mut sub = Processor {
+                    model: &mut *self.model,
+                    dir,
+                    visited: &mut *self.visited,
+                    parent_writes: self.parent_writes.as_deref_mut(),
+                    follow_files: self.follow_files,
+                };
+                sub.process_commands(&cmds)?;
+            }
+            return Ok(());
+        }
+        let module_path = self.model.variables.get("CMAKE_MODULE_PATH").cloned();
+        if let Some(module_path) = module_path {
+            for entry in module_path.split(';').filter(|e| !e.is_empty()) {
+                let candidate = self.dir.join(entry).join(&expanded);
+                if candidate.is_file() {
+                    let canon = candidate
+                        .canonicalize()
+                        .unwrap_or_else(|_| candidate.clone());
+                    if self.visited.insert(canon) {
+                        let text = fs::read_to_string(&candidate)?;
+                        let dir = candidate
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let cmds = commands(&text)?;
+                        let mut sub = Processor {
+                            model: &mut *self.model,
+                            dir,
+                            visited: &mut *self.visited,
+                            parent_writes: self.parent_writes.as_deref_mut(),
+                            follow_files: self.follow_files,
+                        };
+                        sub.process_commands(&cmds)?;
+                    }
+                    return Ok(());
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Follow an `add_subdirectory(dir)` reference when
-/// `<dir>/CMakeLists.txt` exists.
-fn follow_subdirectory(
-    model: &mut CMakeModel,
-    dir: &Path,
-    arg: &str,
-    visited: &mut HashSet<PathBuf>,
-) -> Result<(), CMakeError> {
-    let expanded = model.expand(arg);
-    let candidate = dir.join(&expanded).join("CMakeLists.txt");
-    if candidate.is_file() {
-        process_file(&candidate, model, visited)?;
+    /// Follow an `add_subdirectory(dir)` reference when
+    /// `<dir>/CMakeLists.txt` exists. The child runs in a directory
+    /// scope: it inherits a copy of the current variables, its `set()`
+    /// writes do not leak back, and `set(... PARENT_SCOPE ...)`
+    /// writes are applied to this scope afterwards.
+    fn follow_subdirectory(&mut self, arg: &str) -> Result<(), CMakeError> {
+        let expanded = self.model.expand(arg);
+        let candidate = self.dir.join(&expanded).join("CMakeLists.txt");
+        if !candidate.is_file() {
+            return Ok(());
+        }
+        let saved_vars = self.model.variables.clone();
+        let mut pw: Vec<(String, String)> = Vec::new();
+        let result = process_file_scoped(&candidate, self.model, self.visited, Some(&mut pw));
+        // Restore the parent scope, then apply PARENT_SCOPE writes
+        // collected inside the child (and its own subdirectories).
+        let _child_vars = std::mem::replace(&mut self.model.variables, saved_vars);
+        for (k, v) in pw {
+            self.model.variables.insert(k, v);
+        }
+        result
     }
-    Ok(())
 }
 
 /// Parse in-memory CMake source without following file references
-/// (no filesystem context for resolution).
+/// (no filesystem context for resolution; `EXISTS`-style tests in
+/// `if` conditions resolve relative to the manifest's directory).
 pub fn parse_cmake_str(path: PathBuf, text: &str) -> Result<CMakeModel, CMakeError> {
-    let mut model = CMakeModel::empty(path);
-    for cmd in commands(text)? {
-        apply_command(&mut model, &cmd.name, &cmd.args);
-    }
+    let mut model = CMakeModel::empty(path.clone());
+    let dir = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cmds = commands(text)?;
+    let mut visited = HashSet::new();
+    let mut proc = Processor {
+        model: &mut model,
+        dir,
+        visited: &mut visited,
+        parent_writes: None,
+        follow_files: false,
+    };
+    proc.process_commands(&cmds)?;
     Ok(model)
 }
 
@@ -387,88 +613,113 @@ fn push_arg(args: &mut Vec<String>, arg: &mut String) {
     arg.clear();
 }
 
-/// Apply one command to the model. Unknown commands are ignored.
-fn apply_command(model: &mut CMakeModel, name: &str, args: &[String]) {
-    match name {
-        "cmake_minimum_required" => {
-            if let Some(i) = args.iter().position(|a| a == "VERSION") {
-                model.min_version = args.get(i + 1).cloned();
-            }
-        }
-        "project" => {
-            if model.project_name.is_none() {
-                if let Some(n) = args.first() {
-                    model.project_name = Some(n.clone());
+impl Processor<'_> {
+    /// Apply one command to the model. Unknown commands are ignored.
+    fn apply_command(&mut self, name: &str, args: &[String]) {
+        match name {
+            "cmake_minimum_required" => {
+                if let Some(i) = args.iter().position(|a| a == "VERSION") {
+                    self.model.min_version = args.get(i + 1).cloned();
                 }
             }
-        }
-        "set" => {
-            if args.len() >= 2 {
-                let value = args[1..]
-                    .iter()
-                    .take_while(|a| *a != "CACHE" && *a != "PARENT_SCOPE" && *a != "INTERNAL")
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let expanded = model.expand(&value);
-                model.variables.insert(args[0].clone(), expanded);
-            }
-        }
-        "add_executable" | "add_library" | "add_custom_target" => {
-            if let Some(t) = make_target(name, args) {
-                model.targets.push(t);
-            }
-        }
-        "target_link_libraries"
-        | "target_include_directories"
-        | "target_compile_definitions"
-        | "target_sources" => {
-            if let Some(tname) = args.first() {
-                if let Some(target) = model.targets.iter_mut().find(|t| &t.name == tname) {
-                    let rest: Vec<String> = args[1..].to_vec();
-                    match name {
-                        "target_link_libraries" => target.link_libraries.extend(rest),
-                        "target_include_directories" => target.include_directories.extend(rest),
-                        "target_compile_definitions" => target.compile_definitions.extend(rest),
-                        _ => target.sources.extend(rest),
+            "project" => {
+                if self.model.project_name.is_none() {
+                    if let Some(n) = args.first() {
+                        self.model.project_name = Some(n.clone());
                     }
                 }
             }
-        }
-        "add_custom_command" => {
-            if let Some(g) = parse_custom_command(model, args) {
-                model.generated.push(g);
-            }
-        }
-        "include" => {
-            if let Some(f) = args.first() {
-                let expanded = model.expand(f);
-                model.includes.push(expanded);
-            }
-        }
-        "list" => {
-            // `list(APPEND var items...)` is the common way to build
-            // semicolon-separated variables such as CMAKE_MODULE_PATH.
-            if args.len() >= 3 && args[0].eq_ignore_ascii_case("APPEND") {
-                let items = args[2..]
-                    .iter()
-                    .map(|a| model.expand(a))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                let entry = model.variables.entry(args[1].clone()).or_default();
-                if !entry.is_empty() && !items.is_empty() {
-                    entry.push(';');
+            "set" => {
+                if args.len() >= 2 {
+                    // Scope keywords terminate the value list:
+                    // `set(VAR v... CACHE|PARENT_SCOPE|INTERNAL ...)`.
+                    let kw = args[1..]
+                        .iter()
+                        .position(|a| matches!(a.as_str(), "CACHE" | "PARENT_SCOPE" | "INTERNAL"));
+                    let (value_args, scope) = match kw {
+                        Some(p) => (&args[1..1 + p], Some(args[1 + p].as_str())),
+                        None => (&args[1..], None),
+                    };
+                    let value = value_args.join(" ");
+                    let expanded = self.model.expand(&value);
+                    if scope == Some("PARENT_SCOPE") {
+                        if let Some(pw) = self.parent_writes.as_mut() {
+                            pw.push((args[0].clone(), expanded));
+                            return;
+                        }
+                        // No enclosing directory scope: degrade to a
+                        // normal set (documented approximation).
+                    }
+                    // CACHE/INTERNAL are unmodeled: the write lands in
+                    // the current directory scope.
+                    self.model.variables.insert(args[0].clone(), expanded);
                 }
-                entry.push_str(&items);
             }
-        }
-        "add_subdirectory" => {
-            if let Some(d) = args.first() {
-                let expanded = model.expand(d);
-                model.subdirectories.push(expanded);
+            "option" => {
+                // option(VAR "help" [value]) — sets VAR only when
+                // undefined; cache-entry semantics unmodeled.
+                if args.len() >= 2 && !self.model.variables.contains_key(&args[0]) {
+                    let raw = args.get(2).cloned().unwrap_or_else(|| "OFF".to_string());
+                    let expanded = self.model.expand(&raw);
+                    self.model.variables.insert(args[0].clone(), expanded);
+                }
             }
+            "add_executable" | "add_library" | "add_custom_target" => {
+                if let Some(t) = make_target(name, args) {
+                    self.model.targets.push(t);
+                }
+            }
+            "target_link_libraries"
+            | "target_include_directories"
+            | "target_compile_definitions"
+            | "target_sources" => {
+                if let Some(tname) = args.first() {
+                    if let Some(target) = self.model.targets.iter_mut().find(|t| &t.name == tname) {
+                        let rest: Vec<String> = args[1..].to_vec();
+                        match name {
+                            "target_link_libraries" => target.link_libraries.extend(rest),
+                            "target_include_directories" => target.include_directories.extend(rest),
+                            "target_compile_definitions" => target.compile_definitions.extend(rest),
+                            _ => target.sources.extend(rest),
+                        }
+                    }
+                }
+            }
+            "add_custom_command" => {
+                if let Some(g) = parse_custom_command(self.model, args) {
+                    self.model.generated.push(g);
+                }
+            }
+            "include" => {
+                if let Some(f) = args.first() {
+                    let expanded = self.model.expand(f);
+                    self.model.includes.push(expanded);
+                }
+            }
+            "list" => {
+                // `list(APPEND var items...)` is the common way to build
+                // semicolon-separated variables such as CMAKE_MODULE_PATH.
+                if args.len() >= 3 && args[0].eq_ignore_ascii_case("APPEND") {
+                    let items = args[2..]
+                        .iter()
+                        .map(|a| self.model.expand(a))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let entry = self.model.variables.entry(args[1].clone()).or_default();
+                    if !entry.is_empty() && !items.is_empty() {
+                        entry.push(';');
+                    }
+                    entry.push_str(&items);
+                }
+            }
+            "add_subdirectory" => {
+                if let Some(d) = args.first() {
+                    let expanded = self.model.expand(d);
+                    self.model.subdirectories.push(expanded);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -539,6 +790,479 @@ fn parse_custom_command(model: &CMakeModel, args: &[String]) -> Option<CMakeGene
     })
 }
 
+/// Evaluate an `if`/`elseif` condition argument list.
+///
+/// Returns `Some(true)`/`Some(false)` when the documented subset
+/// decides the condition, `None` when it cannot (unknown predicates,
+/// platform variables, unsupported operators). `None` makes the
+/// caller collect every branch — the conservative over-approximation.
+///
+/// Documented subset: constants and variable truthiness per CMake's
+/// rules; `NOT`; parentheses; unary tests `DEFINED`, `EXISTS`,
+/// `IS_ABSOLUTE`, `IS_DIRECTORY`, `IS_SYMLINK`, `IS_READABLE`,
+/// `IS_WRITABLE`, `IS_EXECUTABLE`; binary tests `STREQUAL`, `STRLESS`,
+/// `STRGREATER`, `EQUAL`, `LESS`, `LESS_EQUAL`, `GREATER`,
+/// `GREATER_EQUAL`, `IN_LIST`, `IS_NEWER_THAN`. Precedence follows
+/// CMake: parentheses > unary tests > binary tests > `NOT` > `AND`/`OR`
+/// (equal precedence, left-to-right, no short-circuit — unknowns fold
+/// with three-valued logic so `false AND ?` is still `false`).
+impl Processor<'_> {
+    /// Evaluate an `if`/`elseif` condition argument list. See the
+    /// module docs for the supported subset and the meaning of `None`.
+    fn eval_condition(&self, args: &[String]) -> Option<bool> {
+        // `${VAR}` expansion happens before condition parsing, matching
+        // CMake's argument expansion; the expanded text is re-lexed so
+        // a variable holding `A AND B` forms a compound condition.
+        let text = args
+            .iter()
+            .map(|a| self.model.expand(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let toks = lex_condition(&text);
+        let mut p = CondParser {
+            toks: &toks,
+            pos: 0,
+            proc: self,
+        };
+        let v = p.parse_or()?;
+        if p.pos != toks.len() {
+            return None;
+        }
+        v.bool_opt(self)
+    }
+}
+
+/// A parsed condition value: a definite boolean, an unknown boolean
+/// (parsed but undecidable — folds through three-valued logic), or a
+/// raw operand word whose meaning depends on context (truthiness for
+/// logical operators, dereference for comparisons).
+#[derive(Debug)]
+enum CondVal {
+    Bool(bool),
+    Unknown,
+    Word(String),
+}
+
+impl CondVal {
+    /// Boolean reading as an `Option`: `Word` applies CMake
+    /// truthiness rules, `Unknown` stays unknown.
+    fn bool_opt(&self, proc: &Processor<'_>) -> Option<bool> {
+        match self {
+            CondVal::Bool(b) => Some(*b),
+            CondVal::Unknown => None,
+            CondVal::Word(w) => proc.truthy(w),
+        }
+    }
+}
+
+/// Kleene AND: `false AND ?` is still `false` (CMake does not
+/// short-circuit, but the result is determined regardless).
+fn k_and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// Kleene OR.
+fn k_or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Lex a condition string into words and parenthesis tokens.
+fn lex_condition(text: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, toks: &mut Vec<String>| {
+        if !cur.is_empty() {
+            toks.push(std::mem::take(cur));
+        }
+    };
+    for ch in text.chars() {
+        match ch {
+            '(' | ')' => {
+                flush(&mut cur, &mut toks);
+                toks.push(ch.to_string());
+            }
+            c if c.is_whitespace() => flush(&mut cur, &mut toks),
+            _ => cur.push(ch),
+        }
+    }
+    flush(&mut cur, &mut toks);
+    toks
+}
+
+struct CondParser<'p, 'a> {
+    toks: &'p [String],
+    pos: usize,
+    proc: &'p Processor<'a>,
+}
+
+impl CondParser<'_, '_> {
+    fn peek(&self) -> Option<&str> {
+        self.toks.get(self.pos).map(String::as_str)
+    }
+
+    fn peek_is(&self, word: &str) -> bool {
+        self.peek().is_some_and(|t| t.eq_ignore_ascii_case(word))
+    }
+
+    fn next(&mut self) -> Option<&str> {
+        let t = self.toks.get(self.pos).map(String::as_str);
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    /// `expr := not (('AND'|'OR') not)*` — AND/OR share precedence,
+    /// evaluated strictly left-to-right (CMake has no short-circuit
+    /// and no AND-over-OR precedence); unknowns fold three-valued.
+    fn parse_or(&mut self) -> Option<CondVal> {
+        let mut acc = self.parse_not()?.bool_opt(self.proc);
+        while self.peek_is("AND") || self.peek_is("OR") {
+            let is_and = self.peek_is("AND");
+            self.pos += 1;
+            let rhs = self.parse_not()?.bool_opt(self.proc);
+            acc = if is_and {
+                k_and(acc, rhs)
+            } else {
+                k_or(acc, rhs)
+            };
+        }
+        Some(match acc {
+            Some(b) => CondVal::Bool(b),
+            None => CondVal::Unknown,
+        })
+    }
+
+    /// `not := 'NOT' not | binary` — NOT binds looser than binary
+    /// tests but tighter than AND/OR.
+    fn parse_not(&mut self) -> Option<CondVal> {
+        if self.peek_is("NOT") {
+            self.pos += 1;
+            return Some(match self.parse_not()?.bool_opt(self.proc) {
+                Some(b) => CondVal::Bool(!b),
+                None => CondVal::Unknown,
+            });
+        }
+        self.parse_binary()
+    }
+
+    /// `binary := unary (binop unary)?` — at most one binary
+    /// operator; operands must be plain words.
+    fn parse_binary(&mut self) -> Option<CondVal> {
+        let left = self.parse_unary()?;
+        let Some(op) = self.peek() else {
+            return Some(left);
+        };
+        if !is_binary_op(op) {
+            return Some(left);
+        }
+        let op = op.to_string();
+        self.pos += 1;
+        let right = self.parse_unary()?;
+        let (CondVal::Word(l), CondVal::Word(r)) = (&left, &right) else {
+            return None;
+        };
+        let (l, r) = (l.clone(), r.clone());
+        Some(match self.proc.eval_binary(&op, &l, &r) {
+            Some(b) => CondVal::Bool(b),
+            None => CondVal::Unknown,
+        })
+    }
+
+    /// `unary := unop WORD | primary` — unary tests bind tighter than
+    /// binary tests.
+    fn parse_unary(&mut self) -> Option<CondVal> {
+        if let Some(op) = self.peek() {
+            if is_unary_op(op) {
+                let op = op.to_string();
+                self.pos += 1;
+                let arg = self.next()?.to_string();
+                return Some(match self.proc.eval_unary(&op, &arg) {
+                    Some(b) => CondVal::Bool(b),
+                    None => CondVal::Unknown,
+                });
+            }
+        }
+        self.parse_primary()
+    }
+
+    /// `primary := '(' expr ')' | WORD`
+    fn parse_primary(&mut self) -> Option<CondVal> {
+        if self.peek() == Some("(") {
+            self.pos += 1;
+            let v = self.parse_or()?;
+            if self.peek() != Some(")") {
+                return None;
+            }
+            self.pos += 1;
+            return Some(v);
+        }
+        let w = self.next()?;
+        if w == "(" || w == ")" {
+            return None;
+        }
+        Some(CondVal::Word(w.to_string()))
+    }
+}
+
+/// Unary `if` tests we can decide. Others (`COMMAND`, `POLICY`,
+/// `TARGET`, `TEST`, `RULE`, `DIAGNOSTIC`) are recognized but return
+/// unknown.
+fn is_unary_op(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "DEFINED"
+            | "EXISTS"
+            | "COMMAND"
+            | "POLICY"
+            | "TARGET"
+            | "TEST"
+            | "RULE"
+            | "DIAGNOSTIC"
+            | "IS_ABSOLUTE"
+            | "IS_DIRECTORY"
+            | "IS_SYMLINK"
+            | "IS_READABLE"
+            | "IS_WRITABLE"
+            | "IS_EXECUTABLE"
+    )
+}
+
+/// Binary `if` tests we recognize. `MATCHES` and `VERSION_*` are
+/// deliberately absent (no regex dependency; version comparisons are
+/// unmodeled) — they make the condition unknown.
+fn is_binary_op(word: &str) -> bool {
+    let u = word.to_ascii_uppercase();
+    u.starts_with("VERSION_")
+        || matches!(
+            u.as_str(),
+            "STREQUAL"
+                | "STRLESS"
+                | "STRLESS_EQUAL"
+                | "STRGREATER"
+                | "STRGREATER_EQUAL"
+                | "EQUAL"
+                | "LESS"
+                | "LESS_EQUAL"
+                | "GREATER"
+                | "GREATER_EQUAL"
+                | "IN_LIST"
+                | "IS_NEWER_THAN"
+                | "MATCHES"
+        )
+}
+
+impl Processor<'_> {
+    /// CMake truthiness of a condition word: recognized constants and
+    /// numbers first, then variable lookup. Undefined variables are
+    /// false except for well-known platform/CMake built-ins, which
+    /// are genuinely configuration-dependent and yield unknown.
+    fn truthy(&self, word: &str) -> Option<bool> {
+        if let Some(b) = const_truth(word) {
+            return Some(b);
+        }
+        match self.model.variables.get(word) {
+            Some(v) => Some(const_truth(v).unwrap_or(false)),
+            None => {
+                if is_platform_var(word) {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+        }
+    }
+
+    /// Resolve a comparison operand: a defined variable dereferences
+    /// to its value; anything else is used literally (CMake behavior
+    /// for `STREQUAL`-family operands). `ENV{...}`/`$ENV{...}` read
+    /// the process environment; `CACHE{...}` is unmodeled → empty.
+    fn resolve_operand(&self, word: &str) -> String {
+        if let Some(name) = env_ref(word) {
+            return std::env::var(name).unwrap_or_default();
+        }
+        if let Some(name) = word
+            .strip_prefix("CACHE{")
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            let _ = name;
+            return String::new();
+        }
+        self.model
+            .variables
+            .get(word)
+            .cloned()
+            .unwrap_or_else(|| word.to_string())
+    }
+
+    /// Absolute or `dir`-relative filesystem path for an operand.
+    fn resolve_path(&self, word: &str) -> PathBuf {
+        let v = self.resolve_operand(word);
+        let p = Path::new(&v);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.dir.join(p)
+        }
+    }
+
+    /// Evaluate a unary `if` test. `None` → unknown.
+    fn eval_unary(&self, op: &str, arg: &str) -> Option<bool> {
+        match op.to_ascii_uppercase().as_str() {
+            "DEFINED" => {
+                if let Some(name) = env_ref(arg) {
+                    return Some(std::env::var_os(name).is_some());
+                }
+                if arg.starts_with("CACHE{") {
+                    return None; // cache variables unmodeled
+                }
+                Some(self.model.variables.contains_key(arg))
+            }
+            "EXISTS" => Some(self.resolve_path(arg).try_exists().unwrap_or(false)),
+            "IS_ABSOLUTE" => Some(Path::new(&self.resolve_operand(arg)).is_absolute()),
+            "IS_DIRECTORY" => Some(self.resolve_path(arg).is_dir()),
+            "IS_SYMLINK" => Some(
+                fs::symlink_metadata(self.resolve_path(arg))
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false),
+            ),
+            "IS_READABLE" => Some(self.resolve_path(arg).is_file()),
+            "IS_WRITABLE" => Some(self.resolve_path(arg).is_file()),
+            "IS_EXECUTABLE" => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    Some(
+                        fs::metadata(self.resolve_path(arg))
+                            .map(|m| m.permissions().mode() & 0o111 != 0)
+                            .unwrap_or(false),
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    Some(self.resolve_path(arg).is_file())
+                }
+            }
+            // COMMAND/POLICY/TARGET/TEST/RULE/DIAGNOSTIC: unmodeled.
+            _ => None,
+        }
+    }
+
+    /// Evaluate a binary `if` test over raw operand words.
+    /// `None` → unknown.
+    fn eval_binary(&self, op: &str, left: &str, right: &str) -> Option<bool> {
+        let op = op.to_ascii_uppercase();
+        if op == "IN_LIST" {
+            // `if(<element> IN_LIST <var>)`: the right operand names a
+            // variable holding a semicolon-separated list.
+            let element = self.resolve_operand(left);
+            let Some(list) = self.model.variables.get(right) else {
+                return Some(false);
+            };
+            return Some(list.split(';').any(|item| item == element));
+        }
+        if op == "IS_NEWER_THAN" {
+            let (a, b) = (self.resolve_path(left), self.resolve_path(right));
+            let (ma, mb) = match (fs::metadata(&a), fs::metadata(&b)) {
+                (Ok(x), Ok(y)) => (x, y),
+                _ => return Some(false),
+            };
+            return match (ma.modified(), mb.modified()) {
+                (Ok(x), Ok(y)) => Some(x > y),
+                _ => None,
+            };
+        }
+        if op == "MATCHES" || op.starts_with("VERSION_") {
+            return None;
+        }
+        let l = self.resolve_operand(left);
+        let r = self.resolve_operand(right);
+        match op.as_str() {
+            "STREQUAL" => Some(l == r),
+            "STRLESS" => Some(l < r),
+            "STRGREATER" => Some(l > r),
+            "STRLESS_EQUAL" => Some(l <= r),
+            "STRGREATER_EQUAL" => Some(l >= r),
+            "EQUAL" | "LESS" | "LESS_EQUAL" | "GREATER" | "GREATER_EQUAL" => {
+                let (a, b) = (l.trim().parse::<f64>().ok()?, r.trim().parse::<f64>().ok()?);
+                Some(match op.as_str() {
+                    "EQUAL" => a == b,
+                    "LESS" => a < b,
+                    "LESS_EQUAL" => a <= b,
+                    "GREATER" => a > b,
+                    _ => a >= b,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// CMake constant truthiness: `1`/`ON`/`YES`/`TRUE`/`Y` and nonzero
+/// numbers are true; `0`/`OFF`/`NO`/`FALSE`/`N`/`IGNORE`/`NOTFOUND`,
+/// the empty string, and `*-NOTFOUND` are false. Returns `None` for
+/// non-constant strings (treated as variable names by callers).
+fn const_truth(s: &str) -> Option<bool> {
+    let u = s.to_ascii_uppercase();
+    if u.is_empty() {
+        return Some(false);
+    }
+    if u.ends_with("-NOTFOUND") {
+        return Some(false);
+    }
+    match u.as_str() {
+        "1" | "ON" | "YES" | "TRUE" | "Y" => return Some(true),
+        "0" | "OFF" | "NO" | "FALSE" | "N" | "IGNORE" | "NOTFOUND" => return Some(false),
+        _ => {}
+    }
+    if let Ok(n) = s.trim().parse::<f64>() {
+        return Some(n != 0.0);
+    }
+    None
+}
+
+/// Variables whose truthiness is platform/configuration dependent —
+/// undefined here means "unknown" rather than CMake's "false".
+fn is_platform_var(word: &str) -> bool {
+    let u = word.to_ascii_uppercase();
+    u.starts_with("CMAKE_")
+        || matches!(
+            u.as_str(),
+            "WIN32"
+                | "WIN64"
+                | "UNIX"
+                | "APPLE"
+                | "MACOSX"
+                | "MSVC"
+                | "MSVC_IDE"
+                | "MINGW"
+                | "MINGW64"
+                | "CYGWIN"
+                | "MSYS"
+                | "EMSCRIPTEN"
+                | "ANDROID"
+                | "IOS"
+                | "TVOS"
+                | "WATCHOS"
+                | "LINUX"
+        )
+}
+
+/// Extract the variable name from `ENV{name}` or `$ENV{name}`.
+fn env_ref(word: &str) -> Option<&str> {
+    word.strip_prefix("ENV{")
+        .or_else(|| word.strip_prefix("$ENV{"))
+        .and_then(|s| s.strip_suffix('}'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,7 +1330,7 @@ add_custom_command(
 
     #[test]
     fn handles_nested_parens_quotes_and_comments() {
-        let src = "project(x) # comment\nset(NESTED \"a(b)c\")\nif(FOO)\nadd_executable(a src/a.c)\nendif()\n";
+        let src = "project(x) # comment\nset(NESTED \"a(b)c\")\nset(FOO ON)\nif(FOO)\nadd_executable(a src/a.c)\nendif()\n";
         let m = parse(src);
         assert_eq!(m.project_name.as_deref(), Some("x"));
         assert_eq!(m.variables.get("NESTED").unwrap(), "a(b)c");
@@ -677,7 +1401,9 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         assert!(m.target("helper").is_some());
         assert!(m.target("tool").is_some());
         assert_eq!(m.variables.get("HELPER_VAR").unwrap(), "yes");
-        assert_eq!(m.variables.get("SUB_VAR").unwrap(), "1");
+        // Subdirectory variables are scope-isolated: SUB_VAR set in
+        // sub/CMakeLists.txt does not leak into the parent scope.
+        assert!(!m.variables.contains_key("SUB_VAR"));
         // References are still recorded for reporting.
         assert_eq!(m.includes, vec!["cmake/helpers.cmake"]);
         assert_eq!(m.subdirectories, vec!["sub"]);
@@ -743,5 +1469,140 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         let m = parse_cmake(&main).unwrap();
         assert_eq!(m.includes, vec!["FindFoo", "no/such/file.cmake"]);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn if_else_selects_taken_branch() {
+        let m = parse(
+            "set(FLAG ON)\nif(FLAG)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_some());
+        assert!(m.target("b").is_none());
+    }
+
+    #[test]
+    fn if_false_skips_to_else() {
+        let m = parse(
+            "set(FLAG OFF)\nif(FLAG)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_none());
+        assert!(m.target("b").is_some());
+    }
+
+    #[test]
+    fn elseif_chain_picks_first_true() {
+        let m = parse(
+            "set(MODE fast)\nif(MODE STREQUAL slow)\nadd_executable(a a.c)\nelseif(MODE STREQUAL fast)\nadd_executable(b b.c)\nelse()\nadd_executable(c c.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_none());
+        assert!(m.target("b").is_some());
+        assert!(m.target("c").is_none());
+    }
+
+    #[test]
+    fn unknown_condition_collects_all_branches() {
+        // COMMAND is recognized but unmodeled → unknown → every
+        // branch's commands are collected (over-approximation).
+        let m = parse(
+            "if(COMMAND some_tool)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_some());
+        assert!(m.target("b").is_some());
+    }
+
+    #[test]
+    fn compound_conditions_and_not_defined() {
+        let m = parse(
+            "set(A ON)\nset(B OFF)\nif(A AND NOT B)\nadd_executable(t t.c)\nendif()\nif(NOT DEFINED C)\nadd_executable(u u.c)\nendif()\nif((A OR B) AND DEFINED A)\nadd_executable(v v.c)\nendif()\n",
+        );
+        assert!(m.target("t").is_some());
+        assert!(m.target("u").is_some());
+        assert!(m.target("v").is_some());
+    }
+
+    #[test]
+    fn and_or_left_to_right_without_short_circuit() {
+        // CMake gives AND/OR equal precedence, left-to-right:
+        // `ON OR OFF AND OFF` is `(ON OR OFF) AND OFF` → false.
+        let m = parse(
+            "if(ON OR OFF AND OFF)\nadd_executable(a a.c)\nendif()\nif(OFF AND COMMAND x OR ON)\nadd_executable(b b.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_none());
+        // `(OFF AND ?) OR ON` → `? OR ON`... left-to-right: OFF AND
+        // unknown → false; false OR ON → true.
+        assert!(m.target("b").is_some());
+    }
+
+    #[test]
+    fn three_valued_logic_folds_unknowns() {
+        // `OFF AND <unknown>` is definitely false even though the
+        // right side cannot be decided.
+        let m = parse(
+            "if(OFF AND COMMAND missing)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_none());
+        assert!(m.target("b").is_some());
+    }
+
+    #[test]
+    fn platform_variables_are_unknown() {
+        // WIN32 is platform-dependent: unknown → both branches kept.
+        let m = parse("if(WIN32)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n");
+        assert!(m.target("a").is_some());
+        assert!(m.target("b").is_some());
+    }
+
+    #[test]
+    fn option_sets_default_only_when_undefined() {
+        let m = parse(
+            "option(BUILD_TESTS \"build tests\" ON)\noption(BUILD_TESTS \"again\" OFF)\nset(PRESET OFF)\noption(PRESET \"doc\" ON)\n",
+        );
+        assert_eq!(m.variables.get("BUILD_TESTS").unwrap(), "ON");
+        assert_eq!(m.variables.get("PRESET").unwrap(), "OFF");
+    }
+
+    #[test]
+    fn subdirectory_scope_inherits_and_parent_scope_writes_back() {
+        let dir = temp_project("scope");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(
+            dir.join("sub/CMakeLists.txt"),
+            "set(CHILD_VAR child)\nset(PARENT_VAR parent-write PARENT_SCOPE)\nadd_executable(tool t.c)\n",
+        )
+        .unwrap();
+        let main = dir.join("CMakeLists.txt");
+        fs::write(
+            &main,
+            "project(x)\nset(INHERITED yes)\nadd_subdirectory(sub)\nset(AFTER ${CHILD_VAR}x)\n",
+        )
+        .unwrap();
+        let m = parse_cmake(&main).unwrap();
+        // Child target is visible; child-local variable is not.
+        assert!(m.target("tool").is_some());
+        assert!(!m.variables.contains_key("CHILD_VAR"));
+        // ${CHILD_VAR} expanded empty in the parent → "x".
+        assert_eq!(m.variables.get("AFTER").unwrap(), "x");
+        // PARENT_SCOPE write landed in the parent scope.
+        assert_eq!(m.variables.get("PARENT_VAR").unwrap(), "parent-write");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn return_stops_file_processing() {
+        let m = parse("add_executable(a a.c)\nreturn()\nadd_executable(b b.c)\n");
+        assert!(m.target("a").is_some());
+        assert!(m.target("b").is_none());
+        // return() inside a taken if-branch also stops the file.
+        let m2 = parse("if(ON)\nreturn()\nendif()\nadd_executable(c c.c)\n");
+        assert!(m2.target("c").is_none());
+    }
+
+    #[test]
+    fn nested_if_inside_branch() {
+        let m = parse(
+            "set(X 1)\nif(X)\nif(NOT DEFINED Y)\nadd_executable(a a.c)\nendif()\nelse()\nadd_executable(b b.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_some());
+        assert!(m.target("b").is_none());
     }
 }
