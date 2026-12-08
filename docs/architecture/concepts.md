@@ -17,6 +17,31 @@ This document describes the concept system for representing higher-level roles, 
 
 Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery and per-concept test suites, builtin override/disable, and `strata diff` participation for file-defined concepts. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
+## Predicate vocabulary v1
+
+`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 1) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any` nests other ops. Catalog:
+
+| op | payload | checks |
+| --- | --- | --- |
+| `kind_is` | `kind` | entity kind equals `kind` (`file`, `function`, `module`, `class`, …) |
+| `language_contains` | `pattern` | entity language contains `pattern` (case-insensitive) |
+| `name_contains` | `pattern` | entity name contains `pattern` (case-insensitive) |
+| `doc_contains` | `pattern` | entity doc comment contains `pattern` |
+| `source_contains` | `pattern` | entity source text contains `pattern` |
+| `has_symbol_kind` | `kind` | entity's symbol kinds include `kind` |
+| `in_build_stage` | — | entity belongs to a build stage |
+| `stage_depends_on_any` | — | entity's stage has any dependency |
+| `stage_required_by_any` | — | entity's stage is required by another stage |
+| `stage_depends_on` | `pattern` | entity's stage depends on a stage matching `pattern` |
+| `stage_required_by` | `pattern` | entity's stage is required by a stage matching `pattern` |
+| `generated` | — | entity is generated code |
+| `entry_point` | — | entity is a pipeline entry point |
+| `calls` | `pattern` | entity calls a function matching `pattern` (call-graph evidence) |
+| `called_by` | `pattern` | entity is called by a function matching `pattern` |
+| `any` | `predicates` | at least one nested predicate matches |
+
+Reserved for future vocabulary versions (not yet implemented): type/effect predicates, data-flow evidence predicates, and variant/config applicability predicates.
+
 ## Overview
 
 The concept system provides executable specifications for higher-level software concepts. It turns a "database of concepts" into a concept system where definitions can be tested, evolved, and explained.

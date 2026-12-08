@@ -85,6 +85,13 @@ fn default_version() -> u32 {
     1
 }
 
+/// Version of the predicate vocabulary accepted in definition files
+/// (the `op` tags of [`PredicateSpec`]). Bump when ops are added,
+/// removed, or change meaning; existing files keep working as long as
+/// they only use ops from their version. See the predicate catalog in
+/// `docs/architecture/concepts.md`.
+pub const PREDICATE_VOCABULARY_VERSION: u32 = 1;
+
 /// The on-disk shape of one concept definition file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
