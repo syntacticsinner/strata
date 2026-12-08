@@ -1,0 +1,16 @@
+name = "classify-report"
+version = "0.1.0"
+protocol = 1
+command = ["python3", "report.py"]
+description = "Example Strata plugin: summarize and navigate strata-entities/1 payloads"
+capabilities = ["summarize", "navigate"]
+
+[commands.summarize]
+description = "Count classifications per concept and verdict; input is a strata-entities/1 document (or any object with a 'classifications' array)"
+input = { type = "object", required = ["classifications"] }
+output = { type = "object", required = ["totals", "by_concept"] }
+
+[commands.navigate]
+description = "Look up one entity profile by id; input is an object with 'profiles' (array) and 'entity_id' (string), e.g. produced by jq from a strata-entities/1 export"
+input = { type = "object", required = ["profiles", "entity_id"] }
+output = { type = "object", required = ["found"] }

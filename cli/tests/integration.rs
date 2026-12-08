@@ -607,3 +607,76 @@ fn duplicate_concept_names_are_rejected() {
     assert!(err.to_string().contains("data-transformer"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entities_export_round_trips_and_feeds_plugin() {
+    use std::time::Duration;
+
+    // `strata concepts --export` produces the strata-entities/1 payload
+    // that plugins consume (roadmap 2.5).
+    let doc =
+        concepts::export_entities(&vs(), &strata_core::concepts::builtin_definitions()).unwrap();
+    assert_eq!(doc["schema"], "strata-entities/1");
+    assert!(!doc["profiles"].as_array().unwrap().is_empty());
+    assert!(!doc["classifications"].as_array().unwrap().is_empty());
+
+    // Entity types round-trip through serde (profiles deserialize back).
+    let profiles: Vec<strata_core::concepts::EntityProfile> =
+        serde_json::from_value(doc["profiles"].clone()).unwrap();
+    assert!(profiles
+        .iter()
+        .any(|p| p.entity.id.contains("transform_record")));
+    let semantic: strata_core::semantic_model::SemanticFile =
+        serde_json::from_value(serde_json::json!({
+            "language": "rust",
+            "symbols": [],
+            "imports": [],
+            "calls": [],
+            "comments": [],
+            "file_doc": "",
+            "symbol_docs": []
+        }))
+        .unwrap();
+    assert_eq!(semantic.language, Language::Rust);
+
+    // The example classify-report plugin consumes the payload.
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins");
+    let entries = strata_core::plugin::discover_plugins(&plugins).unwrap();
+    let entry = entries
+        .iter()
+        .find(|e| {
+            e.manifest
+                .as_ref()
+                .is_ok_and(|m| m.name == "classify-report")
+        })
+        .expect("classify-report plugin discovered");
+    let manifest = entry.manifest.as_ref().unwrap();
+    let resp = strata_core::plugin::run_plugin(
+        manifest,
+        &entry.dir,
+        &strata_core::plugin::request("summarize", &doc),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(resp["found"], serde_json::json!(true));
+    assert!(resp["totals"]["match"].as_u64().unwrap() > 0);
+
+    // navigate drills from entity id to profile + classifications.
+    let nav_input = serde_json::json!({
+        "profiles": doc["profiles"],
+        "classifications": doc["classifications"],
+        "entity_id": "function:app/src/lib.rs::transform_record",
+    });
+    let resp = strata_core::plugin::run_plugin(
+        manifest,
+        &entry.dir,
+        &strata_core::plugin::request("navigate", &nav_input),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(resp["found"], serde_json::json!(true));
+    assert_eq!(
+        resp["location"]["file"],
+        serde_json::json!("app/src/lib.rs")
+    );
+}

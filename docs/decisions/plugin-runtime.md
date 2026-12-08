@@ -131,6 +131,30 @@ Rules:
   manifest schema subset covers shape checking only (no references,
   composition, or format assertions).
 
+### Strata entity payloads (added 2026-12-08)
+
+Command payloads can carry serialized strata entities. The canonical
+payload is the **`strata-entities/1` document** produced by
+`strata concepts <dir> --export <file.json>`:
+
+```json
+{"schema": "strata-entities/1", "profiles": [...], "classifications": [...]}
+```
+
+`profiles` are `core::concepts::EntityProfile`s (entity ref, language
+display name, doc, full in-scope source text, symbol kinds, build-stage
+evidence, call-graph `calls`/`called_by`, generated/entry-point flags,
+and `location`); `classifications` are `core::concepts::Classification`s
+(concept name/version, verdict, full evidence items, provenance). The
+underlying types (`semantic_model`, `concepts`, `scan::Language`,
+`fact_store::Provenance`) derive serde `Serialize`/`Deserialize`, so the
+document round-trips. Plugins receive it verbatim as request `input`
+via `strata plugin run <dir> <command> --input <file.json>` — the
+protocol itself is unchanged. `plugins/classify-report` is the
+reference consumer (`summarize` counts verdicts per concept;
+`navigate` looks up an entity profile by id for concept-to-code
+drill-down).
+
 ## Evidence or research links
 
 - Roadmap: [`../development/implementation-roadmap.md`](../development/implementation-roadmap.md) §2.5
@@ -147,4 +171,4 @@ Rules:
 
 ## Last updated
 
-2026-12-08
+2026-12-08 (strata-entities/1 payload format + classify-report example)
