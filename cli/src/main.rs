@@ -11,7 +11,7 @@ use strata_core::dataflow::{
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, cargo, cmake, config, scan, versions};
+use strata_core::{build, cargo, cmake, config, plugin, scan, versions};
 use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
@@ -65,6 +65,11 @@ fn usage() -> ! {
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
+    eprintln!("  plugin list <dir>         list discovered plugins (plugin.toml manifests)");
+    eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
+    eprintln!(
+        "                           invoke a plugin over the protocol-v1 JSON stdio protocol"
+    );
     eprintln!();
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
     eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
@@ -1613,6 +1618,111 @@ fn main() -> ExitCode {
                     eprintln!("error opening fact store {db}: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        Some("plugin") => {
+            let Some(sub) = args.next() else {
+                usage();
+            };
+            match sub.as_str() {
+                "list" => {
+                    let Some(dir) = args.next() else {
+                        usage();
+                    };
+                    match plugin::discover_plugins(Path::new(&dir)) {
+                        Ok(entries) => {
+                            if entries.is_empty() {
+                                println!("no plugins found in {dir}");
+                            }
+                            for e in &entries {
+                                match &e.manifest {
+                                    Ok(m) => println!(
+                                        "{:<24} {:<8} protocol {}  {} -> {}",
+                                        m.name,
+                                        m.version,
+                                        m.protocol,
+                                        e.dir.display(),
+                                        m.command.join(" ")
+                                    ),
+                                    Err(err) => {
+                                        println!("{}  INVALID: {}", e.dir.display(), err)
+                                    }
+                                }
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error scanning {dir}: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                "run" => {
+                    let (Some(dir), Some(command)) = (args.next(), args.next()) else {
+                        usage();
+                    };
+                    let mut input = serde_json::json!({});
+                    let mut timeout = plugin::DEFAULT_TIMEOUT;
+                    while let Some(flag) = args.next() {
+                        match flag.as_str() {
+                            "--input" => {
+                                let Some(file) = args.next() else {
+                                    usage();
+                                };
+                                let text = match std::fs::read_to_string(&file) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        eprintln!("error reading {file}: {e}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                };
+                                match serde_json::from_str(&text) {
+                                    Ok(v) => input = v,
+                                    Err(e) => {
+                                        eprintln!("error parsing {file} as JSON: {e}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                            }
+                            "--timeout" => {
+                                let Some(secs) = args.next() else {
+                                    usage();
+                                };
+                                match secs.parse::<u64>() {
+                                    Ok(s) => timeout = std::time::Duration::from_secs(s),
+                                    Err(_) => {
+                                        eprintln!("error: --timeout expects integer seconds");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                            }
+                            _ => usage(),
+                        }
+                    }
+                    let manifest_path = Path::new(&dir).join(plugin::MANIFEST_FILE);
+                    let manifest = match plugin::parse_manifest(&manifest_path) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let req = plugin::request(&command, &input);
+                    match plugin::run_plugin(&manifest, Path::new(&dir), &req, timeout) {
+                        Ok(output) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&output).unwrap_or_default()
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("plugin '{command}' failed: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                _ => usage(),
             }
         }
         Some("version") => {

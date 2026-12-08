@@ -15,6 +15,7 @@ pub mod dataflow;
 pub mod diff;
 pub mod fact_store;
 pub mod graph;
+pub mod plugin;
 pub mod scan;
 pub mod semantic_model;
 pub mod variant;
