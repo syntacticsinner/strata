@@ -54,7 +54,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -1068,8 +1068,10 @@ fn main() -> ExitCode {
             let mut cache_dir: Option<String> = None;
             let mut analysis = "reaching-definitions".to_string();
             let mut variant = configured_variant(Path::new(&path));
+            let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
+                    "--json" => json = true,
                     "--db" => match args.next() {
                         Some(p) => db_path = Some(p),
                         None => usage(),
@@ -1271,6 +1273,12 @@ fn main() -> ExitCode {
                 }
             }
 
+            // `--json`: collect per-function result payloads instead of
+            // printing text; emitted as one document after all facts
+            // are stored.
+            let mut json_functions: Vec<serde_json::Value> = Vec::new();
+            let mut json_total = 0usize;
+
             if analysis == "use-def-chains" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1279,23 +1287,33 @@ fn main() -> ExitCode {
                     if chains.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": chains,
+                        }));
+                        json_total += chains.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for c in &chains {
                         total += 1;
-                        println!(
-                            "  def '{}' at {}:{} -> {} use(s)",
-                            c.definition.variable,
-                            c.definition.pos.row + 1,
-                            c.definition.pos.col,
-                            c.uses.len()
-                        );
-                        for u in &c.uses {
+                        if !json {
                             println!(
-                                "    <- use '{}' at {}:{}",
-                                u.variable,
-                                u.pos.row + 1,
-                                u.pos.col
+                                "  def '{}' at {}:{} -> {} use(s)",
+                                c.definition.variable,
+                                c.definition.pos.row + 1,
+                                c.definition.pos.col,
+                                c.uses.len()
                             );
+                            for u in &c.uses {
+                                println!(
+                                    "    <- use '{}' at {}:{}",
+                                    u.variable,
+                                    u.pos.row + 1,
+                                    u.pos.col
+                                );
+                            }
                         }
                         if let Some(s) = &store {
                             let fact = Fact::UseDefChain {
@@ -1324,7 +1342,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} use-def chains", total);
+                if !json {
+                    println!("{} use-def chains", total);
+                }
             } else if analysis == "dead-stores" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1333,15 +1353,25 @@ fn main() -> ExitCode {
                     if stores.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": stores,
+                        }));
+                        json_total += stores.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for d in &stores {
                         total += 1;
-                        println!(
-                            "  dead store '{}' at {}:{}",
-                            d.variable,
-                            d.pos.row + 1,
-                            d.pos.col
-                        );
+                        if !json {
+                            println!(
+                                "  dead store '{}' at {}:{}",
+                                d.variable,
+                                d.pos.row + 1,
+                                d.pos.col
+                            );
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::DeadStore {
                                 analysis: analysis.clone(),
@@ -1360,7 +1390,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} dead stores", total);
+                if !json {
+                    println!("{} dead stores", total);
+                }
             } else if analysis == "liveness" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1372,15 +1404,25 @@ fn main() -> ExitCode {
                     if live_blocks.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": live_blocks,
+                        }));
+                        json_total += live_blocks.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for b in &live_blocks {
                         total += 1;
-                        println!(
-                            "  block {}: in {{{}}} out {{{}}}",
-                            b.block,
-                            b.live_in.iter().cloned().collect::<Vec<_>>().join(", "),
-                            b.live_out.iter().cloned().collect::<Vec<_>>().join(", ")
-                        );
+                        if !json {
+                            println!(
+                                "  block {}: in {{{}}} out {{{}}}",
+                                b.block,
+                                b.live_in.iter().cloned().collect::<Vec<_>>().join(", "),
+                                b.live_out.iter().cloned().collect::<Vec<_>>().join(", ")
+                            );
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::Liveness {
                                 analysis: analysis.clone(),
@@ -1399,7 +1441,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} blocks with live variables", total);
+                if !json {
+                    println!("{} blocks with live variables", total);
+                }
             } else if analysis == "available-variables" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1411,23 +1455,33 @@ fn main() -> ExitCode {
                     if avail_blocks.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": avail_blocks,
+                        }));
+                        json_total += avail_blocks.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for b in &avail_blocks {
                         total += 1;
-                        println!(
-                            "  block {}: avail-in {{{}}} avail-out {{{}}}",
-                            b.block,
-                            b.available_in
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            b.available_out
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
+                        if !json {
+                            println!(
+                                "  block {}: avail-in {{{}}} avail-out {{{}}}",
+                                b.block,
+                                b.available_in
+                                    .iter()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                b.available_out
+                                    .iter()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::AvailableVariables {
                                 analysis: analysis.clone(),
@@ -1446,7 +1500,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} blocks with available variables", total);
+                if !json {
+                    println!("{} blocks with available variables", total);
+                }
             } else if analysis == "available-definitions" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1458,7 +1514,15 @@ fn main() -> ExitCode {
                     if avail_blocks.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": avail_blocks,
+                        }));
+                        json_total += avail_blocks.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for b in &avail_blocks {
                         total += 1;
                         let fmt = |sites: &[DefSite]| {
@@ -1468,12 +1532,14 @@ fn main() -> ExitCode {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         };
-                        println!(
-                            "  block {}: avail-defs-in {{{}}} avail-defs-out {{{}}}",
-                            b.block,
-                            fmt(&b.available_in),
-                            fmt(&b.available_out)
-                        );
+                        if !json {
+                            println!(
+                                "  block {}: avail-defs-in {{{}}} avail-defs-out {{{}}}",
+                                b.block,
+                                fmt(&b.available_in),
+                                fmt(&b.available_out)
+                            );
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::AvailableDefinitions {
                                 analysis: analysis.clone(),
@@ -1492,7 +1558,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} blocks with available definitions", total);
+                if !json {
+                    println!("{} blocks with available definitions", total);
+                }
             } else if analysis == "available-expressions" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1508,7 +1576,15 @@ fn main() -> ExitCode {
                     if avail_blocks.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": avail_blocks,
+                        }));
+                        json_total += avail_blocks.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for b in &avail_blocks {
                         total += 1;
                         let fmt = |exprs: &[strata_core::dataflow::Expr]| {
@@ -1518,14 +1594,16 @@ fn main() -> ExitCode {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         };
-                        println!(
-                            "  block {}: avail-expr-in {{{}}} avail-expr-out {{{}}}",
-                            b.block,
-                            fmt(&b.available_in),
-                            fmt(&b.available_out)
-                        );
-                        for r in &b.recomputed {
-                            println!("    recomputed '{}' at {}:{}", r.expr, r.row + 1, r.col);
+                        if !json {
+                            println!(
+                                "  block {}: avail-expr-in {{{}}} avail-expr-out {{{}}}",
+                                b.block,
+                                fmt(&b.available_in),
+                                fmt(&b.available_out)
+                            );
+                            for r in &b.recomputed {
+                                println!("    recomputed '{}' at {}:{}", r.expr, r.row + 1, r.col);
+                            }
                         }
                         if let Some(s) = &store {
                             let fact = Fact::AvailableExpressions {
@@ -1546,7 +1624,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} blocks with available expressions", total);
+                if !json {
+                    println!("{} blocks with available expressions", total);
+                }
             } else if analysis == "constant-propagation" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1555,16 +1635,26 @@ fn main() -> ExitCode {
                     if facts.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": facts,
+                        }));
+                        json_total += facts.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for f in &facts {
                         total += 1;
-                        println!(
-                            "  use '{}' at {}:{} = {}",
-                            f.variable,
-                            f.use_pos.row + 1,
-                            f.use_pos.col,
-                            f.value
-                        );
+                        if !json {
+                            println!(
+                                "  use '{}' at {}:{} = {}",
+                                f.variable,
+                                f.use_pos.row + 1,
+                                f.use_pos.col,
+                                f.value
+                            );
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::ConstantPropagation {
                                 analysis: analysis.clone(),
@@ -1584,7 +1674,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} constant uses", total);
+                if !json {
+                    println!("{} constant uses", total);
+                }
             } else if analysis == "unused-variables" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1593,15 +1685,25 @@ fn main() -> ExitCode {
                     if unused.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": unused,
+                        }));
+                        json_total += unused.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for u in &unused {
                         total += 1;
-                        println!(
-                            "  unused '{}' at {}:{}",
-                            u.variable,
-                            u.pos.row + 1,
-                            u.pos.col
-                        );
+                        if !json {
+                            println!(
+                                "  unused '{}' at {}:{}",
+                                u.variable,
+                                u.pos.row + 1,
+                                u.pos.col
+                            );
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::UnusedVariable {
                                 analysis: analysis.clone(),
@@ -1620,7 +1722,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} unused variables", total);
+                if !json {
+                    println!("{} unused variables", total);
+                }
             } else if analysis == "unreachable-blocks" {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1629,10 +1733,20 @@ fn main() -> ExitCode {
                     if unreachable.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": unreachable,
+                        }));
+                        json_total += unreachable.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for u in &unreachable {
                         total += 1;
-                        println!("  unreachable block {}", u.block);
+                        if !json {
+                            println!("  unreachable block {}", u.block);
+                        }
                         if let Some(s) = &store {
                             let fact = Fact::UnreachableBlock {
                                 analysis: analysis.clone(),
@@ -1649,7 +1763,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} unreachable blocks", total);
+                if !json {
+                    println!("{} unreachable blocks", total);
+                }
             } else {
                 let mut total = 0usize;
                 for (graph, graph_variant) in &graphs {
@@ -1658,25 +1774,35 @@ fn main() -> ExitCode {
                     if results.is_empty() {
                         continue;
                     }
-                    println!("function {}", graph.name);
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": results,
+                        }));
+                        json_total += results.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
                     for r in &results {
                         total += 1;
-                        println!(
-                            "  use '{}' at {}:{}",
-                            r.variable,
-                            r.use_pos.row + 1,
-                            r.use_pos.col
-                        );
-                        if r.reaching.is_empty() {
-                            println!("    <- no reaching definition");
-                        }
-                        for d in &r.reaching {
+                        if !json {
                             println!(
-                                "    <- def '{}' at {}:{}",
-                                d.variable,
-                                d.pos.row + 1,
-                                d.pos.col
+                                "  use '{}' at {}:{}",
+                                r.variable,
+                                r.use_pos.row + 1,
+                                r.use_pos.col
                             );
+                            if r.reaching.is_empty() {
+                                println!("    <- no reaching definition");
+                            }
+                            for d in &r.reaching {
+                                println!(
+                                    "    <- def '{}' at {}:{}",
+                                    d.variable,
+                                    d.pos.row + 1,
+                                    d.pos.col
+                                );
+                            }
                         }
                         if let Some(s) = &store {
                             let fact = Fact::ReachingDefinition {
@@ -1705,9 +1831,25 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                println!("{} reaching-definition results", total);
+                if !json {
+                    println!("{} reaching-definition results", total);
+                }
             }
-            if store.is_some() {
+            if json {
+                let doc = serde_json::json!({
+                    "file": path.display().to_string(),
+                    "analysis": analysis,
+                    "total": json_total,
+                    "functions": json_functions,
+                });
+                match serde_json::to_string_pretty(&doc) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing dataflow results: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if store.is_some() {
                 println!("facts stored in {}", db_path.unwrap());
             }
             ExitCode::SUCCESS
