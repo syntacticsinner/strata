@@ -446,4 +446,4 @@ This document is based on software quality best practices. One architecture revi
 
 ## Last updated
 
-2026-12-06
+2026-12-08

@@ -15,7 +15,7 @@ Three merged increments:
 **Status:**
 - [x] Complete (this session's increments; roadmap items remain open)
 
-## What I Inspected
+## What You Inspected
 
 **Files examined:**
 - `core/src/fact_store.rs` — schema, indexes, insert/query/export/import
@@ -27,7 +27,7 @@ Three merged increments:
 **Documentation read:**
 - `AGENTS.md`, `CONTRIBUTING.md`, `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, `docs/risks-and-unknowns.md`, `docs/development/agent-kickoff-prompt.md`, `docs/development/handoff-template.md`
 
-## What I Changed
+## What You Changed
 
 **Files created:**
 - `docs/reports/handoff-2026-12-07-fact-invalidation-cfg-gaps.md` — this handoff
@@ -78,7 +78,7 @@ cargo fmt --all -- --check
 
 Manual: `strata dataflow tests/fixtures/vertical-slice/app/src/lib.rs --db /tmp/x.db` twice → 6 `reaching_definition` facts (not 12).
 
-## What I Learned
+## What You Learned
 
 - Fact `source`/`producer` columns determine invalidation scope: dataflow uses file path + analysis name, calls uses project root + per-language producer, versions uses per-file source under the scanned root (prefix delete works), concepts uses concept name + `concept-engine` (no repo scope).
 - tree-sitter-python 0.23 match grammar: `case_clause` → `case_pattern` child; captures are `dotted_name` with ONE identifier; `keyword_pattern`'s first child is the attribute name; `class_pattern`'s first child is the class expression; `dict_pattern` keys are value-only. `node-types.json` in the cargo registry is the fastest way to learn grammar shapes.

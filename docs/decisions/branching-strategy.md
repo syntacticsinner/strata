@@ -223,4 +223,4 @@ This decision is based on open source best practices and the research note on gi
 
 ## Last updated
 
-2026-12-06
+2026-12-08

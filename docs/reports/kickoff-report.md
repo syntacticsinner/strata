@@ -69,7 +69,7 @@
    - Representations as a semantic fabric
 
 8. **docs/architecture/frontend-model.md** (8620 bytes)
-   - Tiered frontend model (Tier 0-5)
+   - Tiered frontend model (Tier 0–5)
    - Multiple parsing strategies
    - Compiler integrations
    - Build system frontends

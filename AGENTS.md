@@ -34,6 +34,7 @@ This document provides concise, high-priority instructions for AI agents working
 2. **Mark uncertainty:** Distinguish "implemented" from "proposed" from "experimental"
 3. **Update triggers:** Note when a document should be updated (e.g., "update when X subsystem changes")
 4. **Keep canonical info in one place:** Link rather than copy
+5. **Update dates:** When modifying documentation, update the "Last updated" date at the bottom of the file to the current date
 
 ### Audit tasks
 

@@ -134,4 +134,4 @@ with the pinned second revision `tests/fixtures/vertical-slice-r2/`.
 
 ## Last updated
 
-2026-12-06
+2026-12-08

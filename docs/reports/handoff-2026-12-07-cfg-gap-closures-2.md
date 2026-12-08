@@ -1,6 +1,6 @@
 # Handoff — 2026-12-07 — Phase 2 increments: CFG gap closures (Go fallthrough, Python uses/finally, C nested assignments)
 
-## Task summary
+## Task Summary
 
 **What was the task?**
 Autonomous session per `docs/development/agent-kickoff-prompt.md`: continue Phase 2 roadmap work in small verified increments, committing locally, opening PRs at coherent boundaries, and merging once CI passes.
@@ -17,7 +17,7 @@ Four increments across two merged PRs:
 
 **Status:** Complete for this session's increments. Phase 2 remains "Started" overall.
 
-### What you inspected
+### What You Inspected
 
 - `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, `docs/risks-and-unknowns.md`, `CONTRIBUTING.md`, prior handoff `handoff-2026-12-07-phase2-increments.md`
 - `frontends/src/go/cfg.rs` (`gen_switch`, `gen_case_body`, `label_text`)
@@ -26,14 +26,14 @@ Four increments across two merged PRs:
 - tree-sitter node-types.json for tree-sitter-python 0.23.6 / tree-sitter-rust 0.24.2 (decorator, type_alias_statement, try_expression shapes)
 - `core/src/dataflow.rs` (`reaching_definitions` result pass)
 
-### What you changed
+### What You Changed
 
 - `frontends/src/go/cfg.rs` — `case_falls_through` helper, `gen_switch` fallthrough_exit chaining, docs/assumptions, 1 test
 - `frontends/src/python/cfg.rs` — `decorated_definition`/`type_alias_statement` arms in `gen_node`, `finally_stack`/`run_finally_exits`/`LoopCtx::finally_depth`, `CfgBuilder` gained `tree: &Tree` + `'t` lifetime, `build_function` takes `&Tree`, 4 tests
 - `frontends/src/c/cfg.rs` — `expr_parts`/`collect_expr_parts`/`collect_target_parts`, `emit_expr_stmt`/`gen_assignment`/`gen_declarator`/condition sites route through it, docs/assumptions, 1 test
 - Docs: `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`
 
-### What remains
+### What Remains
 
 **Unfinished work (roadmap, earliest first):**
 - 2.1: type information / Tier 4+ for all languages (large)
@@ -52,7 +52,7 @@ Four increments across two merged PRs:
 - [ ] Per-directory nested `strata.toml` (roadmap 2.6 tail)
 - [ ] Go `func_literal` bodies as separate (unnamed) graphs
 
-### Where to look
+### Where to Look
 
 - CFG lowering: `frontends/src/{rust,go,c,python}/cfg.rs` — each documents its supported subset and `*_CFG_ASSUMPTIONS`
 - Go fallthrough: `go::cfg::gen_switch` + `case_falls_through` (source-order clause chaining; only `expression_switch_statement` honors it)
@@ -60,7 +60,7 @@ Four increments across two merged PRs:
 - C nested-expression defs: `c::cfg::expr_parts` (uses+bindings) feeds `emit_expr_stmt`, `gen_assignment` RHS, `gen_declarator` init, and all `if`/`for`/`while`/`do`/`switch` condition + `case` value sites
 - Fact invalidation: `core/src/fact_store.rs::delete_for_source`, producers stamp `Provenance.source` with the analyzed scope
 
-### Verification performed
+### Verification Performed
 
 ```bash
 cargo build --workspace --all-targets

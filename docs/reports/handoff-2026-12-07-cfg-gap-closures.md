@@ -15,7 +15,7 @@ One PR (#81, branch `feature/cfg-gap-closures`) with three CFG-subset gap closur
 **Status:**
 - [x] Complete (this session's increments; roadmap items remain open)
 
-## What I Inspected
+## What You Inspected
 
 **Files examined:**
 - `frontends/src/rust/cfg.rs`, `frontends/src/go/cfg.rs` — CFG builders
@@ -25,7 +25,7 @@ One PR (#81, branch `feature/cfg-gap-closures`) with three CFG-subset gap closur
 **Documentation read:**
 - `AGENTS.md`, `CONTRIBUTING.md`, `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, `docs/risks-and-unknowns.md`, `docs/development/agent-kickoff-prompt.md`, prior handoffs in `docs/reports/`
 
-## What I Changed
+## What You Changed
 
 **Files created:**
 - `docs/reports/handoff-2026-12-07-cfg-gap-closures.md` — this handoff
@@ -63,7 +63,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-## What I Learned
+## What You Learned
 
 - tree-sitter-rust `let ... else` surfaces as `let_declaration` field `alternative` (a `block`), not an `else_clause`.
 - `string_literal`/`raw_string_literal` both carry `string_content` children; escape sequences are separate nodes, so format scanning only sees literal text.

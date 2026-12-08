@@ -153,4 +153,4 @@ This architecture document is based on the accompanying technical blueprint. Par
 
 ## Last updated
 
-2026-12-06
+2026-12-08

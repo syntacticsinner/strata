@@ -1,6 +1,6 @@
 # Handoff — 2026-12-07 — Python CFG precision: try-handler reachability and class bodies
 
-## Task summary
+## Task Summary
 
 **What was the task?**
 Autonomous session per `docs/development/agent-kickoff-prompt.md`: continue Phase 2 roadmap work in small verified increments, committing locally, opening PRs at coherent boundaries, and merging once CI passes.
@@ -13,19 +13,19 @@ Two increments on branch `feature/python-cfg-try-class` (one PR):
 
 **Status:** Complete for this session's increments. Phase 2 remains "Started" overall.
 
-### What you inspected
+### What You Inspected
 
 - `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, `docs/risks-and-unknowns.md`, `CONTRIBUTING.md`, prior handoff `handoff-2026-12-07-cfg-gap-closures-2.md`
 - `frontends/src/python/cfg.rs` (`gen_try`, `gen_node`, `collect_uses`, `collect_walrus`, `assign_parts`, `uses_of`, test module)
 - `frontends/src/{rust,go,c}/cfg.rs` limitation docs (to pick the next gap)
 - `core/src/fact_store.rs` index list and `core/src/cmake.rs`/`core/src/cargo.rs` gap notes (considered and deferred)
 
-### What you changed
+### What You Changed
 
 - `frontends/src/python/cfg.rs` — `gen_try` body-block range + handler edges; `gen_class`/`class_stmt_uses`/`decorator_uses`; `class_definition` arm in `gen_node`; doc comments, `PYTHON_CFG_ASSUMPTIONS`; 3 new tests
 - Docs: `docs/project-status.md`, `docs/repository-map.md`, `docs/development/implementation-roadmap.md`
 
-### What remains
+### What Remains
 
 **Unfinished work (roadmap, earliest first):**
 - 2.1: type information / Tier 4+ for all languages (large)
@@ -43,14 +43,14 @@ Two increments on branch `feature/python-cfg-try-class` (one PR):
 - [ ] C ternary/`&&`/`||` short-circuit branching — expression-level CFG generation; larger than the flattened-statement model.
 - [ ] Python decorated `def`/`class` names bind no definition today (pre-existing approximation in the `decorated_definition` arm).
 
-### Where to look
+### Where to Look
 
 - Python try handlers: `python::cfg::gen_try` — `body_block_start`/`body_block_end` snapshot around `gen_seq(body)`; every block in `body_b..range` edges to each handler entry
 - Python class bodies: `python::cfg::gen_class` + `class_stmt_uses` (recursive for nested classes); `decorator_uses` shared with the `decorated_definition` arm
 - `collect_uses` still skips `class_definition` interiors — correct now that `gen_class` handles them explicitly (uses_of on a class node would miss the structured handling)
 - Fact invalidation: `core/src/fact_store.rs::delete_for_source`
 
-### Verification performed
+### Verification Performed
 
 ```bash
 cargo build --workspace --all-targets

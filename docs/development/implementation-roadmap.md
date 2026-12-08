@@ -77,7 +77,7 @@ Choose a sample project that has:
 
 **Status:** Complete for the fixture's Makefile — `core::build` parses a documented Makefile subset (variables, targets, recipes, `.PHONY`, `$(VAR)` expansion) into a `BuildModel` with configuration-variant overrides (`make PROFILE=debug` equivalent via `--set`). Other build systems are deferred to Phase 2.4.
 
-### 1.2 First language frontend (Tier 2-3)
+### 1.2 First language frontend (Tier 2–3)
 - Choose a language (e.g., Rust or Go)
 - Implement Tier 1: Syntax parsing (using Tree-sitter or similar)
 - Implement Tier 2: Local semantics (symbol resolution within module)
@@ -91,7 +91,7 @@ Choose a sample project that has:
 
 **Status:** Complete for the Phase 1 increment — Rust frontend implements Tier 1 (tree-sitter parse, comments, error recovery), Tier 2 (symbol declarations, imports, impl self-types), and Tier 3-lite (`RustProject`: crate module tree from `mod` declarations, `use`-path resolution to files/symbols, unresolved-module tracking for generated code). Full type-aware Tier 3 remains Phase 2 work.
 
-### 1.3 Second language frontend (Tier 1-2)
+### 1.3 Second language frontend (Tier 1–2)
 - Choose a different language (e.g., Python or JavaScript)
 - Implement Tier 1: Syntax parsing
 - Implement Tier 2: Local semantics

@@ -44,6 +44,16 @@ Reports should include:
 
 See [`kickoff-report.md`](kickoff-report.md) for an example.
 
+### Session reports and handoffs
+
+For agent session reports and handoffs, use the handoff template in [`../development/handoff-template.md`](../development/handoff-template.md). The template specifies:
+
+- **Section headers:** Title case (e.g., "Task Summary", "What You Inspected")
+- **Person perspective:** Second-person ("What you inspected", "What you changed") for handoffs written for the next agent
+- **File naming:** `handoff-YYYY-MM-DD-<slug>.md` for routine tasks; `agent-session-YYYY-MM-DD-<slug>.md` for multi-PR sessions
+
+Adopt the handoff template format for all agent session reports to ensure consistency.
+
 ## Maintenance
 
 - Reports are historical records; they should not be modified after creation
@@ -57,4 +67,4 @@ See [`kickoff-report.md`](kickoff-report.md) for an example.
 
 ## Last updated
 
-2026-12-06
+2026-12-08
