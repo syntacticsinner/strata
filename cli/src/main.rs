@@ -63,6 +63,9 @@ fn usage() -> ! {
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
+    eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT]");
+    eprintln!("                           record a human concept verdict override (2F/F5)");
+    eprintln!("  overrides <facts.db>      list stored concept overrides");
     eprintln!("  entities <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
@@ -1776,6 +1779,105 @@ fn main() -> ExitCode {
             };
             calls::print_stored_call_edges(&entity, &edges, callers);
             ExitCode::SUCCESS
+        }
+        Some("confirm") => {
+            // Record a human confirmation/override of a concept
+            // classification as a `concept_override` fact (2F/F5) —
+            // stored separately from inferred `concept_classification`
+            // facts with user-input provenance.
+            let (Some(db), Some(entity), Some(concept)) = (args.next(), args.next(), args.next())
+            else {
+                usage();
+            };
+            let mut verdict: Option<String> = None;
+            let mut note: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--verdict" => match args.next().as_deref() {
+                        Some(v @ ("match" | "candidate" | "rejected")) => {
+                            verdict = Some(v.to_string())
+                        }
+                        _ => usage(),
+                    },
+                    "--note" => match args.next() {
+                        Some(n) => note = Some(n),
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let Some(verdict) = verdict else {
+                eprintln!("error: --verdict match|candidate|rejected is required");
+                return ExitCode::FAILURE;
+            };
+            let store = match FactStore::open(Path::new(&db)) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let fact = Fact::ConceptOverride {
+                concept,
+                entity_id: entity.clone(),
+                verdict,
+                note,
+                provenance: Provenance {
+                    source: entity,
+                    producer: "human-confirmation".to_string(),
+                    source_kind: Some(strata_core::fact_store::SourceKind::UserInput),
+                    certainty: Certainty::Certain,
+                    ..Default::default()
+                },
+            };
+            match store.insert(&fact) {
+                Ok(_) => {
+                    println!("override recorded in {db}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error storing override: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("overrides") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            let store = match FactStore::open(Path::new(&db)) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match store.query_by_type("concept_override") {
+                Ok(facts) => {
+                    println!("{} concept overrides", facts.len());
+                    for f in &facts {
+                        if let Fact::ConceptOverride {
+                            concept,
+                            entity_id,
+                            verdict,
+                            note,
+                            ..
+                        } = f
+                        {
+                            let note_str = note.as_deref().unwrap_or("");
+                            println!("  {verdict:<10} {concept:<24} {entity_id}  {note_str}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error querying fact store {db}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some("entities") => {
             let Some(path) = args.next() else {
