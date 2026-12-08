@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use strata_core::build::{cargo, cmake, meson, package_json};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, constant_propagation,
@@ -11,7 +12,7 @@ use strata_core::dataflow::{
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, cargo, cmake, config, meson, package_json, plugin, scan, versions};
+use strata_core::{build, config, plugin, scan, versions};
 use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
