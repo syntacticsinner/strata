@@ -20,9 +20,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use strata_core::build::BuildModel;
+use strata_core::concept_file;
 use strata_core::concepts::{
-    self, Classification, EntityKind, EntityLocation, EntityProfile, EntityRef, QueryFilter,
-    SourceRange, Verdict,
+    self, Classification, ConceptDefinition, EntityKind, EntityLocation, EntityProfile, EntityRef,
+    QueryFilter, SourceRange, Verdict,
 };
 use strata_core::config::ProjectConfig;
 use strata_core::fact_store::{Fact, FactStore};
@@ -604,14 +605,40 @@ fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Build the effective concept-definition set: the built-in catalog plus
+/// any definitions loaded from `paths` (each a `.toml` file or a
+/// directory of `*.toml` files, per `core::concept_file`). Concept names
+/// must be unique across the combined set — a file redefining a builtin
+/// or another file's concept is an error rather than a silent override.
+pub fn load_definitions(paths: &[PathBuf]) -> io::Result<Vec<ConceptDefinition>> {
+    let mut defs = concepts::builtin_definitions();
+    if paths.is_empty() {
+        return Ok(defs);
+    }
+    let file_defs = concept_file::load_paths(paths)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut seen: BTreeMap<&str, ()> = defs.iter().map(|d| (d.name.as_str(), ())).collect();
+    for d in &file_defs {
+        if seen.insert(d.name.as_str(), ()).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate concept definition name: {}", d.name),
+            ));
+        }
+    }
+    defs.extend(file_defs);
+    Ok(defs)
+}
+
 /// Run classification over `root` and return all classifications plus
 /// the per-entity build [`Variant`]s used to tag stored facts.
 pub fn classify_repository(
     root: &Path,
+    definitions: &[ConceptDefinition],
 ) -> io::Result<(Vec<Classification>, BTreeMap<String, Variant>)> {
     let ctx = load_context(root)?;
     let profiles = build_profiles(&ctx);
-    let classifications = concepts::classify(&concepts::builtin_definitions(), &profiles);
+    let classifications = concepts::classify(definitions, &profiles);
     let variants = entity_variants(&ctx);
     Ok((classifications, variants))
 }
@@ -804,10 +831,14 @@ pub struct QueryResult {
 }
 
 /// Run the full pipeline and return query hits matching `filter`.
-pub fn query_repository(root: &Path, filter: &QueryFilter) -> io::Result<Vec<QueryResult>> {
+pub fn query_repository(
+    root: &Path,
+    filter: &QueryFilter,
+    definitions: &[ConceptDefinition],
+) -> io::Result<Vec<QueryResult>> {
     let ctx = load_context(root)?;
     let profiles = build_profiles(&ctx);
-    let classifications = concepts::classify(&concepts::builtin_definitions(), &profiles);
+    let classifications = concepts::classify(definitions, &profiles);
     Ok(concepts::query(&classifications, &profiles, filter)
         .into_iter()
         .map(|h| QueryResult {
@@ -934,7 +965,7 @@ mod tests {
 
     #[test]
     fn classifies_fixture_entities() {
-        let (cs, _) = classify_repository(&fixture()).unwrap();
+        let (cs, _) = classify_repository(&fixture(), &concepts::builtin_definitions()).unwrap();
 
         // The Rust transform function is the clearest data transformer.
         let c = verdict_of(&cs, "function:app/src/lib.rs::transform_record");
@@ -967,7 +998,7 @@ mod tests {
 
     #[test]
     fn evidence_is_explainable() {
-        let (cs, _) = classify_repository(&fixture()).unwrap();
+        let (cs, _) = classify_repository(&fixture(), &concepts::builtin_definitions()).unwrap();
         let c = verdict_of(&cs, "function:app/src/lib.rs::transform_record");
         // Required evidence names the matched role predicate.
         assert!(c
@@ -1008,7 +1039,8 @@ mod tests {
             verdict: Some(Verdict::Match),
             entity_kind: None,
         };
-        let results = query_repository(&fixture(), &filter).unwrap();
+        let results =
+            query_repository(&fixture(), &filter, &concepts::builtin_definitions()).unwrap();
         assert_eq!(results.len(), 4);
 
         let transform = results
@@ -1029,7 +1061,8 @@ mod tests {
             verdict: Some(Verdict::Match),
             entity_kind: Some("function".to_string()),
         };
-        let results = query_repository(&fixture(), &filter).unwrap();
+        let results =
+            query_repository(&fixture(), &filter, &concepts::builtin_definitions()).unwrap();
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()

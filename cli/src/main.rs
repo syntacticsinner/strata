@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use strata_core::cache::ContentCache;
@@ -58,9 +58,9 @@ fn usage() -> ! {
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity>   print stored callers of an entity");
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity");
-    eprintln!("  concepts <dir> [--db <path>] [--variant JSON]");
-    eprintln!("                           classify repository entities against built-in concepts");
-    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source]");
+    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]...");
+    eprintln!("                           classify repository entities against built-in and file-defined concepts");
+    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code");
     eprintln!("  diff <dir-a> <dir-b>   semantic diff between two project revisions");
     eprintln!("  export <facts.db>       print all stored facts as JSON");
@@ -1529,6 +1529,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut definition_paths: Vec<PathBuf> = Vec::new();
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -1540,15 +1541,26 @@ fn main() -> ExitCode {
                         Ok(v) => variant = v,
                         Err(()) => return variant_arg_error(),
                     },
+                    "--definitions" => match args.next() {
+                        Some(p) => definition_paths.push(PathBuf::from(p)),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
+            let definitions = match concepts::load_definitions(&definition_paths) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error loading concept definitions: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let cfg = discover_config(Path::new(&path));
             if engine_disabled(&cfg, "concepts") {
                 return ExitCode::SUCCESS;
             }
             let (classifications, entity_variants) =
-                match concepts::classify_repository(Path::new(&path)) {
+                match concepts::classify_repository(Path::new(&path), &definitions) {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("error classifying {}: {e}", path);
@@ -1586,6 +1598,7 @@ fn main() -> ExitCode {
             };
             let mut filter = strata_core::concepts::QueryFilter::default();
             let mut show_source = false;
+            let mut definition_paths: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--concept" => match args.next() {
@@ -1609,13 +1622,24 @@ fn main() -> ExitCode {
                         None => usage(),
                     },
                     "--show-source" => show_source = true,
+                    "--definitions" => match args.next() {
+                        Some(p) => definition_paths.push(PathBuf::from(p)),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
+            let definitions = match concepts::load_definitions(&definition_paths) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error loading concept definitions: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             if engine_disabled_quiet(Path::new(&path), "concepts") {
                 return ExitCode::SUCCESS;
             }
-            match concepts::query_repository(Path::new(&path), &filter) {
+            match concepts::query_repository(Path::new(&path), &filter, &definitions) {
                 Ok(results) => {
                     concepts::print_query_results(&results, show_source);
                     ExitCode::SUCCESS
