@@ -221,12 +221,49 @@ pub enum Fact {
         language: String,
         provenance: Provenance,
     },
-    /// A symbol (function, class, etc.).
+    /// A symbol (function, class, etc.). `id` is the canonical entity
+    /// id (`core::entity`) when produced by `strata entities`.
     Symbol {
         id: String,
         name: String,
         kind: String,
         file_path: String,
+        provenance: Provenance,
+    },
+    /// A canonical semantic entity for one parsed source file
+    /// (planning 2E/E2): the `file:` anchor plus extraction counts so
+    /// queries can gauge coverage without reparsing.
+    SemanticEntity {
+        /// Canonical entity id (`file:{path}`).
+        entity_id: String,
+        /// Language name (e.g., `python`).
+        language: String,
+        /// Number of symbol declarations extracted.
+        symbol_count: usize,
+        /// Number of import declarations extracted.
+        import_count: usize,
+        /// Number of call sites extracted.
+        call_count: usize,
+        provenance: Provenance,
+    },
+    /// An import/include declaration normalized by the semantic model
+    /// (planning 2E/E2). Resolution/linkage status is out of scope.
+    Import {
+        /// Repo-relative path of the file containing the import.
+        file_path: String,
+        /// Module/package path as written.
+        module: String,
+        /// Whole-path binding rename, when written.
+        alias: Option<String>,
+        /// Imported member names, rendered `name` or `name as alias`.
+        names: Vec<String>,
+        /// Leading-dot count for relative imports (0 = absolute).
+        level: usize,
+        /// Star/glob import.
+        wildcard: bool,
+        /// Source position of the declaration (zero-based row/col).
+        row: usize,
+        col: usize,
         provenance: Provenance,
     },
     /// A build target.
@@ -717,6 +754,49 @@ impl FactStore {
                     "name": name,
                     "kind": kind,
                     "file_path": file_path
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::SemanticEntity {
+                entity_id,
+                language,
+                symbol_count,
+                import_count,
+                call_count,
+                provenance,
+            } => (
+                "semantic_entity",
+                serde_json::json!({
+                    "entity_id": entity_id,
+                    "language": language,
+                    "symbol_count": symbol_count,
+                    "import_count": import_count,
+                    "call_count": call_count
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::Import {
+                file_path,
+                module,
+                alias,
+                names,
+                level,
+                wildcard,
+                row,
+                col,
+                provenance,
+            } => (
+                "import",
+                serde_json::json!({
+                    "file_path": file_path,
+                    "module": module,
+                    "alias": alias,
+                    "names": names,
+                    "level": level,
+                    "wildcard": wildcard,
+                    "position": { "row": row, "col": col }
                 })
                 .to_string(),
                 provenance,
@@ -1482,6 +1562,63 @@ impl FactStore {
                         .as_str()
                         .ok_or("missing file_path")?
                         .to_string(),
+                    provenance,
+                })
+            }
+            "semantic_entity" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse semantic_entity fact: {}", e))?;
+                Ok(Fact::SemanticEntity {
+                    entity_id: value["entity_id"]
+                        .as_str()
+                        .ok_or("missing entity_id")?
+                        .to_string(),
+                    language: value["language"]
+                        .as_str()
+                        .ok_or("missing language")?
+                        .to_string(),
+                    symbol_count: value["symbol_count"]
+                        .as_u64()
+                        .ok_or("missing symbol_count")? as usize,
+                    import_count: value["import_count"]
+                        .as_u64()
+                        .ok_or("missing import_count")? as usize,
+                    call_count: value["call_count"].as_u64().ok_or("missing call_count")? as usize,
+                    provenance,
+                })
+            }
+            "import" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse import fact: {}", e))?;
+                let names: Vec<String> = value["names"]
+                    .as_array()
+                    .ok_or("missing names")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or("names entry is not a string")
+                            .map(str::to_string)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(Fact::Import {
+                    file_path: value["file_path"]
+                        .as_str()
+                        .ok_or("missing file_path")?
+                        .to_string(),
+                    module: value["module"]
+                        .as_str()
+                        .ok_or("missing module")?
+                        .to_string(),
+                    alias: value["alias"].as_str().map(str::to_string),
+                    names,
+                    level: value["level"].as_u64().ok_or("missing level")? as usize,
+                    wildcard: value["wildcard"].as_bool().ok_or("missing wildcard")?,
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
                     provenance,
                 })
             }
