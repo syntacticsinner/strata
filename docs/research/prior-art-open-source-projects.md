@@ -6,7 +6,9 @@ Which important, widely used open-source projects map onto Strata's architecture
 
 ## Context
 
-Strata is a cross-language software-understanding platform: it parses source into a semantic fabric of typed, provenance-carrying facts, runs analyses over them, and answers high-level questions. Several mature open-source projects have solved overlapping subsets of this problem. This research catalogs them, assesses their architecture and maturity, and maps them to Strata's roadmap phases (vertical slice → Phase 2 expansion: more frontends, storage, plugins, semantic fabric) so that future work can use them as reference implementations, interoperability targets, or explicit "match X's capability" checkpoints.
+Strata is a cross-language software-understanding platform: it parses source into a semantic fabric of typed, provenance-carrying facts, runs analyses over them, and answers high-level questions.
+Several mature open-source projects have solved overlapping subsets of this problem.
+This research catalogs them, assesses their architecture and maturity, and maps them to Strata's roadmap phases (vertical slice → Phase 2 expansion: more frontends, storage, plugins, semantic fabric) so that future work can use them as reference implementations, interoperability targets, or explicit "match X's capability" checkpoints.
 
 ## Sources
 
@@ -14,7 +16,10 @@ Strata is a cross-language software-understanding platform: it parses source int
 - Type: Documentation / source
 - URLs: https://rust-analyzer.github.io/book/contributing/architecture.html, https://rust-analyzer.github.io/blog/2023/07/24/durable-incrementality.html
 - Date accessed: 2026-12-06
-- Key findings: Architecture = salsa-based incremental on-demand computation over an in-memory input state (crate graph + file texts, never does IO). Derives a fully-resolved semantic model lazily. Key techniques: query graph with memoization, early cutoff (reusing results when re-computed values are equal, e.g., AST unchanged after comment edits), durability tiers (deps vs. workspace). Most direct architectural precedent for Strata's own platform.
+- Key findings: Architecture = salsa-based incremental on-demand computation over an in-memory input state (crate graph + file texts, never does IO).
+  - Derives a fully-resolved semantic model lazily.
+  - Key techniques: query graph with memoization, early cutoff (reusing results when re-computed values are equal, e.g., AST unchanged after comment edits), durability tiers (deps vs. workspace).
+  - Most direct architectural precedent for Strata's own platform.
 
 ### salsa
 - Type: Documentation / source
@@ -32,55 +37,81 @@ Strata is a cross-language software-understanding platform: it parses source int
 - Type: Protocol documentation / project sites
 - URLs: https://scip-code.org/, https://github.com/scip-code/scip, https://sourcegraph.com/blog/announcing-scip, https://sourcegraph.com/blog/the-future-of-scip
 - Date accessed: 2026-12-06
-- Key findings: Language-agnostic protobuf schema for code-index facts (symbols, occurrences, relationships) powering go-to-definition/find-references. Emitted by indexers for ~10 languages (rust-analyzer, scip-typescript, scip-java, scip-clang, scip-python, scip-ruby, scip-dotnet, scip-dart, scip-php). Governance moved to an independent Core Steering Committee (Uber, Meta) in 2025 — a living standard now. LSIF is its predecessor, effectively superseded. Relevant as a fact-schema precedent and potential interchange format.
+- Key findings: Language-agnostic protobuf schema for code-index facts (symbols, occurrences, relationships) powering go-to-definition/find-references.
+  - Emitted by indexers for ~10 languages (rust-analyzer, scip-typescript, scip-java, scip-clang, scip-python, scip-ruby, scip-dotnet, scip-dart, scip-php).
+  - Governance moved to an independent Core Steering Committee (Uber, Meta) in 2025 — a living standard now.
+  - LSIF is its predecessor, effectively superseded.
+  - Relevant as a fact-schema precedent and potential interchange format.
 
 ### Glean (Meta)
 - Type: Documentation / source
 - URLs: https://glean.software/, https://github.com/facebookincubator/Glean, https://glean.software/docs/introduction/
 - Date accessed: 2026-12-06
-- Key findings: Closest architectural analog to Strata found: a system for collecting, deriving, and querying typed, schema-defined facts about source code. Facts stored in RocksDB as an immutable DAG with automatic dedup; queried via "Angle", a typed Datalog-style logic language with derived facts. Full indexers for C/C++, Hack, Haskell, JS/Flow, Python; ingests SCIP/LSIF for Rust, Go, TypeScript, Java, Python, .NET. Built for monorepo scale ("billions of facts"). Directly relevant to Strata's fact store, schema design, and the "Datalog-like" query service in `architecture/overview.md`.
+- Key findings: Closest architectural analog to Strata found: a system for collecting, deriving, and querying typed, schema-defined facts about source code.
+  - Facts stored in RocksDB as an immutable DAG with automatic dedup; queried via "Angle", a typed Datalog-style logic language with derived facts.
+  - Full indexers for C/C++, Hack, Haskell, JS/Flow, Python; ingests SCIP/LSIF for Rust, Go, TypeScript, Java, Python, .NET.
+  - Built for monorepo scale ("billions of facts").
+  - Directly relevant to Strata's fact store, schema design, and the "Datalog-like" query service in `architecture/overview.md`.
 
 ### Kythe (Google)
 - Type: Documentation / repository
 - URLs: https://kythe.io/, https://github.com/kythe/kythe/blob/master/RELEASES.md, https://en.wikipedia.org/wiki/Kythe
 - Date accessed: 2026-12-06
-- Key findings: Language-agnostic code-indexing ecosystem: instrumented build produces indexing facts → stored as a cross-reference graph → queried for code navigation/search. Still releasing (v0.0.76, 2026-07) but the US-based team was laid off in April 2024 and replaced with a small maintenance team; community reports characterize it as near-dormant externally. Indexers are build-integration-heavy (extractors per language tied to build instrumentation). Cautionary data point on per-language extractor maintenance burden; also a design contrast (build-coupled indexing vs. Strata's build-model-first approach).
+- Key findings: Language-agnostic code-indexing ecosystem: instrumented build produces indexing facts → stored as a cross-reference graph → queried for code navigation/search.
+  - Still releasing (v0.0.76, 2026-07) but the US-based team was laid off in April 2024 and replaced with a small maintenance team; community reports characterize it as near-dormant externally.
+  - Indexers are build-integration-heavy (extractors per language tied to build instrumentation).
+  - Cautionary data point on per-language extractor maintenance burden; also a design contrast (build-coupled indexing vs. Strata's build-model-first approach).
 
 ### Joern / Code Property Graph
 - Type: Documentation / source
 - URLs: https://joern.io/, https://docs.joern.io/, https://github.com/joernio/joern
 - Date accessed: 2026-12-06
-- Key findings: Open-source code-analysis platform generating language-agnostic Code Property Graphs (nodes/typed edges, AST+CFG+PDG layers) stored in OverflowDB, queried via a Scala/Gremlin DSL; includes taint analysis. Parses ~12 languages "fuzzily" without requiring a working build (CDT, JavaParser, GraalVM JS, JavaCC Python, Ghidra binaries, Soot JVM, go.parser, PHP-Parser, ANTLR Ruby, SwiftSyntax, Roslyn C#). Mature for C/C++ and Java. Notable tension: CPG *is* a universal IR — Strata's `no-universal-ir` decision is a deliberate alternative; Joern is the existence proof that a normalized graph + DSL queries can work at scale, and a source of frontend/parser choices.
+- Key findings: Open-source code-analysis platform generating language-agnostic Code Property Graphs (nodes/typed edges, AST+CFG+PDG layers) stored in OverflowDB, queried via a Scala/Gremlin DSL; includes taint analysis.
+  - Parses ~12 languages "fuzzily" without requiring a working build (CDT, JavaParser, GraalVM JS, JavaCC Python, Ghidra binaries, Soot JVM, go.parser, PHP-Parser, ANTLR Ruby, SwiftSyntax, Roslyn C#).
+  - Mature for C/C++ and Java.
+  - Notable tension: CPG *is* a universal IR — Strata's `no-universal-ir` decision is a deliberate alternative; Joern is the existence proof that a normalized graph + DSL queries can work at scale, and a source of frontend/parser choices.
 
 ### CodeQL, Semgrep, Infer (program analysis engines)
 - Type: Documentation / comparative studies
 - URLs: https://docs.semgrep.dev/faq/comparisons/codeql, https://arxiv.org/html/2505.22052v2, https://lup.lub.lu.se/student-papers/record/9189955
 - Date accessed: 2026-12-06
-- Key findings: Three dominant open/freemium static-analysis approaches. CodeQL (GitHub): extracts code facts into a deductive database, queried with the QL logic language — closest analog to Strata's "analysis engines + declarative rules" ambition; requires buildable code. Semgrep: source-only pattern matching + intra/inter-procedural dataflow for a subset of languages; no build needed; YAML rules. Infer (Meta): separation-logic-based memory/reasoning engine for C/C++/Java/etc. Comparative studies confirm CodeQL strongest precision, Semgrep fastest/most approachable. Relevant to `architecture/analysis-engines.md` prioritization and to testing strategy (differential testing oracles).
+- Key findings: Three dominant open/freemium static-analysis approaches.
+  - CodeQL (GitHub): extracts code facts into a deductive database, queried with the QL logic language — closest analog to Strata's "analysis engines + declarative rules" ambition; requires buildable code.
+  - Semgrep: source-only pattern matching + intra/inter-procedural dataflow for a subset of languages; no build needed; YAML rules.
+  - Infer (Meta): separation-logic-based memory/reasoning engine for C/C++/Java/etc. Comparative studies confirm CodeQL strongest precision, Semgrep fastest/most approachable.
+  - Relevant to `architecture/analysis-engines.md` prioritization and to testing strategy (differential testing oracles).
 
 ### difftastic
 - Type: Documentation / source
 - URLs: https://difftastic.wilfred.me.uk/, https://github.com/Wilfred/difftastic, https://www.wilfred.me.uk/blog/2022/09/06/difftastic-the-fantastic-diff/
 - Date accessed: 2026-12-06
-- Key findings: Structural diff tool parsing 30+ languages with tree-sitter, converting trees to uniform s-expressions, and diffing via the autochrome shortest-path algorithm on a DAG of node pairs. Direct prior art for Strata's `core::diff` semantic diff — but difftastic is *syntactic* (ignores semantics beyond parse trees) whereas Strata's snapshot model includes symbols/build targets/classifications. Known weaknesses: poor scaling on large change sets, memory usage, fallback to line diff on parse errors. Version 0.73.0 current.
+- Key findings: Structural diff tool parsing 30+ languages with tree-sitter, converting trees to uniform s-expressions, and diffing via the autochrome shortest-path algorithm on a DAG of node pairs.
+  - Direct prior art for Strata's `core::diff` semantic diff — but difftastic is *syntactic* (ignores semantics beyond parse trees) whereas Strata's snapshot model includes symbols/build targets/classifications.
+  - Known weaknesses: poor scaling on large change sets, memory usage, fallback to line diff on parse errors.
+  - Version 0.73.0 current.
 
 ### Zoekt, OpenGrok, Hound (code search)
 - Type: Documentation / repositories
 - URLs: https://github.com/sourcegraph/zoekt, https://sourcegraph.com/docs/admin/migration/opengrok, https://revisit.tech/blog/self-hosted-code-search-in-2026-revisit-zoekt-opengrok-and-hound-before-you-clone-another-fifty-repos-to-find-one-function/
 - Date accessed: 2026-12-06
-- Key findings: Zoekt (Go, BSD): trigram-indexed substring/regex search across repos — the engine behind Sourcegraph search; extremely fast, low resource use, no semantic navigation. OpenGrok (Java, CDDL): Lucene full-text + Universal Ctags cross-references; dated UI, slow indexing. Hound (Go, MIT): lightweight trigram regex search. Relevant to Strata's planned "search index for identifiers and symbol lookup" storage component and to the repository scanner.
+- Key findings: Zoekt (Go, BSD): trigram-indexed substring/regex search across repos — the engine behind Sourcegraph search; extremely fast, low resource use, no semantic navigation.
+  - OpenGrok (Java, CDDL): Lucene full-text + Universal Ctags cross-references; dated UI, slow indexing.
+  - Hound (Go, MIT): lightweight trigram regex search.
+  - Relevant to Strata's planned "search index for identifiers and symbol lookup" storage component and to the repository scanner.
 
 ### github/stack-graphs
 - Type: Source / crates.io
 - URLs: https://github.com/github/stack-graphs, https://docs.rs/stack-graphs, https://github.github.io/stack-graph-docs/
 - Date accessed: 2026-12-06
-- Key findings: Rust library for incremental, language-agnostic name resolution based on scope-graphs formalism (TU Delft); designed to resolve names without build-system integration. **Archived/unmaintained** since ~2024 (last crate 0.14.1, Dec 2024) — GitHub no longer supports it. Conceptually relevant to Strata's Tier-2 name resolution; cautionary example that a general name-resolution framework is hard to sustain.
+- Key findings: Rust library for incremental, language-agnostic name resolution based on scope-graphs formalism (TU Delft); designed to resolve names without build-system integration. **Archived/unmaintained** since ~2024 (last crate 0.14.1, Dec 2024) — GitHub no longer supports it.
+  - Conceptually relevant to Strata's Tier-2 name resolution; cautionary example that a general name-resolution framework is hard to sustain.
 
 ### Language-server and compiler fact-export ecosystems
 - Type: Documentation / repositories (assessed collectively)
 - URLs: https://pkg.go.dev/golang.org/x/tools/go/analysis, https://clang.llvm.org/docs/LibTooling.html, https://github.com/microsoft/pyright, https://github.com/rust-lang/rust/blob/master/src/doc/rustdoc-json-types/README.md (rustdoc JSON), https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/
 - Date accessed: 2026-12-06
-- Key findings: The realistic Tier-3+ backends per language: Go — `go/types`, `go/analysis`, gopls; C/C++ — libclang/libTooling, clangd indexer (powers scip-clang); Python — `ast`/`symtable`, pyright, `ty`; Rust — rust-analyzer itself, rustdoc JSON output, rustc internals; JavaScript/TS — TypeScript compiler API (in flux during the 7.x Go-native rewrite; stable API promised in 7.1), ts-morph, ESLint scope analysis; Java — javac plugins/`com.sun.source`, JavaParser, Eclipse JDT, Roslyn (C#). These define what "compiler integration" concretely means per frontend.
+- Key findings: The realistic Tier-3+ backends per language: Go — `go/types`, `go/analysis`, gopls; C/C++ — libclang/libTooling, clangd indexer (powers scip-clang); Python — `ast`/`symtable`, pyright, `ty`; Rust — rust-analyzer itself, rustdoc JSON output, rustc internals; JavaScript/TS — TypeScript compiler API (in flux during the 7.x Go-native rewrite; stable API promised in 7.1), ts-morph, ESLint scope analysis; Java — javac plugins/`com.sun.source`, JavaParser, Eclipse JDT, Roslyn (C#).
+  - These define what "compiler integration" concretely means per frontend.
 
 ### SemanticDB (Scala ecosystem)
 - Type: Specification
@@ -106,7 +137,9 @@ Strata is a cross-language software-understanding platform: it parses source int
 
 ### Key strategic observations
 
-1. **Glean is the closest living relative.** Meta's system shares Strata's core bet: typed, provenance-carrying, schema-defined facts over source code, queried declaratively, at monorepo scale. Strata's differentiators: multi-representation semantic fabric (not just a code graph), evidence/explanation as first-class output, concept inference, and semantic diffing. Glean's Angle/Datalog approach and RocksDB fact storage are directly relevant to `storage-and-query.md`'s open questions.
+1. **Glean is the closest living relative.** Meta's system shares Strata's core bet: typed, provenance-carrying, schema-defined facts over source code, queried declaratively, at monorepo scale.
+   - Strata's differentiators: multi-representation semantic fabric (not just a code graph), evidence/explanation as first-class output, concept inference, and semantic diffing.
+   - Glean's Angle/Datalog approach and RocksDB fact storage are directly relevant to `storage-and-query.md`'s open questions.
 
 2. **SCIP is becoming a standard.** With independent governance (CSC incl. Uber/Meta) and ~10 language indexers, SCIP is the de-facto interchange format for "resolved symbol" facts. Strata frontends emitting or ingesting SCIP-shaped data could interoperate with Sourcegraph, Glean, rust-analyzer, and Mozilla Searchfox ecosystems.
 

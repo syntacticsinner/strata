@@ -20,31 +20,46 @@ This research surveys how comparable tools solve the same problem before Strata 
 - Type: Documentation / source
 - URLs: https://github.com/BurntSushi/ripgrep/blob/HEAD/GUIDE.md, https://github.com/BurntSushi/ripgrep/issues/2777, https://github.com/BurntSushi/ripgrep/issues/901
 - Date accessed: 2026-12-06
-- Key findings: ripgrep layers ignore sources with explicit precedence — `--ignore-file` < global gitignore < `.git/info/exclude` < `.gitignore` < `.ignore` < `.rgignore`, with deeper files winning. It follows gitignore semantics faithfully: negation with `!`, per-directory files, and the rule that a file cannot be re-included if its parent directory is ignored. Maintainer-confirmed that "more specific" (closer to the file) always beats "more global." The `-u` flag family (`-uu`, `-uuu`) progressively disables filtering — a useful UX precedent for "show me what you hid."
+- Key findings: ripgrep layers ignore sources with explicit precedence — `--ignore-file` < global gitignore < `.git/info/exclude` < `.gitignore` < `.ignore` < `.rgignore`, with deeper files winning.
+  - It follows gitignore semantics faithfully: negation with `!`, per-directory files, and the rule that a file cannot be re-included if its parent directory is ignored.
+  - Maintainer-confirmed that "more specific" (closer to the file) always beats "more global."
+  - The `-u` flag family (`-uu`, `-uuu`) progressively disables filtering — a useful UX precedent for "show me what you hid."
 
 ### Semgrepignore v2
 - Type: Documentation
 - URL: https://docs.semgrep.dev/semgrepignore-v2-reference
 - Date accessed: 2026-12-06
-- Key findings: Semgrep v2 infers a *project root* per scan root by walking up to the nearest `.git` (or equivalent VCS dir), then applies `.semgrepignore` files relative to that root. Ignore patterns come from multiple sources (built-in defaults, gitignore, semgrepignore) with defined precedence. Symlinks are not followed except at scan roots; git submodules are ignored. This is the closest analog to "scan-root discovery + layered ignore config" that Strata will need for corpus work.
+- Key findings: Semgrep v2 infers a *project root* per scan root by walking up to the nearest `.git` (or equivalent VCS dir), then applies `.semgrepignore` files relative to that root.
+  - Ignore patterns come from multiple sources (built-in defaults, gitignore, semgrepignore) with defined precedence.
+  - Symlinks are not followed except at scan roots; git submodules are ignored.
+  - This is the closest analog to "scan-root discovery + layered ignore config" that Strata will need for corpus work.
 
 ### CodeQL configuration
 - Type: Documentation / issue tracker
 - URLs: https://docs.github.com/en/code-security/reference/code-scanning/workflow-configuration-options, https://github.com/squirix/squirix/issues/18, https://runs-on.com/github-actions/codeql/
 - Date accessed: 2026-12-06
-- Key findings: `codeql-config.yml` supports `paths`, `paths-ignore`, and query-pack selection. Critical limitation documented in the field: `paths-ignore` is **ignored for compiled languages under build tracing** (`autobuild`/`manual`) — CodeQL analyzes whatever the build compiles, so config cannot override build truth. For interpreted languages or `build-mode: none`, path filters work. Lesson: file-selection config and semantic-extraction config are different layers; a project file can only govern what the analyzer controls directly.
+- Key findings: `codeql-config.yml` supports `paths`, `paths-ignore`, and query-pack selection.
+  - Critical limitation documented in the field: `paths-ignore` is **ignored for compiled languages under build tracing** (`autobuild`/`manual`) — CodeQL analyzes whatever the build compiles, so config cannot override build truth.
+  - For interpreted languages or `build-mode: none`, path filters work.
+  - Lesson: file-selection config and semantic-extraction config are different layers; a project file can only govern what the analyzer controls directly.
 
 ### clangd configuration model
 - Type: Documentation / source discussions
 - URLs: https://clangd.llvm.org/config.html, https://clangd.llvm.org/installation, https://github.com/clangd/clangd/discussions/1193, https://github.com/clangd/clangd/discussions/2288
 - Date accessed: 2026-12-06
-- Key findings: clangd uses layered YAML "fragments": `.clangd` files found by walking *all parent directories* of the active file, plus an OS-specific user config (`~/.config/clangd/config.yaml` on Linux). Documents separate fragments with `---`; `If: PathMatch:` conditions scope fragments to file patterns. Combination rule: "user config has the highest precedence, then inner project, then outer project" — deliberately inverted vs. intuition, because clangd treats config as *personal editing preference* rather than project truth. Multiple `.clangd` files in nested directories each contribute fragments. `compile_commands.json` (build-system truth) is discovered separately by walking parents and `build/` subdirs; `compile_flags.txt` is a hand-maintained fallback ignored when the DB exists.
+- Key findings: clangd uses layered YAML "fragments": `.clangd` files found by walking *all parent directories* of the active file, plus an OS-specific user config (`~/.config/clangd/config.yaml` on Linux).
+  - Documents separate fragments with `---`; `If: PathMatch:` conditions scope fragments to file patterns.
+  - Combination rule: "user config has the highest precedence, then inner project, then outer project" — deliberately inverted vs. intuition, because clangd treats config as *personal editing preference* rather than project truth.
+  - Multiple `.clangd` files in nested directories each contribute fragments.
+  - `compile_commands.json` (build-system truth) is discovered separately by walking parents and `build/` subdirs; `compile_flags.txt` is a hand-maintained fallback ignored when the DB exists.
 
 ### EditorConfig specification
 - Type: Specification
 - URLs: https://spec.editorconfig.org/, https://docs.editorconfig.org/en/master/editorconfig-format.html
 - Date accessed: 2026-12-06
-- Key findings: The canonical hierarchical config format: walk up from the file's directory, collect `.editorconfig` files until `root = true` or filesystem root; closer files override; sections are glob-scoped (`[*.{js,py}]`, `[lib/**.js]`, `[{package.json,.travis.yml}]`); last-matching-property wins. INI-like, UTF-8, deliberately minimal. The `root = true` escape hatch is a clean solution to "where does the project boundary end" — directly relevant to monorepo/subproject handling.
+- Key findings: The canonical hierarchical config format: walk up from the file's directory, collect `.editorconfig` files until `root = true` or filesystem root; closer files override; sections are glob-scoped (`[*.{js,py}]`, `[lib/**.js]`, `[{package.json,.travis.yml}]`); last-matching-property wins.
+  - INI-like, UTF-8, deliberately minimal.
+  - The `root = true` escape hatch is a clean solution to "where does the project boundary end" — directly relevant to monorepo/subproject handling.
 
 ### Universal Ctags configuration
 - Type: Documentation
@@ -56,25 +71,36 @@ This research surveys how comparable tools solve the same problem before Strata 
 - Type: Documentation
 - URLs: https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/scanners/sonarscanner-cli, https://docs.sonarsource.com/sonarqube-server/2026.1/analyzing-source-code/analysis-parameters/configuration-overview, https://docs.sonarsource.com/sonarqube-server/project-administration/adjusting-analysis/setting-analysis-scope/excluding-files-based-on-patterns
 - Date accessed: 2026-12-06
-- Key findings: `sonar-project.properties` at repo root is the scanner config. Explicit precedence hierarchy: global UI settings < project UI settings < scanner config file < CLI args. Notably, SonarQube *deliberately forbids* overriding auto-detected source/test classification with `sonar.sources`/`sonar.tests` when automatic configuration is on — the scanner warns and ignores them. Exclusions (`sonar.exclusions`, `sonar.global.exclusions`) remain user-controllable on top of auto-detection. Pattern syntax is Ant-style (`**`, `*`, `?`, `file:` prefix for absolute paths). This is the strongest precedent for "auto-detect first, config only for what detection can't know."
+- Key findings: `sonar-project.properties` at repo root is the scanner config.
+  - Explicit precedence hierarchy: global UI settings < project UI settings < scanner config file < CLI args.
+  - Notably, SonarQube *deliberately forbids* overriding auto-detected source/test classification with `sonar.sources`/`sonar.tests` when automatic configuration is on — the scanner warns and ignores them.
+  - Exclusions (`sonar.exclusions`, `sonar.global.exclusions`) remain user-controllable on top of auto-detection.
+  - Pattern syntax is Ant-style (`**`, `*`, `?`, `file:` prefix for absolute paths).
+  - This is the strongest precedent for "auto-detect first, config only for what detection can't know."
 
 ### Sourcegraph `.batchignore` and SCIP indexers
 - Type: Documentation / source
 - URLs: https://sourcegraph.com/docs/batch-changes/manage-batch-changes, https://github.com/sourcegraph/src-cli/pull/509, https://github.com/sourcegraph/scip-java/issues/380, https://github.com/sourcegraph/scip-typescript
 - Date accessed: 2026-12-06
-- Key findings: Sourcegraph batch changes honor a `.batchignore` file at repo root that excludes a repository from batch operations; `--force-override-ignore` exists but the file is explicitly "a convention, not an authorization boundary." The old `lsif-java` indexer read a `lsif-java.json` at the git root for JVM version — a per-indexer, per-language config file convention inside the analyzed repo. `scip-typescript` is configured via CLI flags (`--pnpm-workspaces`, `--infer-tsconfig`) rather than a project file.
+- Key findings: Sourcegraph batch changes honor a `.batchignore` file at repo root that excludes a repository from batch operations; `--force-override-ignore` exists but the file is explicitly "a convention, not an authorization boundary."
+  - The old `lsif-java` indexer read a `lsif-java.json` at the git root for JVM version — a per-indexer, per-language config file convention inside the analyzed repo.
+  - `scip-typescript` is configured via CLI flags (`--pnpm-workspaces`, `--infer-tsconfig`) rather than a project file.
 
 ### Generated-code markers
 - Type: Documentation / convention
 - URLs: https://generated.at/, https://mondoo.com/docs/xgrep/code-scanning/file-filtering, https://docs.rs/big-code-analysis/latest/big_code_analysis/fn.is_generated.html
 - Date accessed: 2026-12-06
-- Key findings: `@generated` (Facebook/Meta convention, also in Cargo.lock, rustfmt, prettier, MegaLinter, GitHub super-linter) and `DO NOT EDIT` (Go protobuf canonical form) are de-facto content markers; `generated.at` documents them as a proposed standard. Content-based detection is cheap: check the first ~50 lines/5KiB for marker phrases before parsing. Mondoo's xgrep skips generated/binary files by default with `--include-generated` opt-in, and discovers files via `git ls-files --cached` — i.e., it trusts VCS tracking state as the file inventory rather than walking the filesystem.
+- Key findings: `@generated` (Facebook/Meta convention, also in Cargo.lock, rustfmt, prettier, MegaLinter, GitHub super-linter) and `DO NOT EDIT` (Go protobuf canonical form) are de-facto content markers; `generated.at` documents them as a proposed standard.
+  - Content-based detection is cheap: check the first ~50 lines/5KiB for marker phrases before parsing.
+  - Mondoo's xgrep skips generated/binary files by default with `--include-generated` opt-in, and discovers files via `git ls-files --cached` — i.e., it trusts VCS tracking state as the file inventory rather than walking the filesystem.
 
 ### pre-commit configuration
 - Type: Documentation / source
 - URLs: https://pre-commit.com/, https://github.com/pre-commit/pre-commit/blob/main/pre_commit/clientlib.py
 - Date accessed: 2026-12-06
-- Key findings: `.pre-commit-config.yaml` supports `minimum_pre_commit_version` — a schema-version gate that fails fast with a clear message when the config uses features the installed tool doesn't know. Hook repos are pinned to immutable `rev`s (tags/SHAs, never branches) for reproducibility. Both are directly applicable: Strata's config will need a `version`/`schema` field, and anything it references (plugin definitions, rule packs) must be pinned or content-hashed to keep analysis reproducible — matching Strata's determinism principle.
+- Key findings: `.pre-commit-config.yaml` supports `minimum_pre_commit_version` — a schema-version gate that fails fast with a clear message when the config uses features the installed tool doesn't know.
+  - Hook repos are pinned to immutable `rev`s (tags/SHAs, never branches) for reproducibility.
+  - Both are directly applicable: Strata's config will need a `version`/`schema` field, and anything it references (plugin definitions, rule packs) must be pinned or content-hashed to keep analysis reproducible — matching Strata's determinism principle.
 
 ### EditorConfig / toolconfig ecosystem
 - Type: Crate documentation
@@ -102,7 +128,9 @@ This research surveys how comparable tools solve the same problem before Strata 
 
 **Discovery.** Every successful tool walks upward from the target (clangd, EditorConfig, Semgrepignore's project-root inference, compile_commands.json search). Strata should do the same: nearest ancestor containing the marker file wins; stop at VCS root or a `root = true`-style boundary marker (EditorConfig's escape hatch, needed for monorepos where a parent dir may have its own unrelated config).
 
-**Precedence.** The contested question is user-global vs. project-committed. clangd puts *user* config above project config (personal preference wins); SonarQube, ctags, and EditorConfig put *project* config above user/global. For an *analyzer* whose output feeds provenance and diffing — not a personal editing aid — project-committed config should be authoritative for correctness, with user-global config as defaults that project config overrides, and CLI flags on top of everything. The clangd inversion is a warning: if Strata ever adds editor-facing features, the precedence story may need to differ per surface.
+**Precedence.** The contested question is user-global vs. project-committed. clangd puts *user* config above project config (personal preference wins); SonarQube, ctags, and EditorConfig put *project* config above user/global.
+For an *analyzer* whose output feeds provenance and diffing — not a personal editing aid — project-committed config should be authoritative for correctness, with user-global config as defaults that project config overrides, and CLI flags on top of everything.
+The clangd inversion is a warning: if Strata ever adds editor-facing features, the precedence story may need to differ per surface.
 
 **What belongs in the file.** The evidence converges on a narrow set:
 
@@ -111,13 +139,19 @@ This research surveys how comparable tools solve the same problem before Strata 
 - *Semantic hints that can't be inferred:* entry points, module roots for nonstandard layouts, codegen input→output mappings that build frontends can't see, per-directory overrides.
 - *Schema versioning:* `minimum`-style version field (pre-commit precedent) so future fields fail gracefully.
 
-What must **not** belong: secrets or credentials (untrusted-input principle), arbitrary commands or build invocations (`frontend-model.md`: "never silently execute arbitrary project commands"), and anything duplicating build-system truth (dependency lists, feature flags already in Cargo.toml/CMakeLists.txt) — config that shadows build truth will drift and produce wrong variants. CodeQL's `paths-ignore`-ignored-under-build-tracing is the canonical warning: config governs only what the analyzer controls.
+What must **not** belong: secrets or credentials (untrusted-input principle), arbitrary commands or build invocations (`frontend-model.md`: "never silently execute arbitrary project commands"), and anything duplicating build-system truth (dependency lists, feature flags already in Cargo.toml/CMakeLists.txt) — config that shadows build truth will drift and produce wrong variants.
+CodeQL's `paths-ignore`-ignored-under-build-tracing is the canonical warning: config governs only what the analyzer controls.
 
-**Interaction with auto-detection.** Two precedents pull opposite directions. SonarQube *forbids* overriding auto-detected classification; CodeQL lets `paths-ignore` shrink scope but can't override the build. The synthesis: auto-detection (file type, language, build model, `.gitignore`, `@generated` markers) should be the default; the config file exists for what detection *can't* know — project-specific exclusions, focus areas, and hints. Config should also be able to say "trust the build model" vs. "analyze source-only," mirroring CodeQL's build-mode spectrum.
+**Interaction with auto-detection.** Two precedents pull opposite directions.
+SonarQube *forbids* overriding auto-detected classification; CodeQL lets `paths-ignore` shrink scope but can't override the build.
+The synthesis: auto-detection (file type, language, build model, `.gitignore`, `@generated` markers) should be the default; the config file exists for what detection *can't* know — project-specific exclusions, focus areas, and hints.
+Config should also be able to say "trust the build model" vs. "analyze source-only," mirroring CodeQL's build-mode spectrum.
 
-**`.gitignore` reuse.** No surveyed tool requires users to duplicate ignore rules into a tool-specific file when a VCS ignore file exists — ripgrep, Semgrep, and xgrep all honor `.gitignore` automatically. Strata's scanner should respect `.gitignore` (and probably `.ignore`) *before* inventing exclusion config; a Strata-specific file should only carry what gitignore can't express (e.g., "analyze but tag as generated," "include this dir despite gitignore," per-analysis-type rules).
+**`.gitignore` reuse.** No surveyed tool requires users to duplicate ignore rules into a tool-specific file when a VCS ignore file exists — ripgrep, Semgrep, and xgrep all honor `.gitignore` automatically.
+Strata's scanner should respect `.gitignore` (and probably `.ignore`) *before* inventing exclusion config; a Strata-specific file should only carry what gitignore can't express (e.g., "analyze but tag as generated," "include this dir despite gitignore," per-analysis-type rules).
 
-**Provenance and determinism.** Config content is an analysis input: it must be recorded (file path + content hash at minimum) in fact provenance, participate in cache keys (already anticipated by `storage-and-query.md`), and be part of `SemanticSnapshot`/diff inputs — a config change that alters results is itself a semantic change worth reporting. Anything the config references (rule packs, plugin definitions, concept files) must be pinned or content-addressed, per the pre-commit `rev` lesson and Strata's reproducibility principle.
+**Provenance and determinism.** Config content is an analysis input: it must be recorded (file path + content hash at minimum) in fact provenance, participate in cache keys (already anticipated by `storage-and-query.md`), and be part of `SemanticSnapshot`/diff inputs — a config change that alters results is itself a semantic change worth reporting.
+Anything the config references (rule packs, plugin definitions, concept files) must be pinned or content-addressed, per the pre-commit `rev` lesson and Strata's reproducibility principle.
 
 **Security.** The analyzed repo is untrusted input (`overview.md` trusted/untrusted boundary). The config file must be parsed defensively (bounded size, no eval, no path escapes outside the project root without explicit opt-in), unknown keys should warn-not-fail for forward compatibility, and a hostile config must never cause code execution or filesystem writes outside the fact store.
 

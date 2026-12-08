@@ -67,7 +67,9 @@ Strata uses multiple connected representations rather than a single universal in
 - Compiler integrations should emit normalized facts into this model
 - Different languages may have different semantic depth
 
-**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, and derived documentation. All four frontends (Rust, Python, Go, C) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md). Types, visibility, overloads, macros, and generics remain unmodeled.
+**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, and derived documentation.
+All four frontends (Rust, Python, Go, C) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md).
+Types, visibility, overloads, macros, and generics remain unmodeled.
 
 ### Control-flow model
 
@@ -185,7 +187,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Connects to workflow model for build steps
 - Informs language semantic model (compiler options affect semantics)
 
-**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::cargo` and `core::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options), and `core::package_json` parses a documented `package.json` subset (metadata, entry points, `bin`, `scripts`, dependency sections, `workspaces` resolution, `engines`). Other build systems and configure-time evaluation remain proposed.
+**Current implementation (partial):** `core::build` parses a Makefile subset (targets, prerequisites, recipes, variables, generated artifacts); `core::build::cargo` and `core::build::cmake` parse documented Cargo.toml and CMakeLists.txt subsets, and `core::build::meson` parses a documented `meson.build` subset (project metadata, build targets, `custom_target`/`configure_file` outputs, `subdir()` recursion, and `meson_options.txt` options), and `core::build::package_json` parses a documented `package.json` subset (metadata, entry points, `bin`, `scripts`, dependency sections, `workspaces` resolution, `engines`).
+Other build systems and configure-time evaluation remain proposed.
 
 **Implementation notes:**
 - Build systems (CMake, Make, shell scripts) are treated as languages with their own frontends

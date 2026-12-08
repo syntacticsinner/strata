@@ -1,8 +1,13 @@
 //! Build-model parsing: Makefile subset -> typed build model.
 //!
-//! This is the first increment of roadmap item 1.1's build-system parsing
-//! deliverable, targeting the vertical-slice fixture's Makefile. It supports
-//! a documented subset of GNU Make syntax:
+//! This module is the Makefile parser — the first increment of roadmap
+//! item 1.1's build-system parsing deliverable, targeting the
+//! vertical-slice fixture's Makefile. Sibling modules parse other build
+//! systems into their own models: [`cargo`] (Cargo.toml), [`cmake`]
+//! (CMakeLists.txt), [`meson`] (meson.build), and [`package_json`]
+//! (package.json).
+//!
+//! The Makefile subset supports a documented subset of GNU Make syntax:
 //!
 //! - Variable assignments: `=`, `:=`, `?=`, `+=`
 //! - Target rules: `target: prereq1 prereq2` (one or more targets per rule)
@@ -15,6 +20,11 @@
 //! target-specific variables, `$(shell ...)`/`$(wildcard ...)` functions,
 //! and conditional directives (`ifeq`, `ifdef`, ...). Recipes are stored
 //! raw; only prerequisites are expanded.
+
+pub mod cargo;
+pub mod cmake;
+pub mod meson;
+pub mod package_json;
 
 use std::collections::BTreeMap;
 use std::fs;

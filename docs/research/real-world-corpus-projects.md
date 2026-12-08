@@ -6,7 +6,10 @@ Which large, important, widely used open-source projects should Strata use as re
 
 ## Context
 
-Strata's testing plan calls for a "diverse, versioned corpus of real projects and configurations" measuring parse coverage, semantic coverage, false-positive rates, runtime/memory, and incremental update cost. The roadmap has no concrete corpus yet. This note surveys flagship open-source projects suitable as corpus entries — large enough to stress the system, representative of real ecosystems, and diverse in language/build-system mix — with approximate sizes, build systems, and why each is a good (or bad) Strata target. Line counts are approximate (tokei/cloc/OctoCounts methodology varies); treat as order-of-magnitude.
+Strata's testing plan calls for a "diverse, versioned corpus of real projects and configurations" measuring parse coverage, semantic coverage, false-positive rates, runtime/memory, and incremental update cost.
+The roadmap has no concrete corpus yet.
+This note surveys flagship open-source projects suitable as corpus entries — large enough to stress the system, representative of real ecosystems, and diverse in language/build-system mix — with approximate sizes, build systems, and why each is a good (or bad) Strata target.
+Line counts are approximate (tokei/cloc/OctoCounts methodology varies); treat as order-of-magnitude.
 
 ## Sources
 
@@ -14,7 +17,8 @@ Strata's testing plan calls for a "diverse, versioned corpus of real projects an
 - Type: Measurement service
 - URLs: https://octocounts.com/github/torvalds/linux, https://octocounts.com/github/kubernetes/kubernetes, https://octocounts.com/github/mozilla-firefox/firefox, https://octocounts.com/github/microsoft/vscode, https://octocounts.com/github/rust-lang/rust, https://octocounts.com/github/django/django, https://octocounts.com/github/dotnet/runtime, https://octocounts.com/github/thunderbird/thunderbird-desktop, https://octocounts.com/compare/rust-vs-go
 - Date accessed: 2026-12-06
-- Key findings: tokei 15.0.0 counts excluding tests/docs/generated dirs, pinned commits. Linux ~32.9M code lines (C 60.5%, 90k files, 51 languages); Firefox/mozilla-central ~25.1M (JS 28.9% / C++ 23.2% / Rust 11.6% / C 10.5% per OpenHub); Kubernetes ~4.05M (Go 67%); VS Code ~2.83M (TypeScript 83.5%); rust-lang/rust ~2.79M (Rust 76.7%); golang/go ~2.2M (Go 91%); Django ~407k (Python 32%, rest mostly localization data); dotnet/runtime ~5.05M (C# 49.5%, C++/C ~30%); thunderbird-desktop ~6.56M (Rust 57.7%).
+- Key findings: tokei 15.0.0 counts excluding tests/docs/generated dirs, pinned commits.
+  - Linux ~32.9M code lines (C 60.5%, 90k files, 51 languages); Firefox/mozilla-central ~25.1M (JS 28.9% / C++ 23.2% / Rust 11.6% / C 10.5% per OpenHub); Kubernetes ~4.05M (Go 67%); VS Code ~2.83M (TypeScript 83.5%); rust-lang/rust ~2.79M (Rust 76.7%); golang/go ~2.2M (Go 91%); Django ~407k (Python 32%, rest mostly localization data); dotnet/runtime ~5.05M (C# 49.5%, C++/C ~30%); thunderbird-desktop ~6.56M (Rust 57.7%).
 
 ### Phoronix / Linux Kernel coverage
 - Type: News / measurement
@@ -38,7 +42,10 @@ Strata's testing plan calls for a "diverse, versioned corpus of real projects an
 - Type: Repository documentation
 - URLs: https://github.com/protonmail/webclients, https://github.com/protonmail/clients, https://github.com/ProtonVPN/python-proton-vpn-api-core, https://github.com/ProtonVPN/ios-mac-app
 - Date accessed: 2026-12-06
-- Key findings: `ProtonMail/WebClients` — GPLv3 pnpm-workspace monorepo hosting ~9 web apps (Mail, Calendar, Drive, VPN, Pass) in TypeScript/React with shared packages; `.nvmrc`+`.node-version`+`engines`+`packageManager` pin toolchain. `ProtonMail/clients` — newer monorepo grouping by product→platform (Android/Kotlin, Apple/Swift, Rust, PHP, Python, CMake, Starlark, Nix). `python-proton-vpn-api-core` — Python facade + Rust core (`proton-vpn-platform`) via PyO3 — a genuine cross-language FFI boundary. `ios-mac-app` — Swift/ObjC/Metal app with SwiftPM + git-submodule vendored deps.
+- Key findings: `ProtonMail/WebClients` — GPLv3 pnpm-workspace monorepo hosting ~9 web apps (Mail, Calendar, Drive, VPN, Pass) in TypeScript/React with shared packages; `.nvmrc`+`.node-version`+`engines`+`packageManager` pin toolchain.
+  - `ProtonMail/clients` — newer monorepo grouping by product→platform (Android/Kotlin, Apple/Swift, Rust, PHP, Python, CMake, Starlark, Nix).
+  - `python-proton-vpn-api-core` — Python facade + Rust core (`proton-vpn-platform`) via PyO3 — a genuine cross-language FFI boundary.
+  - `ios-mac-app` — Swift/ObjC/Metal app with SwiftPM + git-submodule vendored deps.
 
 ## Conclusion
 

@@ -17,7 +17,7 @@
 //! | `go.mod` | `go` directive, `toolchain` directive |
 //! | `pyproject.toml` | `[project] requires-python`, `[tool.poetry.dependencies] python` |
 //! | `.python-version` | whole-file version string |
-//! | `CMakeLists.txt` | `cmake_minimum_required(VERSION x)` (via `core::cmake`) |
+//! | `CMakeLists.txt` | `cmake_minimum_required(VERSION x)` (via `core::build::cmake`) |
 //! | `.nvmrc` / `.node-version` | Node.js version |
 //!
 //! Nested manifests are discovered by walking the tree (skipping
@@ -221,7 +221,7 @@ fn detect_simple_version_file(
 }
 
 fn detect_cmake(path: &Path, out: &mut Vec<LanguageVersion>) {
-    if let Ok(model) = crate::cmake::parse_cmake(path) {
+    if let Ok(model) = crate::build::cmake::parse_cmake(path) {
         if let Some(v) = model.min_version {
             push(out, "cmake", v, VersionKind::Language, path);
         }
