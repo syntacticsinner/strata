@@ -12,6 +12,7 @@ pub mod concepts;
 pub mod config;
 pub mod dataflow;
 pub mod diff;
+pub mod entity;
 pub mod fact_store;
 pub mod graph;
 pub mod plugin;

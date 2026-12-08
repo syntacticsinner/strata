@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fact_store::Provenance;
+use crate::fact_store::{Certainty, Provenance};
 
 /// Producer name recorded in the provenance of `concept_classification`
 /// facts. [`FactStore::delete_for_source`](crate::fact_store::FactStore::delete_for_source)
@@ -456,6 +456,8 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
             producer: PRODUCER.to_string(),
             configuration: None,
             assumptions: def.assumptions.clone(),
+            certainty: Certainty::Likely,
+            ..Default::default()
         },
     })
 }

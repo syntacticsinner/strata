@@ -375,7 +375,7 @@ fn entity_name(container: Option<&str>, name: &str) -> String {
 }
 
 fn entity_id(file: &Path, entity: &str) -> String {
-    format!("{}::{}", file.display(), entity)
+    strata_core::entity::function_entity_id(file, entity)
 }
 
 fn join_module(base: &str, seg: &str) -> String {

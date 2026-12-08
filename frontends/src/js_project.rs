@@ -463,7 +463,7 @@ fn entity_name(container: Option<&str>, name: &str) -> String {
 }
 
 fn entity_id(file: &Path, entity: &str) -> String {
-    format!("{}::{}", file.display(), entity)
+    strata_core::entity::function_entity_id(file, entity)
 }
 
 /// All function-likes in a file with qualified entity names.

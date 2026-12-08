@@ -378,7 +378,7 @@ fn entity_name(container: Option<&str>, name: &str) -> String {
 }
 
 fn entity_id(file: &Path, entity: &str) -> String {
-    format!("{}::{}", file.display(), entity)
+    strata_core::entity::function_entity_id(file, entity)
 }
 
 fn package_dir(file: &Path) -> PathBuf {
@@ -478,12 +478,11 @@ mod tests {
         let project = GoProject::load(&fixture("main.go")).unwrap();
         let graph = project.call_graph();
         let e = edge(&graph, "main.go::main", "transform.TransformRecord");
-        let expected = format!(
-            "{}::TransformRecord",
+        let expected = strata_core::entity::function_entity_id(
             fixture("internal/transform/transform.go")
                 .canonicalize()
-                .unwrap()
-                .display()
+                .unwrap(),
+            "TransformRecord",
         );
         assert_eq!(e.callee.as_deref(), Some(expected.as_str()));
     }

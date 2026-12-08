@@ -32,7 +32,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use strata_core::scan::Language;
-use strata_core::semantic_model::{attached_docs, file_doc_text};
+use strata_core::semantic_model::{attached_docs, file_doc_text, SEMANTIC_SCHEMA_VERSION};
 use strata_core::variant::Variant;
 use tree_sitter::{Node, Parser, Tree};
 
@@ -190,6 +190,7 @@ impl GoFile {
         let symbol_docs = attached_docs(&symbols, &comments);
         let file_doc = file_doc_text(&comments, is_doc_comment);
         SemanticFile {
+            schema_version: SEMANTIC_SCHEMA_VERSION,
             language: Language::Go,
             symbols,
             imports: self.imports(),
