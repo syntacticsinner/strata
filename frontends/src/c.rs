@@ -183,6 +183,7 @@ impl CFile {
             file_doc,
             symbol_docs,
             extensions,
+            diagnostics: self.diagnostics(),
         }
     }
 

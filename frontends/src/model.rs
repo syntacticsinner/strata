@@ -10,8 +10,8 @@
 //! languages. See `docs/architecture/frontend-model.md` for tier semantics.
 
 pub use strata_core::semantic_model::{
-    CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, Position, SemanticFile, Symbol,
-    SymbolKind, TextRange,
+    CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, Position, Reference,
+    ReferenceKind, SemanticFile, Symbol, SymbolKind, TextRange,
 };
 
 use tree_sitter::Node;

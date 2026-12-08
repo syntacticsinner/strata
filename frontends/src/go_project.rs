@@ -216,10 +216,12 @@ impl GoProject {
                         row: site.range.start_row,
                         col: site.range.start_col,
                         variant: edge_variant,
+                        candidates: Vec::new(),
                     });
                 }
             }
         }
+        graph.attach_unresolved_candidates();
         graph
     }
 

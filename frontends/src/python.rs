@@ -175,6 +175,7 @@ impl PythonFile {
             file_doc,
             symbol_docs,
             extensions,
+            diagnostics: self.diagnostics(),
         }
     }
 

@@ -224,6 +224,7 @@ impl RustFile {
             file_doc,
             symbol_docs,
             extensions,
+            diagnostics: self.diagnostics(),
         }
     }
 
@@ -849,6 +850,26 @@ use single;
         assert!(model.symbols.iter().any(|s| s.name == "transform_record"));
         assert!(!model.comments.is_empty());
         assert_eq!(model.symbol_docs.len(), model.symbols.len());
+        // Clean parse: no diagnostics; references derive from calls.
+        assert!(model.diagnostics.is_empty());
+        assert!(model
+            .references()
+            .iter()
+            .any(|r| r.text == "crate::format::format_name"));
+    }
+
+    #[test]
+    fn semantic_model_carries_parse_diagnostics() {
+        let f = RustFile::parse_str(
+            PathBuf::from("bad.rs"),
+            "fn main() { let x = ; }\n".to_string(),
+        );
+        let model = f.semantic_model();
+        assert!(!model.diagnostics.is_empty());
+        assert!(model
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == strata_core::diagnostics::DiagnosticKind::ParseError));
     }
 
     fn cfg_predicates_for_name(f: &RustFile, name: &str) -> Vec<String> {

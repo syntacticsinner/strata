@@ -233,6 +233,19 @@ Suggested additions, in order of value:
 - Every frontend must declare its tier and assumptions for the produced semantic model.
 - Serialized forms must be stable enough for plugins and UIs.
 
+### Status (2026-12-08)
+
+Landed: items 1 (`schema_version`, now 2), 2 (`Symbol.container` +
+`qualified_name()`), 5 (`extensions` map), and 6 (`SemanticFile.
+diagnostics` carrying frontend `Diagnostic`s — the
+`UnsupportedConstruct` kind exists but no frontend emits it yet).
+Item 3 is partially landed: `SemanticFile::references()` derives the
+declaration/reference view and `CallEdge.candidates` records
+same-name target hints on unresolved edges (in-memory only; not yet
+persisted to `call_edge` facts, no external-symbol candidates).
+Item 4 is partially landed via `CallEdge.candidates`; receiver type
+hints and dynamic-call flags remain. Items 7–8 remain open.
+
 ## 6. Control-flow and data-flow model
 
 ### Current state
