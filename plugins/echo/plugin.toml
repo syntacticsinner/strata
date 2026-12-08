@@ -1,0 +1,6 @@
+name = "echo"
+version = "0.1.0"
+protocol = 1
+command = ["python3", "echo.py"]
+description = "Example Strata plugin: protocol liveness check and JSON echo"
+capabilities = ["ping", "echo"]
