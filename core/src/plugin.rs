@@ -5,8 +5,10 @@
 //! manifest and invoked as child processes. They speak a versioned
 //! JSON protocol on stdin/stdout: the host writes one
 //! [`PluginRequest`] and reads one [`PluginResponse`]. `input` and
-//! `output` payloads are opaque JSON owned by each command's
-//! definition — the runtime does not interpret them.
+//! `output` payloads are JSON owned by each command's definition —
+//! the runtime does not interpret them, but a manifest may declare
+//! per-command [`JsonSchema`]s (`[commands.<name>]`) that the host
+//! enforces on the request input and response output.
 //!
 //! v1 guarantees process isolation (a plugin crash cannot take down
 //! the host), a caller-supplied timeout, bounded stderr capture, and
@@ -14,6 +16,7 @@
 //! are trusted local executables and inherit the user's environment.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +39,7 @@ const MAX_STDERR_BYTES: u64 = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A parsed `plugin.toml` manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
     /// Unique plugin name.
     pub name: String,
@@ -56,6 +59,147 @@ pub struct PluginManifest {
     /// rejects commands not listed here.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Optional per-command specifications keyed by command name.
+    /// Names must be a subset of `capabilities` when `capabilities` is
+    /// non-empty. `input`/`output` schemas are validated by the host
+    /// against the request payload and the response `output`.
+    #[serde(default)]
+    pub commands: BTreeMap<String, CommandSpec>,
+}
+
+/// Per-command specification in `plugin.toml` (`[commands.<name>]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    /// Human-readable command description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Schema the request `input` must satisfy (validated before the
+    /// plugin is spawned).
+    #[serde(default)]
+    pub input: Option<JsonSchema>,
+    /// Schema the response `output` must satisfy (validated before the
+    /// output is returned to the caller).
+    #[serde(default)]
+    pub output: Option<JsonSchema>,
+}
+
+/// JSON types usable in a [`JsonSchema`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonType {
+    /// JSON `null`.
+    Null,
+    /// JSON `true`/`false`.
+    Boolean,
+    /// JSON integer number.
+    Integer,
+    /// JSON number (integer or float).
+    Number,
+    /// JSON string.
+    String,
+    /// JSON array.
+    Array,
+    /// JSON object.
+    Object,
+}
+
+/// A documented subset of JSON Schema for command `input`/`output`
+/// payloads: a `type`, optional `required` keys and `properties` for
+/// objects, optional `items` for arrays, and optional `enum` values.
+/// Additional properties/elements are allowed unless constrained by a
+/// nested schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonSchema {
+    /// The expected JSON type.
+    #[serde(rename = "type")]
+    pub kind: JsonType,
+    /// Object keys that must be present (ignored for non-objects).
+    #[serde(default)]
+    pub required: Vec<String>,
+    /// Per-key schemas applied to present object properties.
+    #[serde(default)]
+    pub properties: BTreeMap<String, JsonSchema>,
+    /// Element schema applied to every array item.
+    #[serde(default)]
+    pub items: Option<Box<JsonSchema>>,
+    /// Allowed values (any JSON value).
+    #[serde(default, rename = "enum")]
+    pub enum_values: Vec<serde_json::Value>,
+}
+
+impl JsonSchema {
+    /// Validate `value` against this schema. `path` is a dotted location
+    /// prefix used in error messages (e.g. `input`, `output.items`).
+    pub fn validate(&self, value: &serde_json::Value, path: &str) -> Result<(), String> {
+        let type_ok = match self.kind {
+            JsonType::Null => value.is_null(),
+            JsonType::Boolean => value.is_boolean(),
+            JsonType::Integer => value.as_i64().is_some() || value.as_u64().is_some(),
+            JsonType::Number => value.is_number(),
+            JsonType::String => value.is_string(),
+            JsonType::Array => value.is_array(),
+            JsonType::Object => value.is_object(),
+        };
+        if !type_ok {
+            return Err(format!(
+                "{path}: expected {}, found {}",
+                self.kind.name(),
+                json_kind(value)
+            ));
+        }
+        if !self.enum_values.is_empty() && !self.enum_values.contains(value) {
+            return Err(format!("{path}: value not in allowed enum"));
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in &self.required {
+                    if !map.contains_key(key) {
+                        return Err(format!("{path}: missing required key '{key}'"));
+                    }
+                }
+                for (key, subschema) in &self.properties {
+                    if let Some(v) = map.get(key) {
+                        subschema.validate(v, &format!("{path}.{key}"))?;
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                if let Some(subschema) = &self.items {
+                    for (i, item) in items.iter().enumerate() {
+                        subschema.validate(item, &format!("{path}[{i}]"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl JsonType {
+    fn name(self) -> &'static str {
+        match self {
+            JsonType::Null => "null",
+            JsonType::Boolean => "boolean",
+            JsonType::Integer => "integer",
+            JsonType::Number => "number",
+            JsonType::String => "string",
+            JsonType::Array => "array",
+            JsonType::Object => "object",
+        }
+    }
+}
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 fn default_protocol() -> u32 {
@@ -125,6 +269,15 @@ fn validate_manifest(m: &PluginManifest) -> Result<(), PluginError> {
             "unsupported protocol {} (host speaks {PROTOCOL_VERSION})",
             m.protocol
         )));
+    }
+    if !m.capabilities.is_empty() {
+        for name in m.commands.keys() {
+            if !m.capabilities.iter().any(|c| c == name) {
+                return Err(PluginError::Manifest(format!(
+                    "command '{name}' has a spec but is not in `capabilities`"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -222,6 +375,12 @@ pub fn run_plugin(
             req.command
         )));
     }
+    let spec = manifest.commands.get(req.command);
+    if let Some(schema) = spec.and_then(|s| s.input.as_ref()) {
+        schema
+            .validate(req.input, "input")
+            .map_err(|e| PluginError::Protocol(format!("input violates command schema: {e}")))?;
+    }
 
     let mut child = Command::new(&manifest.command[0])
         .args(&manifest.command[1..])
@@ -304,7 +463,13 @@ pub fn run_plugin(
                 .unwrap_or_else(|| "plugin reported failure".to_string()),
         });
     }
-    Ok(response.output.unwrap_or(serde_json::Value::Null))
+    let output = response.output.unwrap_or(serde_json::Value::Null);
+    if let Some(schema) = spec.and_then(|s| s.output.as_ref()) {
+        schema
+            .validate(&output, "output")
+            .map_err(|e| PluginError::Protocol(format!("output violates command schema: {e}")))?;
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -326,6 +491,7 @@ mod tests {
             command: command.iter().map(|s| s.to_string()).collect(),
             description: None,
             capabilities: vec!["ping".to_string()],
+            commands: BTreeMap::new(),
         }
     }
 
@@ -445,5 +611,141 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].dir, pdir);
         assert!(entries[0].manifest.is_ok());
+    }
+
+    #[test]
+    fn parses_command_specs() {
+        let dir = temp_dir("parses_command_specs");
+        let path = dir.join(MANIFEST_FILE);
+        std::fs::write(
+            &path,
+            r#"name = "p"
+version = "1"
+command = ["true"]
+capabilities = ["ping", "echo"]
+
+[commands.ping]
+description = "liveness"
+input = { type = "object", required = ["token"] }
+output = { type = "object", required = ["pong"], properties = { pong = { type = "boolean" } } }
+
+[commands.echo]
+input = { type = "string" }
+"#,
+        )
+        .unwrap();
+        let m = parse_manifest(&path).unwrap();
+        let ping = &m.commands["ping"];
+        assert_eq!(ping.description.as_deref(), Some("liveness"));
+        let input = ping.input.as_ref().unwrap();
+        assert_eq!(input.kind, JsonType::Object);
+        assert_eq!(input.required, vec!["token"]);
+        let pong = &ping.output.as_ref().unwrap().properties["pong"];
+        assert_eq!(pong.kind, JsonType::Boolean);
+        assert_eq!(
+            m.commands["echo"].input.as_ref().unwrap().kind,
+            JsonType::String
+        );
+    }
+
+    #[test]
+    fn rejects_spec_for_undeclared_capability() {
+        let dir = temp_dir("rejects_spec_for_undeclared_capability");
+        let path = dir.join(MANIFEST_FILE);
+        std::fs::write(
+            &path,
+            "name = \"p\"\nversion = \"1\"\ncommand = [\"true\"]\ncapabilities = [\"ping\"]\n\n[commands.bogus]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_manifest(&path),
+            Err(PluginError::Manifest(_))
+        ));
+    }
+
+    #[test]
+    fn schema_validate_covers_types_required_and_items() {
+        let schema: JsonSchema = toml::from_str(
+            r#"type = "object"
+required = ["name", "tags"]
+properties = { name = { type = "string" }, tags = { type = "array", items = { type = "integer" } } }
+"#,
+        )
+        .unwrap();
+        assert!(schema
+            .validate(&serde_json::json!({"name": "x", "tags": [1, 2]}), "input")
+            .is_ok());
+        assert!(schema
+            .validate(&serde_json::json!({"name": "x"}), "input")
+            .is_err());
+        assert!(schema
+            .validate(&serde_json::json!({"name": "x", "tags": ["a"]}), "input")
+            .is_err());
+        assert!(schema
+            .validate(&serde_json::json!({"name": 1, "tags": []}), "input")
+            .is_err());
+
+        let int: JsonSchema = toml::from_str("type = \"integer\"").unwrap();
+        assert!(int.validate(&serde_json::json!(3), "v").is_ok());
+        assert!(int.validate(&serde_json::json!(3.5), "v").is_err());
+        assert!(int.validate(&serde_json::json!("3"), "v").is_err());
+
+        let en: JsonSchema = toml::from_str("type = \"string\"\nenum = [\"a\", \"b\"]").unwrap();
+        assert!(en.validate(&serde_json::json!("a"), "v").is_ok());
+        assert!(en.validate(&serde_json::json!("c"), "v").is_err());
+    }
+
+    #[test]
+    fn run_plugin_enforces_input_and_output_schemas() {
+        let dir = temp_dir("run_plugin_enforces_schemas");
+        // Plugin echoes a fixed output regardless of input.
+        let script = dir.join("pong.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"protocol\":1,\"ok\":true,\"output\":{\"pong\":true}}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut m = manifest(&["sh", "pong.sh"]);
+        m.commands.insert(
+            "ping".to_string(),
+            CommandSpec {
+                description: None,
+                input: Some(
+                    toml::from_str::<JsonSchema>("type = \"object\"\nrequired = [\"token\"]")
+                        .unwrap(),
+                ),
+                output: Some(
+                    toml::from_str::<JsonSchema>("type = \"object\"\nrequired = [\"missing\"]")
+                        .unwrap(),
+                ),
+            },
+        );
+
+        // Missing required input key → rejected before spawn.
+        let bad_input = serde_json::json!({});
+        let req = request("ping", &bad_input);
+        assert!(matches!(
+            run_plugin(&m, &dir, &req, Duration::from_secs(5)),
+            Err(PluginError::Protocol(_))
+        ));
+
+        // Valid input, but plugin output violates the output schema.
+        let good_input = serde_json::json!({"token": "t"});
+        let req = request("ping", &good_input);
+        match run_plugin(&m, &dir, &req, Duration::from_secs(5)) {
+            Err(PluginError::Protocol(e)) => assert!(e.contains("output violates")),
+            other => panic!("expected schema Protocol error, got {other:?}"),
+        }
+
+        // Drop the output schema → the same run succeeds.
+        m.commands.get_mut("ping").unwrap().output = None;
+        let req = request("ping", &good_input);
+        let out = run_plugin(&m, &dir, &req, Duration::from_secs(5)).unwrap();
+        assert_eq!(out["pong"], serde_json::json!(true));
     }
 }
