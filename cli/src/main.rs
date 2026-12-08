@@ -57,7 +57,7 @@ fn usage() -> ! {
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
     );
-    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity>   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity (canonical id or ::suffix)");
@@ -1619,6 +1619,7 @@ fn main() -> ExitCode {
             let mut db_path: Option<String> = None;
             let mut callers_of: Option<String> = None;
             let mut cache_dir: Option<String> = None;
+            let mut json = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -1630,6 +1631,7 @@ fn main() -> ExitCode {
                         Some(v) => callers_of = Some(v),
                         None => usage(),
                     },
+                    "--json" => json = true,
                     "--cache" => match args.next() {
                         Some(d) => cache_dir = Some(d),
                         None => usage(),
@@ -1703,7 +1705,22 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            calls::print_call_graph(path, &graph, callers_of.as_deref());
+            if json {
+                let doc = serde_json::json!({
+                    "root": path.display().to_string(),
+                    "callers_of": callers_of,
+                    "graph": graph,
+                });
+                match serde_json::to_string_pretty(&doc) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing call graph: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                calls::print_call_graph(path, &graph, callers_of.as_deref());
+            }
             ExitCode::SUCCESS
         }
         Some(cmd @ ("callers" | "callees")) => {
