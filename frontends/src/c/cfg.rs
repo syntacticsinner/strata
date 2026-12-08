@@ -70,8 +70,8 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    BasicBlock, ConstValue, DefId, DefValue, Definition, FunctionGraph, SourcePos, Statement,
-    VariableUse,
+    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, FunctionGraph, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -1340,25 +1340,101 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
         "true" => Some(DefValue::Const(ConstValue::Bool(true))),
         "false" => Some(DefValue::Const(ConstValue::Bool(false))),
         "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
-        "unary_expression" => {
-            let op = node.child_by_field_name("operator")?;
-            let arg = node.child_by_field_name("argument")?;
-            let sign: i64 = match node_text(&op, source) {
-                "-" => -1,
-                "+" => 1,
-                _ => return None,
-            };
-            let mut inner = arg;
-            while inner.kind() == "parenthesized_expression" {
-                inner = inner.named_children(&mut inner.walk()).next()?;
-            }
-            if inner.kind() != "number_literal" {
-                return None;
-            }
-            c_int(node_text(&inner, source)).map(|i| DefValue::Const(ConstValue::Int(sign * i)))
-        }
+        "unary_expression" => unary_def_value(node, source),
+        "binary_expression" => binary_def_value(node, source),
         _ => None,
     }
+}
+
+/// Summarize a binary-operator node into [`DefValue::Expr`] when both
+/// operands are themselves summarizable.
+fn binary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let (op_text, left, right) = binary_parts(node, source)?;
+    let op = binop(op_text)?;
+    Some(DefValue::Expr(Expr::Binary {
+        op,
+        lhs: Box::new(def_to_expr(rhs_value(left, source)?)),
+        rhs: Box::new(def_to_expr(rhs_value(right, source)?)),
+    }))
+}
+
+/// Extract `(operator text, left, right)` from a binary-expression
+/// node, tolerating grammars that expose `left`/`right`/`operator`
+/// fields differently.
+fn binary_parts<'s, 't>(node: Node<'t>, source: &'s str) -> Option<(&'s str, Node<'t>, Node<'t>)> {
+    let left = node
+        .child_by_field_name("left")
+        .or_else(|| node.named_children(&mut node.walk()).next())?;
+    let right = node
+        .child_by_field_name("right")
+        .or_else(|| node.named_children(&mut node.walk()).last())?;
+    let op = node
+        .child_by_field_name("operator")
+        .map(|n| node_text(&n, source))
+        .or_else(|| {
+            node.children(&mut node.walk())
+                .find(|c| !c.is_named())
+                .map(|c| node_text(&c, source))
+        })?;
+    Some((op, left, right))
+}
+
+/// Map an operator token to a [`BinOp`]; unsupported operators
+/// (bitwise, shifts, `in`, `is`, `instanceof`, ...) return `None`.
+fn binop(text: &str) -> Option<BinOp> {
+    Some(match text {
+        "+" => BinOp::Add,
+        "-" => BinOp::Sub,
+        "*" => BinOp::Mul,
+        "/" => BinOp::Div,
+        "%" => BinOp::Rem,
+        "==" | "===" => BinOp::Eq,
+        "!=" | "!==" => BinOp::Ne,
+        "<" => BinOp::Lt,
+        "<=" => BinOp::Le,
+        ">" => BinOp::Gt,
+        ">=" => BinOp::Ge,
+        "&&" | "and" => BinOp::And,
+        "||" | "or" => BinOp::Or,
+        _ => return None,
+    })
+}
+
+/// Convert a [`DefValue`] leaf summary into an [`Expr`] operand.
+fn def_to_expr(d: DefValue) -> Expr {
+    match d {
+        DefValue::Const(c) => Expr::Const(c),
+        DefValue::Var(v) => Expr::Var(v),
+        DefValue::Expr(e) => e,
+    }
+}
+
+/// `-x`/`!x`/`+x` summaries: integer-literal negation stays a
+/// [`DefValue::Const`] fast path; general operands become
+/// [`DefValue::Expr`] trees evaluated during constant propagation.
+fn unary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let op = node.child_by_field_name("operator")?;
+    let arg = node.child_by_field_name("argument")?;
+    let op_text = node_text(&op, source);
+    let mut inner = arg;
+    while inner.kind() == "parenthesized_expression" {
+        inner = inner.named_children(&mut inner.walk()).next()?;
+    }
+    if inner.kind() == "number_literal" && matches!(op_text, "-" | "+") {
+        let sign: i64 = if op_text == "-" { -1 } else { 1 };
+        return c_int(node_text(&inner, source))
+            .map(|i| DefValue::Const(ConstValue::Int(sign * i)));
+    }
+    let unop = match op_text {
+        "-" => UnOp::Neg,
+        "!" => UnOp::Not,
+        "+" => return rhs_value(arg, source),
+        _ => return None,
+    };
+    Some(DefValue::Expr(Expr::Unary {
+        op: unop,
+        expr: Box::new(def_to_expr(rhs_value(arg, source)?)),
+    }))
 }
 
 /// Parse a C `number_literal` as `i64`: decimal, `0x` hex, `0b`
@@ -2088,7 +2164,7 @@ int f(int n) {
         };
         assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Int(5))));
         assert_eq!(def_value("y"), Some(DefValue::Var("x".into())));
-        assert_eq!(def_value("z"), None);
+        assert!(matches!(def_value("z"), Some(DefValue::Expr(_))));
         assert_eq!(def_value("n"), Some(DefValue::Const(ConstValue::Int(-3))));
         // `010` is octal for 8.
         assert_eq!(def_value("c"), Some(DefValue::Const(ConstValue::Int(8))));
@@ -2102,6 +2178,6 @@ int f(int n) {
         assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
         assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
         assert_eq!(by_var.get("c"), Some(&&ConstValue::Int(8)));
-        assert!(!by_var.contains_key("z"));
+        assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
     }
 }

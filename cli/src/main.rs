@@ -1258,6 +1258,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut callers_of: Option<String> = None;
+            let mut cache_dir: Option<String> = None;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -1267,6 +1268,10 @@ fn main() -> ExitCode {
                     },
                     "--callers-of" => match args.next() {
                         Some(v) => callers_of = Some(v),
+                        None => usage(),
+                    },
+                    "--cache" => match args.next() {
+                        Some(d) => cache_dir = Some(d),
                         None => usage(),
                     },
                     "--variant" => match parse_variant_arg(args.next()) {
@@ -1282,7 +1287,20 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let ext = path.extension().and_then(|e| e.to_str());
-            let graph = match calls::build_call_graph(path) {
+            let cache = match &cache_dir {
+                Some(d) => match ContentCache::open(d) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("error opening cache dir {d}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let graph = match match &cache {
+                Some(c) => calls::cached_call_graph(c, path),
+                None => calls::build_call_graph(path),
+            } {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("error loading {}: {e}", path.display());
