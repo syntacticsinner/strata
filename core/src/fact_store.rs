@@ -12,6 +12,7 @@
 use rusqlite::{params, Connection, Result as SqliteResult};
 use std::path::Path;
 
+use crate::dataflow::{Expr, ExprRecompute};
 use crate::variant::Variant;
 
 /// Provenance information for a fact.
@@ -167,6 +168,24 @@ pub enum Fact {
         use_col: usize,
         /// Rendered constant value (`42`, `true`, `"abc"`).
         value: String,
+        provenance: Provenance,
+    },
+    /// An available-expressions analysis result for one basic block:
+    /// compound expressions computed on every path to block entry/exit.
+    AvailableExpressions {
+        /// Analysis that produced this fact (e.g., "available-expressions").
+        analysis: String,
+        /// Function containing the block.
+        function: String,
+        /// Block index within the function CFG.
+        block: usize,
+        /// Expressions available at block entry.
+        available_in: Vec<Expr>,
+        /// Expressions available at block exit.
+        available_out: Vec<Expr>,
+        /// Definitions in the block that recompute an already-available
+        /// expression (common-subexpression candidates).
+        recomputed: Vec<ExprRecompute>,
         provenance: Provenance,
     },
     /// A call-graph edge: one call site and its resolution.
@@ -588,6 +607,27 @@ impl FactStore {
                     "variable": variable,
                     "use": { "row": use_row, "col": use_col },
                     "value": value
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::AvailableExpressions {
+                analysis,
+                function,
+                block,
+                available_in,
+                available_out,
+                recomputed,
+                provenance,
+            } => (
+                "available_expressions",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "block": block,
+                    "available_in": available_in,
+                    "available_out": available_out,
+                    "recomputed": recomputed
                 })
                 .to_string(),
                 provenance,
@@ -1320,6 +1360,45 @@ impl FactStore {
                     provenance,
                 })
             }
+            "available_expressions" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse available_expressions fact: {}", e))?;
+                let exprs = |key: &str| -> Result<Vec<Expr>, String> {
+                    value[key]
+                        .as_array()
+                        .ok_or_else(|| format!("missing {key}"))?
+                        .iter()
+                        .map(|v| {
+                            serde_json::from_value(v.clone())
+                                .map_err(|e| format!("{key} entry is not an expression: {e}"))
+                        })
+                        .collect()
+                };
+                let recomputed = value["recomputed"]
+                    .as_array()
+                    .ok_or("missing recomputed")?
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| format!("recomputed entry is invalid: {e}"))
+                    })
+                    .collect::<Result<Vec<ExprRecompute>, String>>()?;
+                Ok(Fact::AvailableExpressions {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    block: value["block"].as_u64().ok_or("missing block")? as usize,
+                    available_in: exprs("available_in")?,
+                    available_out: exprs("available_out")?,
+                    recomputed,
+                    provenance,
+                })
+            }
             "call_edge" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse call_edge fact: {}", e))?;
@@ -1809,6 +1888,61 @@ mod tests {
                 assert_eq!(p.producer, "available-definitions");
             }
             _ => panic!("expected available_definitions fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_available_expression_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "available-expressions".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        let expr = crate::dataflow::Expr::Binary {
+            op: crate::dataflow::BinOp::Add,
+            lhs: Box::new(crate::dataflow::Expr::Var("x".to_string())),
+            rhs: Box::new(crate::dataflow::Expr::Var("y".to_string())),
+        };
+        store
+            .insert(&Fact::AvailableExpressions {
+                analysis: "available-expressions".to_string(),
+                function: "transform_record".to_string(),
+                block: 2,
+                available_in: vec![expr.clone()],
+                available_out: vec![expr.clone()],
+                recomputed: vec![crate::dataflow::ExprRecompute {
+                    expr,
+                    row: 7,
+                    col: 4,
+                }],
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("available_expressions").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::AvailableExpressions {
+                analysis,
+                function,
+                block,
+                available_in,
+                available_out,
+                recomputed,
+                provenance: p,
+            } => {
+                assert_eq!(analysis, "available-expressions");
+                assert_eq!(function, "transform_record");
+                assert_eq!(*block, 2);
+                assert_eq!(available_in.len(), 1);
+                assert_eq!(available_out.len(), 1);
+                assert_eq!(recomputed.len(), 1);
+                assert_eq!(recomputed[0].row, 7);
+                assert_eq!(p.producer, "available-expressions");
+            }
+            _ => panic!("expected available_expressions fact"),
         }
     }
 

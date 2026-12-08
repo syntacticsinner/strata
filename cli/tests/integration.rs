@@ -513,3 +513,32 @@ fn constant_propagation_reports_literal_and_copy_uses() {
     assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
     assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
 }
+
+#[test]
+fn available_expressions_reports_recomputations() {
+    use strata_core::dataflow::available_expressions;
+    use strata_frontends::js::cfg::function_graphs;
+    use strata_frontends::js::JsFile;
+
+    let file = JsFile::parse_str(
+        PathBuf::from("t.js"),
+        "function f(x, y) {\n\
+         \tlet a = x + y;\n\
+         \tlet b = x + y;\n\
+         \tif (x > 0) { let c = x * 2; }\n\
+         \treturn a + b;\n\
+         }\n"
+        .to_string(),
+    );
+    let graphs = function_graphs(&file);
+    let g = graphs.iter().find(|g| g.name == "f").unwrap();
+    let blocks = available_expressions(g);
+    // `x + y` is computed on every path, so it is available at exit.
+    assert!(blocks
+        .iter()
+        .any(|b| b.available_out.iter().any(|e| e.to_string() == "x + y")));
+    // The second `x + y` definition recomputes an available expression.
+    assert!(blocks
+        .iter()
+        .any(|b| b.recomputed.iter().any(|r| r.expr.to_string() == "x + y")));
+}
