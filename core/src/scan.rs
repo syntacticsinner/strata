@@ -96,7 +96,7 @@ pub fn detect_language(path: &Path) -> Language {
 }
 
 /// A single file discovered during a repository scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileEntry {
     /// Path relative to the scanned root, using `/` separators.
     pub path: String,
@@ -111,7 +111,7 @@ pub struct FileEntry {
 }
 
 /// Result of scanning a repository root.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Repository {
     pub root: PathBuf,
     pub files: Vec<FileEntry>,

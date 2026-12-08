@@ -39,7 +39,7 @@ fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
     eprintln!();
     eprintln!("commands:");
-    eprintln!("  scan <path>              scan a repository and print a file inventory");
+    eprintln!("  scan <path> [--json]        scan a repository and print a file inventory");
     eprintln!("  config <dir>             show the discovered strata.toml project config");
     eprintln!("  build <makefile> [--set K=V]...");
     eprintln!("                           parse a Makefile and print the build model");
@@ -215,6 +215,13 @@ fn main() -> ExitCode {
             let Some(path) = args.next() else {
                 usage();
             };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
             let cfg = discover_config(Path::new(&path));
             if let Some(c) = &cfg {
                 println!("config {}", c.path.display());
@@ -225,16 +232,31 @@ fn main() -> ExitCode {
                     for w in &repo.warnings {
                         eprintln!("warning: {w}");
                     }
-                    println!("scanned {}", repo.root.display());
-                    println!("{} files", repo.files.len());
-                    let generated = repo.files.iter().filter(|f| f.generated).count();
-                    if generated > 0 {
-                        println!("  generated: {generated}");
-                    }
-                    let mut counts = repo.language_counts();
-                    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-                    for (lang, n) in counts {
-                        println!("  {:<20} {}", lang.name(), n);
+                    if json {
+                        let doc = serde_json::json!({
+                            "root": repo.root,
+                            "files": repo.files,
+                            "warnings": repo.warnings,
+                        });
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing scan: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("scanned {}", repo.root.display());
+                        println!("{} files", repo.files.len());
+                        let generated = repo.files.iter().filter(|f| f.generated).count();
+                        if generated > 0 {
+                            println!("  generated: {generated}");
+                        }
+                        let mut counts = repo.language_counts();
+                        counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                        for (lang, n) in counts {
+                            println!("  {:<20} {}", lang.name(), n);
+                        }
                     }
                     ExitCode::SUCCESS
                 }
