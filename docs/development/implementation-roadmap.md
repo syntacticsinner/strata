@@ -433,6 +433,7 @@ After the vertical slice works for one project:
 
 - [`implementation-planning.md`](implementation-planning.md) — Template for planning specific tasks
 - [`lifecycle.md`](lifecycle.md) — Overall development process
+- [`../planning/README.md`](../planning/README.md) — Forward-looking near/mid/long-term planning layer
 - [`../architecture/overview.md`](../architecture/overview.md) — Technical architecture
 
 ## Evidence basis

@@ -1,6 +1,6 @@
 # Project Status
 
-Current state of the Strata repository as of 2026-12-07.
+Current state of the Strata repository as of 2026-12-08.
 
 ## Summary
 
@@ -36,6 +36,8 @@ All other technical direction remains in the proposed state, based on the accomp
 - Rust toolchain (Cargo workspace) and GitHub Actions CI
 - Repository scanner (`strata-core::scan`) with language detection
 - CLI with repository scanning, build-model commands, symbols, data-flow analyses, call graphs, concepts/query (incl. `--definitions` TOML concept files), semantic diff, version detection, fact export/import, project config display, plugin commands (`plugin list`/`plugin run` over the protocol-v1 JSON stdio runtime, with `classify-report` example consuming `strata-entities/1` payloads), and version reporting
+- Forward-looking planning documents under [`planning/`](planning/) covering near/mid/long-term sequencing, integration contracts, research backlog, and long-term platform directions such as interoperability, secure extensibility, and storage/query scale
+- Expanded [`research/`](research/) notes covering code-intelligence interchange schemas, frontend/search substrate options, LSP/editor integration, plugin/build sandboxing, compiler-backed semantic extraction, historical entity identity, agent-facing semantic interfaces, automated refactoring/change planning, temporal knowledge graphs/longitudinal software intelligence, and ecosystem/dependency/supply-chain modeling
 
 ## What is implemented
 
