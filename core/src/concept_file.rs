@@ -32,10 +32,14 @@
 //! `entry_point`, `stage_depends_on_any`, `stage_required_by_any`).
 //!
 //! `name`, `applies_to`, and `min_supporting` are required; `version`
-//! defaults to 1 and the predicate lists and `source_links`/`assumptions`
-//! default to empty. Unknown keys are errors (`deny_unknown_fields`) so
-//! typos in rule files fail loudly. The file's path is recorded in the
-//! definition's `assumptions`, which flow into fact provenance.
+//! defaults to 1 and the predicate lists and `source_links`/`assumptions`/
+//! `relations` default to empty. `[[relations]]` tables declare
+//! concept-to-concept relations (`subconcept_of`,
+//! `mutually_exclusive_with`, `alternative_to`, `requires`) applied as a
+//! `classify` post-pass (planning 2F/F4). Unknown keys are errors
+//! (`deny_unknown_fields`) so typos in rule files fail loudly. The
+//! file's path is recorded in the definition's `assumptions`, which flow
+//! into fact provenance.
 //!
 //! Loading accepts either a single `.toml` file or a directory whose
 //! direct `*.toml` children are all loaded in sorted order
@@ -50,7 +54,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::concepts::{ConceptDefinition, Predicate};
+use crate::concepts::{ConceptDefinition, ConceptRelation, Predicate, RelationKind};
 
 /// Errors produced while loading concept definition files.
 #[derive(Debug)]
@@ -111,6 +115,17 @@ struct FileDefinition {
     source_links: Vec<String>,
     #[serde(default)]
     assumptions: Vec<String>,
+    #[serde(default)]
+    relations: Vec<RelationSpec>,
+}
+
+/// Serde representation of a [`ConceptRelation`]: a `relation` tag
+/// naming the [`RelationKind`] (snake_case) plus the target concept
+/// name.
+#[derive(Debug, Deserialize)]
+struct RelationSpec {
+    relation: RelationKind,
+    concept: String,
 }
 
 /// Serde representation of a [`Predicate`]: an `op` tag plus payload.
@@ -207,6 +222,14 @@ pub fn parse_text(origin: &str, text: &str) -> Result<ConceptDefinition, Concept
         min_supporting: file.min_supporting,
         source_links: file.source_links,
         assumptions,
+        relations: file
+            .relations
+            .into_iter()
+            .map(|r| ConceptRelation {
+                relation: r.relation,
+                concept: r.concept,
+            })
+            .collect(),
     })
 }
 
@@ -321,6 +344,37 @@ predicates = [
         assert_eq!(cs.len(), 1);
         assert_eq!(cs[0].verdict, Verdict::Match);
         assert_eq!(cs[0].concept_version, 2);
+    }
+
+    #[test]
+    fn parses_relations() {
+        let toml = r#"
+name = "specialized"
+version = 1
+applies_to = ["function"]
+min_supporting = 0
+
+[[relations]]
+relation = "requires"
+concept = "base"
+
+[[relations]]
+relation = "mutually_exclusive_with"
+concept = "other"
+"#;
+        let def = parse_text("rel.toml", toml).unwrap();
+        assert_eq!(def.relations.len(), 2);
+        assert_eq!(def.relations[0].relation, RelationKind::Requires);
+        assert_eq!(def.relations[0].concept, "base");
+        assert_eq!(
+            def.relations[1].relation,
+            RelationKind::MutuallyExclusiveWith
+        );
+        assert_eq!(def.relations[1].concept, "other");
+
+        // Unknown relation kinds are parse errors.
+        let bad = toml.replace("requires", "subsumes");
+        assert!(parse_text("bad.toml", &bad).is_err());
     }
 
     #[test]
