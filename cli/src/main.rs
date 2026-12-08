@@ -65,9 +65,9 @@ fn usage() -> ! {
     eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
-    eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT]");
+    eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT] [--json]");
     eprintln!("                           record a human concept verdict override (2F/F5)");
-    eprintln!("  overrides <facts.db>      list stored concept overrides");
+    eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
     eprintln!("  entities <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
@@ -1911,6 +1911,7 @@ fn main() -> ExitCode {
             };
             let mut verdict: Option<String> = None;
             let mut note: Option<String> = None;
+            let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--verdict" => match args.next().as_deref() {
@@ -1923,6 +1924,7 @@ fn main() -> ExitCode {
                         Some(n) => note = Some(n),
                         None => usage(),
                     },
+                    "--json" => json = true,
                     _ => usage(),
                 }
             }
@@ -1938,12 +1940,12 @@ fn main() -> ExitCode {
                 }
             };
             let fact = Fact::ConceptOverride {
-                concept,
+                concept: concept.clone(),
                 entity_id: entity.clone(),
-                verdict,
-                note,
+                verdict: verdict.clone(),
+                note: note.clone(),
                 provenance: Provenance {
-                    source: entity,
+                    source: entity.clone(),
                     producer: "human-confirmation".to_string(),
                     source_kind: Some(strata_core::fact_store::SourceKind::UserInput),
                     certainty: Certainty::Certain,
@@ -1952,7 +1954,20 @@ fn main() -> ExitCode {
             };
             match store.insert(&fact) {
                 Ok(_) => {
-                    println!("override recorded in {db}");
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "db": db,
+                                "concept": concept,
+                                "entity": entity,
+                                "verdict": verdict,
+                                "note": note,
+                            })
+                        );
+                    } else {
+                        println!("override recorded in {db}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -1965,8 +1980,12 @@ fn main() -> ExitCode {
             let Some(db) = args.next() else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
@@ -1977,6 +1996,28 @@ fn main() -> ExitCode {
             };
             match store.query_by_type("concept_override") {
                 Ok(facts) => {
+                    if json {
+                        let overrides: Vec<serde_json::Value> = facts
+                            .iter()
+                            .filter_map(|f| match f {
+                                Fact::ConceptOverride {
+                                    concept,
+                                    entity_id,
+                                    verdict,
+                                    note,
+                                    ..
+                                } => Some(serde_json::json!({
+                                    "concept": concept,
+                                    "entity": entity_id,
+                                    "verdict": verdict,
+                                    "note": note,
+                                })),
+                                _ => None,
+                            })
+                            .collect();
+                        println!("{}", serde_json::json!({"db": db, "overrides": overrides}));
+                        return ExitCode::SUCCESS;
+                    }
                     println!("{} concept overrides", facts.len());
                     for f in &facts {
                         if let Fact::ConceptOverride {
