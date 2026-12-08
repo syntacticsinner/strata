@@ -81,7 +81,8 @@ it; caches and (future) A4 extension payloads key off it.
 `strata query --json`, `strata diff --json`, `strata entities --json`,
 `strata plugin list --json`, `strata config --json`,
 `strata confirm --json`, `strata overrides --json`,
-`strata dataflow --json`, `strata search --json`, and the build-model commands
+`strata dataflow --json`, `strata search --json`, `strata reach --json`,
+and the build-model commands
 (`build`/`cargo`/`cmake`/`meson`/`package`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
 
@@ -108,6 +109,8 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `query`: `{results: [{classification, location, source}]}`
 - `search`: `{db, query, results: [<strata-facts/1 element>]}` — FTS5
   hits over the fact store, bm25-ranked, `--limit` capped (2E/E4)
+- `reach`: `{db, entity, direction, max_depth, results: [{entity,
+  depth}]}` — bounded transitive call-edge traversal (2E/E5)
 
 `strata plugin run` needs no `--json` flag: stdout is already the
 plugin's protocol-v1 `output` value (arbitrary JSON, schema-validated

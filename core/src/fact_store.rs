@@ -495,6 +495,16 @@ pub enum Fact {
     },
 }
 
+/// An entity reachable through call edges, with its minimum hop
+/// depth (roadmap 2E/E5 graph projections).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachableEntity {
+    /// Reachable entity id as stored in the call-edge endpoint column.
+    pub entity: String,
+    /// Minimum number of call-edge hops from the query entity.
+    pub depth: usize,
+}
+
 /// A fact row exported for portability (roadmap 2.6).
 ///
 /// Unlike [`Fact`], this preserves the stored JSON payload verbatim, so
@@ -1562,6 +1572,76 @@ impl FactStore {
         Ok(facts)
     }
 
+    /// Bounded transitive traversal over `call_edge` facts
+    /// (roadmap 2E/E5): returns entities reachable from `entity`
+    /// through call edges, with minimum hop depth.
+    ///
+    /// `callers = true` walks callee→caller edges (who transitively
+    /// calls `entity`); `false` walks caller→callee edges (what
+    /// `entity` transitively calls). The seed hop uses the same
+    /// exact-or-`::{suffix}` matching as [`FactStore::callers_of`];
+    /// deeper hops match stored endpoint ids exactly, so suffix
+    /// queries only expand fully when ids are canonical.
+    ///
+    /// Traversal is bounded: recursion stops at `max_depth` hops and
+    /// results are capped at `max_results`. Cycles terminate via
+    /// `UNION` dedup plus the depth bound. This is the graph-projection
+    /// slice of E5 — common graph views are answered by recursive CTEs
+    /// over the facts table rather than a materialized graph store.
+    pub fn reachable(
+        &self,
+        entity: &str,
+        callers: bool,
+        max_depth: usize,
+        max_results: usize,
+    ) -> SqliteResult<Vec<ReachableEntity>> {
+        // (seed_column, next_column): for callers we start at edges
+        // whose callee matches, then follow edges whose callee is the
+        // reached caller; for callees the roles swap.
+        let (seed_col, next_col, out_col) = if callers {
+            ("callee", "callee", "caller")
+        } else {
+            ("caller", "caller", "callee")
+        };
+        let mut pattern = String::with_capacity(entity.len() + 3);
+        pattern.push_str("%::");
+        for ch in entity.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        let sql = format!(
+            "WITH RECURSIVE reach(entity, depth) AS (
+                SELECT DISTINCT {out_col}, 1 FROM facts
+                WHERE fact_type = 'call_edge'
+                  AND {out_col} IS NOT NULL
+                  AND ({seed_col} = ?1 OR {seed_col} LIKE ?2 ESCAPE '\\')
+                UNION
+                SELECT DISTINCT f.{out_col}, r.depth + 1 FROM facts f
+                JOIN reach r ON f.{next_col} = r.entity
+                WHERE f.fact_type = 'call_edge'
+                  AND f.{out_col} IS NOT NULL
+                  AND r.depth < ?3
+            )
+            SELECT entity, MIN(depth) AS depth FROM reach
+            GROUP BY entity ORDER BY depth, entity LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![entity, pattern, max_depth as i64, max_results as i64],
+                |row| {
+                    Ok(ReachableEntity {
+                        entity: row.get(0)?,
+                        depth: row.get::<_, i64>(1)? as usize,
+                    })
+                },
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Call edges where `entity` is the resolved callee, across all
     /// variants. `entity` may be a full canonical entity id
     /// (`function:{file}::{name}`) or an entity suffix (`name`,
@@ -2388,6 +2468,63 @@ mod tests {
         // Deletion removes the index entry eagerly.
         store.delete_for_source("p", "a.rs").unwrap();
         assert!(store.search("a.rs", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reachable_walks_call_edges_with_depth_bounds() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "a.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        // Chain: main -> helper -> leaf (caller -> callee).
+        for (caller, callee) in [
+            ("function:a.rs::main", "function:a.rs::helper"),
+            ("function:a.rs::helper", "function:a.rs::leaf"),
+        ] {
+            store
+                .insert(&Fact::CallEdge {
+                    caller: caller.to_string(),
+                    callee_text: callee.rsplit("::").next().unwrap().to_string(),
+                    callee: Some(callee.to_string()),
+                    row: 0,
+                    col: 0,
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+
+        // Transitive callers of leaf: helper (1), main (2).
+        let callers = store
+            .reachable("function:a.rs::leaf", true, 8, 100)
+            .unwrap();
+        assert_eq!(callers.len(), 2);
+        assert_eq!(callers[0].entity, "function:a.rs::helper");
+        assert_eq!(callers[0].depth, 1);
+        assert_eq!(callers[1].entity, "function:a.rs::main");
+        assert_eq!(callers[1].depth, 2);
+
+        // Transitive callees of main: helper (1), leaf (2).
+        let callees = store
+            .reachable("function:a.rs::main", false, 8, 100)
+            .unwrap();
+        assert_eq!(callees.len(), 2);
+        assert_eq!(callees[1].entity, "function:a.rs::leaf");
+        assert_eq!(callees[1].depth, 2);
+
+        // Depth bound truncates the walk.
+        let shallow = store
+            .reachable("function:a.rs::leaf", true, 1, 100)
+            .unwrap();
+        assert_eq!(shallow.len(), 1);
+        assert_eq!(shallow[0].entity, "function:a.rs::helper");
+
+        // Suffix seed matching works like callers_of.
+        let by_suffix = store.reachable("leaf", true, 8, 100).unwrap();
+        assert_eq!(by_suffix.len(), 2);
     }
 
     #[test]

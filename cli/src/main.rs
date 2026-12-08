@@ -63,6 +63,8 @@ fn usage() -> ! {
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity> [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
+    eprintln!("  reach <facts.db> <entity> [--callees] [--depth N] [--limit N] [--json]");
+    eprintln!("                           bounded transitive call-graph reachability (2E/E5)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT] [--json]");
@@ -2078,6 +2080,76 @@ fn main() -> ExitCode {
                 calls::print_stored_call_edges(&entity, &edges, callers);
             }
             ExitCode::SUCCESS
+        }
+        Some("reach") => {
+            let (Some(db), Some(entity)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut callers = true;
+            let mut depth = 8usize;
+            let mut limit = 100usize;
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--callees" => callers = false,
+                    "--depth" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => depth = n,
+                        None => usage(),
+                    },
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => limit = n,
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let store = match FactStore::open(Path::new(&db)) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match store.reachable(&entity, callers, depth, limit) {
+                Ok(hits) => {
+                    if json {
+                        let values: Vec<serde_json::Value> = hits
+                            .iter()
+                            .map(|h| serde_json::json!({"entity": h.entity, "depth": h.depth}))
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "db": db,
+                                "entity": entity,
+                                "direction": if callers { "callers" } else { "callees" },
+                                "max_depth": depth,
+                                "results": values,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "{} {} of {entity} (depth <= {depth})",
+                            hits.len(),
+                            if callers {
+                                "transitive callers"
+                            } else {
+                                "transitive callees"
+                            }
+                        );
+                        for h in &hits {
+                            println!("  depth {:<3} {}", h.depth, h.entity);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error querying fact store {db}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some("confirm") => {
             // Record a human confirmation/override of a concept
