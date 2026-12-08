@@ -33,7 +33,7 @@ use strata_frontends::python::cfg::{
 use strata_frontends::rust::cfg::{function_graphs_with_variants, CFG_ASSUMPTIONS};
 use strata_frontends::{python::PythonFile, rust::RustFile};
 
-use strata_cli::{calls, concepts, diff, facts};
+use strata_cli::{calls, concepts, diff, entities, facts};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -63,6 +63,8 @@ fn usage() -> ! {
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
+    eprintln!("  entities <dir> [--db <path>] [--variant JSON]");
+    eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code");
@@ -1690,6 +1692,58 @@ fn main() -> ExitCode {
             };
             calls::print_stored_call_edges(&entity, &edges, callers);
             ExitCode::SUCCESS
+        }
+        Some("entities") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            let mut variant = configured_variant(Path::new(&path));
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let path = Path::new(&path);
+            let cfg = discover_config(path);
+            if engine_disabled(&cfg, "entities") {
+                return ExitCode::SUCCESS;
+            }
+            let store = match &db_path {
+                Some(p) => match FactStore::open(Path::new(p)) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("error opening fact store {p}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            match entities::extract_entities(path, store.as_ref(), &variant, cfg.as_ref()) {
+                Ok(summary) => {
+                    println!("{} files", summary.files);
+                    println!(
+                        "{} entities, {} symbols, {} imports, {} call sites",
+                        summary.entities, summary.symbols, summary.imports, summary.calls
+                    );
+                    if let Some(p) = &db_path {
+                        println!("facts stored in {p}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error extracting entities for {}: {e}", path.display());
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some("concepts") => {
             let Some(path) = args.next() else {

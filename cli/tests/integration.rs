@@ -739,3 +739,45 @@ fn package_json_fixture_models_workspace_and_bins() {
         1
     );
 }
+
+#[test]
+fn entities_command_extracts_semantic_facts() {
+    // 2E/E2: `strata entities` lowers each parseable file to the
+    // canonical semantic model and stores semantic_entity/symbol/
+    // import facts with canonical entity ids.
+    let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+    let summary =
+        strata_cli::entities::extract_entities(&vs(), Some(&store), &Variant::agnostic(), None)
+            .unwrap();
+    assert!(
+        summary.files >= 4,
+        "expected parsed files, got {}",
+        summary.files
+    );
+    assert_eq!(summary.entities, summary.files);
+
+    let entities = store.query_by_type("semantic_entity").unwrap();
+    assert_eq!(entities.len(), summary.files);
+    for fact in &entities {
+        let Fact::SemanticEntity { entity_id, .. } = fact else {
+            panic!("expected semantic_entity fact");
+        };
+        assert!(entity_id.starts_with("file:"), "{entity_id}");
+    }
+
+    let symbols = store.query_by_type("symbol").unwrap();
+    assert!(symbols.len() >= summary.symbols);
+    for fact in &symbols {
+        let Fact::Symbol { id, .. } = fact else {
+            panic!("expected symbol fact");
+        };
+        // Canonical entity ids carry a kind prefix.
+        assert!(
+            id.starts_with("function:")
+                || id.starts_with("class:")
+                || id.starts_with("module:")
+                || id.contains(":"),
+            "{id}"
+        );
+    }
+}

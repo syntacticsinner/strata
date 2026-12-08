@@ -110,12 +110,13 @@ This document provides an atlas of the repository's directories and subsystems. 
 
 - **Purpose:** Command-line interface for Strata — lib (`strata_cli`, orchestration modules) + thin binary (`strata`)
 - **Current contents:**
-  - `src/lib.rs` (exposes `calls`, `concepts`, `diff`, `facts` modules for integration tests)
+  - `src/lib.rs` (exposes `calls`, `concepts`, `diff`, `entities`, `facts` modules for integration tests)
   - `src/main.rs` — argument parsing shell
   - `src/calls.rs` — call-graph reporting and `call_edge` fact persistence for `strata calls` (Rust crates, Python projects, Go packages, C link clusters, and JavaScript projects; replace-on-rerun via `FactStore::delete_for_source`)
   - `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python/Go/C/JavaScript call-graph evidence), `export_entities` (`strata-entities/1` JSON for `concepts --export`), per-entity build-variant derivation (`entity_variants`) for fact tagging, and classification reporting for `strata concepts`/`strata query`
   - `src/diff.rs` — `SemanticSnapshot` builder (incl. per-symbol `body_fingerprint` — comment-masked, whitespace-collapsed FNV-1a over each declaration span) and diff reporting for `strata diff`
   - `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`
+  - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids and per-file replace-on-rerun invalidation
   - `tests/integration.rs` — end-to-end pipeline tests
 - **Subcommands:**
   - `config <dir>` (show discovered `strata.toml`)
@@ -128,9 +129,10 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `package <package.json|dir>` (npm package.json build model)
   - `generated <makefile>`
   - `symbols <file.rs|file.py|file.go|file.c|file.h|file.js>`
-  - `dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation] [--cache <dir>]` (data-flow analyses; `--cache` stores lowered CFGs content-addressed so unchanged files skip parse+CFG lowering while analyses rerun fresh; analyses run over Rust, Python, Go, C, or JavaScript CFGs, optionally persisted to a fact store)
+  - `dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--cache <dir>]` (data-flow analyses; `--cache` stores lowered CFGs content-addressed so unchanged files skip parse+CFG lowering while analyses rerun fresh; analyses run over Rust, Python, Go, C, or JavaScript CFGs, optionally persisted to a fact store)
   - `calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--cache <dir>]` (Rust crate, Python project, Go package, C link-cluster, or JavaScript project call graph, optionally persisted and content-cached via `call_graph_cache_key`/`cached_call_graph`; callers-of traversal query)
   - `callers <facts.db> <entity>`/`callees <facts.db> <entity>` (stored `call_edge` fact queries via indexed endpoint columns)
+  - `entities <dir> [--db <path>] [--variant JSON]` (semantic entity extraction: `semantic_entity`/`symbol`/`import` facts per parsed file, canonical entity ids, replace-on-rerun)
   - `concepts <dir> [--db <path>] [--definitions <path>]... [--export <file.json>]` (concept classification over builtins plus TOML definition files/dirs via `load_definitions`; `--export` writes the `strata-entities/1` profiles+classifications payload; optionally persisted with replace-on-rerun invalidation: `store_classifications` stamps facts with the repo root as provenance `source` and deletes prior `concept-engine` facts for the scope)
   - `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...` (concept-to-code navigation with evidence chain)
   - `versions <dir> [--db <path>]` (declared language/toolchain version detection, optionally persisted as `language_version` facts)
@@ -251,6 +253,7 @@ Update this document when:
 
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
 2026-12-08 (Phase 2A/2E/2F: `core::entity` canonical entity keys, fact-store evidence envelope + `FACT_SCHEMA_VERSION` + `MIGRATIONS` registry, `SemanticFile` schema version, `[concepts] paths` config)
+2026-12-08 (Phase 2D/2E: `unused-variables`/`unreachable-blocks` analyses, `strata entities` semantic-entity extraction with `semantic_entity`/`symbol`/`import` facts)
 2026-12-08 (build-model parsers grouped under `core::build`: `src/build.rs` → `src/build/mod.rs` keeps the Makefile parser at `core::build::*`; `cargo`/`cmake`/`meson`/`package_json` moved to `core::build::{cargo,cmake,meson,package_json}`; `cli`/`versions` consumers updated)
 2026-12-08 (semantic diff body fingerprints: `SymbolRecord::body_fingerprint` detects body-only symbol changes; `cli::diff` computes comment-masked whitespace-collapsed FNV-1a over each symbol's declaration span)
 2026-12-08 (package.json build model: `core::package_json` — metadata, entry points, `bin`, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag; `strata package <package.json|dir>` gated on `build-model`; `tests/fixtures/package-json-sample/` workspace fixture)

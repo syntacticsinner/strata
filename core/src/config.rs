@@ -70,6 +70,7 @@ const KNOWN_ENGINES: &[&str] = &[
     "dataflow",
     "callgraph",
     "concepts",
+    "entities",
     "diff",
     "build-model",
 ];
