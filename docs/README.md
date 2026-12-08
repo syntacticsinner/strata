@@ -30,6 +30,16 @@ This directory contains detailed documentation for the Strata project. For a qui
 - [`development/research-protocol.md`](development/research-protocol.md) — How to conduct and record research
 - [`development/handoff-template.md`](development/handoff-template.md) — Template for agent handoffs
 
+### Planning
+
+- [`planning/README.md`](planning/README.md) — Forward-looking near/mid/long-term planning layer
+- [`planning/master-plan.md`](planning/master-plan.md) — Cross-horizon sequencing and principles
+- [`planning/near-term-phase-2.md`](planning/near-term-phase-2.md) — Detailed Phase 2 expansion plan
+- [`planning/mid-term-phase-3-4.md`](planning/mid-term-phase-3-4.md) — Phases 3–4 editor/UI, corpus, scale, and hardening plan
+- [`planning/long-term-vision.md`](planning/long-term-vision.md) — Ambitious long-term platform directions
+- [`planning/integration-contracts.md`](planning/integration-contracts.md) — Contracts required across horizons
+- [`planning/research-backlog.md`](planning/research-backlog.md) — Open external research questions
+
 ### Decisions
 
 - [`decisions/README.md`](decisions/README.md) — Decision record index and format
@@ -87,4 +97,4 @@ Documentation should be updated when:
 
 ## Last verified
 
-This documentation structure was created on 2026-12-06. The repository now contains the Phase 1 vertical slice and early Phase 2 increments; use [`project-status.md`](project-status.md) for the current implementation state.
+This documentation structure was created on 2026-12-06 and updated on 2026-12-08. The repository now contains the Phase 1 vertical slice and early Phase 2 increments; use [`project-status.md`](project-status.md) for the current implementation state.

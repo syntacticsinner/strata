@@ -195,6 +195,8 @@ strata/
 │   ├── decisions/         # Architectural decision records
 │   ├── audits/            # Audit program and findings
 │   ├── research/          # Research notes
+│   ├── planning/          # Forward-looking planning documents
+│   ├── reports/           # Mission and handoff reports
 │   ├── glossary.md        # Terminology
 │   └── risks-and-unknowns.md  # Risks and open questions
 ├── core/                  # Rust core platform (partial)
@@ -246,7 +248,7 @@ Update this document when:
 
 ## Last updated
 
-2026-12-08 (docs readability pass: run-on status/contents lines split into per-item bullets across project-status, roadmap, repository-map, architecture, and research notes; no content changes)
+2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
 2026-12-08 (build-model parsers grouped under `core::build`: `src/build.rs` → `src/build/mod.rs` keeps the Makefile parser at `core::build::*`; `cargo`/`cmake`/`meson`/`package_json` moved to `core::build::{cargo,cmake,meson,package_json}`; `cli`/`versions` consumers updated)
 2026-12-08 (semantic diff body fingerprints: `SymbolRecord::body_fingerprint` detects body-only symbol changes; `cli::diff` computes comment-masked whitespace-collapsed FNV-1a over each symbol's declaration span)
 2026-12-08 (package.json build model: `core::package_json` — metadata, entry points, `bin`, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag; `strata package <package.json|dir>` gated on `build-model`; `tests/fixtures/package-json-sample/` workspace fixture)

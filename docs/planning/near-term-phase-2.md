@@ -1,0 +1,780 @@
+# Near-Term Plan: Phase 2 Completion
+
+This document expands roadmap Phase 2 into an implementation-ready plan. It assumes the current workspace state described in [`../project-status.md`](../project-status.md): Rust/Python/Go/C/JavaScript frontends, shared CFG/data-flow analyses, build-model subsets, variants, fact storage, concepts/query, semantic diff, and plugin protocol v1 exist.
+
+The near-term goal is not merely "more features." It is to finish Phase 2 with contracts strong enough that Phase 3 UIs, Phase 4 scale work, and long-term semantic platforms can build on them safely.
+
+## Near-term objectives
+
+1. Make entity identity, provenance, fact schemas, and variants reliable enough for new producers.
+2. Expand semantic coverage without losing explainability.
+3. Turn independent CLI commands into composable analysis passes.
+4. Improve storage/query enough to support editor-scale and corpus-scale use.
+5. Mature concepts, plugins, and CLI output into stable interfaces.
+6. Establish the first real-project corpus baseline before adding too much breadth.
+
+## Recommended Phase 2 sequence
+
+```text
+2A  Contract/schema hardening
+2B  Build-model canonicalization and coverage
+2C  Frontend depth and next-language selection
+2D  Analysis orchestration and richer data-flow
+2E  Storage/query/search improvements
+2F  Concept-system maturity
+2G  Plugin and CLI interface stabilization
+2H  Corpus pilot and performance baseline
+```
+
+This order intentionally puts contracts before breadth. Some items can proceed in parallel once their dependencies are clear, but schema changes should land before many new producers depend on them.
+
+## 2A — Contract/schema hardening
+
+### Goal
+
+Prevent future producers from inventing incompatible identities, provenance, variants, or payloads.
+
+### Planned work
+
+#### A1. Entity identity model
+
+Current IDs are mostly `file:<path>` and `function:<path>::<name>`. That is adequate for fixtures but insufficient for modules, classes, overloads, generated code, renamed symbols, and history.
+
+Plan:
+
+- Define a canonical entity-key representation in `core`.
+- Include kind, file path, symbol path/container, language, and optional signature/overload discriminator.
+- Keep display names separate from identity.
+- Migrate concept entities, call edges, and semantic diff to use entity keys where practical.
+- Add tests for duplicate names, methods, nested functions, and generated files.
+- Treat any future durable UID as a confidence-scored historical match with evidence, not a guaranteed identity; see [`../research/historical-entity-identity.md`](../research/historical-entity-identity.md).
+
+Decision needed: durable entity identity versus snapshot-local entity key. See [`integration-contracts.md`](integration-contracts.md) §1.
+
+#### A2. Provenance/evidence envelope
+
+Current `Provenance` has source/producer/configuration/assumptions. It lacks certainty, derivation links, producer versions, revision/content identity, and structured assumption keys.
+
+Plan:
+
+- Extend provenance additively with optional fields.
+- Preserve old databases via migration/defaults.
+- Add certainty categories aligned with `evidence-first`.
+- Add derivation links for composed analyses.
+- Keep human-readable explanations generated from structured evidence.
+
+Decision needed: whether to promote `evidence-first` to Accepted as part of this work.
+
+#### A3. Fact schema versioning
+
+Current facts have `fact_type` and JSON payloads but no per-family schema version in the envelope.
+
+Plan:
+
+- Add schema/family version metadata.
+- Define migration rules for JSON payloads.
+- Ensure export/import preserves unknown fields or fails loudly.
+- Add fixture databases for migration tests.
+
+#### A4. Semantic model versioning and extensions
+
+`SemanticFile` is the right canonical base but needs room to grow.
+
+Plan:
+
+- Add serialized schema version.
+- Add namespaced extension payloads for language-specific details.
+- Add symbol path/container fields needed by classes/modules/overloads.
+- Add qualified-name/disambiguator fields inspired by SCIP-style symbol descriptors.
+- Add declaration/reference distinction with resolved, candidate, and unresolved states.
+- Add unresolved reference/call-target candidate representation, including external symbols that are referenced but not defined in the indexed project.
+- Add structured unsupported-construct diagnostics.
+- Preserve source ranges for declarations, references, diagnostics, and generated-code provenance.
+
+Do this before adding TypeScript/Java/C++ frontends or compiler backends.
+
+### Acceptance criteria
+
+- New fact producers can declare schema version, entity references, variant, assumptions, and provenance consistently.
+- Old fact databases still open and query correctly.
+- Entity IDs are unambiguous for the current five languages.
+- Semantic model serialization has a versioned contract.
+- No new language frontend starts before this contract exists.
+
+## 2B — Build-model canonicalization and coverage
+
+### Goal
+
+Move from command-specific build parsers to a canonical build-project model that concepts, variants, generated artifacts, workflows, and UIs can share.
+
+### Current state
+
+Implemented parsers:
+
+- Makefile subset
+- Cargo.toml subset
+- CMakeLists.txt subset
+- meson.build subset
+- package.json subset
+
+Known gaps:
+
+- Makefile rejects unsupported constructs such as includes, conditionals, and pattern rules.
+- Cargo patch/profile semantics are partial.
+- CMake does not evaluate configure-time generator expressions or full cache semantics.
+- Meson conditionals/loops are over-approximate.
+- package.json lacks lockfile, exports-map, lifecycle, and workspace-script semantics.
+- There is no unified `BuildProject` model across these parsers.
+
+### Planned work
+
+#### B1. Canonical build model
+
+Introduce a build-model layer above individual parsers:
+
+- projects/workspaces
+- targets and artifacts
+- source/generated edges
+- dependencies
+- commands/tools
+- configuration conditions
+- variants
+- diagnostics for unsupported constructs
+
+Each existing parser can keep native details in extensions while lowering common facts into the canonical model.
+
+#### B2. `compile_commands.json` importer
+
+For C/C++ projects, `compile_commands.json` is often the highest-value build artifact because it records exact compiler flags, include paths, defines, and standard version.
+
+Plan:
+
+- Parse and normalize compile DB entries.
+- Map entries to files, targets, variants, and diagnostics.
+- Treat it as a build-model source, not a replacement for CMake parsing.
+- Use it to validate C/C++ frontend assumptions later.
+
+#### B3. Lockfile and package-manager awareness
+
+For JavaScript/Python ecosystems, manifests alone are insufficient.
+
+Near-term candidates:
+
+- `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` detection, at least enough to identify dependency versions and workspace links.
+- `uv.lock`, `poetry.lock`, `requirements.txt` version detection.
+- `Cargo.lock` version/package identity facts.
+- `go.sum`/module version facts where useful.
+
+The first increment should record versions and provenance, not fully resolve dependency graphs.
+
+#### B4. CMake presets and Cargo config
+
+Add support for:
+
+- `CMakePresets.json` and `CMakeUserPresets.json` as variant sources.
+- `.cargo/config.toml` features/target flags where they affect analysis.
+- `rust-toolchain.toml` already detected; connect it to variant/toolchain facts.
+
+#### B5. Build diagnostics
+
+Every parser should report unsupported constructs rather than silently over-approximating.
+
+Plan:
+
+- Add parse diagnostics with source ranges.
+- Distinguish "modeled", "over-approximated", and "unsupported".
+- Persist diagnostics as facts when the fact schema supports them.
+
+### Acceptance criteria
+
+- One canonical build model exists and Makefile/Cargo/CMake/Meson/package.json lower into it.
+- At least one compile-DB importer exists.
+- Lockfile/toolchain versions become facts with provenance.
+- Build parses expose diagnostics and assumptions.
+- Concept profiles can consume canonical build targets rather than Makefile-only evidence.
+
+## 2C — Frontend depth and next-language selection
+
+### Goal
+
+Increase semantic fidelity for existing languages and choose the next frontend using evidence rather than momentum.
+
+### Current state
+
+Implemented frontends:
+
+- Rust: Tier 1–3-lite, call graph, CFG/data-flow, `#[cfg]` variants
+- Python: Tier 1–3-lite, call graph, CFG/data-flow, agnostic variants by decision
+- Go: Tier 1–3-lite, call graph, CFG/data-flow, build-tag/filename variants
+- C: Tier 1–3-lite, call graph, CFG/data-flow, preprocessor variants
+- JavaScript: Tier 1–3-lite, call graph, CFG/data-flow
+
+Major gaps:
+
+- Type information is mostly absent.
+- JavaScript lacks TypeScript syntax and package/export semantics.
+- C lacks C++ and real preprocessing/type information.
+- Python lacks type hints, decorators semantics, dynamic dispatch, and import-time behavior.
+- Rust lacks macro expansion, trait resolution, and compiler-backed semantics.
+- Go lacks generics, interface dispatch, and cgo.
+
+### Language prioritization
+
+Existing research suggests the largest usage gaps are JavaScript/TypeScript, Java, and C/C++. Because a JavaScript frontend already exists, the cheapest high-value next step is probably **TypeScript/package-aware JavaScript**, not a brand-new language.
+
+Recommended order:
+
+1. **TypeScript + JavaScript ecosystem depth**
+   - Keep the existing JavaScript frontend as the syntax-level baseline.
+   - Add TypeScript/TSX syntax through `tree-sitter-typescript` or a deliberate alternative.
+   - Add an optional compiler-backed TypeScript producer later for resolved imports/exports, package semantics, type-aware call targets, and diagnostics; do not make Node/TypeScript tooling a prerequisite for syntax coverage.
+   - `tsconfig.json` version/target/lib/module-resolution detection.
+   - package.json `exports`/`imports`, lockfile versions, workspace links.
+   - CommonJS/ESM interoperability and `node_modules` boundary policy.
+   - Fixture: a small TS/JS monorepo resembling Proton WebClients at miniature scale.
+
+2. **C/C++ depth**
+   - Implement `compile_commands.json` import first; it is the highest-value portable build evidence for per-translation-unit flags, defines, include paths, and variants.
+   - Add C++ frontend or C frontend extension for syntax-level coverage.
+   - Evaluate an optional libclang/Clang-tooling-backed tier for compile-database-backed semantic extraction.
+   - preprocessor/macro expansion strategy.
+   - typedef/struct/enum/function-pointer improvements.
+   - Fixture: PostgreSQL/Redis-style C project subset first, not LLVM immediately.
+
+3. **Java**
+   - Maven/Gradle build-model support first.
+   - `tree-sitter-java` for Tier 1–2 syntax-level coverage.
+   - Evaluate JavaParser/JDT/javac-backed adapters for Tier 3 type/symbol resolution; JVM setup should remain optional.
+   - Fixture: a small Spring-free Java library before enterprise frameworks.
+
+4. **Long-tail languages**
+   - Kotlin, Swift, C#, Rust-adjacent ecosystems, Ruby, PHP, Dart, Scala.
+   - Only after corpus demand or user need justifies maintenance cost.
+
+The TypeScript and C/C++ choices should remain tiered: syntax/build evidence first, optional compiler-backed semantics second. This preserves Strata's dependency-free baseline while leaving room for higher-fidelity producers.
+
+### Per-frontend requirements
+
+Every new or deepened frontend should provide:
+
+- `semantic_model()` lowering
+- project/module resolution
+- call graph or explicit unresolved-call report
+- CFG lowering for at least one useful analysis
+- variant derivation where applicable
+- fixtures for positive, negative, ambiguous, malformed, and generated cases
+- corpus target and expected limitations
+
+### Type information strategy
+
+Do not attempt full type systems immediately. Near-term type work should be incremental:
+
+- Record declared types already present in signatures.
+- Add type annotations where syntactically available.
+- Add compiler/toolchain-derived type facts only behind adapters.
+- Mark inferred/approximate types with certainty and provenance.
+
+### Acceptance criteria
+
+- The next frontend decision is recorded with evidence.
+- TypeScript or C/C++ depth lands before Java unless research changes the priority.
+- Every frontend exposes tier, assumptions, and unsupported constructs.
+- Semantic model remains canonical across all frontends.
+
+## 2D — Analysis orchestration and richer data-flow
+
+### Goal
+
+Move from independent commands to composable, explainable analysis passes.
+
+### Current state
+
+Implemented analyses:
+
+- reaching definitions
+- may-liveness
+- dead stores
+- use-def chains
+- available variables
+- available definitions
+- available expressions
+- constant propagation
+
+Current limitations:
+
+- variable identity is by name
+- analyses are intraprocedural
+- expression-use recording is incomplete
+- no path/context sensitivity
+- no interprocedural summaries
+- no taint/effect/resource analyses
+- no unified scheduler or analysis profiles
+
+### Planned work
+
+#### D1. Analysis-pass contract
+
+Define metadata for each pass:
+
+- name/version
+- inputs/outputs
+- scope
+- precision
+- assumptions
+- resource budget
+- cache key
+- invalidation dependencies
+
+Start with an in-process registry; do not build a distributed scheduler yet.
+
+#### D2. CFG identity improvements
+
+Before interprocedural analysis:
+
+- replace function display names with entity/function IDs
+- add scoped variable identity where needed
+- add stable statement/expression IDs
+- preserve source ranges for results
+- record unsupported constructs as diagnostics
+
+#### D3. Expression-use recording
+
+Available expressions currently sees definition RHS expressions only. Extend CFG lowering to record condition/call/index/field expressions enough to improve available-expression and future analyses without exploding fact volume.
+
+#### D4. First interprocedural summaries
+
+Choose one bounded analysis:
+
+- call-target-aware reaching definitions, or
+- parameter/return constant summaries, or
+- taint-like "value derived from source X" summaries
+
+Requirements:
+
+- explicit call-target assumptions
+- context-insensitive first
+- unresolved calls produce unknown/overdefined results
+- results carry provenance and limitations
+
+#### D5. Path/context profiles
+
+Add named profiles rather than a single deep mode:
+
+- `fast`: current approximations
+- `balanced`: bounded context/path sensitivity
+- `deep`: user-selected functions or questions only
+
+#### D6. Additional analyses, prioritized
+
+Recommended order:
+
+1. Unused variable/parameter detection from existing liveness/use-def data.
+2. Unreachable code/block detection from CFG reachability.
+3. Taint-style source-to-sink tracking over a documented subset.
+4. Null/optional-value reasoning where language semantics permit.
+5. Resource/effect summaries for I/O, allocation, locks, and state changes.
+6. Bounded symbolic execution for selected questions.
+
+Do not add abstract interpretation, model checking, or theorem proving until the fact/identity/evidence substrate can explain their results.
+
+### Acceptance criteria
+
+- Analysis passes declare inputs, outputs, assumptions, and invalidation scope.
+- At least one interprocedural summary exists with explicit uncertainty.
+- CFG results use stable function/variable identities.
+- New analyses persist provenance and limitations.
+- Performance is measured on fixtures before corpus scale.
+
+## 2E — Storage/query/search improvements
+
+### Goal
+
+Make the fact store useful beyond batch CLI commands.
+
+### Current state
+
+Implemented:
+
+- SQLite fact store
+- typed facts with provenance and variants
+- export/import
+- call-edge endpoint indexes
+- function index for analysis facts
+- producer/configuration/created_at indexes
+- variant index
+- scoped invalidation
+- content-addressed caches for CFGs and call graphs
+
+Remaining gaps:
+
+- no general entity/symbol table
+- no diagnostics table
+- no structured query API
+- no search index
+- no materialized graph projections
+- no schema migration framework beyond ad-hoc `ALTER TABLE`
+- no content-addressed artifact store for large outputs
+
+### Planned work
+
+#### E1. Schema/migration framework
+
+Replace ad-hoc migrations with a versioned migration registry.
+
+#### E2. Entity and symbol facts
+
+Persist canonical semantic entities as facts or normalized tables so queries do not need to reparse source.
+
+Candidates:
+
+- `semantic_entity`
+- `symbol`
+- `import`
+- `reference`
+- `call_candidate`
+
+#### E3. Diagnostics facts
+
+Add structured diagnostics for parse errors, unsupported constructs, analysis findings, and unknowns.
+
+#### E4. Search index
+
+Start with SQLite FTS5 if available, plus normalized tables for structured lookup. Search targets:
+
+- symbol names
+- qualified names
+- file paths
+- comments/docs
+- diagnostic messages
+- optionally source-content substrings via the FTS5 trigram tokenizer if measurements justify the extra index cost
+
+Use ordinary tables plus SQLite recursive CTEs for bounded graph traversal; do not introduce a separate graph database or search service yet.
+
+#### E5. Graph projections
+
+Materialize or cache common graph views:
+
+- call graph per project/variant
+- import/dependency graph
+- build dependency graph
+- concept evidence graph
+
+Store projection metadata, traversal limits, and invalidation scope. Recursive queries should be bounded by depth/node/edge limits and variant/configuration.
+
+#### E6. Cache/artifact store
+
+Extend `ContentCache` into a general artifact store for:
+
+- serialized semantic files
+- CFGs
+- call graphs
+- analysis results
+- corpus outputs
+
+Cache keys must include content, producer version, config, variant, and dependency facts.
+
+### Acceptance criteria
+
+- Facts can be queried by entity, variant, producer, and fact family without reparsing.
+- Search finds symbols/comments/docs quickly.
+- Graph queries use materialized or indexed projections where beneficial.
+- Cache keys are documented and tested for invalidation correctness.
+- Export/import remains lossless across schema versions.
+
+## 2F — Concept-system maturity
+
+### Goal
+
+Turn the minimal concept engine into a maintainable rule/evidence system.
+
+### Current state
+
+Implemented:
+
+- executable predicates
+- match/candidate/rejected verdicts
+- evidence items
+- built-in `data-transformer`
+- TOML concept files
+- concept-to-code query
+- classification facts
+
+Missing:
+
+- module/class entities
+- concept relationships/hierarchy
+- scope/config conditioning
+- per-concept test suites
+- human confirmation/override
+- concept discovery
+- builtin override/disable
+- file-defined concept participation in diff
+- `strata.toml` concept paths
+
+### Planned work
+
+#### F1. Entity coverage
+
+Add module/class/namespace entities where frontends can identify them reliably.
+
+#### F2. Predicate vocabulary v1
+
+Catalog predicates and version the vocabulary:
+
+- entity/location
+- language/kind
+- names/docs/source
+- build stage/artifact
+- call evidence
+- data-flow evidence
+- variant/config applicability
+- generated/entry-point flags
+- future type/effect/evidence predicates
+
+#### F3. Concept definition tests
+
+Add test files for each concept with positive, negative, ambiguous, and counterexample cases.
+
+#### F4. Concept relationships
+
+Support simple relationships first:
+
+- subconcept
+- mutually exclusive
+- alternative
+- requires/composed-with
+
+Do not build a full ontology yet.
+
+#### F5. Human confirmation
+
+Allow user confirmations/overrides stored separately from inferred classifications, with provenance.
+
+#### F6. Configured concept paths
+
+Let `strata.toml` declare project-local concept directories.
+
+#### F7. Diff participation
+
+Include file-defined concepts in semantic snapshots and diffs.
+
+### Acceptance criteria
+
+- Concepts can classify at least file/function/module/class entities where supported.
+- Every builtin and file-defined concept has tests.
+- Human overrides are distinguishable from inferred verdicts.
+- Concept definitions are versioned and migrated.
+- Query output exposes structured evidence, not only text.
+
+## 2G — Plugin and CLI interface stabilization
+
+### Goal
+
+Make Strata scriptable and extensible without locking in accidental output formats.
+
+### Current state
+
+Implemented:
+
+- plugin protocol v1
+- `plugin.toml` manifests
+- command schemas
+- timeout/capability enforcement
+- `strata-entities/1` payload
+- `echo` and `classify-report` examples
+
+Missing:
+
+- persistent/streaming protocol
+- broader payload catalog
+- plugin trust levels
+- structured CLI output
+- unified analysis command
+- machine-readable errors
+- watch/incremental mode
+
+### Planned work
+
+#### G1. Structured CLI output
+
+Add stable JSON output for key commands before adding more commands:
+
+- scan
+- symbols
+- dataflow summary/results
+- calls/callers/callees
+- concepts/query
+- diff
+- versions
+- build models
+- plugin run/list
+
+Text output should become a renderer over structured results.
+
+#### G2. Payload catalog
+
+Define and version payload schemas:
+
+- `strata-entities/1`
+- `strata-facts/1`
+- `strata-query-result/1`
+- `strata-diagnostics/1`
+- `strata-build-model/1`
+
+#### G3. Plugin request context
+
+Extend requests with:
+
+- project root/repo identity
+- selected entity/query
+- variant/configuration
+- analysis profile
+- supported payload versions
+- trust level
+
+#### G4. Plugin trust levels
+
+Define:
+
+- `trusted-local`
+- `sandbox-required`
+- `remote-untrusted` future
+
+See [`../research/plugin-and-build-sandboxing.md`](../research/plugin-and-build-sandboxing.md): protocol v1 is trusted-local process isolation, not a security boundary. Do not accept remote plugins until sandboxing exists.
+
+#### G5. Unified analysis command
+
+Consider `strata analyze` as a future umbrella command once pass metadata exists. Do not implement it before the scheduler contract is stable.
+
+### Acceptance criteria
+
+- CLI can emit stable JSON for core commands.
+- Plugin payloads are schema-versioned and documented.
+- Plugins receive enough context to operate on project data.
+- Plugin outputs can become facts with provenance.
+- No UI or external tool needs to parse human text.
+
+## 2H — Corpus pilot and performance baseline
+
+### Goal
+
+Validate Phase 2 against real projects before Phase 3 UI work.
+
+### Current state
+
+Research identifies candidate corpus tiers, but no corpus runner or baseline format exists.
+
+### Planned work
+
+#### H1. Corpus manifest format
+
+Define a manifest for corpus entries:
+
+- project
+- pinned revision
+- license
+- languages
+- build systems
+- exclusions
+- expected capabilities
+- known limitations
+- baseline metrics
+
+#### H2. Pilot corpus
+
+Start with 5–10 projects, not flagship Linux/Firefox yet:
+
+- ripgrep or fd for Rust
+- a medium Go service or Kubernetes subset
+- PostgreSQL/Redis subset for C
+- VS Code or a smaller TypeScript app once TS frontend exists
+- CPython/Django subset for Python
+- Proton WebClients only after TS/package support is meaningful
+
+#### H3. Metrics
+
+Measure:
+
+- scan coverage
+- parse success/error recovery
+- semantic coverage
+- call-graph resolution rate
+- data-flow coverage
+- fact-store size
+- runtime/memory
+- cache hit rate
+- invalidation cost
+- concept classification distribution
+
+#### H4. Baselines
+
+Store baselines in docs or a dedicated corpus directory once format is decided. Do not commit huge repositories; pin external revisions and record hashes.
+
+### Acceptance criteria
+
+- Corpus manifest format exists.
+- At least one real project per implemented language family has a pilot run.
+- Performance bottlenecks are documented with measurements.
+- Phase 3 UI work has latency/scale targets from real data.
+
+## Phase 2 decision gates
+
+### Gate 1: before next language frontend
+
+- Entity identity contract decided
+- Semantic model version/extensions decided
+- Provenance/fact versioning decided
+- Variant derivation rules documented
+
+### Gate 2: before storage expansion
+
+- Migration framework chosen
+- Entity/symbol fact shape decided
+- Search/index strategy chosen
+- Cache key contract documented
+
+### Gate 3: before UI work
+
+- Structured query/output API exists
+- Diagnostics model exists
+- Corpus baseline exists for at least medium projects
+- LSP/query research completed
+
+### Gate 4: before ambitious analyses
+
+- Interprocedural contract exists
+- Uncertainty/certainty propagation exists
+- Analysis profiles exist
+- Performance budget is measured
+
+## Risks specific to Phase 2
+
+- **Schema churn:** adding many producers before versioning will make migration painful.
+- **Over-generalization:** canonical models can become lowest-common-denominator IRs if language specifics are lost.
+- **Frontend breadth trap:** adding Java before TypeScript/C++ depth may repeat early coverage without depth.
+- **Analysis hype:** symbolic execution/model checking before evidence contracts will produce unexplainable results.
+- **Storage premature optimization:** do not replace SQLite until measurements justify it.
+- **Plugin security drift:** v1 plugins are trusted-local; do not market or accept them as sandboxed.
+- **Corpus neglect:** fixtures can stay green while real projects expose systemic gaps.
+
+## Related documents
+
+- [`../development/implementation-roadmap.md`](../development/implementation-roadmap.md)
+- [`master-plan.md`](master-plan.md)
+- [`integration-contracts.md`](integration-contracts.md)
+- [`research-backlog.md`](research-backlog.md)
+- [`../research/prior-art-open-source-projects.md`](../research/prior-art-open-source-projects.md)
+- [`../research/programming-language-landscape.md`](../research/programming-language-landscape.md)
+- [`../research/real-world-corpus-projects.md`](../research/real-world-corpus-projects.md)
+- [`../research/code-intelligence-interchange-schemas.md`](../research/code-intelligence-interchange-schemas.md)
+- [`../research/frontend-and-search-substrate-options.md`](../research/frontend-and-search-substrate-options.md)
+- [`../research/plugin-and-build-sandboxing.md`](../research/plugin-and-build-sandboxing.md)
+- [`../research/historical-entity-identity.md`](../research/historical-entity-identity.md)
+
+## Evidence basis
+
+Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`, architecture docs, decisions, prior research, new research notes on code-intelligence schemas, frontend/search substrates, plugin/build sandboxing, and historical entity identity, and source inspection on 2026-12-08. Sequencing recommendations are planning judgments, not implemented facts.
+
+## Last updated
+
+2026-12-08
