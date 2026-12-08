@@ -36,7 +36,7 @@ use crate::project::RustProject;
 use crate::rust::{Callee, RustFile, TextRange};
 
 /// A resolved or unresolved call site in the crate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallEdge {
     /// Caller entity id: `{file}::{name}` or `{file}::{Type}::{method}`.
     pub caller: String,
@@ -83,7 +83,7 @@ fn entity_part<'a>(id: &'a str, file: &Path) -> &'a str {
 /// The crate call graph: all function entities plus one edge per call
 /// site. Edges with `callee: None` are unresolved (external, method on
 /// an unknown receiver, or unresolvable path).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CallGraph {
     /// All known function entity ids.
     pub functions: BTreeSet<String>,

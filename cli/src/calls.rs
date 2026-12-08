@@ -13,8 +13,9 @@
 //! optionally stores them as `call_edge` facts, and supports
 //! `--callers-of` traversal queries.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use strata_core::cache::ContentCache;
 use strata_core::config::ProjectConfig;
 use strata_core::fact_store::{Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -76,6 +77,85 @@ pub const JS_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "constructor (new) calls are recorded but unresolved",
     "object-literal methods share the bare method name as their entity",
 ];
+
+/// Content-cache key for a `strata calls` project graph (roadmap 2.3):
+/// FNV-1a over the entry path plus every loader-relevant source file
+/// under the project root(s). Roots mirror each loader's discovery
+/// scope: Python/JS use the entry directory tree; Go uses the module
+/// root (nearest `go.mod` ancestor); Rust uses the crate root (nearest
+/// `Cargo.toml` ancestor, else the entry directory); C uses the entry
+/// directory plus ancestor directories up to the enclosing `.git`
+/// root (quoted includes resolve against ancestor directories).
+/// Extension filters match what each loader reads, so unrelated file
+/// changes do not invalidate.
+pub fn call_graph_cache_key(path: &Path) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let parent = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (roots, exts): (Vec<PathBuf>, &[&str]) = match ext {
+        "py" => (vec![parent], &["py"]),
+        "go" => {
+            let root = path
+                .ancestors()
+                .skip(1)
+                .find(|a| a.join("go.mod").is_file())
+                .map(Path::to_path_buf)
+                .unwrap_or(parent);
+            (vec![root], &["go"])
+        }
+        "c" | "h" => (c_project_roots(&parent), &["c", "h"]),
+        "js" | "jsx" | "mjs" | "cjs" => (vec![parent], &["js", "jsx", "mjs", "cjs"]),
+        _ => {
+            let root = path
+                .ancestors()
+                .skip(1)
+                .find(|a| a.join("Cargo.toml").is_file())
+                .map(Path::to_path_buf)
+                .unwrap_or(parent);
+            (vec![root], &["rs"])
+        }
+    };
+    ContentCache::tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts)
+}
+
+/// Roots fingerprinted for a C/C++-style project: the entry directory
+/// (the link cluster) plus every ancestor directory up to and
+/// including the nearest `.git` root — quoted `#include`s resolve
+/// relative to including files' ancestors, so headers can live
+/// outside the entry tree. Without a `.git` marker, ancestors are
+/// capped at eight levels to bound the walk.
+fn c_project_roots(entry_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![entry_dir.to_path_buf()];
+    for (i, anc) in entry_dir.ancestors().enumerate() {
+        if i > 8 {
+            break;
+        }
+        if anc != entry_dir {
+            roots.push(anc.to_path_buf());
+        }
+        if anc.join(".git").exists() {
+            break;
+        }
+    }
+    roots
+}
+
+/// Build the call graph for `path`, consulting `cache` first and
+/// storing the result on a miss. Cache failures are non-fatal: a
+/// corrupt or unwritable entry falls back to a fresh build.
+pub fn cached_call_graph(cache: &ContentCache, path: &Path) -> std::io::Result<CallGraph> {
+    let key = call_graph_cache_key(path);
+    if let Some(graph) = cache.get_entry::<CallGraph>("calls", &key) {
+        return Ok(graph);
+    }
+    let graph = build_call_graph(path)?;
+    if let Err(e) = cache.put_entry("calls", &key, &graph) {
+        eprintln!("warning: call-graph cache write failed: {e}");
+    }
+    Ok(graph)
+}
 
 /// Load a crate, Go package, Python project, or JavaScript project and
 /// build its call graph.
@@ -237,5 +317,60 @@ pub fn print_call_graph(root: &Path, graph: &CallGraph, callers_of: Option<&str>
                 e.row + 1
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_core::cache::ContentCache;
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("strata-calls-cache-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cache_key_tracks_project_files() {
+        let dir = temp_project("key");
+        let script = dir.join("main.py");
+        std::fs::write(&script, "def f():\n    g()\n").unwrap();
+        std::fs::write(dir.join("mod.py"), "def g():\n    pass\n").unwrap();
+
+        let key1 = call_graph_cache_key(&script);
+        assert_eq!(call_graph_cache_key(&script), key1);
+
+        // Editing a project file changes the key.
+        std::fs::write(dir.join("mod.py"), "def g():\n    return 1\n").unwrap();
+        assert_ne!(call_graph_cache_key(&script), key1);
+
+        // Non-source files are filtered out.
+        let key2 = call_graph_cache_key(&script);
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+        assert_eq!(call_graph_cache_key(&script), key2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cached_call_graph_roundtrip() {
+        let dir = temp_project("rt");
+        let script = dir.join("main.py");
+        std::fs::write(&script, "def f():\n    g()\n").unwrap();
+        std::fs::write(dir.join("mod.py"), "def g():\n    pass\n").unwrap();
+
+        let cache_dir = dir.join("cache");
+        let cache = ContentCache::open(&cache_dir).unwrap();
+        let fresh = build_call_graph(&script).unwrap();
+        let cached = cached_call_graph(&cache, &script).unwrap();
+        assert_eq!(fresh.edges.len(), cached.edges.len());
+        assert!(!cached.edges.is_empty());
+        // Second call is a cache hit and yields the same graph.
+        let again = cached_call_graph(&cache, &script).unwrap();
+        assert_eq!(cached.edges.len(), again.edges.len());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

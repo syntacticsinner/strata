@@ -108,6 +108,104 @@ impl ContentCache {
         fs::write(&tmp, json)?;
         fs::rename(&tmp, self.entry_path(key))
     }
+
+    /// Look up a JSON-serialized cache entry of any serde type under
+    /// `<kind>-<key>.json`. Returns `None` on a miss or decode error.
+    pub fn get_entry<T>(&self, kind: &str, key: &str) -> Option<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let bytes = fs::read(self.dir.join(format!("{kind}-{key}.json"))).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Store a JSON-serialized cache entry of any serde type under
+    /// `<kind>-<key>.json`, atomically (temp file + rename).
+    pub fn put_entry<T: Serialize>(&self, kind: &str, key: &str, value: &T) -> io::Result<()> {
+        let json =
+            serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = self.dir.join(format!("{kind}-{key}.tmp"));
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, self.dir.join(format!("{kind}-{key}.json")))
+    }
+
+    /// Fingerprint a set of project input roots for content-addressed
+    /// caching: FNV-1a over `seed` plus, for every regular file under
+    /// `roots` (recursive, sorted by path) whose extension is in `exts`
+    /// (empty `exts` means all files), the file's path relative to its
+    /// root and its content bytes. Directories named in
+    /// [`SKIP_DIRS`] are pruned. This is a conservative invalidation
+    /// key: it covers everything the language loaders could read
+    /// without re-implementing their discovery logic.
+    pub fn tree_key(seed: &str, roots: &[PathBuf], exts: &[&str]) -> String {
+        let mut h = Fnv1a::new();
+        h.write(seed.as_bytes());
+        for root in roots {
+            let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let mut files = Vec::new();
+            collect_files(&root, &root, exts, &mut files);
+            files.sort();
+            for rel in files {
+                let path = root.join(&rel);
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                h.write(rel.to_string_lossy().as_bytes());
+                h.write(&[0]);
+                h.write(&bytes);
+                h.write(&[0]);
+            }
+        }
+        format!("{:016x}", h.finish())
+    }
+}
+
+/// Directory names pruned from [`ContentCache::tree_key`] walks.
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".idea",
+    ".vscode",
+];
+
+/// Recursively collect regular files under `dir` (relative to `root`)
+/// whose extension is in `exts` (`exts` empty matches all files).
+fn collect_files(root: &Path, dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref()) {
+                collect_files(root, &path, exts, out);
+            }
+        } else if ft.is_file() {
+            let included = exts.is_empty()
+                || path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.contains(&e));
+            if included {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
 }
 
 /// FNV-1a 64-bit hash (same construction as `config`'s content
@@ -178,6 +276,54 @@ mod tests {
         assert_ne!(ContentCache::graphs_key("js", "b.js", b"const x = 1;"), key);
         assert_ne!(ContentCache::graphs_key("py", "a.js", b"const x = 1;"), key);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn generic_entries_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("strata-cache-gen-{}", std::process::id()));
+        let cache = ContentCache::open(&dir).unwrap();
+        assert!(cache.get_entry::<Vec<String>>("calls", "k1").is_none());
+        cache
+            .put_entry("calls", "k1", &vec!["a".to_string(), "b".to_string()])
+            .unwrap();
+        assert_eq!(
+            cache.get_entry::<Vec<String>>("calls", "k1").unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        // Wrong kind misses.
+        assert!(cache.get_entry::<Vec<String>>("graphs", "k1").is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tree_key_tracks_file_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata-cache-tree-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(src.join("node_modules")).unwrap();
+        fs::write(src.join("a.py"), "x = 1").unwrap();
+        fs::write(src.join("sub").join("b.py"), "y = 2").unwrap();
+        fs::write(src.join("ignored.txt"), "no").unwrap();
+        fs::write(src.join("node_modules").join("c.py"), "z = 3").unwrap();
+
+        let roots = vec![dir.clone()];
+        let key1 = ContentCache::tree_key("seed", &roots, &["py"]);
+        // Deterministic.
+        assert_eq!(ContentCache::tree_key("seed", &roots, &["py"]), key1);
+        // Content change invalidates.
+        fs::write(src.join("a.py"), "x = 2").unwrap();
+        assert_ne!(ContentCache::tree_key("seed", &roots, &["py"]), key1);
+        // Filtered-out files and pruned dirs do not affect the key.
+        fs::write(src.join("ignored.txt"), "changed").unwrap();
+        fs::write(src.join("node_modules").join("c.py"), "z = 4").unwrap();
+        let key2 = ContentCache::tree_key("seed", &roots, &["py"]);
+        fs::write(src.join("ignored.txt"), "changed again").unwrap();
+        assert_eq!(ContentCache::tree_key("seed", &roots, &["py"]), key2);
         fs::remove_dir_all(&dir).ok();
     }
 }

@@ -8,6 +8,7 @@ description = "Language frontends for Strata: syntax parsing and semantic extrac
 
 [dependencies]
 strata-core = { path = "../core" }
+serde = { version = "1.0", features = ["derive"] }
 tree-sitter = "0.25"
 tree-sitter-c = "0.24.2"
 tree-sitter-go = "0.25.0"

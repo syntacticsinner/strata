@@ -528,6 +528,7 @@ dependencies = [
 name = "strata-frontends"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "strata-core",
  "tree-sitter",
  "tree-sitter-c",

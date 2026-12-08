@@ -241,6 +241,17 @@ fn call_edge_columns(data: &str) -> (Option<String>, Option<String>) {
     (caller, callee)
 }
 
+/// Extract the normalized `function` column from a fact's JSON
+/// payload. Analysis facts (`reaching_definition`, `liveness`,
+/// `use_def_chain`, `available_variables`, `available_definitions`,
+/// `dead_store`, `constant_propagation`) all serialize a `function`
+/// field naming the analyzed function entity; other fact types return
+/// `None`.
+fn function_column(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    value["function"].as_str().map(str::to_string)
+}
+
 /// The fact store.
 pub struct FactStore {
     conn: Connection,
@@ -304,6 +315,26 @@ impl FactStore {
                 )?;
             }
         }
+        // Migrate stores created before the function column existed,
+        // then backfill it from the JSON payloads of analysis facts.
+        if !columns.iter().any(|c| c == "function") {
+            self.conn
+                .execute("ALTER TABLE facts ADD COLUMN function TEXT", [])?;
+            let mut stmt = self.conn.prepare("SELECT id, data FROM facts")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<SqliteResult<Vec<_>>>()?;
+            for (id, data) in rows {
+                if let Some(function) = function_column(&data) {
+                    self.conn.execute(
+                        "UPDATE facts SET function = ?2 WHERE id = ?1",
+                        params![id, function],
+                    )?;
+                }
+            }
+        }
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_fact_type ON facts(fact_type)",
             [],
@@ -320,6 +351,12 @@ impl FactStore {
             .execute("CREATE INDEX IF NOT EXISTS idx_caller ON facts(caller)", [])?;
         self.conn
             .execute("CREATE INDEX IF NOT EXISTS idx_callee ON facts(callee)", [])?;
+        // Backs per-function analysis-fact lookups
+        // (FactStore::facts_for_function; roadmap 2.3).
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_function ON facts(function)",
+            [],
+        )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_producer ON facts(producer)",
             [],
@@ -625,10 +662,11 @@ impl FactStore {
         } else {
             (None, None)
         };
+        let function = function_column(&data);
 
         self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 fact_type,
                 data,
@@ -639,6 +677,7 @@ impl FactStore {
                 variant,
                 caller,
                 callee,
+                function,
                 created_at,
             ],
         )?;
@@ -702,9 +741,10 @@ impl FactStore {
             } else {
                 (None, None)
             };
+            let function = function_column(&fact.data);
             self.conn.execute(
-                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     fact.fact_type,
                     fact.data,
@@ -715,6 +755,7 @@ impl FactStore {
                     variant,
                     caller,
                     callee,
+                    function,
                     created_at,
                 ],
             )?;
@@ -868,6 +909,44 @@ impl FactStore {
     /// [`Fact::CallEdge`] rows.
     pub fn callees_of(&self, entity: &str) -> SqliteResult<Vec<Fact>> {
         self.call_edges_where("caller = ?1", entity)
+    }
+
+    /// Facts of `fact_type` produced for `function` (the normalized
+    /// `function` column populated for analysis facts), across all
+    /// variants. Uses the `idx_function` index; returns an empty vec
+    /// for fact types that carry no function column.
+    pub fn facts_for_function(&self, fact_type: &str, function: &str) -> SqliteResult<Vec<Fact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data, source, producer, configuration, assumptions, variant
+             FROM facts
+             WHERE fact_type = ?1 AND function = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![fact_type, function], |row| {
+                let data: String = row.get(0)?;
+                let source: String = row.get(1)?;
+                let producer: String = row.get(2)?;
+                let configuration: Option<String> = row.get(3)?;
+                let assumptions_json: String = row.get(4)?;
+                let assumptions: Vec<String> =
+                    serde_json::from_str(&assumptions_json).unwrap_or_default();
+                Ok((
+                    data,
+                    Provenance {
+                        source,
+                        producer,
+                        configuration,
+                        assumptions,
+                    },
+                ))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(data, provenance)| {
+                Self::deserialize_fact(fact_type, &data, provenance)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+            })
+            .collect()
     }
 
     fn call_edges_where(&self, condition: &str, entity: &str) -> SqliteResult<Vec<Fact>> {
@@ -2517,5 +2596,122 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn indexes_and_queries_facts_by_function() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "rust-dataflow".to_string(),
+            configuration: None,
+            assumptions: vec![],
+        };
+        store
+            .insert(&Fact::ConstantPropagation {
+                analysis: "constant-propagation".to_string(),
+                function: "src/lib.rs::f".to_string(),
+                variable: "x".to_string(),
+                use_row: 3,
+                use_col: 5,
+                value: "42".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::ConstantPropagation {
+                analysis: "constant-propagation".to_string(),
+                function: "src/lib.rs::g".to_string(),
+                variable: "y".to_string(),
+                use_row: 9,
+                use_col: 1,
+                value: "true".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        // A non-analysis fact has no function column.
+        store
+            .insert(&Fact::Symbol {
+                id: "src/lib.rs::f".to_string(),
+                name: "f".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance,
+            })
+            .unwrap();
+
+        let facts = store
+            .facts_for_function("constant_propagation", "src/lib.rs::f")
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::ConstantPropagation {
+                variable, value, ..
+            } => {
+                assert_eq!(variable, "x");
+                assert_eq!(value, "42");
+            }
+            _ => panic!("expected constant_propagation fact"),
+        }
+        assert!(store
+            .facts_for_function("constant_propagation", "src/lib.rs::missing")
+            .unwrap()
+            .is_empty());
+        // Symbol facts carry no function column.
+        assert!(store
+            .facts_for_function("symbol", "src/lib.rs::f")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn migrates_and_backfills_function_column() {
+        // Pre-function-column schema, then reopen through
+        // FactStore::open to exercise the migration + backfill.
+        let path = std::env::temp_dir().join(format!(
+            "strata-facts-fn-migrate-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_type TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    configuration TEXT,
+                    assumptions TEXT,
+                    variant TEXT,
+                    caller TEXT,
+                    callee TEXT,
+                    created_at INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('constant_propagation', ?1, 'src/lib.rs', 'rust-dataflow', NULL, '[]', '{}', 0)",
+                params![serde_json::json!({
+                    "analysis": "constant-propagation",
+                    "function": "src/lib.rs::f",
+                    "variable": "x",
+                    "use": { "row": 1, "col": 2 },
+                    "value": "7"
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = FactStore::open(&path).unwrap();
+        let facts = store
+            .facts_for_function("constant_propagation", "src/lib.rs::f")
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        std::fs::remove_file(&path).ok();
     }
 }
