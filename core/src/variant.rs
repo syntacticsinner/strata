@@ -25,8 +25,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Configuration attributes under which a fact holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Variant {
     /// Target platform name or triple (e.g. `linux`, `windows`,
     /// `aarch64-apple-darwin`). `None` = any platform.
