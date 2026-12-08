@@ -32,9 +32,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::graph::Graph;
+use serde::Serialize;
 
 /// How a Make variable's value is evaluated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Flavor {
     /// `VAR = value` — expanded lazily at use site.
     Recursive,
@@ -47,7 +48,7 @@ pub enum Flavor {
 }
 
 /// A Make variable assignment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Variable {
     pub name: String,
     pub value: String,
@@ -55,7 +56,7 @@ pub struct Variable {
 }
 
 /// A build target: outputs, prerequisites, and recipe.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct BuildTarget {
     pub name: String,
     /// Raw prerequisite strings; expand via [`BuildModel::expand`].
@@ -66,7 +67,7 @@ pub struct BuildTarget {
 }
 
 /// Metadata for a generated artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GeneratedArtifact {
     /// Path of the generated file (relative to the Makefile directory).
     pub output_path: PathBuf,
@@ -82,7 +83,7 @@ pub struct GeneratedArtifact {
 }
 
 /// A parsed Makefile: variables plus targets.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildModel {
     /// Path of the Makefile this model was parsed from.
     pub makefile: PathBuf,
