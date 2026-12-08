@@ -195,6 +195,11 @@ impl GoFile {
         let comments = self.comments();
         let symbol_docs = attached_docs(&symbols, &comments);
         let file_doc = file_doc_text(&comments, is_doc_comment);
+        let mut extensions = std::collections::BTreeMap::new();
+        extensions.insert(
+            "go.parse_error".to_string(),
+            serde_json::json!(self.has_error()),
+        );
         SemanticFile {
             schema_version: SEMANTIC_SCHEMA_VERSION,
             language: Language::Go,
@@ -204,6 +209,7 @@ impl GoFile {
             comments,
             file_doc,
             symbol_docs,
+            extensions,
         }
     }
 

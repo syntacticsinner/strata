@@ -240,6 +240,11 @@ impl JsFile {
         let comments = self.comments();
         let symbol_docs = attached_docs(&symbols, &comments);
         let file_doc = file_doc_text(&comments, is_doc_comment);
+        let mut extensions = std::collections::BTreeMap::new();
+        extensions.insert(
+            "javascript.parse_error".to_string(),
+            serde_json::json!(self.has_error()),
+        );
         SemanticFile {
             schema_version: SEMANTIC_SCHEMA_VERSION,
             language: Language::JavaScript,
@@ -249,6 +254,7 @@ impl JsFile {
             comments,
             file_doc,
             symbol_docs,
+            extensions,
         }
     }
 
