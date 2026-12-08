@@ -29,10 +29,11 @@
 //!   either). `async` blocks lower to their own `<async@LINE:COL>`
 //!   graphs the same way. `async` closures share `closure_expression`
 //!   and lower to `<closure@LINE:COL>` graphs like plain closures;
-//!   nested
-//!   items lower to their own graphs via the top-level walk and bind
-//!   their names in the enclosing scope (`use` declarations bind no
-//!   modeled definition)
+//!   nested items lower to their own graphs via the top-level walk
+//!   and bind their names in the enclosing scope, and `use`
+//!   declarations bind
+//!   their imported names (leaf identifiers, `as` aliases, `self`
+//!   items; wildcards bind nothing)
 //! - `?` inside macro token trees is detected as an unparsed `"?"`
 //!   token and splits like a `try_expression` (all token-tree uses
 //!   stay in the pre-split block — uses after the `?` are not
@@ -81,7 +82,7 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; nested items lower to their own graphs while binding only their names in the enclosing scope (use declarations bind nothing)",
+    "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; nested items lower to their own graphs while binding only their names in the enclosing scope, and use declarations bind imported names (leaf/as-alias/self items; wildcards bind nothing)",
     "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target) and inside macro token trees (detected as unparsed `?` tokens; attribute `?` syntax skipped)",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
@@ -462,10 +463,24 @@ impl<'a> CfgBuilder<'a> {
 
     /// Nested items bind their name in the enclosing scope; the item
     /// bodies themselves lower to their own graphs via the top-level
-    /// walk in [`function_graphs_with_variants`]. `use` declarations,
-    /// `impl` blocks, `macro_rules!`, `extern crate`, and comments
-    /// bind no modeled definition.
+    /// walk in [`function_graphs_with_variants`]. `use` declarations
+    /// bind their imported names; `impl` blocks, `macro_rules!`, and
+    /// comments bind no modeled definition.
     fn gen_item(&mut self, node: Node) {
+        if node.kind() == "use_declaration" {
+            let mut names = Vec::new();
+            if let Some(arg) = node.child_by_field_name("argument") {
+                use_bound_names(arg, self.source, &mut names);
+            }
+            let defs: Vec<Definition> = names
+                .iter()
+                .map(|(name, pos)| self.def(name, *pos))
+                .collect();
+            if !defs.is_empty() {
+                self.emit(Statement { uses: vec![], defs });
+            }
+            return;
+        }
         let binds = matches!(
             node.kind(),
             "function_item"
@@ -1246,6 +1261,75 @@ fn value_expr(node: Node) -> Option<Node> {
     .then_some(n)
 }
 
+/// Names bound by a `use` declaration's argument tree: leaf
+/// identifiers, `as` aliases, and `self` items (which bind the
+/// enclosing path's last segment). Wildcards (`*`), `crate`/`self`/
+/// `super` path keywords, and `super` final segments bind nothing.
+fn use_bound_names(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(alias) = node.child_by_field_name("alias") {
+                out.push((node_text(&alias, source).to_string(), pos_of(&alias)));
+            }
+        }
+        "use_wildcard" | "crate" | "self" | "super" | "metavariable" => {}
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                use_bound_names(child, source, out);
+            }
+        }
+        "scoped_use_list" => {
+            // `path::{items}`: a `self` item binds the path's last
+            // segment (`use a::b::{self}` binds `b`).
+            let self_name = node
+                .child_by_field_name("path")
+                .and_then(|p| path_last_segment(p, source));
+            if let Some(list) = node.child_by_field_name("list") {
+                let mut cursor = list.walk();
+                for child in list.named_children(&mut cursor) {
+                    if child.kind() == "self" {
+                        if let Some(name) = &self_name {
+                            out.push((name.clone(), pos_of(&child)));
+                        }
+                    } else {
+                        use_bound_names(child, source, out);
+                    }
+                }
+            }
+        }
+        "scoped_identifier" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if name.kind() == "identifier" {
+                    out.push((node_text(&name, source).to_string(), pos_of(&name)));
+                }
+            }
+        }
+        "identifier" => {
+            out.push((node_text(&node, source).to_string(), pos_of(&node)));
+        }
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                use_bound_names(child, source, out);
+            }
+        }
+    }
+}
+
+/// Last segment name of a use path (`a::b::c` -> `c`, `a` -> `a`);
+/// `None` for `crate`/`self`/`super` roots.
+fn path_last_segment(node: Node, source: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(&node, source).to_string()),
+        "scoped_identifier" => node
+            .child_by_field_name("name")
+            .filter(|n| n.kind() == "identifier")
+            .map(|n| node_text(&n, source).to_string()),
+        _ => None,
+    }
+}
+
 fn is_item_or_comment(kind: &str) -> bool {
     kind.contains("comment")
         || matches!(
@@ -1801,6 +1885,32 @@ fn outer() {
         assert!(defs.contains(&"inner") && defs.contains(&"Local"));
         assert!(graphs.iter().any(|g| g.name == "inner"));
         assert_eq!(reaching_rows(outer, "inner", 4), vec![2]);
+    }
+
+    #[test]
+    fn use_declaration_binds_imported_names() {
+        let src = r#"
+fn f() {
+    use a::helper;
+    use b::{c as d, e::{self, f}, g::*};
+    helper();
+    d();
+    e();
+    f();
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // Leaf names, `as` aliases, and `self` items (binding the
+        // parent path's last segment) all bind; the `*` wildcard
+        // binds nothing.
+        for name in ["helper", "d", "e", "f"] {
+            assert!(all_defs(&g).contains(&name), "missing def {name}");
+        }
+        assert!(!all_defs(&g).contains(&"g"));
+        assert!(!all_defs(&g).contains(&"b"));
+        assert_eq!(reaching_rows(&g, "helper", 4), vec![2]);
+        assert_eq!(reaching_rows(&g, "e", 6), vec![3]);
     }
 
     #[test]
