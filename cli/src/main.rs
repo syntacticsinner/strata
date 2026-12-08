@@ -61,12 +61,12 @@ fn usage() -> ! {
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity>   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity (canonical id or ::suffix)");
-    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>]");
+    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
     eprintln!("  entities <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
-    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...");
+    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code");
     eprintln!("  diff <dir-a> <dir-b> [--json]   semantic diff between two project revisions");
     eprintln!("  export <facts.db>       print all stored facts as JSON");
@@ -1813,6 +1813,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut export_path: Option<String> = None;
+            let mut json = false;
             let mut definition_paths: Vec<PathBuf> = Vec::new();
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
@@ -1833,6 +1834,7 @@ fn main() -> ExitCode {
                         Some(p) => export_path = Some(p),
                         None => usage(),
                     },
+                    "--json" => json = true,
                     _ => usage(),
                 }
             }
@@ -1901,7 +1903,23 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            concepts::print_classifications(&classifications);
+            if json {
+                match concepts::export_entities(Path::new(&path), &definitions) {
+                    Ok(doc) => match serde_json::to_string_pretty(&doc) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => {
+                            eprintln!("error serializing entities: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("error exporting entities for {path}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                concepts::print_classifications(&classifications);
+            }
             ExitCode::SUCCESS
         }
         Some("query") => {
@@ -1910,6 +1928,7 @@ fn main() -> ExitCode {
             };
             let mut filter = strata_core::concepts::QueryFilter::default();
             let mut show_source = false;
+            let mut json = false;
             let mut definition_paths: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -1934,6 +1953,7 @@ fn main() -> ExitCode {
                         None => usage(),
                     },
                     "--show-source" => show_source = true,
+                    "--json" => json = true,
                     "--definitions" => match args.next() {
                         Some(p) => definition_paths.push(PathBuf::from(p)),
                         None => usage(),
@@ -1956,7 +1976,28 @@ fn main() -> ExitCode {
             }
             match concepts::query_repository(Path::new(&path), &filter, &definitions) {
                 Ok(results) => {
-                    concepts::print_query_results(&results, show_source);
+                    if json {
+                        let values: Vec<serde_json::Value> = results
+                            .iter()
+                            .map(|r| {
+                                serde_json::json!({
+                                    "classification": r.classification,
+                                    "location": r.location,
+                                    "source": r.source,
+                                })
+                            })
+                            .collect();
+                        let doc = serde_json::json!({ "results": values });
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing query results: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        concepts::print_query_results(&results, show_source);
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
