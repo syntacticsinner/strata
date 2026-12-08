@@ -453,6 +453,110 @@ fn function_column(data: &str) -> Option<String> {
     value["function"].as_str().map(str::to_string)
 }
 
+/// Column names of the `facts` table.
+fn fact_columns(conn: &Connection) -> SqliteResult<Vec<String>> {
+    conn.prepare("PRAGMA table_info(facts)")?
+        .query_map([], |row| row.get(1))?
+        .collect()
+}
+
+/// Add `column` to `facts` when missing. Migration steps use this so
+/// they stay idempotent for databases that predate `user_version`
+/// tracking (they report version 0 and re-run every step).
+fn add_column_if_missing(conn: &Connection, column: &str, decl: &str) -> SqliteResult<()> {
+    if !fact_columns(conn)?.iter().any(|c| c == column) {
+        conn.execute(&format!("ALTER TABLE facts ADD COLUMN {column} {decl}"), [])?;
+    }
+    Ok(())
+}
+
+/// Ordered schema migrations (planning 2E/E1). `PRAGMA user_version`
+/// records how many steps have been applied; databases created before
+/// version tracking report 0 and re-run every step, so each migration
+/// must be idempotent. Append new steps at the end — never reorder or
+/// edit applied ones.
+type Migration = fn(&Connection) -> SqliteResult<()>;
+
+const MIGRATIONS: &[Migration] = &[
+    add_variant_column,
+    add_evidence_envelope_columns,
+    add_call_edge_endpoint_columns,
+    add_function_column,
+];
+
+/// Migrate stores created before the variant column existed.
+fn add_variant_column(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_missing(conn, "variant", "TEXT")
+}
+
+/// Migrate stores created before the evidence-envelope columns
+/// (planning 2A / integration-contracts §2–3) existed. All are additive
+/// and nullable/defaulted so old rows read back with "unspecified"
+/// provenance.
+fn add_evidence_envelope_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, decl) in [
+        ("certainty", "TEXT"),
+        ("producer_version", "TEXT"),
+        ("revision", "TEXT"),
+        ("source_kind", "TEXT"),
+        ("derived_from", "TEXT"),
+        ("schema_version", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        add_column_if_missing(conn, column, decl)?;
+    }
+    Ok(())
+}
+
+/// Migrate stores created before the call-edge endpoint columns
+/// existed, then backfill them from the JSON payloads.
+fn add_call_edge_endpoint_columns(conn: &Connection) -> SqliteResult<()> {
+    let columns = fact_columns(conn)?;
+    if columns.iter().any(|c| c == "caller") {
+        return Ok(());
+    }
+    conn.execute("ALTER TABLE facts ADD COLUMN caller TEXT", [])?;
+    conn.execute("ALTER TABLE facts ADD COLUMN callee TEXT", [])?;
+    let mut stmt = conn.prepare("SELECT id, data FROM facts WHERE fact_type = 'call_edge'")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<SqliteResult<Vec<_>>>()?;
+    for (id, data) in rows {
+        let (caller, callee) = call_edge_columns(&data);
+        conn.execute(
+            "UPDATE facts SET caller = ?2, callee = ?3 WHERE id = ?1",
+            params![id, caller, callee],
+        )?;
+    }
+    Ok(())
+}
+
+/// Migrate stores created before the function column existed, then
+/// backfill it from the JSON payloads of analysis facts.
+fn add_function_column(conn: &Connection) -> SqliteResult<()> {
+    let columns = fact_columns(conn)?;
+    if columns.iter().any(|c| c == "function") {
+        return Ok(());
+    }
+    conn.execute("ALTER TABLE facts ADD COLUMN function TEXT", [])?;
+    let mut stmt = conn.prepare("SELECT id, data FROM facts")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<SqliteResult<Vec<_>>>()?;
+    for (id, data) in rows {
+        if let Some(function) = function_column(&data) {
+            conn.execute(
+                "UPDATE facts SET function = ?2 WHERE id = ?1",
+                params![id, function],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// The fact store.
 pub struct FactStore {
     conn: Connection,
@@ -479,80 +583,20 @@ impl FactStore {
                 configuration TEXT,
                 assumptions TEXT,
                 variant TEXT,
+                certainty TEXT,
+                producer_version TEXT,
+                revision TEXT,
+                source_kind TEXT,
+                derived_from TEXT,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                caller TEXT,
+                callee TEXT,
+                function TEXT,
                 created_at INTEGER NOT NULL
             )",
             [],
         )?;
-        // Migrate stores created before the variant column existed.
-        let columns: Vec<String> = self
-            .conn
-            .prepare("PRAGMA table_info(facts)")?
-            .query_map([], |row| row.get(1))?
-            .collect::<SqliteResult<Vec<_>>>()?;
-        if !columns.iter().any(|c| c == "variant") {
-            self.conn
-                .execute("ALTER TABLE facts ADD COLUMN variant TEXT", [])?;
-        }
-        // Migrate stores created before the evidence-envelope columns
-        // (planning 2A / integration-contracts §2–3) existed. All are
-        // additive and nullable/defaulted so old rows read back with
-        // "unspecified" provenance.
-        for (column, decl) in [
-            ("certainty", "TEXT"),
-            ("producer_version", "TEXT"),
-            ("revision", "TEXT"),
-            ("source_kind", "TEXT"),
-            ("derived_from", "TEXT"),
-            ("schema_version", "INTEGER NOT NULL DEFAULT 1"),
-        ] {
-            if !columns.iter().any(|c| c == column) {
-                self.conn
-                    .execute(&format!("ALTER TABLE facts ADD COLUMN {column} {decl}"), [])?;
-            }
-        }
-        // Migrate stores created before the call-edge endpoint columns
-        // existed, then backfill them from the JSON payloads.
-        if !columns.iter().any(|c| c == "caller") {
-            self.conn
-                .execute("ALTER TABLE facts ADD COLUMN caller TEXT", [])?;
-            self.conn
-                .execute("ALTER TABLE facts ADD COLUMN callee TEXT", [])?;
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, data FROM facts WHERE fact_type = 'call_edge'")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<SqliteResult<Vec<_>>>()?;
-            for (id, data) in rows {
-                let (caller, callee) = call_edge_columns(&data);
-                self.conn.execute(
-                    "UPDATE facts SET caller = ?2, callee = ?3 WHERE id = ?1",
-                    params![id, caller, callee],
-                )?;
-            }
-        }
-        // Migrate stores created before the function column existed,
-        // then backfill it from the JSON payloads of analysis facts.
-        if !columns.iter().any(|c| c == "function") {
-            self.conn
-                .execute("ALTER TABLE facts ADD COLUMN function TEXT", [])?;
-            let mut stmt = self.conn.prepare("SELECT id, data FROM facts")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<SqliteResult<Vec<_>>>()?;
-            for (id, data) in rows {
-                if let Some(function) = function_column(&data) {
-                    self.conn.execute(
-                        "UPDATE facts SET function = ?2 WHERE id = ?1",
-                        params![id, function],
-                    )?;
-                }
-            }
-        }
+        self.run_migrations()?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_fact_type ON facts(fact_type)",
             [],
@@ -594,6 +638,26 @@ impl FactStore {
             "CREATE INDEX IF NOT EXISTS idx_variant ON facts(variant)",
             [],
         )?;
+        Ok(())
+    }
+
+    /// Apply pending schema migrations and record the schema version in
+    /// `PRAGMA user_version`. Databases that predate version tracking
+    /// report 0 and re-run every step; each [`MIGRATIONS`] entry is
+    /// idempotent so this is safe. A database stamped with a newer
+    /// version than this build knows is left untouched.
+    fn run_migrations(&self) -> SqliteResult<()> {
+        let current: u32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current as usize >= MIGRATIONS.len() {
+            return Ok(());
+        }
+        for migration in MIGRATIONS.iter().skip(current as usize) {
+            migration(&self.conn)?;
+        }
+        self.conn
+            .execute(&format!("PRAGMA user_version = {}", MIGRATIONS.len()), [])?;
         Ok(())
     }
 
@@ -2814,6 +2878,18 @@ mod tests {
         let re = dst.export_facts().unwrap();
         assert_eq!(re.len(), exported.len());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stamps_user_version_after_migrations() {
+        let store = temp_store();
+        let version: u32 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version as usize, MIGRATIONS.len());
+        // Reopening is a no-op: the stamped version short-circuits.
+        drop(store);
     }
 
     #[test]
