@@ -11,7 +11,7 @@ This document describes the concept system for representing higher-level roles, 
 - `evaluate` / `classify`: deterministic evaluation producing `Classification`s with `match` / `candidate` / `rejected` verdicts and full evidence (matched, absent, and counterevidence items)
 - `builtin_definitions()`: the `data-transformer` v3 concept
 - `EntityLocation`/`SourceRange` on profiles plus `query`/`QueryFilter`: concept-to-code navigation returning classifications joined with source locations and evidence
-- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>]` and `strata query <dir>` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go call-graph evidence
+- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>]` and `strata query <dir>` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go/C/JavaScript call-graph evidence
 
 Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery, versioned/evolvable definition storage with migration tests, and module/class entity coverage.
 

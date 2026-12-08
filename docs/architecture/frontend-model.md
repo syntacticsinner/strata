@@ -1,12 +1,12 @@
 # Frontend Model
 
-This document describes the language frontend architecture. The tier model is implemented for Rust, Python, Go, and C; deeper tiers and compiler integrations remain **proposed**.
+This document describes the language frontend architecture. The tier model is implemented for Rust, Python, Go, C, and JavaScript; deeper tiers and compiler integrations remain **proposed**.
 
 ## Overview
 
 Strata's frontends are responsible for extracting facts from source code and build systems. A key insight is that broad language coverage and deep language understanding are different goals. The architecture supports both through a tiered model.
 
-**Current implementation:** `strata-frontends` implements tree-sitter frontends for Rust, Python, Go, and C. Each exposes Tier 1 syntax/comment extraction, Tier 2 symbol/import/call-site extraction, and lowers into `core::semantic_model::SemanticFile`. Rust, Python, Go, and C also have documented Tier 3-lite project/call-graph resolution (`RustProject`, `PythonProject`, `GoProject`, `CProject`) and CFG lowering for the shared data-flow analyses. Type information, build-variant-aware semantics, and Tier 4+ remain proposed.
+**Current implementation:** `strata-frontends` implements tree-sitter frontends for Rust, Python, Go, C, and JavaScript. Each exposes Tier 1 syntax/comment extraction, Tier 2 symbol/import/call-site extraction, and lowers into `core::semantic_model::SemanticFile`. Rust, Python, Go, C, and JavaScript also have documented Tier 3-lite project/call-graph resolution (`RustProject`, `PythonProject`, `GoProject`, `CProject`, `JsProject`) and CFG lowering for the shared data-flow analyses. Type information, build-variant-aware semantics, and Tier 4+ remain proposed.
 
 ## Tiered frontend model
 
@@ -274,7 +274,7 @@ Each language frontend should have a test suite including:
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint. Partial implementation exists (Rust, Python, Go, and C frontends); most of this document remains proposed.
+This document is based on the accompanying technical blueprint. Partial implementation exists (Rust, Python, Go, C, and JavaScript frontends); most of this document remains proposed.
 
 ## Last updated
 
