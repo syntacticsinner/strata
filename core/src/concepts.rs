@@ -144,22 +144,24 @@ impl EntityProfile {
 
 /// An executable evidence check evaluated against an [`EntityProfile`].
 ///
-/// `Any` predicates take owned vectors because definitions are built in
-/// code; recursive `Any` nesting is allowed but kept shallow in practice.
+/// `Any` predicates take owned vectors and all pattern payloads are owned
+/// strings because definitions can be built in code or parsed from
+/// versioned definition files (`core::concept_file`); recursive `Any`
+/// nesting is allowed but kept shallow in practice.
 #[derive(Debug, Clone)]
 pub enum Predicate {
     /// Entity kind matches (e.g. `KindIs("function")`).
-    KindIs(&'static str),
+    KindIs(String),
     /// Language name contains the substring (case-insensitive).
-    LanguageContains(&'static str),
+    LanguageContains(String),
     /// Entity name contains the substring (case-insensitive).
-    NameContains(&'static str),
+    NameContains(String),
     /// Documentation text contains the substring (case-insensitive).
-    DocContains(&'static str),
+    DocContains(String),
     /// Source text contains the substring (case-insensitive).
-    SourceContains(&'static str),
+    SourceContains(String),
     /// Entity declares a symbol of this kind (`symbol_kinds` membership).
-    HasSymbolKind(&'static str),
+    HasSymbolKind(String),
     /// Entity is associated with at least one build stage.
     InBuildStage,
     /// Entity's stages transitively depend on at least one other target.
@@ -167,20 +169,20 @@ pub enum Predicate {
     /// At least one other target transitively depends on entity's stages.
     StageRequiredByAny,
     /// Entity's stages depend on a target whose name contains `pattern`.
-    StageDependsOn(&'static str),
+    StageDependsOn(String),
     /// A target whose name contains `pattern` transitively depends on
     /// entity's stages.
-    StageRequiredBy(&'static str),
+    StageRequiredBy(String),
     /// Entity is a generated artifact.
     Generated,
     /// Entity is a pipeline entry point.
     EntryPoint,
     /// Entity calls a function whose entity name contains `pattern`
     /// (case-insensitive). Requires call-graph evidence in the profile.
-    Calls(&'static str),
+    Calls(String),
     /// Entity is called by a function whose entity name contains
     /// `pattern` (case-insensitive). Requires call-graph evidence.
-    CalledBy(&'static str),
+    CalledBy(String),
     /// At least one sub-predicate matches.
     Any(Vec<Predicate>),
 }
@@ -191,7 +193,7 @@ impl Predicate {
     pub fn evaluate(&self, profile: &EntityProfile) -> (bool, String) {
         match self {
             Predicate::KindIs(kind) => (
-                profile.entity.kind.as_str() == *kind,
+                profile.entity.kind.as_str() == kind.as_str(),
                 format!("entity kind is \"{kind}\""),
             ),
             Predicate::LanguageContains(pat) => (
@@ -214,6 +216,7 @@ impl Predicate {
                 profile.symbol_kinds.iter().any(|k| k == kind),
                 format!("declares a \"{kind}\" symbol"),
             ),
+
             Predicate::InBuildStage => (
                 !profile.stages.is_empty(),
                 "participates in a build stage".to_string(),
@@ -341,17 +344,19 @@ pub struct Classification {
 
 /// An executable concept definition.
 ///
-/// This is the v1 in-code representation. `docs/architecture/concepts.md`
-/// lists additional fields (relationships to other concepts, scope and
-/// configuration, human confirmation, evolvable test suites) that are not
-/// yet modeled; see the module docs and roadmap item 1.8 notes.
+/// Definitions are built in code ([`builtin_definitions`]) or parsed from
+/// versioned TOML files by [`crate::concept_file`]. `docs/architecture/
+/// concepts.md` lists additional fields (relationships to other concepts,
+/// scope and configuration, human confirmation, evolvable test suites)
+/// that are not yet modeled; see the module docs and roadmap item 1.8
+/// notes.
 #[derive(Debug, Clone)]
 pub struct ConceptDefinition {
     pub name: String,
     pub version: u32,
     /// Entity kinds this concept applies to (matched against
     /// [`EntityKind::as_str`]). Entities of other kinds are not classified.
-    pub applies_to: Vec<&'static str>,
+    pub applies_to: Vec<String>,
     /// Predicates that must all match for any non-rejected verdict.
     pub required: Vec<Predicate>,
     /// Predicates that strengthen the classification when matched.
@@ -371,7 +376,11 @@ pub struct ConceptDefinition {
 /// Returns `None` when the entity kind is outside `applies_to` — such
 /// entities are not classified at all rather than reported as rejected.
 pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Classification> {
-    if !def.applies_to.contains(&profile.entity.kind.as_str()) {
+    if !def
+        .applies_to
+        .iter()
+        .any(|k| k.as_str() == profile.entity.kind.as_str())
+    {
         return None;
     }
 
@@ -542,27 +551,27 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
     vec![ConceptDefinition {
         name: "data-transformer".to_string(),
         version: 3,
-        applies_to: vec!["file", "function"],
+        applies_to: vec!["file".to_string(), "function".to_string()],
         required: vec![
             Predicate::Any(vec![
-                Predicate::KindIs("function"),
-                Predicate::HasSymbolKind("function"),
+                Predicate::KindIs("function".to_string()),
+                Predicate::HasSymbolKind("function".to_string()),
             ]),
             Predicate::Any(vec![
-                Predicate::NameContains("transform"),
-                Predicate::NameContains("convert"),
-                Predicate::NameContains("format"),
-                Predicate::NameContains("summar"),
-                Predicate::NameContains("report"),
-                Predicate::NameContains("normaliz"),
-                Predicate::NameContains("encod"),
-                Predicate::NameContains("decod"),
-                Predicate::DocContains("transform"),
-                Predicate::DocContains("convert"),
-                Predicate::DocContains("format"),
-                Predicate::DocContains("summar"),
-                Predicate::DocContains("report"),
-                Predicate::DocContains("normaliz"),
+                Predicate::NameContains("transform".to_string()),
+                Predicate::NameContains("convert".to_string()),
+                Predicate::NameContains("format".to_string()),
+                Predicate::NameContains("summar".to_string()),
+                Predicate::NameContains("report".to_string()),
+                Predicate::NameContains("normaliz".to_string()),
+                Predicate::NameContains("encod".to_string()),
+                Predicate::NameContains("decod".to_string()),
+                Predicate::DocContains("transform".to_string()),
+                Predicate::DocContains("convert".to_string()),
+                Predicate::DocContains("format".to_string()),
+                Predicate::DocContains("summar".to_string()),
+                Predicate::DocContains("report".to_string()),
+                Predicate::DocContains("normaliz".to_string()),
             ]),
         ],
         supporting: vec![
@@ -570,54 +579,54 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
             Predicate::StageDependsOnAny,
             Predicate::StageRequiredByAny,
             Predicate::Any(vec![
-                Predicate::SourceContains("parse"),
-                Predicate::SourceContains("split"),
-                Predicate::SourceContains("json"),
-                Predicate::SourceContains("loads"),
-                Predicate::SourceContains("stdin"),
-                Predicate::SourceContains("open"),
-                Predicate::SourceContains("input"),
+                Predicate::SourceContains("parse".to_string()),
+                Predicate::SourceContains("split".to_string()),
+                Predicate::SourceContains("json".to_string()),
+                Predicate::SourceContains("loads".to_string()),
+                Predicate::SourceContains("stdin".to_string()),
+                Predicate::SourceContains("open".to_string()),
+                Predicate::SourceContains("input".to_string()),
             ]),
             Predicate::Any(vec![
-                Predicate::SourceContains("print"),
-                Predicate::SourceContains("write"),
-                Predicate::SourceContains("format!"),
-                Predicate::SourceContains("writeln"),
-                Predicate::SourceContains("dump"),
-                Predicate::SourceContains("emit"),
-                Predicate::SourceContains("to_string"),
-                Predicate::SourceContains("output"),
+                Predicate::SourceContains("print".to_string()),
+                Predicate::SourceContains("write".to_string()),
+                Predicate::SourceContains("format!".to_string()),
+                Predicate::SourceContains("writeln".to_string()),
+                Predicate::SourceContains("dump".to_string()),
+                Predicate::SourceContains("emit".to_string()),
+                Predicate::SourceContains("to_string".to_string()),
+                Predicate::SourceContains("output".to_string()),
             ]),
             // Call-graph evidence: the entity calls a parse/format/emit
             // style helper (resolved edges from the Rust and Python call
             // graphs; unresolved calls provide no evidence).
             Predicate::Any(vec![
-                Predicate::Calls("format"),
-                Predicate::Calls("parse"),
-                Predicate::Calls("convert"),
-                Predicate::Calls("transform"),
-                Predicate::Calls("emit"),
-                Predicate::Calls("write"),
-                Predicate::Calls("load"),
-                Predicate::Calls("read"),
+                Predicate::Calls("format".to_string()),
+                Predicate::Calls("parse".to_string()),
+                Predicate::Calls("convert".to_string()),
+                Predicate::Calls("transform".to_string()),
+                Predicate::Calls("emit".to_string()),
+                Predicate::Calls("write".to_string()),
+                Predicate::Calls("load".to_string()),
+                Predicate::Calls("read".to_string()),
             ]),
             // Reverse call-graph evidence: the entity is invoked by a
             // pipeline/report/entry-point driver, suggesting it is a
             // pipeline stage helper rather than a leaf utility.
             Predicate::Any(vec![
-                Predicate::CalledBy("report"),
-                Predicate::CalledBy("pipeline"),
-                Predicate::CalledBy("driver"),
-                Predicate::CalledBy("main"),
-                Predicate::CalledBy("entry"),
+                Predicate::CalledBy("report".to_string()),
+                Predicate::CalledBy("pipeline".to_string()),
+                Predicate::CalledBy("driver".to_string()),
+                Predicate::CalledBy("main".to_string()),
+                Predicate::CalledBy("entry".to_string()),
             ]),
         ],
         counterevidence: vec![Predicate::Any(vec![
-            Predicate::SourceContains("#[test]"),
-            Predicate::SourceContains("#[cfg(test)]"),
-            Predicate::SourceContains("def test_"),
-            Predicate::SourceContains("import unittest"),
-            Predicate::SourceContains("mod tests"),
+            Predicate::SourceContains("#[test]".to_string()),
+            Predicate::SourceContains("#[cfg(test)]".to_string()),
+            Predicate::SourceContains("def test_".to_string()),
+            Predicate::SourceContains("import unittest".to_string()),
+            Predicate::SourceContains("mod tests".to_string()),
         ])],
         min_supporting: 2,
         source_links: vec!["docs/architecture/concepts.md".to_string()],
@@ -670,9 +679,9 @@ mod tests {
     #[test]
     fn predicate_matching_is_case_insensitive() {
         let p = transformer_profile();
-        let (m, _) = Predicate::NameContains("TRANSFORM").evaluate(&p);
+        let (m, _) = Predicate::NameContains("TRANSFORM".to_string()).evaluate(&p);
         assert!(m);
-        let (m, _) = Predicate::DocContains("json line").evaluate(&p);
+        let (m, _) = Predicate::DocContains("json line".to_string()).evaluate(&p);
         assert!(m);
     }
 
@@ -680,17 +689,17 @@ mod tests {
     fn called_by_matches_caller_entity_names() {
         let mut p = transformer_profile();
         p.called_by = vec!["Greeter::report".to_string()];
-        let (m, desc) = Predicate::CalledBy("report").evaluate(&p);
+        let (m, desc) = Predicate::CalledBy("report".to_string()).evaluate(&p);
         assert!(m);
         assert!(desc.contains("report"));
 
         // Case-insensitive and matches any caller in the set.
-        let (m, _) = Predicate::CalledBy("GREETER").evaluate(&p);
+        let (m, _) = Predicate::CalledBy("GREETER".to_string()).evaluate(&p);
         assert!(m);
 
         // No call-graph evidence -> no match.
         let p2 = transformer_profile();
-        let (m, _) = Predicate::CalledBy("report").evaluate(&p2);
+        let (m, _) = Predicate::CalledBy("report".to_string()).evaluate(&p2);
         assert!(!m);
     }
 
@@ -698,8 +707,8 @@ mod tests {
     fn any_predicate_reports_matched_alternative() {
         let p = transformer_profile();
         let pred = Predicate::Any(vec![
-            Predicate::NameContains("nonexistent"),
-            Predicate::NameContains("transform"),
+            Predicate::NameContains("nonexistent".to_string()),
+            Predicate::NameContains("transform".to_string()),
         ]);
         let (m, desc) = pred.evaluate(&p);
         assert!(m);
@@ -771,9 +780,17 @@ mod tests {
         p.depends_on = vec!["transform".to_string(), "build".to_string()];
         p.required_by = vec!["all".to_string()];
         assert!(Predicate::InBuildStage.evaluate(&p).0);
-        assert!(Predicate::StageDependsOn("transform").evaluate(&p).0);
-        assert!(Predicate::StageRequiredBy("all").evaluate(&p).0);
-        assert!(!Predicate::StageDependsOn("codegen").evaluate(&p).0);
+        assert!(
+            Predicate::StageDependsOn("transform".to_string())
+                .evaluate(&p)
+                .0
+        );
+        assert!(Predicate::StageRequiredBy("all".to_string()).evaluate(&p).0);
+        assert!(
+            !Predicate::StageDependsOn("codegen".to_string())
+                .evaluate(&p)
+                .0
+        );
     }
 
     #[test]
@@ -831,7 +848,7 @@ mod tests {
             ConceptDefinition {
                 name: "a".to_string(),
                 version: 1,
-                applies_to: vec!["function"],
+                applies_to: vec!["function".to_string()],
                 required: vec![],
                 supporting: vec![],
                 counterevidence: vec![],
@@ -842,7 +859,7 @@ mod tests {
             ConceptDefinition {
                 name: "b".to_string(),
                 version: 1,
-                applies_to: vec!["function"],
+                applies_to: vec!["function".to_string()],
                 required: vec![],
                 supporting: vec![],
                 counterevidence: vec![],

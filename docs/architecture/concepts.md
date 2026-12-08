@@ -11,9 +11,10 @@ This document describes the concept system for representing higher-level roles, 
 - `evaluate` / `classify`: deterministic evaluation producing `Classification`s with `match` / `candidate` / `rejected` verdicts and full evidence (matched, absent, and counterevidence items)
 - `builtin_definitions()`: the `data-transformer` v3 concept
 - `EntityLocation`/`SourceRange` on profiles plus `query`/`QueryFilter`: concept-to-code navigation returning classifications joined with source locations and evidence
-- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>]` and `strata query <dir>` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go/C/JavaScript call-graph evidence
+- `core::concept_file`: versioned TOML concept definition files — `name`/`version`/`applies_to`/`min_supporting` plus `op`-tagged predicate tables mapping 1:1 onto `Predicate`; loaded via `--definitions <file-or-dir>` on `strata concepts`/`strata query`, composed additively with builtins (duplicate names are errors), with the definition path recorded in fact provenance
+- Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>] [--definitions <path>]...` and `strata query <dir> [--definitions <path>]...` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go/C/JavaScript call-graph evidence
 
-Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery, versioned/evolvable definition storage with migration tests, and module/class entity coverage.
+Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery and per-concept test suites, `strata.toml`-declared concept paths, builtin override/disable, `strata diff` participation for file-defined concepts, and module/class entity coverage. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
 ## Overview
 
@@ -164,7 +165,7 @@ If a human corrects a high-level classification, the system could use that corre
 
 ## Evidence basis
 
-Based on the accompanying technical blueprint. The "Implemented subset" section reflects `core::concepts` and `strata concepts` as of 2026-12-06; everything else remains proposed.
+Based on the accompanying technical blueprint. The "Implemented subset" section reflects `core::concepts`, `core::concept_file`, and `strata concepts`/`strata query` as of 2026-12-08; everything else remains proposed.
 
 ## Last updated
 

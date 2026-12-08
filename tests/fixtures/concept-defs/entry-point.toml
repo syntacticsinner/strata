@@ -1,0 +1,25 @@
+# Test fixture: a file-defined concept for `strata concepts --definitions`.
+# Classifies pipeline entry points (functions named `main` flagged as
+# entry points) that are not test code.
+name = "pipeline-entry"
+version = 1
+applies_to = ["function"]
+min_supporting = 1
+
+[[required]]
+op = "kind_is"
+kind = "function"
+
+[[supporting]]
+op = "entry_point"
+
+[[supporting]]
+op = "name_contains"
+pattern = "main"
+
+[[counterevidence]]
+op = "any"
+predicates = [
+  { op = "source_contains", pattern = "#[test]" },
+  { op = "source_contains", pattern = "def test_" },
+]

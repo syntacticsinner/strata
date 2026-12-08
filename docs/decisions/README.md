@@ -52,6 +52,7 @@ Each decision record should contain:
 | [`per-project-config-file.md`](per-project-config-file.md) | Accepted | 2026-12-06 | Per-project `strata.toml` configuration file |
 | [`python-variant-agnostic.md`](python-variant-agnostic.md) | Accepted | 2026-12-07 | Python facts remain agnostically variant-tagged |
 | [`nested-strata-config.md`](nested-strata-config.md) | Accepted | 2026-12-07 | Per-directory nested `strata.toml` configs |
+| [`concept-definition-files.md`](concept-definition-files.md) | Accepted | 2026-12-08 | Versioned TOML concept definition files |
 
 ## Creating a decision record
 

@@ -75,7 +75,9 @@ fn vertical_slice_pipeline_end_to_end() {
     );
 
     // 6. Concepts: classification produces all three verdicts.
-    let (classifications, _) = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, _) =
+        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
+            .unwrap();
     let verdicts: Vec<Verdict> = classifications.iter().map(|c| c.verdict).collect();
     assert!(verdicts.contains(&Verdict::Match));
     assert!(verdicts.contains(&Verdict::Candidate));
@@ -89,6 +91,7 @@ fn vertical_slice_pipeline_end_to_end() {
             verdict: Some(Verdict::Match),
             entity_kind: Some("function".to_string()),
         },
+        &strata_core::concepts::builtin_definitions(),
     )
     .unwrap();
     assert_eq!(hits.len(), 2);
@@ -109,7 +112,9 @@ fn vertical_slice_pipeline_end_to_end() {
 
 #[test]
 fn concept_verdicts_cover_positive_negative_and_ambiguous() {
-    let (classifications, _) = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, _) =
+        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
+            .unwrap();
     let by_id = |id: &str| {
         classifications
             .iter()
@@ -140,7 +145,9 @@ fn fact_store_persists_pipeline_outputs() {
     let store = FactStore::open(Path::new(":memory:")).unwrap();
 
     // Persist real classifications from the fixture.
-    let (classifications, entity_variants) = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, entity_variants) =
+        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
+            .unwrap();
     assert!(!classifications.is_empty());
     concepts::store_classifications(
         &store,
@@ -164,7 +171,9 @@ fn fact_store_persists_pipeline_outputs() {
 #[test]
 fn concept_facts_replace_on_rerun() {
     let store = FactStore::open(Path::new(":memory:")).unwrap();
-    let (classifications, entity_variants) = concepts::classify_repository(&vs()).unwrap();
+    let (classifications, entity_variants) =
+        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
+            .unwrap();
 
     concepts::store_classifications(
         &store,
@@ -193,7 +202,9 @@ fn concept_facts_replace_on_rerun() {
 
     // A different repository scope coexists: its facts are not invalidated.
     let other = fixture("vertical-slice-r2");
-    let (other_cs, other_ev) = concepts::classify_repository(&other).unwrap();
+    let (other_cs, other_ev) =
+        concepts::classify_repository(&other, &strata_core::concepts::builtin_definitions())
+            .unwrap();
     concepts::store_classifications(
         &store,
         &other_cs,
@@ -299,7 +310,9 @@ fn c_frontend_fixture_end_to_end() {
     assert_eq!(main_fn.signature, "int (void)");
 
     // Concepts/diff consume the canonical semantic model for C files.
-    let (classifications, _) = concepts::classify_repository(&root).unwrap();
+    let (classifications, _) =
+        concepts::classify_repository(&root, &strata_core::concepts::builtin_definitions())
+            .unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:src/main.c::main"));
@@ -468,7 +481,8 @@ fn js_dataflow_and_concepts_cover_fixture() {
     // Concepts classify JS file and function entities, with call
     // evidence flowing from the JsProject call graph.
     let dir = fixture("js-sample");
-    let (classifications, _) = concepts::classify_repository(&dir).unwrap();
+    let (classifications, _) =
+        concepts::classify_repository(&dir, &strata_core::concepts::builtin_definitions()).unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:main.js::main"));
@@ -541,4 +555,55 @@ fn available_expressions_reports_recomputations() {
     assert!(blocks
         .iter()
         .any(|b| b.recomputed.iter().any(|r| r.expr.to_string() == "x + y")));
+}
+
+#[test]
+fn file_defined_concepts_classify_entities() {
+    // `--definitions` loads versioned TOML concept files alongside the
+    // built-in catalog (roadmap 2.7 / concepts.md "versioned definition
+    // storage").
+    let defs = concepts::load_definitions(&[fixture("concept-defs")]).unwrap();
+    assert!(defs.iter().any(|d| d.name == "pipeline-entry"));
+    // Builtins are still present.
+    assert!(defs.iter().any(|d| d.name == "data-transformer"));
+
+    let (classifications, _) = concepts::classify_repository(&vs(), &defs).unwrap();
+    let entry = classifications
+        .iter()
+        .find(|c| c.concept == "pipeline-entry" && c.entity.id == "function:app/src/main.rs::main")
+        .expect("pipeline-entry classification for main.rs::main");
+    assert_eq!(entry.verdict, Verdict::Match);
+    // The definition file path is recorded in provenance assumptions.
+    assert!(entry
+        .provenance
+        .assumptions
+        .iter()
+        .any(|a| a.contains("entry-point.toml")));
+
+    // A non-entry function satisfies the required predicate but lacks
+    // supporting evidence, so it is only a candidate.
+    let helper = classifications
+        .iter()
+        .find(|c| {
+            c.concept == "pipeline-entry"
+                && c.entity.id == "function:app/src/lib.rs::transform_record"
+        })
+        .expect("pipeline-entry classification for transform_record");
+    assert_eq!(helper.verdict, Verdict::Candidate);
+}
+
+#[test]
+fn duplicate_concept_names_are_rejected() {
+    // A file redefining a built-in concept name is an error, not a
+    // silent override.
+    let dir = std::env::temp_dir().join(format!("strata-dup-concept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("dup.toml"),
+        "name = \"data-transformer\"\napplies_to=[\"file\"]\nmin_supporting=0\n",
+    )
+    .unwrap();
+    let err = concepts::load_definitions(std::slice::from_ref(&dir)).unwrap_err();
+    assert!(err.to_string().contains("data-transformer"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
