@@ -14,10 +14,11 @@
 //! formatting-only edits stay invisible (see
 //! `docs/development/implementation-roadmap.md` 1.10).
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// A declared symbol at one revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SymbolRecord {
     /// Stable identity, e.g. `app/src/lib.rs::function:transform_record`.
     pub id: String,
@@ -38,7 +39,7 @@ pub struct SymbolRecord {
 }
 
 /// A build target at one revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TargetRecord {
     pub name: String,
     /// Expanded prerequisites.
@@ -49,7 +50,7 @@ pub struct TargetRecord {
 }
 
 /// A generated artifact at one revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArtifactRecord {
     pub output_path: String,
     pub generator: String,
@@ -58,7 +59,7 @@ pub struct ArtifactRecord {
 }
 
 /// A concept classification at one revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClassificationRecord {
     pub entity_id: String,
     pub concept: String,
@@ -67,7 +68,7 @@ pub struct ClassificationRecord {
 }
 
 /// The discovered project config (`strata.toml`) at one revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigRecord {
     /// Config file path relative to the scanned root when possible.
     pub path: String,
@@ -136,7 +137,7 @@ impl ConfigRecord {
 }
 
 /// The semantic content of one project revision.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SemanticSnapshot {
     pub symbols: Vec<SymbolRecord>,
     pub targets: Vec<TargetRecord>,
@@ -147,7 +148,8 @@ pub struct SemanticSnapshot {
 }
 
 /// What kind of change was observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChangeKind {
     Added,
     Removed,
@@ -165,7 +167,7 @@ impl ChangeKind {
 }
 
 /// One semantic change between two revisions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     pub kind: ChangeKind,
     /// Domain: "symbol" | "build-target" | "generated-artifact" | "classification".
@@ -177,7 +179,7 @@ pub struct Change {
 }
 
 /// Aggregate counts for reporting.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct DiffSummary {
     pub added: usize,
     pub removed: usize,
@@ -185,7 +187,7 @@ pub struct DiffSummary {
 }
 
 /// The result of comparing two snapshots.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SemanticDiff {
     pub changes: Vec<Change>,
     pub summary: DiffSummary,
