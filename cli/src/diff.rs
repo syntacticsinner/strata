@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use strata_core::build::BuildModel;
 use strata_core::diff::{
@@ -47,6 +47,19 @@ fn symbol_entity_id(file: &str, sym: &SemanticSymbol) -> String {
 
 /// Build a semantic snapshot of the repository at `root`.
 pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
+    snapshot_repository_with_definitions(root, &[])
+}
+
+/// Build a semantic snapshot using the repository's configured concept
+/// definitions (`strata.toml [concepts] paths`) plus any `extra_paths`
+/// `.toml` files or directories. Definition loading failures fall back
+/// to the built-in catalog so a revision that drops its definition
+/// files still diffs (its file-defined classifications simply disappear,
+/// which is itself a reported change).
+pub fn snapshot_repository_with_definitions(
+    root: &Path,
+    extra_paths: &[PathBuf],
+) -> io::Result<SemanticSnapshot> {
     let ctx = load_context(root)?;
     let mut snap = SemanticSnapshot::default();
 
@@ -86,11 +99,17 @@ pub fn snapshot_repository(root: &Path) -> io::Result<SemanticSnapshot> {
     }
 
     // Concept classifications (entity -> verdict per concept), reusing the
-    // profiles built for this snapshot's context.
+    // profiles built for this snapshot's context. File-defined concepts
+    // participate via the revision's own `[concepts] paths` plus any
+    // caller-supplied definition paths (2F/F7).
     let profiles = build_profiles(&ctx);
-    for c in
-        strata_core::concepts::classify(&strata_core::concepts::builtin_definitions(), &profiles)
-    {
+    let mut definition_paths: Vec<PathBuf> = extra_paths.to_vec();
+    if let Some(cfg) = &ctx.config {
+        definition_paths.extend(cfg.concept_definition_paths());
+    }
+    let definitions = crate::concepts::load_definitions(&definition_paths)
+        .unwrap_or_else(|_| strata_core::concepts::builtin_definitions());
+    for c in strata_core::concepts::classify(&definitions, &profiles) {
         snap.classifications.push(ClassificationRecord {
             entity_id: c.entity.id,
             concept: c.concept,
@@ -138,8 +157,19 @@ fn collect_build_entities(model: &BuildModel, snap: &mut SemanticSnapshot) {
 
 /// Diff two directories and return the semantic diff.
 pub fn diff_directories(before: &Path, after: &Path) -> io::Result<SemanticDiff> {
-    let before_snap = snapshot_repository(before)?;
-    let after_snap = snapshot_repository(after)?;
+    diff_directories_with_definitions(before, after, &[])
+}
+
+/// Diff two directories, applying `extra_paths` concept definition files
+/// or directories to both snapshots (in addition to each revision's own
+/// `[concepts] paths`).
+pub fn diff_directories_with_definitions(
+    before: &Path,
+    after: &Path,
+    extra_paths: &[PathBuf],
+) -> io::Result<SemanticDiff> {
+    let before_snap = snapshot_repository_with_definitions(before, extra_paths)?;
+    let after_snap = snapshot_repository_with_definitions(after, extra_paths)?;
     Ok(strata_core::diff::diff_snapshots(&before_snap, &after_snap))
 }
 
@@ -288,6 +318,45 @@ mod tests {
             .changes
             .iter()
             .any(|c| { c.domain == "classification" && c.id.contains("transform_records") }));
+    }
+
+    #[test]
+    fn diff_includes_file_defined_concepts() {
+        // 2F/F7: a revision's `[concepts] paths` definitions classify
+        // entities in its snapshot; removing them surfaces as removed
+        // classification records.
+        let base =
+            std::env::temp_dir().join(format!("strata-diff-concepts-{}", std::process::id()));
+        let a = base.join("a");
+        let b = base.join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("defs")).unwrap();
+            std::fs::write(d.join("main.rs"), "fn main() {}\nfn helper() {}\n").unwrap();
+        }
+        let entry_toml = "name = \"pipeline-entry\"\nversion = 1\napplies_to = [\"function\"]\nmin_supporting = 1\n\n[[required]]\nop = \"kind_is\"\nkind = \"function\"\n\n[[supporting]]\nop = \"entry_point\"\n\n[[supporting]]\nop = \"name_contains\"\npattern = \"main\"\n";
+        std::fs::write(
+            a.join("strata.toml"),
+            "schema_version = 1\n\n[concepts]\npaths = [\"defs\"]\n",
+        )
+        .unwrap();
+        std::fs::write(a.join("defs").join("entry.toml"), entry_toml).unwrap();
+        std::fs::write(b.join("strata.toml"), "schema_version = 1\n").unwrap();
+
+        // Revision `a` classifies main under pipeline-entry; `b` does not.
+        let snap_a = snapshot_repository(&a).unwrap();
+        assert!(snap_a
+            .classifications
+            .iter()
+            .any(|c| c.concept == "pipeline-entry" && c.entity_id.contains("::main")));
+
+        let diff = diff_directories(&a, &b).unwrap();
+        assert!(diff.changes.iter().any(|c| {
+            c.domain == "classification"
+                && c.kind == ChangeKind::Removed
+                && c.id.starts_with("pipeline-entry:")
+        }));
+
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

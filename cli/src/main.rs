@@ -68,7 +68,7 @@ fn usage() -> ! {
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code");
-    eprintln!("  diff <dir-a> <dir-b> [--json]   semantic diff between two project revisions");
+    eprintln!("  diff <dir-a> <dir-b> [--json] [--definitions <path>]...   semantic diff between two project revisions");
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
@@ -2033,9 +2033,14 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut json = false;
-            for arg in args.by_ref() {
+            let mut definition_paths: Vec<PathBuf> = Vec::new();
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--json" => json = true,
+                    "--definitions" => match args.next() {
+                        Some(p) => definition_paths.push(PathBuf::from(p)),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -2044,7 +2049,11 @@ fn main() -> ExitCode {
             {
                 return ExitCode::SUCCESS;
             }
-            match diff::diff_directories(Path::new(&a), Path::new(&b)) {
+            match diff::diff_directories_with_definitions(
+                Path::new(&a),
+                Path::new(&b),
+                &definition_paths,
+            ) {
                 Ok(d) => {
                     if json {
                         let doc = serde_json::json!({
