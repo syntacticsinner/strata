@@ -2699,7 +2699,20 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                    let req = plugin::request(&command, &input);
+                    let context = plugin::PluginContext {
+                        project_root: std::env::current_dir()
+                            .ok()
+                            .map(|p| p.display().to_string()),
+                        entity: None,
+                        variant: serde_json::to_value(configured_variant(Path::new("."))).ok(),
+                        analysis_profile: None,
+                        supported_payloads: plugin::SUPPORTED_PAYLOADS
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        trust_level: Some(manifest.trust),
+                    };
+                    let req = plugin::request_with_context(&command, &input, context);
                     match plugin::run_plugin(&manifest, Path::new(&dir), &req, timeout) {
                         Ok(output) => {
                             println!(

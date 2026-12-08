@@ -65,6 +65,12 @@ pub struct PluginManifest {
     /// against the request payload and the response `output`.
     #[serde(default)]
     pub commands: BTreeMap<String, CommandSpec>,
+    /// Trust level declared by the plugin author (roadmap 2G/G4).
+    /// Defaults to `trusted-local`; `sandbox-required` and
+    /// `remote-untrusted` plugins are refused at run time because the
+    /// host provides no sandbox yet.
+    #[serde(default)]
+    pub trust: PluginTrust,
 }
 
 /// Per-command specification in `plugin.toml` (`[commands.<name>]`).
@@ -220,6 +226,9 @@ pub enum PluginError {
     Timeout,
     /// Plugin exited non-zero or produced no valid response.
     Failed { code: Option<i32>, stderr: String },
+    /// Plugin refused by trust policy (roadmap 2G/G4): it declared a
+    /// trust level the host cannot satisfy.
+    Trust(String),
 }
 
 impl fmt::Display for PluginError {
@@ -233,6 +242,7 @@ impl fmt::Display for PluginError {
                 Some(c) => write!(f, "plugin exited with code {c}: {stderr}"),
                 None => write!(f, "plugin failed: {stderr}"),
             },
+            PluginError::Trust(m) => write!(f, "plugin refused by trust policy: {m}"),
         }
     }
 }
@@ -321,6 +331,61 @@ pub fn discover_plugins(dir: &Path) -> std::io::Result<Vec<PluginEntry>> {
     Ok(entries)
 }
 
+/// Trust level governing whether the host may execute a plugin
+/// (roadmap 2G/G4; `docs/research/plugin-and-build-sandboxing.md`).
+/// Protocol v1 only provides process isolation for `trusted-local`
+/// plugins — it is not a security boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginTrust {
+    /// First-party or user-installed local executables the user already
+    /// trusts; run directly as child processes.
+    #[default]
+    TrustedLocal,
+    /// Requires a sandbox (e.g. WASM) the host does not yet provide;
+    /// execution is refused until one exists.
+    SandboxRequired,
+    /// Downloaded or remote code; always refused — remote plugins are
+    /// not accepted until sandboxing exists.
+    RemoteUntrusted,
+}
+
+/// Payload schema versions the host can produce for plugins
+/// (`strata plugin run --input` documents). Advertised in every
+/// request context so plugins can negotiate (roadmap 2G/G3).
+pub const SUPPORTED_PAYLOADS: &[&str] = &[
+    "strata-entities/1",
+    "strata-facts/1",
+    "strata-semantic-file/1",
+];
+
+/// Optional host context attached to a [`PluginRequest`] (roadmap
+/// 2G/G3). All fields are optional; the whole object is omitted from
+/// the wire format when unset so protocol-v1 consumers that ignore
+/// unknown fields are unaffected.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PluginContext {
+    /// Absolute project root the invocation targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    /// Selected entity or query the plugin should focus on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Build variant/configuration the invocation targets (the
+    /// serialized `core::variant::Variant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<serde_json::Value>,
+    /// Named analysis profile requested by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_profile: Option<String>,
+    /// Payload schema versions the host can produce/consume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_payloads: Vec<String>,
+    /// Trust level the host assigned this plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_level: Option<PluginTrust>,
+}
+
 /// A protocol-v1 request sent to a plugin.
 #[derive(Serialize)]
 pub struct PluginRequest<'a> {
@@ -330,6 +395,9 @@ pub struct PluginRequest<'a> {
     pub command: &'a str,
     /// Opaque JSON input owned by the command.
     pub input: &'a serde_json::Value,
+    /// Optional host context (roadmap 2G/G3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<PluginContext>,
 }
 
 /// A protocol-v1 response received from a plugin.
@@ -347,12 +415,27 @@ pub struct PluginResponse {
     pub error: Option<String>,
 }
 
-/// Build a request for `command`.
+/// Build a request for `command` with no host context.
 pub fn request<'a>(command: &'a str, input: &'a serde_json::Value) -> PluginRequest<'a> {
     PluginRequest {
         protocol: PROTOCOL_VERSION,
         command,
         input,
+        context: None,
+    }
+}
+
+/// Build a request for `command` carrying `context` (roadmap 2G/G3).
+pub fn request_with_context<'a>(
+    command: &'a str,
+    input: &'a serde_json::Value,
+    context: PluginContext,
+) -> PluginRequest<'a> {
+    PluginRequest {
+        protocol: PROTOCOL_VERSION,
+        command,
+        input,
+        context: Some(context),
     }
 }
 
@@ -374,6 +457,24 @@ pub fn run_plugin(
             "command '{}' not in manifest capabilities",
             req.command
         )));
+    }
+    // Trust policy (roadmap 2G/G4): only trusted-local plugins run.
+    // sandbox-required needs a sandbox the host lacks; remote-untrusted
+    // is never accepted until sandboxing exists.
+    match manifest.trust {
+        PluginTrust::TrustedLocal => {}
+        PluginTrust::SandboxRequired => {
+            return Err(PluginError::Trust(format!(
+                "plugin '{}' requires a sandbox the host does not provide",
+                manifest.name
+            )));
+        }
+        PluginTrust::RemoteUntrusted => {
+            return Err(PluginError::Trust(format!(
+                "plugin '{}' is remote-untrusted; remote plugins are not accepted",
+                manifest.name
+            )));
+        }
     }
     let spec = manifest.commands.get(req.command);
     if let Some(schema) = spec.and_then(|s| s.input.as_ref()) {
@@ -492,6 +593,7 @@ mod tests {
             description: None,
             capabilities: vec!["ping".to_string()],
             commands: BTreeMap::new(),
+            trust: PluginTrust::TrustedLocal,
         }
     }
 
@@ -593,6 +695,70 @@ mod tests {
             Err(PluginError::Failed { code, .. }) => assert_eq!(code, Some(3)),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manifest_parses_trust_level() {
+        let dir = temp_dir("manifest_parses_trust_level");
+        let path = dir.join(MANIFEST_FILE);
+        std::fs::write(
+            &path,
+            "name = \"p\"\nversion = \"1\"\ncommand = [\"true\"]\ntrust = \"sandbox-required\"\n",
+        )
+        .unwrap();
+        let m = parse_manifest(&path).unwrap();
+        assert_eq!(m.trust, PluginTrust::SandboxRequired);
+    }
+
+    #[test]
+    fn run_plugin_refuses_sandbox_required() {
+        let dir = temp_dir("run_plugin_refuses_sandbox_required");
+        let mut m = manifest(&["true"]);
+        m.trust = PluginTrust::SandboxRequired;
+        let input = serde_json::json!({});
+        let req = request("ping", &input);
+        assert!(matches!(
+            run_plugin(&m, &dir, &req, Duration::from_secs(1)),
+            Err(PluginError::Trust(_))
+        ));
+    }
+
+    #[test]
+    fn run_plugin_refuses_remote_untrusted() {
+        let dir = temp_dir("run_plugin_refuses_remote_untrusted");
+        let mut m = manifest(&["true"]);
+        m.trust = PluginTrust::RemoteUntrusted;
+        let input = serde_json::json!({});
+        let req = request("ping", &input);
+        assert!(matches!(
+            run_plugin(&m, &dir, &req, Duration::from_secs(1)),
+            Err(PluginError::Trust(_))
+        ));
+    }
+
+    #[test]
+    fn request_serializes_context() {
+        let input = serde_json::json!({});
+        let ctx = PluginContext {
+            project_root: Some("/repo".to_string()),
+            entity: Some("file:a.rs#f".to_string()),
+            variant: Some(serde_json::json!({"platform": "linux"})),
+            analysis_profile: Some("default".to_string()),
+            supported_payloads: SUPPORTED_PAYLOADS.iter().map(|s| s.to_string()).collect(),
+            trust_level: Some(PluginTrust::TrustedLocal),
+        };
+        let req = request_with_context("ping", &input, ctx);
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["protocol"], serde_json::json!(PROTOCOL_VERSION));
+        assert_eq!(v["context"]["project_root"], "/repo");
+        assert_eq!(v["context"]["trust_level"], "trusted-local");
+        assert!(v["context"]["supported_payloads"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("strata-entities/1")));
+        // No context -> the field is omitted entirely.
+        let bare = serde_json::to_value(request("ping", &input)).unwrap();
+        assert!(bare.get("context").is_none());
     }
 
     #[test]

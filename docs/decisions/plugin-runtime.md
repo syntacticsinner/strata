@@ -45,8 +45,16 @@ capabilities = ["ping", "echo"]      # commands the plugin claims to support
 Request (single JSON object on stdin):
 
 ```json
-{"protocol": 1, "command": "ping", "input": {}}
+{"protocol": 1, "command": "ping", "input": {},
+ "context": {"project_root": "/repo", "trust_level": "trusted-local",
+             "supported_payloads": ["strata-entities/1", "..."]}}
 ```
+
+`context` (added 2026-12-08, roadmap 2G/G3) is optional host metadata:
+`project_root`, `entity`, `variant`, `analysis_profile`,
+`supported_payloads`, and `trust_level`. It is omitted entirely when
+unset, so protocol-v1 consumers that ignore unknown fields are
+unaffected.
 
 Response (single JSON object on stdout):
 
@@ -77,6 +85,13 @@ Rules:
   subset of `capabilities` when `capabilities` is non-empty.
 - Exactly one request and one response per invocation; no streaming in
   v1.
+- Trust levels (added 2026-12-08, roadmap 2G/G4): manifests may declare
+  `trust = "trusted-local" | "sandbox-required" | "remote-untrusted"`
+  (default `trusted-local`). Only `trusted-local` plugins execute;
+  `sandbox-required` and `remote-untrusted` are refused with a trust
+  error because the host provides process isolation only — no sandbox.
+  Remote plugins are not accepted until sandboxing exists
+  (see `docs/research/plugin-and-build-sandboxing.md`).
 
 ### Host guarantees (v1)
 
@@ -171,4 +186,4 @@ drill-down).
 
 ## Last updated
 
-2026-12-08 (strata-entities/1 payload format + classify-report example)
+2026-12-08 (request context + trust levels; strata-entities/1 payload format + classify-report example)
