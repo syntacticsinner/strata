@@ -58,8 +58,9 @@ fn usage() -> ! {
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity>   print stored callers of an entity");
     eprintln!("  callees <facts.db> <entity>   print stored callees of an entity");
-    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]...");
+    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
+    eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code");
     eprintln!("  diff <dir-a> <dir-b>   semantic diff between two project revisions");
@@ -1529,6 +1530,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut db_path: Option<String> = None;
+            let mut export_path: Option<String> = None;
             let mut definition_paths: Vec<PathBuf> = Vec::new();
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
@@ -1543,6 +1545,10 @@ fn main() -> ExitCode {
                     },
                     "--definitions" => match args.next() {
                         Some(p) => definition_paths.push(PathBuf::from(p)),
+                        None => usage(),
+                    },
+                    "--export" => match args.next() {
+                        Some(p) => export_path = Some(p),
                         None => usage(),
                     },
                     _ => usage(),
@@ -1585,6 +1591,27 @@ fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("error opening fact store {p}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if let Some(p) = &export_path {
+                match concepts::export_entities(Path::new(&path), &definitions) {
+                    Ok(doc) => match serde_json::to_string_pretty(&doc) {
+                        Ok(json) => {
+                            if let Err(e) = fs::write(p, format!("{json}\n")) {
+                                eprintln!("error writing {p}: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                            eprintln!("entities exported to {p}");
+                        }
+                        Err(e) => {
+                            eprintln!("error serializing entities: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("error exporting entities for {path}: {e}");
                         return ExitCode::FAILURE;
                     }
                 }

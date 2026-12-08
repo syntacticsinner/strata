@@ -29,17 +29,19 @@
 //!   `file_doc` collects all doc comments in the file; Python additionally
 //!   prepends the module docstring (computed by the frontend).
 
+use serde::{Deserialize, Serialize};
+
 use crate::scan::Language;
 
 /// A source position: zero-based row/column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub row: usize,
     pub column: usize,
 }
 
 /// A half-open source range `[start, end)` in bytes and rows/columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextRange {
     pub start_byte: usize,
     pub end_byte: usize,
@@ -50,7 +52,8 @@ pub struct TextRange {
 }
 
 /// Kind of a declared symbol, generalized across languages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SymbolKind {
     Function,
     Struct,
@@ -90,7 +93,7 @@ impl SymbolKind {
 }
 
 /// A symbol declaration found in a source file (Tier 2 output).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub kind: SymbolKind,
@@ -105,7 +108,7 @@ pub struct Symbol {
 }
 
 /// How a call's callee was written at the call site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Callee {
     /// `name(...)`, `a::b::name(...)`, or `a.b.c(...)` — a path or plain
     /// identifier.
@@ -115,7 +118,7 @@ pub enum Callee {
 }
 
 /// One call expression found inside a function body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallSite {
     pub callee: Callee,
     /// Source range of the whole call expression.
@@ -124,7 +127,7 @@ pub struct CallSite {
 
 /// Calls found within one function (free function, method, or nested
 /// function).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionCalls {
     /// Function name as written (not qualified by class/impl type).
     pub name: String,
@@ -139,7 +142,7 @@ pub struct FunctionCalls {
 }
 
 /// A comment extracted from source (Tier 1 output).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub range: TextRange,
     /// Raw comment text including the comment marker(s).
@@ -147,7 +150,7 @@ pub struct Comment {
 }
 
 /// One imported member in an [`Import`]'s `names` list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedName {
     /// Name as written at the import site.
     pub name: String,
@@ -162,7 +165,7 @@ pub struct ImportedName {
 /// whole-path binding rename (`import a.b as x`, Go `f "path"`); `names`
 /// carries `from`/`use {..}` member imports; `wildcard` marks star/glob
 /// forms.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Import {
     /// Module/package path as written (`a.b`, `example.com/mod/pkg`,
     /// `crate::x`). Empty for relative imports with no module part
@@ -183,7 +186,7 @@ pub struct Import {
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticFile {
     /// Language of the parsed file.
     pub language: Language,

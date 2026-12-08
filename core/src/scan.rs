@@ -10,12 +10,14 @@ use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
+use serde::{Deserialize, Serialize};
 
 /// Programming or file language detected from a file's extension.
 ///
 /// `Unknown` is used for files with no recognized extension; such files are
 /// still inventoried so the scan remains complete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
     Python,

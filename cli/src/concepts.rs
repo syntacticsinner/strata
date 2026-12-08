@@ -643,6 +643,25 @@ pub fn classify_repository(
     Ok((classifications, variants))
 }
 
+/// Serialize a repository's entity profiles and classifications as the
+/// `strata-entities/1` JSON document. This is the payload format plugins
+/// and external tools consume (e.g. via `strata concepts --export` then
+/// `strata plugin run ... --input`); see
+/// `docs/decisions/plugin-runtime.md`.
+pub fn export_entities(
+    root: &Path,
+    definitions: &[ConceptDefinition],
+) -> io::Result<serde_json::Value> {
+    let ctx = load_context(root)?;
+    let profiles = build_profiles(&ctx);
+    let classifications = concepts::classify(definitions, &profiles);
+    Ok(serde_json::json!({
+        "schema": "strata-entities/1",
+        "profiles": profiles,
+        "classifications": classifications,
+    }))
+}
+
 /// Per-entity [`Variant`]s for `concept_classification` facts, keyed by
 /// entity id (`file:{rel}` / `function:{rel}::{name}[#{row}]`).
 ///

@@ -12,6 +12,8 @@
 //! The CLI (`strata concepts`) currently populates profiles from scanned
 //! files, the Rust/Python frontends, and the Makefile build model.
 
+use serde::{Deserialize, Serialize};
+
 use crate::fact_store::Provenance;
 
 /// Producer name recorded in the provenance of `concept_classification`
@@ -21,7 +23,8 @@ use crate::fact_store::Provenance;
 pub const PRODUCER: &str = "concept-engine";
 
 /// Kind of entity a concept can apply to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntityKind {
     #[default]
     File,
@@ -45,7 +48,7 @@ impl EntityKind {
 }
 
 /// Stable identity of a classified entity.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityRef {
     pub kind: EntityKind,
     /// Unique within a run, e.g. `file:app/src/lib.rs` or
@@ -56,7 +59,7 @@ pub struct EntityRef {
 }
 
 /// A source range within a file (zero-based rows/columns).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRange {
     pub start_row: usize,
     pub start_col: usize,
@@ -65,7 +68,7 @@ pub struct SourceRange {
 }
 
 /// Where an entity lives in source, for concept-to-code navigation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityLocation {
     /// Repo-relative file path (`/` separators).
     pub file: String,
@@ -87,7 +90,7 @@ impl EntityLocation {
 ///
 /// All matching predicates are substring checks; callers should normalize
 /// what they put here (paths use `/` separators relative to the repo root).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EntityProfile {
     pub entity: EntityRef,
     /// Language display name (e.g. "Rust"), if known.
@@ -283,7 +286,8 @@ impl Predicate {
 }
 
 /// Classification confidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// All required evidence present, enough supporting evidence, no
     /// counterevidence.
@@ -305,7 +309,7 @@ impl Verdict {
 }
 
 /// One piece of evaluated evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceItem {
     /// Human-readable description of the predicate that was checked.
     pub description: String,
@@ -314,7 +318,7 @@ pub struct EvidenceItem {
 }
 
 /// The result of applying a [`ConceptDefinition`] to an [`EntityProfile`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Classification {
     pub entity: EntityRef,
     pub concept: String,

@@ -12,11 +12,13 @@
 use rusqlite::{params, Connection, Result as SqliteResult};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::dataflow::{Expr, ExprRecompute};
 use crate::variant::Variant;
 
 /// Provenance information for a fact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     /// Source file or origin (e.g., file path, build system).
     pub source: String,
