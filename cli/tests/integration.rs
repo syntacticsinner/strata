@@ -680,3 +680,58 @@ fn entities_export_round_trips_and_feeds_plugin() {
         serde_json::json!("app/src/lib.rs")
     );
 }
+
+#[test]
+fn package_json_fixture_models_workspace_and_bins() {
+    // `strata package` parses the npm build model: metadata, scripts,
+    // dependency sections, workspace resolution, and bin entries
+    // (roadmap 2.4).
+    let root = fixture("package-json-sample");
+    let model = strata_core::package_json::parse_package_json(&root.join("package.json")).unwrap();
+    assert_eq!(model.name.as_deref(), Some("strata-fixture-monorepo"));
+    assert!(model.private);
+    assert_eq!(model.module_type.as_deref(), Some("module"));
+    assert_eq!(model.scripts.len(), 3);
+    assert_eq!(
+        model
+            .dependencies_of(strata_core::package_json::DepKind::Dev)
+            .count(),
+        2
+    );
+    assert_eq!(model.engines.len(), 2);
+
+    // Workspaces resolve to the three member dirs with package.json.
+    assert_eq!(model.workspaces, vec!["packages/*".to_string()]);
+    assert_eq!(model.workspace_dirs.len(), 3);
+    assert!(model
+        .workspace_dirs
+        .iter()
+        .any(|d| d.ends_with("packages/app")));
+
+    // Member manifests parse independently; bin string/object forms
+    // and dependency sections are all captured.
+    let app = strata_core::package_json::parse_package_json(&root.join("packages/app")).unwrap();
+    assert_eq!(
+        app.bin.get("fixture-app").map(String::as_str),
+        Some("./bin/app.js")
+    );
+    assert_eq!(
+        app.dependencies_of(strata_core::package_json::DepKind::Normal)
+            .count(),
+        2
+    );
+    assert!(!app.has_exports);
+    let lib = strata_core::package_json::parse_package_json(&root.join("packages/lib")).unwrap();
+    assert!(lib.has_exports);
+    let tool = strata_core::package_json::parse_package_json(&root.join("packages/tool")).unwrap();
+    // String bin binds the unscoped package name.
+    assert_eq!(
+        tool.bin.get("fixture-tool").map(String::as_str),
+        Some("./cli.js")
+    );
+    assert_eq!(
+        tool.dependencies_of(strata_core::package_json::DepKind::Peer)
+            .count(),
+        1
+    );
+}

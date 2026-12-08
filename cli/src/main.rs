@@ -11,7 +11,7 @@ use strata_core::dataflow::{
 };
 use strata_core::fact_store::{DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, cargo, cmake, config, meson, plugin, scan, versions};
+use strata_core::{build, cargo, cmake, config, meson, package_json, plugin, scan, versions};
 use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
@@ -44,6 +44,7 @@ fn usage() -> ! {
     eprintln!("  cargo <manifest.toml>      parse a Cargo manifest and print the build model");
     eprintln!("  cmake <CMakeLists.txt>     parse a CMakeLists.txt and print the build model");
     eprintln!("  meson <meson.build>       parse a meson.build and print the build model");
+    eprintln!("  package <package.json|dir>  parse an npm package.json and print the build model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  generated <makefile>     parse a Makefile and print generated artifacts");
@@ -635,6 +636,98 @@ fn main() -> ExitCode {
                         for (k, v) in &model.default_options {
                             println!("  {k} = {v}");
                         }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("package") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            if args.next().is_some() {
+                usage();
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            match package_json::parse_package_json(Path::new(&path)) {
+                Ok(model) => {
+                    println!("manifest {}", model.manifest.display());
+                    match (&model.name, &model.version) {
+                        (Some(n), Some(v)) => println!("package {n} v{v}"),
+                        (Some(n), None) => println!("package {n}"),
+                        (None, _) => println!("(no name field)"),
+                    }
+                    if model.private {
+                        println!("private");
+                    }
+                    if let Some(t) = &model.module_type {
+                        println!("type {t}");
+                    }
+                    if let Some(d) = &model.description {
+                        println!("description {d}");
+                    }
+                    if let Some(l) = &model.license {
+                        println!("license {l}");
+                    }
+                    for (label, entry) in [
+                        ("main", &model.main),
+                        ("module", &model.module),
+                        ("types", &model.types),
+                    ] {
+                        if let Some(e) = entry {
+                            println!("{label} {e}");
+                        }
+                    }
+                    if !model.bin.is_empty() {
+                        println!("{} bin entries", model.bin.len());
+                        for (name, target) in &model.bin {
+                            println!("  {name} -> {target}");
+                        }
+                    }
+                    println!("{} scripts", model.scripts.len());
+                    for (name, cmd) in &model.scripts {
+                        println!("  {name}: {cmd}");
+                    }
+                    for kind in [
+                        package_json::DepKind::Normal,
+                        package_json::DepKind::Dev,
+                        package_json::DepKind::Peer,
+                        package_json::DepKind::Optional,
+                    ] {
+                        let deps: Vec<_> = model.dependencies_of(kind).collect();
+                        if deps.is_empty() {
+                            continue;
+                        }
+                        println!("{} {}", deps.len(), kind.name());
+                        for d in deps {
+                            println!("  {:<28} {}", d.name, d.spec);
+                        }
+                    }
+                    if !model.workspaces.is_empty() {
+                        println!(
+                            "{} workspaces: {}",
+                            model.workspaces.len(),
+                            model.workspaces.join(", ")
+                        );
+                        for d in &model.workspace_dirs {
+                            println!("  resolved: {}", d.display());
+                        }
+                    }
+                    if !model.engines.is_empty() {
+                        println!("{} engines", model.engines.len());
+                        for (name, range) in &model.engines {
+                            println!("  {name} {range}");
+                        }
+                    }
+                    if model.has_exports {
+                        println!("exports field present (unmodeled)");
                     }
                     ExitCode::SUCCESS
                 }

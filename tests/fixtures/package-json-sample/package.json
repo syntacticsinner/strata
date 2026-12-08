@@ -1,0 +1,21 @@
+{
+  "name": "strata-fixture-monorepo",
+  "version": "0.4.2",
+  "private": true,
+  "description": "Fixture for the package.json build-model parser",
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "test": "node --test",
+    "lint": "eslint ."
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  },
+  "devDependencies": {
+    "eslint": "^8.57.0",
+    "typescript": "~5.3.0"
+  }
+}

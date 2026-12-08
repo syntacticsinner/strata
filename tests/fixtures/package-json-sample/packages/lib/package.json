@@ -1,0 +1,11 @@
+{
+  "name": "@fixture/lib",
+  "version": "0.1.0",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "build": "node build.js"
+  }
+}
