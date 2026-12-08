@@ -11,8 +11,8 @@
 //!   stage evidence until build-system frontends improve.
 //! - Python module docstrings are extracted with a small heuristic; other
 //!   docstring forms are not yet modeled.
-//! - Only file and function entities are produced; modules and classes are
-//!   not yet classified.
+//! - File, function, module, and type-container entities are produced;
+//!   finer-grained kinds (consts, aliases, etc.) are not yet classified.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -460,52 +460,51 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             }),
         });
 
-        // Function entities for parsed languages.
+        // Function, module, and type-container entities for parsed
+        // languages (planning 2F/F1). Other symbol kinds (consts,
+        // imports-as-symbols, etc.) stay file-level evidence only.
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for (sym_idx, sym) in sf
             .symbols
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.kind == SymbolKind::Function)
+            .filter(|(_, s)| is_entity_symbol(s.kind))
         {
-            let base_id = EntityKey::function(&rel, &sym.name).to_string();
-            let count = seen.entry(base_id.clone()).or_insert(0);
-            *count += 1;
-            let id = if *count == 1 {
-                base_id
-            } else {
-                EntityKey::function(&rel, &sym.name)
-                    .with_disambiguator(sym.range.start_row.to_string())
-                    .to_string()
-            };
+            let id = symbol_entity_id(&rel, sym, &mut seen);
 
-            let fn_doc = sf
+            let sym_doc = sf
                 .symbol_docs
                 .get(sym_idx)
                 .cloned()
                 .flatten()
                 .unwrap_or_else(|| file_doc.clone());
-            let fn_source = source
+            let sym_source = source
                 .get(sym.range.start_byte..sym.range.end_byte)
                 .unwrap_or("")
                 .to_string();
-            let fn_ev = call_evidence.get(&(rel.clone(), sym.name.clone()));
+            // Call evidence is keyed by function name; only function
+            // entities carry it (module/class call aggregation is a
+            // possible later refinement).
+            let is_function = sym.kind == SymbolKind::Function;
+            let fn_ev = is_function
+                .then(|| call_evidence.get(&(rel.clone(), sym.name.clone())))
+                .flatten();
 
             profiles.push(EntityProfile {
                 entity: EntityRef {
-                    kind: EntityKind::Function,
+                    kind: profile_entity_kind(sym.kind),
                     id,
                     name: sym.name.clone(),
                 },
                 language: Some(file.language.name().to_string()),
-                doc: fn_doc,
-                source: fn_source,
-                symbol_kinds: vec!["function".to_string()],
+                doc: sym_doc,
+                source: sym_source,
+                symbol_kinds: vec![sym.kind.name().to_string()],
                 stages: stages.clone(),
                 depends_on: depends_on.clone(),
                 required_by: required_by.clone(),
                 generated,
-                entry_point: entry_point && sym.name == "main",
+                entry_point: is_function && entry_point && sym.name == "main",
                 calls: fn_ev
                     .map(|e| e.calls.iter().cloned().collect())
                     .unwrap_or_default(),
@@ -666,7 +665,7 @@ pub fn export_entities(
 }
 
 /// Per-entity [`Variant`]s for `concept_classification` facts, keyed by
-/// canonical entity id (`file:{rel}` / `function:{rel}::{name}[#{row}]`,
+/// canonical entity id (`file:{rel}` / `{kind}:{rel}::{name}[#{row}]`,
 /// per `core::entity`).
 ///
 /// Go entities carry the file's `//go:build`/filename variant; Rust
@@ -691,7 +690,10 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
                     continue;
                 }
                 out.insert(EntityKey::file(rel).to_string(), v.clone());
-                for_each_function_entity(rel, &f.symbols(), |id, _| {
+                // Go's file-level build variant applies to every entity
+                // in the file (functions, the package module entity,
+                // and any type declarations).
+                for_each_entity_symbol(rel, &f.symbols(), |id, _| {
                     out.insert(id, v.clone());
                 });
             }
@@ -733,6 +735,61 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
     out
 }
 
+/// Symbol kinds that become classifiable entities: functions plus
+/// modules and type containers (planning 2F/F1). Other kinds remain
+/// file-level evidence only.
+fn is_entity_symbol(kind: SymbolKind) -> bool {
+    matches!(
+        kind,
+        SymbolKind::Function
+            | SymbolKind::Module
+            | SymbolKind::Class
+            | SymbolKind::Struct
+            | SymbolKind::Enum
+            | SymbolKind::Union
+            | SymbolKind::Trait
+    )
+}
+
+/// Map a semantic symbol kind onto the profile [`EntityKind`]
+/// (concepts' own kind enum, distinct from `core::entity::EntityKind`).
+fn profile_entity_kind(kind: SymbolKind) -> EntityKind {
+    match kind {
+        SymbolKind::Function => EntityKind::Function,
+        SymbolKind::Module => EntityKind::Module,
+        _ => EntityKind::Class,
+    }
+}
+
+/// Map a semantic symbol kind onto the canonical `core::entity` kind
+/// used in entity ids (type-like kinds share `class`).
+fn key_entity_kind(kind: SymbolKind) -> strata_core::entity::EntityKind {
+    match kind {
+        SymbolKind::Function => strata_core::entity::EntityKind::Function,
+        SymbolKind::Module => strata_core::entity::EntityKind::Module,
+        SymbolKind::Class
+        | SymbolKind::Struct
+        | SymbolKind::Enum
+        | SymbolKind::Union
+        | SymbolKind::Trait => strata_core::entity::EntityKind::Class,
+        other => strata_core::entity::EntityKind::Other(other.name().to_string()),
+    }
+}
+
+/// Canonical entity id for an entity-bearing symbol, with `#<row>`
+/// disambiguation on qualified-name collisions within the file.
+fn symbol_entity_id(rel: &str, sym: &Symbol, seen: &mut BTreeMap<String, usize>) -> String {
+    let base = EntityKey::qualified(key_entity_kind(sym.kind), rel, &sym.name).to_string();
+    let count = seen.entry(base.clone()).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        return base;
+    }
+    let mut key = EntityKey::qualified(key_entity_kind(sym.kind), rel, &sym.name);
+    key.disambiguator = Some(sym.range.start_row.to_string());
+    key.to_canonical_string()
+}
+
 /// Invoke `f` once per function entity id in `rel`, replicating the
 /// `function:{rel}::{name}[#{row}]` dedup scheme used by
 /// [`build_profiles`]. `sym` is the matched function symbol.
@@ -743,17 +800,21 @@ fn for_each_function_entity(
 ) {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for sym in symbols.iter().filter(|s| s.kind == SymbolKind::Function) {
-        let base = EntityKey::function(rel, &sym.name).to_string();
-        let count = seen.entry(base.clone()).or_insert(0);
-        *count += 1;
-        let id = if *count == 1 {
-            base
-        } else {
-            EntityKey::function(rel, &sym.name)
-                .with_disambiguator(sym.range.start_row.to_string())
-                .to_string()
-        };
-        f(id, sym);
+        f(symbol_entity_id(rel, sym, &mut seen), sym);
+    }
+}
+
+/// Invoke `f` once per entity-bearing symbol id in `rel` (functions,
+/// modules, and type containers — the same set [`build_profiles`]
+/// emits), using the shared [`symbol_entity_id`] dedup scheme.
+fn for_each_entity_symbol(
+    rel: &str,
+    symbols: &[strata_core::semantic_model::Symbol],
+    mut f: impl FnMut(String, &strata_core::semantic_model::Symbol),
+) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for sym in symbols.iter().filter(|s| is_entity_symbol(s.kind)) {
+        f(symbol_entity_id(rel, sym, &mut seen), sym);
     }
 }
 
@@ -1168,6 +1229,46 @@ mod tests {
             .find(|p| p.entity.id == "file:main.py")
             .unwrap();
         assert!(main_file.calls.iter().any(|c| c == "fmt"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn module_and_class_entities_become_profiles() {
+        // 2F/F1: struct/module/class symbols produce module/class
+        // entity profiles with canonical ids, alongside functions.
+        let dir = std::env::temp_dir().join(format!(
+            "strata-concepts-kinds-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sample.rs"),
+            "struct Point { x: i32 }\nmod inner { pub fn f() {} }\nfn top() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("sample.py"), "class Greeter:\n    pass\n").unwrap();
+
+        let ctx = load_context(&dir).unwrap();
+        let profiles = build_profiles(&ctx);
+
+        for id in [
+            "class:sample.rs::Point",
+            "module:sample.rs::inner",
+            "function:sample.rs::top",
+            "class:sample.py::Greeter",
+        ] {
+            assert!(
+                profiles.iter().any(|p| p.entity.id == id),
+                "missing profile {id}"
+            );
+        }
+        // Impl blocks are not entity kinds.
+        assert!(!profiles.iter().any(|p| p.entity.id.contains("::Point")
+            && p.entity.kind == EntityKind::Other("impl".to_string())));
 
         std::fs::remove_dir_all(&dir).ok();
     }

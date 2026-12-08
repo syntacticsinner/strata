@@ -15,7 +15,7 @@ This document describes the concept system for representing higher-level roles, 
 - Persistence via `concept_classification` facts; `strata concepts <dir> [--db <path>] [--definitions <path>]...` and `strata query <dir> [--definitions <path>]...` commands; profiles consume canonical `SemanticFile`s and resolved Rust/Python/Go/C/JavaScript call-graph evidence
 - Project-local concept paths via `strata.toml` `[concepts] paths = [...]` (relative to the config directory): directories of `*.toml` definitions or individual files, combined with `--definitions` paths when loading definitions for `concepts`/`query`
 
-Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery and per-concept test suites, builtin override/disable, `strata diff` participation for file-defined concepts, and module/class entity coverage. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
+Not yet implemented: concept relationships and hierarchy, scope/configuration conditioning, human confirmation workflow, concept discovery and per-concept test suites, builtin override/disable, and `strata diff` participation for file-defined concepts. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
 ## Overview
 
