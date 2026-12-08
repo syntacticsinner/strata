@@ -468,6 +468,22 @@ pub enum Fact {
         evidence: String,
         provenance: Provenance,
     },
+    /// A human confirmation or override of a concept classification
+    /// (planning 2F/F5). Stored as a separate fact family — never mixed
+    /// with inferred `concept_classification` facts — with user-input
+    /// provenance so consumers can distinguish asserted verdicts from
+    /// inferred ones.
+    ConceptOverride {
+        /// Concept name the verdict applies to.
+        concept: String,
+        /// Canonical entity id the verdict applies to.
+        entity_id: String,
+        /// User-asserted verdict: "match" | "candidate" | "rejected".
+        verdict: String,
+        /// Optional free-text rationale.
+        note: Option<String>,
+        provenance: Provenance,
+    },
 }
 
 /// A fact row exported for portability (roadmap 2.6).
@@ -1089,6 +1105,23 @@ impl FactStore {
                     },
                     "verdict": verdict,
                     "evidence": evidence
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::ConceptOverride {
+                concept,
+                entity_id,
+                verdict,
+                note,
+                provenance,
+            } => (
+                "concept_override",
+                serde_json::json!({
+                    "concept": concept,
+                    "entity_id": entity_id,
+                    "verdict": verdict,
+                    "note": note
                 })
                 .to_string(),
                 provenance,
@@ -2030,6 +2063,26 @@ impl FactStore {
                     provenance,
                 })
             }
+            "concept_override" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse concept_override fact: {}", e))?;
+                Ok(Fact::ConceptOverride {
+                    concept: value["concept"]
+                        .as_str()
+                        .ok_or("missing concept")?
+                        .to_string(),
+                    entity_id: value["entity_id"]
+                        .as_str()
+                        .ok_or("missing entity_id")?
+                        .to_string(),
+                    verdict: value["verdict"]
+                        .as_str()
+                        .ok_or("missing verdict")?
+                        .to_string(),
+                    note: value["note"].as_str().map(str::to_string),
+                    provenance,
+                })
+            }
             _ => Err(format!("unknown fact type: {}", fact_type)),
         }
     }
@@ -2247,6 +2300,47 @@ mod tests {
                 assert_eq!(p.producer, "concept-engine");
             }
             _ => panic!("expected concept_classification fact"),
+        }
+    }
+
+    #[test]
+    fn inserts_and_queries_concept_override_facts() {
+        let store = temp_store();
+        store
+            .insert(&Fact::ConceptOverride {
+                concept: "data-transformer".to_string(),
+                entity_id: "function:app/src/lib.rs::transform_record".to_string(),
+                verdict: "match".to_string(),
+                note: Some("confirmed by maintainer".to_string()),
+                provenance: Provenance {
+                    source: "function:app/src/lib.rs::transform_record".to_string(),
+                    producer: "human-confirmation".to_string(),
+                    source_kind: Some(SourceKind::UserInput),
+                    certainty: Certainty::Certain,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("concept_override").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::ConceptOverride {
+                concept,
+                entity_id,
+                verdict,
+                note,
+                provenance: p,
+            } => {
+                assert_eq!(concept, "data-transformer");
+                assert!(entity_id.contains("transform_record"));
+                assert_eq!(verdict, "match");
+                assert_eq!(note.as_deref(), Some("confirmed by maintainer"));
+                assert_eq!(p.producer, "human-confirmation");
+                assert_eq!(p.source_kind, Some(SourceKind::UserInput));
+                assert_eq!(p.certainty, Certainty::Certain);
+            }
+            _ => panic!("expected concept_override fact"),
         }
     }
 
