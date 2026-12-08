@@ -7,6 +7,7 @@
 pub mod c;
 pub mod c_project;
 pub mod callgraph;
+pub mod diagnostics;
 pub mod go;
 pub mod go_project;
 pub mod js;

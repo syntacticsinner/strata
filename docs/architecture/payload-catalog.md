@@ -95,8 +95,9 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `config`: the serialized `ProjectConfig` (compiled matchers omitted)
 - `confirm`: `{db, concept, entity, verdict, note}` acknowledgement
 - `overrides`: `{db, overrides: [{concept, entity, verdict, note}]}`
-- `dataflow`: `{file, analysis, total, functions: [{function, results}]}`
-  where `results` are the serialized per-analysis result structs
+- `dataflow`: `{file, analysis, total, functions: [{function, results}],
+  diagnostics: [Diagnostic]}` (empty on `--cache` hits) where `results`
+  are the serialized per-analysis result structs
   (`ReachingDefinition`, `UseDefChain`, `DeadStore`, `BlockLiveness`,
   `BlockAvailable`, `BlockAvailableDefs`, `BlockAvailableExprs`,
   `ConstantFact`, `UnusedVariable`, `UnreachableBlock`)
@@ -116,7 +117,12 @@ as semi-stable.
 ## Reserved / planned
 
 - `strata-query-result/1` — structured `strata query` output (G1).
-- `strata-diagnostics/1` — parse/unsupported-construct diagnostics (E3).
+- `strata-diagnostics/1` — **partially landed (2E/E3):** the
+  `core::diagnostics::Diagnostic` struct (`kind`, `severity`,
+  `message`, `file`, `row`/`col`, optional end position, `snippet`,
+  `producer`) is the diagnostic payload — stored as `diagnostic` facts
+  (producers `dataflow.parse`, `entities.parse`) and emitted in
+  `dataflow --json`. A standalone versioned envelope is still planned.
 - `strata-build-model/1` — reserved name for a future versioned envelope
   around the build-model `--json` output (currently the raw serialized
   model).

@@ -11,6 +11,7 @@ pub mod concept_file;
 pub mod concepts;
 pub mod config;
 pub mod dataflow;
+pub mod diagnostics;
 pub mod diff;
 pub mod entity;
 pub mod fact_store;

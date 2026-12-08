@@ -484,6 +484,15 @@ pub enum Fact {
         note: Option<String>,
         provenance: Provenance,
     },
+    /// A structured diagnostic (roadmap 2E/E3): parse errors, missing
+    /// tokens, unsupported constructs, analysis findings, or explicit
+    /// unknowns. The payload is a serialized
+    /// [`crate::diagnostics::Diagnostic`].
+    Diagnostic {
+        /// The structured diagnostic.
+        diagnostic: crate::diagnostics::Diagnostic,
+        provenance: Provenance,
+    },
 }
 
 /// A fact row exported for portability (roadmap 2.6).
@@ -1124,6 +1133,14 @@ impl FactStore {
                     "note": note
                 })
                 .to_string(),
+                provenance,
+            ),
+            Fact::Diagnostic {
+                diagnostic,
+                provenance,
+            } => (
+                "diagnostic",
+                serde_json::to_string(diagnostic).unwrap_or_default(),
                 provenance,
             ),
         };
@@ -2080,6 +2097,14 @@ impl FactStore {
                         .ok_or("missing verdict")?
                         .to_string(),
                     note: value["note"].as_str().map(str::to_string),
+                    provenance,
+                })
+            }
+            "diagnostic" => {
+                let diagnostic: crate::diagnostics::Diagnostic = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse diagnostic fact: {}", e))?;
+                Ok(Fact::Diagnostic {
+                    diagnostic,
                     provenance,
                 })
             }

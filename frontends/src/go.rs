@@ -81,6 +81,12 @@ impl GoFile {
         self.tree.root_node().has_error()
     }
 
+    /// Structured parse diagnostics (roadmap 2E/E3): `ERROR` nodes and
+    /// missing tokens with source locations.
+    pub fn diagnostics(&self) -> Vec<strata_core::diagnostics::Diagnostic> {
+        crate::diagnostics::tree_diagnostics(&self.tree, &self.path, &self.source, "go")
+    }
+
     /// The syntax tree's root node kind (`source_file` for Go).
     pub fn root_kind(&self) -> &'static str {
         self.tree.root_node().kind()

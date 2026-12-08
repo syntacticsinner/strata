@@ -569,12 +569,32 @@ fn stage_evidence(ctx: &ProjectContext, rel_path: &str) -> (Vec<String>, Vec<Str
 /// frontend. Unsupported languages and parse failures yield `None`;
 /// callers substitute [`SemanticFile::empty`].
 pub(crate) fn semantic_file_for(abs: &Path, language: Language) -> Option<SemanticFile> {
+    semantic_file_and_diagnostics_for(abs, language).map(|(sf, _)| sf)
+}
+
+/// Lower a file into a [`SemanticFile`] and also return its structured
+/// parse diagnostics (roadmap 2E/E3). Same `None` conditions as
+/// [`semantic_file_for`].
+pub(crate) fn semantic_file_and_diagnostics_for(
+    abs: &Path,
+    language: Language,
+) -> Option<(SemanticFile, Vec<strata_core::diagnostics::Diagnostic>)> {
     match language {
-        Language::Rust => RustFile::parse(abs).ok().map(|f| f.semantic_model()),
-        Language::Python => PythonFile::parse(abs).ok().map(|f| f.semantic_model()),
-        Language::Go => GoFile::parse(abs).ok().map(|f| f.semantic_model()),
-        Language::C => CFile::parse(abs).ok().map(|f| f.semantic_model()),
-        Language::JavaScript => JsFile::parse(abs).ok().map(|f| f.semantic_model()),
+        Language::Rust => RustFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::Python => PythonFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::Go => GoFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::C => CFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::JavaScript => JsFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
         _ => None,
     }
 }
