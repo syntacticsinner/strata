@@ -68,7 +68,7 @@ fn usage() -> ! {
     eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code");
-    eprintln!("  diff <dir-a> <dir-b>   semantic diff between two project revisions");
+    eprintln!("  diff <dir-a> <dir-b> [--json]   semantic diff between two project revisions");
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
@@ -1969,8 +1969,12 @@ fn main() -> ExitCode {
             let (Some(a), Some(b)) = (args.next(), args.next()) else {
                 usage();
             };
-            if args.next().is_some() {
-                usage();
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
             }
             if engine_disabled_quiet(Path::new(&a), "diff")
                 || engine_disabled_quiet(Path::new(&b), "diff")
@@ -1979,7 +1983,22 @@ fn main() -> ExitCode {
             }
             match diff::diff_directories(Path::new(&a), Path::new(&b)) {
                 Ok(d) => {
-                    diff::print_diff(&d);
+                    if json {
+                        let doc = serde_json::json!({
+                            "from": a,
+                            "to": b,
+                            "diff": d,
+                        });
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing diff: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        diff::print_diff(&d);
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
