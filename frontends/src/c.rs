@@ -444,6 +444,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         kind,
                         range: range_of(node),
                         detail: String::new(),
+                        container: None,
                         signature: String::new(),
                     });
                 }
@@ -463,6 +464,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         kind: SymbolKind::Const,
                         range: range_of(node),
                         detail: String::new(),
+                        container: None,
                         signature: String::new(),
                     });
                 }
@@ -477,6 +479,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         kind: SymbolKind::Macro,
                         range: range_of(node),
                         detail: String::new(),
+                        container: None,
                         signature: String::new(),
                     });
                 }
@@ -529,6 +532,7 @@ fn declarator_symbol(
             } else {
                 String::new()
             },
+            container: None,
             signature,
         })
     } else {
@@ -538,6 +542,7 @@ fn declarator_symbol(
             kind: SymbolKind::Variable,
             range: range_of(declarator),
             detail: String::new(),
+            container: None,
             signature,
         })
     }
@@ -618,6 +623,7 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
         kind,
         range: range_of(node),
         detail: String::new(),
+        container: None,
         signature,
     })
 }

@@ -117,19 +117,14 @@ impl JsFile {
     }
 
     /// All symbol declarations in the file, in source order (Tier 2).
+    ///
+    /// `Symbol::container` carries the enclosing scope qualifier —
+    /// `Class` for methods, `Class::method` for nested functions —
+    /// `::`-joined, matching [`FunctionCalls::container`].
     pub fn symbols(&self) -> Vec<Symbol> {
         let mut out = Vec::new();
-        let mut stack = vec![self.tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if let Some(sym) = symbol_for_node(&node, &self.source) {
-                out.push(sym);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                stack.push(child);
-            }
-        }
-        out.reverse();
+        let mut scopes = Vec::new();
+        collect_js_symbols(self.tree.root_node(), &self.source, &mut scopes, &mut out);
         out
     }
 
@@ -383,6 +378,45 @@ fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Depth-first collection of symbol declarations with their enclosing
+/// scope qualifiers. Function-like nodes and named classes push their
+/// qualifier before descending, mirroring the scope rules of
+/// [`collect_js_functions`].
+fn collect_js_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    if let Some(mut sym) = symbol_for_node(&node, source) {
+        sym.container = if scopes.is_empty() {
+            None
+        } else {
+            Some(scopes.join("::"))
+        };
+        out.push(sym);
+    }
+    let scope = js_scope_name(&node, source);
+    if let Some(name) = &scope {
+        scopes.push(name.clone());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_js_symbols(child, source, scopes, out);
+    }
+    if scope.is_some() {
+        scopes.pop();
+    }
+}
+
+/// The scope qualifier a node contributes to nested symbols, if any:
+/// the inferred name for function-like nodes (same rule as
+/// [`function_name`]) and the declared name for classes.
+fn js_scope_name(node: &Node, source: &str) -> Option<String> {
+    if is_function_like(node.kind()) {
+        return Some(function_name(node, source));
+    }
+    if node.kind() == "class_declaration" || node.kind() == "class" {
+        return declared_name(node, source).map(str::to_string);
+    }
+    None
+}
+
 /// Build a [`Symbol`] for declaration-like nodes, or `None`.
 fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     let kind = match node.kind() {
@@ -452,6 +486,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         kind,
         range: range_of(node),
         detail,
+        container: None,
         signature,
     })
 }
@@ -1082,6 +1117,23 @@ mod tests {
         assert!(names.contains(&"K"));
         assert!(names.contains(&"bar"));
         assert!(names.contains(&"g"));
+        // `bar` is a method contained by class `K`; `foo`/`g` are
+        // file-scope.
+        let bar = syms.iter().find(|s| s.name == "bar").unwrap();
+        assert_eq!(bar.container.as_deref(), Some("K"));
+        assert_eq!(bar.qualified_name(), "K::bar");
+        assert!(syms
+            .iter()
+            .find(|s| s.name == "foo")
+            .unwrap()
+            .container
+            .is_none());
+        assert!(syms
+            .iter()
+            .find(|s| s.name == "g")
+            .unwrap()
+            .container
+            .is_none());
         assert!(names.contains(&"import def, { a as b, c } from './mod.js'"));
 
         let imports = f.imports();

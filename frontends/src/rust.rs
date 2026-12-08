@@ -77,20 +77,15 @@ impl RustFile {
     }
 
     /// All symbol declarations in the file, in source order (Tier 2).
+    ///
+    /// `Symbol::container` carries the enclosing scope qualifier:
+    /// `mod`/`impl`/`trait` names and self types, and enclosing function
+    /// names for items declared inside bodies — `::`-joined, matching
+    /// [`FunctionCalls::container`].
     pub fn symbols(&self) -> Vec<Symbol> {
         let mut out = Vec::new();
-        let mut stack = vec![self.tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if let Some(sym) = symbol_for_node(&node, &self.source) {
-                out.push(sym);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                stack.push(child);
-            }
-        }
-        // Stack-based DFS is reversed; restore source order.
-        out.reverse();
+        let mut scopes = Vec::new();
+        collect_rust_symbols(self.tree.root_node(), &self.source, &mut scopes, &mut out);
         out
     }
 
@@ -521,6 +516,54 @@ fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
+/// Depth-first collection of symbol declarations with their enclosing
+/// scope qualifiers. Scope-creating nodes (`mod_item`, `impl_item`,
+/// `trait_item`, `function_item`) push their qualifier before descending
+/// so nested declarations record `Symbol::container`.
+fn collect_rust_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    if let Some(mut sym) = symbol_for_node(&node, source) {
+        sym.container = if scopes.is_empty() {
+            None
+        } else {
+            Some(scopes.join("::"))
+        };
+        out.push(sym);
+    }
+    let scope = rust_scope_name(&node, source);
+    if let Some(name) = &scope {
+        scopes.push(name.clone());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_rust_symbols(child, source, scopes, out);
+    }
+    if scope.is_some() {
+        scopes.pop();
+    }
+}
+
+/// The scope qualifier a node contributes to nested symbols, if any:
+/// `mod`/`trait` names, `impl` self types (`impl Trait for Type` scopes
+/// by `Type`), and function names for items declared inside bodies.
+fn rust_scope_name(node: &Node, source: &str) -> Option<String> {
+    let name = match node.kind() {
+        "mod_item" | "trait_item" | "function_item" => node
+            .child_by_field_name("name")
+            .map(|n| node_text(&n, source).trim().to_string())
+            .unwrap_or_default(),
+        "impl_item" => node
+            .child_by_field_name("type")
+            .map(|n| node_text(&n, source).trim().to_string())
+            .unwrap_or_default(),
+        _ => return None,
+    };
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     let kind = match node.kind() {
         "function_item" => SymbolKind::Function,
@@ -599,6 +642,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         kind,
         range: range_of(node),
         detail,
+        container: None,
         signature,
     })
 }
@@ -676,8 +720,45 @@ impl Foo {
             .find(|s| s.kind == SymbolKind::Impl)
             .expect("impl block");
         assert_eq!(imp.name, "Foo");
-        // Method inside impl is also discovered.
-        assert!(symbols.iter().any(|s| s.name == "method"));
+        // Method inside impl is also discovered, contained by the
+        // impl self type.
+        let method = symbols
+            .iter()
+            .find(|s| s.name == "method")
+            .expect("method symbol");
+        assert_eq!(method.container.as_deref(), Some("Foo"));
+        assert_eq!(method.qualified_name(), "Foo::method");
+        assert!(imp.container.is_none());
+    }
+
+    #[test]
+    fn symbol_containers_track_mod_trait_and_nested_items() {
+        let src = r#"
+mod inner {
+    pub fn f() {}
+    trait T {
+        fn sig(&self);
+    }
+    impl T for u8 {
+        fn sig(&self) {}
+    }
+}
+fn outer() {
+    fn nested() {}
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let container_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.container.clone())
+        };
+        assert_eq!(container_of("f").as_deref(), Some("inner"));
+        // `impl T for u8` scopes methods by the self type `u8`.
+        assert_eq!(container_of("sig").as_deref(), Some("inner::u8"));
+        assert_eq!(container_of("nested").as_deref(), Some("outer"));
+        assert_eq!(container_of("outer"), None);
     }
 
     #[test]

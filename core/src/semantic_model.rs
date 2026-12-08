@@ -28,6 +28,11 @@
 //!   each symbol, matching the heuristic the CLI previously applied.
 //!   `file_doc` collects all doc comments in the file; Python additionally
 //!   prepends the module docstring (computed by the frontend).
+//! - `Symbol::container` carries the syntactic enclosing scope qualifier
+//!   (`::`-joined, matching `FunctionCalls::container`) so consumers can
+//!   build qualified entity names (`Container::name`) without re-walking
+//!   the tree. It is populated only where the frontend identifies the
+//!   container syntactically; project-layer resolution may refine it.
 
 use std::collections::BTreeMap;
 
@@ -102,11 +107,33 @@ pub struct Symbol {
     pub range: TextRange,
     /// Kind-specific detail (impl self type, use path, etc.).
     pub detail: String,
+    /// Enclosing scope qualifier as written (`Class` for a method,
+    /// `Class::Inner` for a nested class member, `Type` for an impl
+    /// method, `mod` for an inline-module item), `None`/`Some("")` for
+    /// file-scope symbols. `::`-joined, matching
+    /// [`FunctionCalls::container`]. Populated only where the frontend
+    /// can identify the container syntactically; cross-file resolution
+    /// stays in the project layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
     /// Semantic signature: normalized parameter/return type text for
     /// functions, declared type text for variables/constants/type aliases
     /// when the frontend records it, empty when unknown. Whitespace is
     /// collapsed so it is stable across formatting changes.
     pub signature: String,
+}
+
+impl Symbol {
+    /// The qualified entity name: `Container::name` when `container` is
+    /// set, else `name`. Suitable for [`crate::entity::EntityKey`]
+    /// construction — the same `entity_name` convention the project
+    /// call-graph layers use.
+    pub fn qualified_name(&self) -> String {
+        match &self.container {
+            Some(c) if !c.is_empty() => format!("{c}::{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 /// How a call's callee was written at the call site.
@@ -358,6 +385,7 @@ mod tests {
                 ..range()
             },
             detail: String::new(),
+            container: None,
             signature: String::new(),
         }
     }

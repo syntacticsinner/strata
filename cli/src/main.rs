@@ -223,7 +223,7 @@ fn print_symbol(sym: &Symbol) {
     println!(
         "  {:<7} {:<24} {}:{}-{}:{}{}",
         kind,
-        sym.name,
+        sym.qualified_name(),
         sym.range.start_row + 1,
         sym.range.start_col,
         sym.range.end_row + 1,

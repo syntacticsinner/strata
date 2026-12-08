@@ -79,6 +79,13 @@ details; consumers must ignore unrecognized namespaces. All five
 frontends currently populate `"<lang>.parse_error"` (bool) so the
 parse-error signal survives lowering into the semantic model.
 
+`Symbol.container` (added 2026-12-08, roadmap 2A/A4) is an optional
+`::`-joined enclosing scope qualifier (`Class` for methods, impl self
+types, inline `mod` names, enclosing function names) matching
+`FunctionCalls::container`; `Symbol::qualified_name()` renders
+`Container::name` for canonical entity ids. Additive — schema version
+stays 1.
+
 ## CLI `--json` outputs (unversioned)
 
 `strata versions --json`, `strata symbols --json`,
