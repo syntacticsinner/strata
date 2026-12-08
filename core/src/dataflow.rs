@@ -329,7 +329,7 @@ pub struct FunctionGraph {
 
 /// One reaching-definitions result: which definitions of `variable`
 /// may reach the use at `use_pos`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ReachingDefinition {
     /// Function the result belongs to.
     pub function: String,
@@ -464,7 +464,7 @@ pub fn reaching_definitions(func: &FunctionGraph) -> Vec<ReachingDefinition> {
 
 /// Liveness results for one basic block: variables live at entry and
 /// at exit (may-liveness, backward analysis).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BlockLiveness {
     /// Index into `FunctionGraph::blocks`.
     pub block: usize,
@@ -560,7 +560,7 @@ pub fn liveness(func: &FunctionGraph) -> Vec<BlockLiveness> {
 /// [`ReachingDefinition`] (use→defs). Derived from
 /// [`reaching_definitions`]; definitions that reach no use are
 /// omitted (dead-store analysis covers them).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UseDefChain {
     /// Function the chain belongs to.
     pub function: String,
@@ -615,7 +615,7 @@ pub fn use_def_chains(func: &FunctionGraph) -> Vec<UseDefChain> {
 }
 
 /// A dead store: a definition whose value is never used.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DeadStore {
     /// Function the store belongs to.
     pub function: String,
@@ -673,7 +673,7 @@ pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
 /// An unused variable binding: a definition whose variable is never
 /// read anywhere in the function. Function parameters count — they are
 /// entry-block definitions like any other binding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UnusedVariable {
     /// Function the binding belongs to.
     pub function: String,
@@ -724,7 +724,7 @@ pub fn unused_variables(func: &FunctionGraph) -> Vec<UnusedVariable> {
 
 /// An unreachable basic block: no path from the function entry reaches
 /// it, so every statement in it is dead code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UnreachableBlock {
     /// Function the block belongs to.
     pub function: String,
@@ -768,7 +768,7 @@ pub fn unreachable_blocks(func: &FunctionGraph) -> Vec<UnreachableBlock> {
 /// Available-variables results for one basic block: variables defined
 /// on *every* path to block entry/exit (a must-analysis, the
 /// variable-granularity form of classic available-expressions).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BlockAvailable {
     /// Index into `FunctionGraph::blocks`.
     pub block: usize,
@@ -871,7 +871,7 @@ pub fn available_variables(func: &FunctionGraph) -> Vec<BlockAvailable> {
 /// Available-definitions results for one basic block: the definition
 /// sites that reach block entry/exit on *every* path (a must-analysis,
 /// the definition-site counterpart of [`available_variables`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BlockAvailableDefs {
     /// Index into `FunctionGraph::blocks`.
     pub block: usize,
@@ -997,7 +997,7 @@ pub struct ExprRecompute {
 /// expressions computed on *every* path to block entry/exit (a
 /// must-analysis, the expression-granularity counterpart of
 /// [`available_variables`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BlockAvailableExprs {
     /// Index into `FunctionGraph::blocks`.
     pub block: usize,
@@ -1158,7 +1158,7 @@ pub fn available_expressions(func: &FunctionGraph) -> Vec<BlockAvailableExprs> {
 
 /// A constant-propagation result: a variable use whose value is a
 /// single known constant on every path reaching it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ConstantFact {
     /// Function the result belongs to.
     pub function: String,

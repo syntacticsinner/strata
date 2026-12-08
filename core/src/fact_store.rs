@@ -205,7 +205,7 @@ impl Provenance {
 pub const FACT_SCHEMA_VERSION: u32 = 1;
 
 /// A definition site reported by a data-flow analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DefSite {
     pub variable: String,
     pub row: usize,
