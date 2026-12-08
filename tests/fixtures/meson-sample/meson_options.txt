@@ -1,0 +1,4 @@
+option('extra_tools',
+  type : 'boolean',
+  value : false,
+  description : 'Build the extra command-line tool')
