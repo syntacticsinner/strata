@@ -20,6 +20,7 @@ This directory contains detailed documentation for the Strata project. For a qui
 - [`architecture/analysis-engines.md`](architecture/analysis-engines.md) — Analysis engine portfolio and orchestration
 - [`architecture/concepts.md`](architecture/concepts.md) — Higher-level concept system
 - [`architecture/cross-language.md`](architecture/cross-language.md) — Cross-language workflow and boundary modeling
+- [`architecture/payload-catalog.md`](architecture/payload-catalog.md) — Versioned JSON payload schemas (CLI `--json`, exports, plugins)
 
 ### Development
 
