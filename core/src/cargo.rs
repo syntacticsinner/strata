@@ -6,8 +6,11 @@
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
 //! optional, path/git/workspace sources), features, target
 //! `required-features` gating, `[patch.<registry>]` overrides (applied
-//! to matching registry dependencies by package name), and
-//! `[profile.<name>]` scalar settings.
+//! to matching registry dependencies by package name, with
+//! version-requirement compatibility approximated via the patch
+//! requirement's minimum version and unused patches reported in
+//! [`CargoModel::unused_patches`]), and `[profile.<name>]` scalar
+//! settings.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
@@ -25,6 +28,11 @@
 //! `workspace = true` deps the rename comes from the workspace entry
 //! (Cargo ignores a member-side `package` key there). Deps that cannot
 //! be resolved keep [`DepSource::Workspace`].
+//!
+//! Version requirements (`DepSource::Registry` strings) are parsed by
+//! the private `version_req` module for patch compatibility checks:
+//! caret (bare), tilde, exact, wildcard, and comparator-set forms;
+//! pre-release metadata is ignored.
 //!
 //! Unknown keys are ignored rather than rejected: Cargo manifests evolve
 //! faster than this parser, and partial models are more useful than hard
@@ -123,6 +131,14 @@ pub struct Dependency {
     /// `[patch.<registry>]` entry overriding this dependency's source,
     /// when one matches (registry deps only; matched by package name).
     pub patch: Option<Patch>,
+    /// Whether the applied patch's version requirement is compatible
+    /// with this dependency's version requirement, evaluated as
+    /// "the patch requirement's minimum version satisfies the dep
+    /// requirement" (see [`version_req`]). `None` when not evaluable:
+    /// no patch applied, the patch source carries no version
+    /// requirement (path/git patches), or either requirement fails to
+    /// parse.
+    pub patch_version_compatible: Option<bool>,
 }
 
 /// A `[patch.<registry>]` entry overriding where a dependency resolves.
@@ -167,6 +183,12 @@ pub struct CargoModel {
     pub features: BTreeMap<String, Vec<String>>,
     /// `[patch.<registry>]` entries, sorted by (registry, name).
     pub patches: Vec<Patch>,
+    /// `[patch.<registry>]` entries that matched no dependency —
+    /// Cargo warns about these as unused patches. Matching is by
+    /// package name against this manifest's dependencies only
+    /// (workspace-wide patch use across member manifests is not
+    /// modeled).
+    pub unused_patches: Vec<Patch>,
     /// `[profile.<name>]` build profiles: setting name -> scalar value
     /// rendered as a string.
     pub profiles: BTreeMap<String, BTreeMap<String, String>>,
@@ -205,8 +227,12 @@ pub fn parse_cargo_toml(path: &Path) -> io::Result<CargoModel> {
 /// Cargo matches patches by package name against deps resolved from the
 /// patched registry; only `DepSource::Registry` deps (crates.io —
 /// alternate dep registries are not modeled) are eligible, and matches
-/// require `patch.registry == "crates-io"`. Version-requirement
-/// compatibility between the dep spec and the patch is not evaluated.
+/// require `patch.registry == "crates-io"`. For each applied patch,
+/// [`Dependency::patch_version_compatible`] records whether the
+/// patch's version requirement can satisfy the dependency's
+/// requirement (approximated by the patch requirement's minimum
+/// version — see [`version_req`]). Patches matching no dependency are
+/// collected into [`CargoModel::unused_patches`].
 fn apply_patches(model: &mut CargoModel) {
     for dep in &mut model.dependencies {
         if !matches!(dep.source, DepSource::Registry(_)) {
@@ -219,9 +245,37 @@ fn apply_patches(model: &mut CargoModel) {
             .find(|p| p.registry == "crates-io" && p.name == package)
             .cloned()
         {
+            dep.patch_version_compatible = patch_version_compatible(dep, &patch);
             dep.patch = Some(patch);
         }
     }
+    model.unused_patches = model
+        .patches
+        .iter()
+        .filter(|p| {
+            !model.dependencies.iter().any(|d| {
+                d.patch
+                    .as_ref()
+                    .is_some_and(|dp| dp.registry == p.registry && dp.name == p.name)
+            })
+        })
+        .cloned()
+        .collect();
+}
+
+/// Evaluate whether `patch` can satisfy `dep`'s version requirement.
+/// Only registry patches carry a version requirement; path/git patches
+/// resolve to whatever version their manifest declares, which is not
+/// modeled → `None`.
+fn patch_version_compatible(dep: &Dependency, patch: &Patch) -> Option<bool> {
+    let (DepSource::Registry(dep_req), DepSource::Registry(patch_req)) =
+        (&dep.source, &patch.source)
+    else {
+        return None;
+    };
+    let dep_req = version_req::parse(dep_req)?;
+    let patch_min = version_req::min_version(&version_req::parse(patch_req)?)?;
+    Some(dep_req.accepts(patch_min))
 }
 
 fn build_model(path: &Path, dir: &Path, value: &toml::Value) -> CargoModel {
@@ -817,6 +871,7 @@ fn collect_deps(
             source,
             workspace_inherited: false,
             patch: None,
+            patch_version_compatible: None,
         });
     }
 }
@@ -1045,6 +1100,236 @@ struct CharClass {
 fn class_contains(class: &CharClass, c: char) -> bool {
     let hit = class.items.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
     hit != class.negated
+}
+
+/// Semantic-version requirement parsing for Cargo dependency specs
+/// (`DepSource::Registry` strings). Supports the common requirement
+/// forms: caret (bare versions — Cargo's default), tilde `~`,
+/// exact `=`, wildcards `*`/`1.*`/`1.2.*`, explicit comparators
+/// `>=`/`<=`/`>`/`<`/`=` (comma-separated sets), and `*`.
+/// Pre-release and build metadata are ignored.
+mod version_req {
+    /// `major.minor.patch`; missing components default to 0.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct SemVer {
+        pub major: u64,
+        pub minor: u64,
+        pub patch: u64,
+    }
+
+    /// Number of components written in the requirement (`1` → major
+    /// only, `1.2` → major.minor, `1.2.3` → full). Used for caret/tilde
+    /// upper bounds on all-zero bases.
+    #[derive(Debug, Clone, Copy)]
+    struct Precision(u8);
+
+    #[derive(Debug, Clone, Copy)]
+    enum Comparator {
+        Any,
+        Exact(SemVer),
+        Caret { base: SemVer, prec: Precision },
+        Tilde { base: SemVer, prec: Precision },
+        Wildcard { base: SemVer, prec: Precision },
+        Gt(SemVer),
+        Lt(SemVer),
+        Gte(SemVer),
+        Lte(SemVer),
+    }
+
+    /// A parsed version requirement: all comparators must hold.
+    #[derive(Debug, Clone)]
+    pub struct VersionReq {
+        comparators: Vec<Comparator>,
+    }
+
+    impl VersionReq {
+        /// Whether `v` satisfies every comparator.
+        pub fn accepts(&self, v: SemVer) -> bool {
+            self.comparators.iter().all(|c| c.accepts(v))
+        }
+    }
+
+    impl Comparator {
+        fn accepts(&self, v: SemVer) -> bool {
+            match *self {
+                Comparator::Any => true,
+                Comparator::Exact(b) => v == b,
+                Comparator::Caret { base, prec } => v >= base && v < caret_upper(base, prec),
+                Comparator::Tilde { base, prec } => v >= base && v < tilde_upper(base, prec),
+                Comparator::Wildcard { base, prec } => v >= base && v < wildcard_upper(base, prec),
+                Comparator::Gt(b) => v > b,
+                Comparator::Lt(b) => v < b,
+                Comparator::Gte(b) => v >= b,
+                Comparator::Lte(b) => v <= b,
+            }
+        }
+    }
+
+    /// Parse `major[.minor[.patch]]` ignoring pre-release/build
+    /// suffixes. Returns the version and component count.
+    fn parse_partial(s: &str) -> Option<(SemVer, Precision)> {
+        let core = s.split(['-', '+']).next().unwrap_or(s);
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let nums: Vec<u64> = parts
+            .iter()
+            .map(|p| p.parse().ok())
+            .collect::<Option<_>>()?;
+        Some((
+            SemVer {
+                major: nums[0],
+                minor: nums.get(1).copied().unwrap_or(0),
+                patch: nums.get(2).copied().unwrap_or(0),
+            },
+            Precision(nums.len() as u8),
+        ))
+    }
+
+    /// Parse a full version requirement string.
+    pub fn parse(req: &str) -> Option<VersionReq> {
+        let mut comparators = Vec::new();
+        for part in req.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            comparators.push(parse_comparator(part)?);
+        }
+        if comparators.is_empty() {
+            comparators.push(Comparator::Any);
+        }
+        Some(VersionReq { comparators })
+    }
+
+    /// Minimum version the requirement can select: the maximum of the
+    /// comparators' lower bounds. `>` is approximated by its bound
+    /// (the true minimum is strictly greater). `None` when no
+    /// comparator provides a lower bound (e.g. `<2.0` or unparseable).
+    pub fn min_version(req: &VersionReq) -> Option<SemVer> {
+        let mut best: Option<SemVer> = None;
+        for c in &req.comparators {
+            let base = match c {
+                Comparator::Exact(b)
+                | Comparator::Caret { base: b, .. }
+                | Comparator::Tilde { base: b, .. }
+                | Comparator::Wildcard { base: b, .. }
+                | Comparator::Gte(b)
+                | Comparator::Gt(b) => Some(*b),
+                _ => None,
+            };
+            if let Some(b) = base {
+                best = Some(best.map_or(b, |cur| cur.max(b)));
+            }
+        }
+        best
+    }
+
+    fn parse_comparator(part: &str) -> Option<Comparator> {
+        if part == "*" || part.eq_ignore_ascii_case("x") {
+            return Some(Comparator::Any);
+        }
+        // Explicit operator prefix.
+        for op in [">=", "<=", ">", "<", "=", "^", "~"] {
+            if let Some(rest) = part.strip_prefix(op) {
+                let rest = rest.trim();
+                return Some(match op {
+                    ">=" => Comparator::Gte(parse_partial(rest)?.0),
+                    "<=" => Comparator::Lte(parse_partial(rest)?.0),
+                    ">" => Comparator::Gt(parse_partial(rest)?.0),
+                    "<" => Comparator::Lt(parse_partial(rest)?.0),
+                    "=" => Comparator::Exact(parse_partial(rest)?.0),
+                    "^" => {
+                        let (b, p) = parse_partial(rest)?;
+                        Comparator::Caret { base: b, prec: p }
+                    }
+                    "~" => {
+                        let (b, p) = parse_partial(rest)?;
+                        Comparator::Tilde { base: b, prec: p }
+                    }
+                    _ => unreachable!(),
+                });
+            }
+        }
+        // Wildcard forms: `*`, `1.*`, `1.2.*` (trailing `.*` or `.*`-less
+        // `x` components are approximated by dropping them).
+        if let Some(base) = part.strip_suffix(".*") {
+            let (b, p) = parse_partial(base)?;
+            return Some(Comparator::Wildcard { base: b, prec: p });
+        }
+        // Bare version → caret requirement (Cargo's default).
+        let (b, p) = parse_partial(part)?;
+        Some(Comparator::Caret { base: b, prec: p })
+    }
+
+    /// Upper bound for a caret requirement: increment the leftmost
+    /// nonzero component; for an all-zero base, increment the component
+    /// at the written precision (`^0.0` → `<0.1.0`, `^0` → `<1.0.0`,
+    /// `^0.0.0` → `<0.0.1`).
+    fn caret_upper(base: SemVer, prec: Precision) -> SemVer {
+        if base.major > 0 {
+            SemVer {
+                major: base.major + 1,
+                minor: 0,
+                patch: 0,
+            }
+        } else if base.minor > 0 {
+            SemVer {
+                major: 0,
+                minor: base.minor + 1,
+                patch: 0,
+            }
+        } else if base.patch > 0 {
+            SemVer {
+                major: 0,
+                minor: 0,
+                patch: base.patch + 1,
+            }
+        } else {
+            match prec.0 {
+                1 => SemVer {
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
+                },
+                2 => SemVer {
+                    major: 0,
+                    minor: 1,
+                    patch: 0,
+                },
+                _ => SemVer {
+                    major: 0,
+                    minor: 0,
+                    patch: 1,
+                },
+            }
+        }
+    }
+
+    /// Upper bound for a tilde requirement: `~1.2[.3]` → `<1.3.0`,
+    /// `~1` → `<2.0.0`.
+    fn tilde_upper(base: SemVer, prec: Precision) -> SemVer {
+        if prec.0 >= 2 {
+            SemVer {
+                major: base.major,
+                minor: base.minor + 1,
+                patch: 0,
+            }
+        } else {
+            SemVer {
+                major: base.major + 1,
+                minor: 0,
+                patch: 0,
+            }
+        }
+    }
+
+    /// Upper bound for a wildcard requirement: same shape as tilde
+    /// (`1.2.*` → `<1.3.0`, `1.*` → `<2.0.0`).
+    fn wildcard_upper(base: SemVer, prec: Precision) -> SemVer {
+        tilde_upper(base, prec)
+    }
 }
 
 #[cfg(test)]
@@ -1752,5 +2037,114 @@ exclude = ["crates/lib"]
         std::fs::write(&path, "[package\nname = = bad").unwrap();
         assert!(parse_cargo_toml(&path).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn patch_version_compatibility_and_unused_patches() {
+        let dir =
+            std::env::temp_dir().join(format!("strata-cargo-patchver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+anyhow = ">=1.0, <2.0"
+itoa = "1"
+
+[patch.crates-io]
+serde = "1.0.219"
+anyhow = "2.0.0"
+itoa = { path = "../itoa" }
+unused_crate = "0.1"
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+
+        let serde = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "serde")
+            .unwrap();
+        // Patch req "1.0.219" (caret) has min 1.0.219 which satisfies
+        // dep req "1.0" (caret → >=1.0.0 <2.0.0).
+        assert_eq!(serde.patch_version_compatible, Some(true));
+
+        let anyhow = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "anyhow")
+            .unwrap();
+        // Patch min 2.0.0 does not satisfy ">=1.0, <2.0".
+        assert_eq!(anyhow.patch_version_compatible, Some(false));
+
+        let itoa = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "itoa")
+            .unwrap();
+        // Path patches carry no version requirement → not evaluable.
+        assert_eq!(itoa.patch_version_compatible, None);
+
+        // `unused_crate` matches no dependency.
+        assert_eq!(model.unused_patches.len(), 1);
+        assert_eq!(model.unused_patches[0].name, "unused_crate");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn version_req_forms() {
+        use version_req::{min_version, parse, SemVer};
+        let v = |maj: u64, min: u64, pat: u64| SemVer {
+            major: maj,
+            minor: min,
+            patch: pat,
+        };
+        // Caret (bare) requirements.
+        let caret = parse("1.2.3").unwrap();
+        assert!(caret.accepts(v(1, 2, 3)));
+        assert!(caret.accepts(v(1, 9, 0)));
+        assert!(!caret.accepts(v(1, 2, 2)));
+        assert!(!caret.accepts(v(2, 0, 0)));
+        // ^0.x bounds.
+        let z = parse("^0.2.3").unwrap();
+        assert!(z.accepts(v(0, 2, 9)));
+        assert!(!z.accepts(v(0, 3, 0)));
+        let z0 = parse("^0.0.3").unwrap();
+        assert!(z0.accepts(v(0, 0, 3)));
+        assert!(!z0.accepts(v(0, 0, 4)));
+        // Tilde.
+        let tilde = parse("~1.2").unwrap();
+        assert!(tilde.accepts(v(1, 2, 9)));
+        assert!(!tilde.accepts(v(1, 3, 0)));
+        // Exact and wildcard.
+        assert!(parse("=1.2.3").unwrap().accepts(v(1, 2, 3)));
+        assert!(!parse("=1.2.3").unwrap().accepts(v(1, 2, 4)));
+        let wild = parse("1.2.*").unwrap();
+        assert!(wild.accepts(v(1, 2, 7)));
+        assert!(!wild.accepts(v(1, 3, 0)));
+        assert!(parse("*").unwrap().accepts(v(9, 9, 9)));
+        // Comparator sets.
+        let set = parse(">=1.0, <2.0").unwrap();
+        assert!(set.accepts(v(1, 5, 0)));
+        assert!(!set.accepts(v(2, 0, 0)));
+        assert!(!set.accepts(v(0, 9, 9)));
+        // Min versions.
+        assert_eq!(min_version(&parse("1.2.3").unwrap()), Some(v(1, 2, 3)));
+        assert_eq!(
+            min_version(&parse(">=1.0, <2.0").unwrap()),
+            Some(v(1, 0, 0))
+        );
+        assert_eq!(min_version(&parse("<2.0").unwrap()), None);
+        assert_eq!(min_version(&parse("~1.2").unwrap()), Some(v(1, 2, 0)));
+        // Pre-release/build suffixes ignored.
+        assert!(parse("1.2.3-alpha.1").unwrap().accepts(v(1, 2, 3)));
+        // Unparseable → None.
+        assert!(parse("not a version").is_none());
     }
 }
