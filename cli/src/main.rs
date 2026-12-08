@@ -95,6 +95,7 @@ fn usage() -> ! {
     eprintln!();
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
     eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
+    eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -3094,6 +3095,41 @@ fn main() -> ExitCode {
                 }
                 _ => usage(),
             }
+        }
+        Some("passes") => {
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            if json {
+                match serde_json::to_string_pretty(strata_core::passes::PASSES) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing passes: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("{} analysis passes", strata_core::passes::PASSES.len());
+                for p in strata_core::passes::PASSES {
+                    println!(
+                        "  {:<36} v{}  scope={:?} precision={:?} outputs={}",
+                        p.name,
+                        p.version,
+                        p.scope,
+                        p.precision,
+                        if p.outputs.is_empty() {
+                            "(report)".to_string()
+                        } else {
+                            p.outputs.join(",")
+                        }
+                    );
+                }
+            }
+            ExitCode::SUCCESS
         }
         Some("version") => {
             println!("strata {}", env!("CARGO_PKG_VERSION"));

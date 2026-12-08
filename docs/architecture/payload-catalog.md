@@ -95,7 +95,7 @@ stays 1.
 `strata plugin list --json`, `strata config --json`,
 `strata confirm --json`, `strata overrides --json`,
 `strata dataflow --json`, `strata search --json`, `strata reach --json`,
-`strata deps --json`,
+`strata deps --json`, `strata passes --json`,
 and the build-model commands
 (`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
@@ -103,6 +103,10 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `versions`: `[{name, version, kind, source}]`
 - `deps`: `[{name, version, ecosystem, source}]` — dependency
   versions from lockfiles/requirements files (2B/B3)
+- `passes`: `[AnalysisPass]` — the serialized pass-metadata registry
+  (2D/D1): name/version/inputs/outputs/scope/precision/assumptions/
+  resource_budget/cache_key_inputs/invalidation_deps/determinism/
+  limitations
 - `symbols`: `{file, has_error, symbols: [Symbol]}`
 - `calls`: `{root, callers_of, graph: CallGraph}`
 - `diff`: `{from, to, diff: SemanticDiff}`

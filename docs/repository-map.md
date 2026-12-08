@@ -32,6 +32,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/variant.rs` (canonical configuration-variant type)
   - `src/config.rs` (per-project `strata.toml` discovery/parsing, `[analysis] enabled` engine gating via `engine_enabled`)
   - `src/diff.rs` (semantic snapshots and entity-level diff)
+  - `src/passes.rs` (analysis-pass metadata contract + in-process registry: `AnalysisPass` name/version/inputs/outputs/scope/precision/assumptions/resource-budget/cache-key/invalidation/determinism/limitations; `PASSES` registers all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, `deps` passes; roadmap 2D/D1)
   - `src/plugin.rs` (plugin runtime: `plugin.toml` manifests with per-command `[commands.<name>]` specs (`CommandSpec`/`JsonSchema` — `type`/`required`/`properties`/`items`/`enum` subset validated host-side on request input and response output), protocol-v1 JSON stdio request/response, `run_plugin` child-process host with timeout/capability enforcement/bounded stderr/schema checks, `discover_plugins`)
 - **Key symbols:** `scan::{scan_repository, scan_repository_filtered, Repository, FileEntry, Language, detect_language}`
   - `config::{ProjectConfig, ConfigError, CONFIG_FILE_NAME}` (`[concepts] paths` project-local concept definition dirs via `concept_definition_paths`)
@@ -143,6 +144,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `deps <dir> [--db <path>]` (dependency versions in lockfiles/requirements files, optionally persisted as `dependency_version` facts; gated on `versions` engine)
   - `diff <dir-a> <dir-b>` (semantic diff between revisions)
   - `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores)
+  - `passes [--json]` (registered analysis-pass metadata contract, 2D/D1)
   - `plugin list <dir>`/`plugin run <dir> <command> [--input file.json] [--timeout secs]` (protocol-v1 plugin runtime: manifest discovery and child-process invocation)
   - `version` subcommand
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
@@ -261,6 +263,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-08 (analysis-pass contract: `core::passes` — `AnalysisPass` metadata (name/version/inputs/outputs/scope/precision/assumptions/resource budget/cache-key inputs/invalidation deps/determinism/limitations) + `PASSES` in-process registry covering all dataflow/callgraph/entities/concepts/diff/versions/deps passes; `strata passes [--json]`; roadmap 2D/D1 first slice)
 2026-12-08 (dependency-version detection: `core::deps` — Cargo/poetry/uv `[[package]]` locks, package-lock `packages`+legacy `dependencies`, yarn.lock classic spec headers with indent-stack nesting, Pipfile.lock, requirements*.txt declared specs, go.sum module versions; `Fact::DependencyVersion`/`dependency_version` fact type; `strata deps <dir> [--db]` gated on `versions` engine; roadmap 2B/B3 first slice)
 2026-12-08 (compile_commands.json build model: `core::build::compile_commands` — `arguments`/`command` entry forms, POSIX-ish command splitter, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory/file/output path resolution, `find_compile_commands` discovery; `strata compile-commands <file|dir>` gated on `build-model`; `tests/fixtures/compile-commands-sample/` fixture; roadmap 2B/B2 first slice)
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
