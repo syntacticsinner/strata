@@ -51,7 +51,7 @@ fn usage() -> ! {
         "  cmake <CMakeLists.txt> [--json]  parse a CMakeLists.txt and print the build model"
     );
     eprintln!("  meson <meson.build> [--json]  parse a meson.build and print the build model");
-    eprintln!("  package <package.json|dir> [--json] [--node <version>]  parse an npm package.json and print the build model (--node sets the runtime version for versioned exports/imports conditions)");
+    eprintln!("  package <package.json|dir> [--json] [--node <version>] [--run <script>]  parse an npm package.json and print the build model (--node sets the runtime version for versioned exports/imports conditions; --run prints the pre/script/post sequence)");
     eprintln!("  compile-commands <compile_commands.json|dir> [--json]");
     eprintln!("                           parse a compile_commands.json database and print the build model");
     eprintln!("  cmake-presets <CMakePresets.json|dir> [--json]");
@@ -796,12 +796,17 @@ fn main() -> ExitCode {
             };
             let mut json = false;
             let mut node_version: Option<String> = None;
+            let mut run_script: Option<String> = None;
             let argv = args.by_ref();
             while let Some(arg) = argv.next() {
                 match arg.as_str() {
                     "--json" => json = true,
                     "--node" => match argv.next() {
                         Some(v) => node_version = Some(v),
+                        None => usage(),
+                    },
+                    "--run" => match argv.next() {
+                        Some(v) => run_script = Some(v),
                         None => usage(),
                     },
                     _ => usage(),
@@ -933,6 +938,14 @@ fn main() -> ExitCode {
                                     }
                                 }
                             }
+                        }
+                    }
+                    if let Some(name) = &run_script {
+                        let seq = model.script_sequence(name);
+                        if seq.is_empty() {
+                            println!("run {name}: (no matching scripts)");
+                        } else {
+                            println!("run {name}: {}", seq.join(" -> "));
                         }
                     }
                     ExitCode::SUCCESS
