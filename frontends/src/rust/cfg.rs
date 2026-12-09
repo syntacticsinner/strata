@@ -196,9 +196,10 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                 "parameter" => {
                     if let Some(pattern) = param.child_by_field_name("pattern") {
                         let defs = b.pattern_defs(pattern);
-                        if !defs.is_empty() {
+                        let uses = b.pattern_uses_of(pattern);
+                        if !defs.is_empty() || !uses.is_empty() {
                             b.emit(Statement {
-                                uses: vec![],
+                                uses,
                                 defs,
                                 ..Default::default()
                             });
@@ -254,9 +255,10 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             };
             if let Some(pattern) = pattern {
                 let defs = b.pattern_defs(pattern);
-                if !defs.is_empty() {
+                let uses = b.pattern_uses_of(pattern);
+                if !defs.is_empty() || !uses.is_empty() {
                     b.emit(Statement {
-                        uses: vec![],
+                        uses,
                         defs,
                         ..Default::default()
                     });
@@ -628,6 +630,7 @@ impl<'a> CfgBuilder<'a> {
         let value = node.child_by_field_name("value");
         let pattern = node.child_by_field_name("pattern");
         let mut defs = pattern.map(|p| self.pattern_defs(p)).unwrap_or_default();
+        let pat_uses = pattern.map(|p| self.pattern_uses_of(p)).unwrap_or_default();
         // `let x = <literal|ident>` (incl. `mut`/`ref` wrappers):
         // record the summarized RHS for constant propagation.
         if defs.len() == 1 {
@@ -647,20 +650,21 @@ impl<'a> CfgBuilder<'a> {
             self.gen_expr(v);
             let Some(c) = self.current else { return };
             let Some(alt) = node.child_by_field_name("alternative") else {
-                if !defs.is_empty() {
+                if !defs.is_empty() || !pat_uses.is_empty() {
                     self.emit(Statement {
-                        uses: vec![],
+                        uses: pat_uses,
                         defs,
                         ..Default::default()
                     });
                 }
                 return;
             };
-            self.let_else_tail(c, alt, defs);
+            self.let_else_tail(c, alt, defs, pat_uses);
             return;
         }
 
-        let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
+        let mut uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
+        uses.extend(pat_uses);
         let expr_uses = value.map(|v| self.expr_uses_of(v)).unwrap_or_default();
         let has_try = value.is_some_and(contains_try);
 
@@ -675,19 +679,25 @@ impl<'a> CfgBuilder<'a> {
         // (a dead end) then sees pre-let state.
         self.emit_with_try(uses, expr_uses, vec![], has_try);
         let Some(c) = self.current else { return };
-        self.let_else_tail(c, alt, defs);
+        self.let_else_tail(c, alt, defs, Vec::new());
     }
 
     /// Shared tail of `gen_let` for `let ... else`: `c` is the
     /// post-value block the else branch and the definition
     /// continuation both leave from.
-    fn let_else_tail(&mut self, c: usize, alt: Node, defs: Vec<Definition>) {
+    fn let_else_tail(
+        &mut self,
+        c: usize,
+        alt: Node,
+        defs: Vec<Definition>,
+        uses: Vec<VariableUse>,
+    ) {
         let cont = self.new_block();
         self.edge(c, cont);
         self.current = Some(cont);
-        if !defs.is_empty() {
+        if !defs.is_empty() || !uses.is_empty() {
             self.emit(Statement {
-                uses: vec![],
+                uses,
                 defs,
                 ..Default::default()
             });
@@ -1010,10 +1020,9 @@ impl<'a> CfgBuilder<'a> {
 
         let iter = node.child_by_field_name("value");
         let iter_struct = iter.and_then(value_expr);
-        let pat_defs = node
-            .child_by_field_name("pattern")
-            .map(|p| self.pattern_defs(p))
-            .unwrap_or_default();
+        let pat = node.child_by_field_name("pattern");
+        let pat_defs = pat.map(|p| self.pattern_defs(p)).unwrap_or_default();
+        let pat_uses = pat.map(|p| self.pattern_uses_of(p)).unwrap_or_default();
 
         let header = self.new_block();
         self.edge(c, header);
@@ -1052,9 +1061,9 @@ impl<'a> CfgBuilder<'a> {
 
         // Body: pattern bindings first.
         self.current = Some(body_b);
-        if !pat_defs.is_empty() {
+        if !pat_defs.is_empty() || !pat_uses.is_empty() {
             self.emit(Statement {
-                uses: vec![],
+                uses: pat_uses,
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
@@ -1131,9 +1140,10 @@ impl<'a> CfgBuilder<'a> {
                         .find(|c| Some(c.id()) != guard.map(|g| g.id()));
                     if let Some(p) = pat_node {
                         let defs = self.pattern_defs(p);
-                        if !defs.is_empty() {
+                        let uses = self.pattern_uses_of(p);
+                        if !defs.is_empty() || !uses.is_empty() {
                             self.emit(Statement {
-                                uses: vec![],
+                                uses,
                                 defs,
                                 ..Default::default()
                             });
@@ -1200,9 +1210,10 @@ impl<'a> CfgBuilder<'a> {
     fn gen_let_condition(&mut self, node: Node) {
         if let Some(pat) = node.child_by_field_name("pattern") {
             let defs = self.pattern_defs(pat);
-            if !defs.is_empty() {
+            let uses = self.pattern_uses_of(pat);
+            if !defs.is_empty() || !uses.is_empty() {
                 self.emit(Statement {
-                    uses: vec![],
+                    uses,
                     defs,
                     ..Default::default()
                 });
@@ -1306,12 +1317,13 @@ impl<'a> CfgBuilder<'a> {
         let has_try = contains_try(cond);
         if cond.kind() == "let_condition" {
             let value = cond.child_by_field_name("value");
-            let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
+            let mut uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
             let expr_uses = value.map(|v| self.expr_uses_of(v)).unwrap_or_default();
-            let defs = cond
-                .child_by_field_name("pattern")
-                .map(|p| self.pattern_defs(p))
-                .unwrap_or_default();
+            let pat = cond.child_by_field_name("pattern");
+            let defs = pat.map(|p| self.pattern_defs(p)).unwrap_or_default();
+            if let Some(p) = pat {
+                uses.extend(self.pattern_uses_of(p));
+            }
             (uses, expr_uses, defs, has_try)
         } else if cond.kind() == "let_chain" {
             // `if let A = x && let B = y` (let-chains): each
@@ -1329,6 +1341,7 @@ impl<'a> CfgBuilder<'a> {
                     }
                     if let Some(p) = c.child_by_field_name("pattern") {
                         defs.extend(self.pattern_defs(p));
+                        uses.extend(self.pattern_uses_of(p));
                     }
                 } else {
                     uses.extend(self.uses_of(c));
@@ -1349,6 +1362,16 @@ impl<'a> CfgBuilder<'a> {
             .into_iter()
             .map(|(name, pos)| self.def(&name, pos))
             .collect()
+    }
+
+    /// Uses contributed by a pattern: path heads (`Fact` in
+    /// `Fact::CallEdge`) and constructor names (`Foo` in `Foo { .. }`
+    /// or `Foo(..)`) read the type/variant namespace; bare bindings
+    /// do not count as uses.
+    fn pattern_uses_of(&self, pattern: Node) -> Vec<VariableUse> {
+        let mut out = Vec::new();
+        collect_pattern_uses(pattern, self.source, &mut out, false);
+        out
     }
 
     fn uses_of(&self, node: Node) -> Vec<VariableUse> {
@@ -1830,6 +1853,52 @@ fn collect_pattern_bindings(node: Node, source: &str, out: &mut Vec<(String, Sou
     for child in node.named_children(&mut cursor) {
         collect_pattern_bindings(child, source, out);
     }
+}
+
+/// Collect uses from a pattern subtree. `ctor` marks the
+/// constructor position of `tuple_struct_pattern`/`struct_pattern`
+/// (first named child), where a bare `identifier`/`type_identifier`
+/// names the variant/type rather than binding a variable.
+fn collect_pattern_uses(node: Node, source: &str, out: &mut Vec<VariableUse>, ctor: bool) {
+    match node.kind() {
+        "scoped_identifier" | "scoped_type_identifier" => {
+            if let Some(head) = node.named_children(&mut node.walk()).next() {
+                push_pattern_use(&head, source, out);
+            }
+            return;
+        }
+        "identifier" | "type_identifier" | "shorthand_field_identifier" if ctor => {
+            push_pattern_use(&node, source, out);
+            return;
+        }
+        "tuple_struct_pattern" | "struct_pattern" => {
+            let mut cursor = node.walk();
+            let mut children = node.named_children(&mut cursor);
+            if let Some(first) = children.next() {
+                collect_pattern_uses(first, source, out, true);
+            }
+            for child in children {
+                collect_pattern_uses(child, source, out, false);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    for child in node.named_children(&mut node.walk()) {
+        collect_pattern_uses(child, source, out, false);
+    }
+}
+
+fn push_pattern_use(node: &Node, source: &str, out: &mut Vec<VariableUse>) {
+    let text = node_text(node, source);
+    if matches!(text, "_" | "self" | "Self" | "crate" | "super") {
+        return;
+    }
+    out.push(VariableUse {
+        variable: text.to_string(),
+        pos: pos_of(node),
+    });
 }
 
 /// The bound name of a simple `let` pattern, unwrapping `mut`/`ref`/
@@ -2684,6 +2753,35 @@ fn f() {
         assert!(!uses.contains(&"local"), "uses: {uses:?}");
         assert!(!uses.contains(&"other"), "uses: {uses:?}");
         assert!(!uses.contains(&"self"), "uses: {uses:?}");
+    }
+
+    #[test]
+    fn pattern_paths_and_constructors_count_as_uses() {
+        let src = r#"
+fn f(x: Fact, y: Opt) {
+    if let Fact::CallEdge = x {}
+    match y {
+        SK::Function => {}
+        Wrap(inner) => { let _ = inner; }
+        _ => {}
+    }
+    let Pair { a, .. } = y;
+    let _ = a;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses: Vec<&str> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        for name in ["Fact", "SK", "Wrap", "Pair"] {
+            assert!(uses.contains(&name), "missing use {name}: {uses:?}");
+        }
+        assert!(!uses.contains(&"CallEdge"), "uses: {uses:?}");
+        assert!(!uses.contains(&"Function"), "uses: {uses:?}");
     }
 
     #[test]
