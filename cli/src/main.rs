@@ -740,7 +740,12 @@ fn main() -> ExitCode {
                         }
                     }
                     if !model.options.is_empty() {
-                        println!("{} options", model.options.len());
+                        let from = model
+                            .options_file
+                            .as_deref()
+                            .map(|f| format!(" ({f})"))
+                            .unwrap_or_default();
+                        println!("{} options{}", model.options.len(), from);
                         for o in &model.options {
                             println!("  {:<20} {:<8} = {}", o.name, o.kind, o.value);
                         }

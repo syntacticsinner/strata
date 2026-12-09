@@ -37,9 +37,11 @@
 //!   copy of the parent's variables (Meson subdir scope: children see
 //!   parent variables; child assignments do not leak back). Each file
 //!   is processed at most once (cycle guard via canonical paths).
-//! - `meson_options.txt` (same syntax) is parsed for `option()`
-//!   declarations when present beside the entry `meson.build`;
-//!   `get_option('name')` resolves against it.
+//! - `meson.options` (Meson >= 1.1 name) or `meson_options.txt`
+//!   (same syntax) beside the entry `meson.build` is parsed for
+//!   `option()` declarations; `meson.options` wins when both exist
+//!   (newer Meson rejects the pair outright — recorded as an
+//!   approximation). `get_option('name')` resolves against it.
 //! - Statements with side effects we do not model (`test()`,
 //!   `benchmark()`, `install_*()`, `run_target()`, `alias_target()`,
 //!   `summary()`, `message()`, `warning()`, `error()`, `assert()`,
@@ -143,8 +145,11 @@ pub struct MesonModel {
     pub dependencies: Vec<String>,
     /// `subdir()` arguments encountered (as written).
     pub subdirs: Vec<String>,
-    /// Options declared in the sibling `meson_options.txt`, if any.
+    /// Options declared in the sibling options file, if any.
     pub options: Vec<MesonOption>,
+    /// Which options file supplied `options` (`"meson.options"` or
+    /// `"meson_options.txt"`), relative to the manifest directory.
+    pub options_file: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,14 +1501,18 @@ pub fn parse_options_file(path: &Path) -> io::Result<Vec<MesonOption>> {
     Ok(options)
 }
 
-/// Parse a `meson.build` file (and its sibling `meson_options.txt`)
-/// into a [`MesonModel`].
+/// Parse a `meson.build` file (and its sibling options file —
+/// `meson.options` preferred over `meson_options.txt`) into a
+/// [`MesonModel`].
 pub fn parse_meson(path: &Path) -> io::Result<MesonModel> {
     // Options live beside the entry meson.build.
-    let options_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("meson_options.txt");
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut options_path = dir.join("meson.options");
+    let mut options_file = "meson.options";
+    if !options_path.is_file() {
+        options_path = dir.join("meson_options.txt");
+        options_file = "meson_options.txt";
+    }
     let mut options: Options = BTreeMap::new();
     let mut declared = Vec::new();
     if options_path.is_file() {
@@ -1524,6 +1533,7 @@ pub fn parse_meson(path: &Path) -> io::Result<MesonModel> {
         dependencies: Vec::new(),
         subdirs: Vec::new(),
         options: declared,
+        options_file: options_path.is_file().then(|| options_file.to_string()),
     };
     let mut visited = HashSet::new();
     let mut vars = BTreeMap::new();
@@ -1742,6 +1752,29 @@ subdir('sub')
         assert_eq!(model.options[0].description.as_deref(), Some("enable x"));
         // Transparent if-processing: the executable is collected.
         assert!(model.targets.iter().any(|t| t.name == "x"));
+        assert_eq!(model.options_file.as_deref(), Some("meson_options.txt"));
+    }
+
+    #[test]
+    fn meson_dot_options_preferred_over_txt() {
+        // Meson >= 1.1 uses `meson.options`; when both files exist the
+        // new name wins (real Meson rejects the pair — approximated).
+        let dir = temp_dir("dotopts");
+        write_meson(
+            &dir,
+            "meson_options.txt",
+            "option('old_opt', type: 'boolean', value: false)\n",
+        );
+        write_meson(
+            &dir,
+            "meson.options",
+            "option('new_opt', type: 'string', value: 'v')\n",
+        );
+        let path = write_meson(&dir, "meson.build", "project('p', 'c')\n");
+        let model = parse_meson(&path).unwrap();
+        assert_eq!(model.options.len(), 1);
+        assert_eq!(model.options[0].name, "new_opt");
+        assert_eq!(model.options_file.as_deref(), Some("meson.options"));
     }
 
     #[test]
