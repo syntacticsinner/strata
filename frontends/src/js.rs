@@ -124,7 +124,14 @@ impl JsFile {
     pub fn symbols(&self) -> Vec<Symbol> {
         let mut out = Vec::new();
         let mut scopes = Vec::new();
-        collect_js_symbols(self.tree.root_node(), &self.source, &mut scopes, &mut out);
+        collect_symbols(
+            self.tree.root_node(),
+            &self.source,
+            &mut scopes,
+            &mut out,
+            &symbol_for_node,
+            &js_scope_name,
+        );
         out
     }
 
@@ -267,7 +274,16 @@ impl JsFile {
     pub fn call_sites(&self) -> Vec<FunctionCalls> {
         let mut out = Vec::new();
         let mut scopes = Vec::new();
-        collect_js_functions(self.tree.root_node(), &self.source, &mut scopes, &mut out);
+        collect_functions(
+            self.tree.root_node(),
+            &self.source,
+            &mut scopes,
+            &mut out,
+            &is_function_like,
+            &js_class_scope,
+            &js_callee_for,
+            &js_new_callee_for,
+        );
         out
     }
 }
@@ -280,22 +296,22 @@ fn is_doc_comment(_text: &str) -> bool {
 }
 
 /// Direct named children of a node.
-fn named_children<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
+pub(crate) fn named_children<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
     node.named_children(&mut node.walk()).collect()
 }
 
-fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
+pub(crate) fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
 /// Trimmed source text of a node.
-fn node_trimmed<'a>(node: &Node, source: &'a str) -> &'a str {
+pub(crate) fn node_trimmed<'a>(node: &Node, source: &'a str) -> &'a str {
     node_text(node, source).trim()
 }
 
 /// Whether `node` is a function-like node that gets its own
 /// `FunctionCalls` entry and CFG graph.
-fn is_function_like(kind: &str) -> bool {
+pub(crate) fn is_function_like(kind: &str) -> bool {
     matches!(
         kind,
         "function_declaration"
@@ -310,7 +326,7 @@ fn is_function_like(kind: &str) -> bool {
 /// The declared name of a function-like node, if it has a `name`
 /// field. `method_definition` names live in a `name` field holding a
 /// `property_identifier`.
-fn declared_name<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
+pub(crate) fn declared_name<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
     node.child_by_field_name("name")
         .map(|n| node_trimmed(&n, source))
         .filter(|s| !s.is_empty())
@@ -320,7 +336,7 @@ fn declared_name<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
 /// else the binding name when the node is the value of a variable
 /// declarator or assignment (`const f = () => {}`, `f = function(){}`),
 /// else `<anonymous@LINE:COL>`.
-fn function_name(node: &Node, source: &str) -> String {
+pub(crate) fn function_name(node: &Node, source: &str) -> String {
     if let Some(name) = declared_name(node, source) {
         return name.to_string();
     }
@@ -357,7 +373,7 @@ fn function_name(node: &Node, source: &str) -> String {
 }
 
 /// Parameter list text for a function-like node's signature, or empty.
-fn params_signature(node: &Node, source: &str) -> String {
+pub(crate) fn params_signature(node: &Node, source: &str) -> String {
     let params = match node.kind() {
         "method_definition"
         | "function_declaration"
@@ -375,16 +391,25 @@ fn params_signature(node: &Node, source: &str) -> String {
 }
 
 /// Collapse all whitespace runs to single spaces for stable comparison.
-fn normalize_ws(text: &str) -> String {
+pub(crate) fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Depth-first collection of symbol declarations with their enclosing
-/// scope qualifiers. Function-like nodes and named classes push their
-/// qualifier before descending, mirroring the scope rules of
-/// [`collect_js_functions`].
-fn collect_js_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
-    if let Some(mut sym) = symbol_for_node(&node, source) {
+/// scope qualifiers. `symbol_for` maps a node to a [`Symbol`] (or
+/// `None`); `scope_name` maps a node to the scope qualifier it
+/// contributes to nested symbols. Function-like nodes and named
+/// classes push their qualifier before descending, mirroring the
+/// scope rules of [`collect_js_functions`].
+pub(crate) fn collect_symbols(
+    node: Node,
+    source: &str,
+    scopes: &mut Vec<String>,
+    out: &mut Vec<Symbol>,
+    symbol_for: &dyn Fn(&Node, &str) -> Option<Symbol>,
+    scope_name: &dyn Fn(&Node, &str) -> Option<String>,
+) {
+    if let Some(mut sym) = symbol_for(&node, source) {
         sym.container = if scopes.is_empty() {
             None
         } else {
@@ -392,17 +417,26 @@ fn collect_js_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &
         };
         out.push(sym);
     }
-    let scope = js_scope_name(&node, source);
+    let scope = scope_name(&node, source);
     if let Some(name) = &scope {
         scopes.push(name.clone());
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_js_symbols(child, source, scopes, out);
+        collect_symbols(child, source, scopes, out, symbol_for, scope_name);
     }
     if scope.is_some() {
         scopes.pop();
     }
+}
+
+/// The scope qualifier a class-like node contributes to nested
+/// function-likes: the declared class name, if any.
+fn js_class_scope(node: &Node, source: &str) -> Option<String> {
+    if node.kind() == "class_declaration" || node.kind() == "class" {
+        return declared_name(node, source).map(str::to_string);
+    }
+    None
 }
 
 /// The scope qualifier a node contributes to nested symbols, if any:
@@ -412,10 +446,7 @@ fn js_scope_name(node: &Node, source: &str) -> Option<String> {
     if is_function_like(node.kind()) {
         return Some(function_name(node, source));
     }
-    if node.kind() == "class_declaration" || node.kind() == "class" {
-        return declared_name(node, source).map(str::to_string);
-    }
-    None
+    js_class_scope(node, source)
 }
 
 /// Build a [`Symbol`] for declaration-like nodes, or `None`.
@@ -494,13 +525,13 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
 
 /// Whether a function-like node is the `value` of a `variable_declarator`
 /// (i.e. it has a nameable binding like `const f = () => {}`).
-fn bound_by_declarator(node: &Node) -> bool {
+pub(crate) fn bound_by_declarator(node: &Node) -> bool {
     node.parent()
         .is_some_and(|p| p.kind() == "variable_declarator")
 }
 
 /// Extract a [`JsExport`] list from an `export_statement` node.
-fn collect_exports(node: &Node, source: &str, out: &mut Vec<JsExport>) {
+pub(crate) fn collect_exports(node: &Node, source: &str, out: &mut Vec<JsExport>) {
     // `export ... from 'm'` re-exports carry a `source` field.
     let reexport = export_from_source(node).map(|s| unquote(node_trimmed(&s, source)));
     // `export default <decl-or-expr>` carries `declaration`/`value`
@@ -607,7 +638,7 @@ fn collect_exports(node: &Node, source: &str, out: &mut Vec<JsExport>) {
 
 /// Text of a `_module_export_name` node (identifier, string, or the
 /// `default` keyword).
-fn export_name_text(node: &Node, source: &str) -> String {
+pub(crate) fn export_name_text(node: &Node, source: &str) -> String {
     if node.kind() == "string" {
         unquote(node_trimmed(node, source))
     } else {
@@ -616,7 +647,7 @@ fn export_name_text(node: &Node, source: &str) -> String {
 }
 
 /// The `source` string of an `export ... from 'm'` statement, if any.
-fn export_from_source<'tree>(node: &Node<'tree>) -> Option<Node<'tree>> {
+pub(crate) fn export_from_source<'tree>(node: &Node<'tree>) -> Option<Node<'tree>> {
     if node.kind() != "export_statement" {
         return None;
     }
@@ -627,7 +658,7 @@ fn export_from_source<'tree>(node: &Node<'tree>) -> Option<Node<'tree>> {
 /// Build an [`Import`] from an `import_statement` node:
 /// `import d, {a as b, c} from 'm'`, `import * as ns from 'm'`,
 /// `import 'm'`.
-fn js_import(node: &Node, source: &str) -> Import {
+pub(crate) fn js_import(node: &Node, source: &str) -> Import {
     let module = node
         .child_by_field_name("source")
         .map(|s| unquote(node_trimmed(&s, source)))
@@ -707,7 +738,7 @@ fn js_import(node: &Node, source: &str) -> Import {
 /// Build an [`Import`] from an `export ... from 'm'` statement:
 /// `export { a, b as c } from 'm'`, `export * from 'm'`,
 /// `export * as ns from 'm'`. Returns `None` for plain `export {}`.
-fn export_from_import(node: &Node, source: &str) -> Option<Import> {
+pub(crate) fn export_from_import(node: &Node, source: &str) -> Option<Import> {
     let src = export_from_source(node)?;
     let module = unquote(node_trimmed(&src, source));
 
@@ -772,7 +803,7 @@ fn export_from_import(node: &Node, source: &str) -> Option<Import> {
 }
 
 /// Strip surrounding quotes from a module specifier string node.
-fn unquote(text: &str) -> String {
+pub(crate) fn unquote(text: &str) -> String {
     text.trim()
         .trim_start_matches('"')
         .trim_start_matches('\'')
@@ -783,7 +814,7 @@ fn unquote(text: &str) -> String {
 
 /// The module specifier of a `require('spec')` call expression, or
 /// `None` when the node is not a single-string-argument `require`.
-fn require_specifier(node: &Node, source: &str) -> Option<String> {
+pub(crate) fn require_specifier(node: &Node, source: &str) -> Option<String> {
     if node.kind() != "call_expression" {
         return None;
     }
@@ -802,7 +833,7 @@ fn require_specifier(node: &Node, source: &str) -> Option<String> {
 /// Collect `require()` bindings from one `variable_declarator`:
 /// `const m = require('x')`, `const {a, b: c} = require('x')`,
 /// `const f = require('x').f`.
-fn collect_require(decl: &Node, source: &str, out: &mut Vec<JsRequire>) {
+pub(crate) fn collect_require(decl: &Node, source: &str, out: &mut Vec<JsRequire>) {
     let Some(value) = decl.child_by_field_name("value") else {
         return;
     };
@@ -838,7 +869,7 @@ fn collect_require(decl: &Node, source: &str, out: &mut Vec<JsRequire>) {
 /// Classify a `require` initializer into `(specifier, member)` where
 /// `member` is `Some(name)` for `require('x').name` and `None` for a
 /// plain `require('x')`.
-fn require_shape(node: &Node, source: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn require_shape(node: &Node, source: &str) -> Option<(String, Option<String>)> {
     match node.kind() {
         "call_expression" => require_specifier(node, source).map(|s| (s, None)),
         "member_expression" => {
@@ -858,7 +889,7 @@ fn require_shape(node: &Node, source: &str) -> Option<(String, Option<String>)> 
 /// `(local, exported)` pairs bound by an `object_pattern` in a
 /// `require()` destructure. `exported` is `None` for `...rest`
 /// (approximated as a namespace binding).
-fn object_pattern_bindings(pat: &Node, source: &str) -> Vec<(String, Option<String>)> {
+pub(crate) fn object_pattern_bindings(pat: &Node, source: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     for child in named_children(pat) {
         match child.kind() {
@@ -914,16 +945,23 @@ fn object_pattern_bindings(pat: &Node, source: &str) -> Vec<(String, Option<Stri
 }
 
 /// Recursive walk collecting function-like nodes with their enclosing
-/// scope qualifiers. Nested definitions are visited with an extended
-/// scope stack; calls are collected per function by
-/// [`collect_js_calls`].
-fn collect_js_functions(
+/// scope qualifiers. `is_fn` selects which node kinds get their own
+/// `FunctionCalls` entry; `scope_name` maps container nodes (classes,
+/// namespaces) to the qualifier nested functions inherit. Nested
+/// definitions are visited with an extended scope stack; calls are
+/// collected per function by [`collect_calls`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_functions(
     node: Node,
     source: &str,
     scopes: &mut Vec<String>,
     out: &mut Vec<FunctionCalls>,
+    is_fn: &dyn Fn(&str) -> bool,
+    scope_name: &dyn Fn(&Node, &str) -> Option<String>,
+    callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
+    new_callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
 ) {
-    if is_function_like(node.kind()) {
+    if is_fn(node.kind()) {
         let name = function_name(&node, source);
         let container = if scopes.is_empty() {
             None
@@ -934,7 +972,7 @@ fn collect_js_functions(
         // expression body for arrows.
         let mut calls = Vec::new();
         if let Some(body) = function_body(&node) {
-            collect_js_calls(body, source, &mut calls);
+            collect_calls(body, source, &mut calls, is_fn, callee_for, new_callee_for);
         }
         out.push(FunctionCalls {
             name: name.clone(),
@@ -944,44 +982,77 @@ fn collect_js_functions(
         });
         scopes.push(name);
         // Recurse into all children to find nested function-likes;
-        // calls inside them were already skipped by collect_js_calls.
+        // calls inside them were already skipped by collect_calls.
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            collect_js_functions(child, source, scopes, out);
+            collect_functions(
+                child,
+                source,
+                scopes,
+                out,
+                is_fn,
+                scope_name,
+                callee_for,
+                new_callee_for,
+            );
         }
         scopes.pop();
         return;
     }
-    if node.kind() == "class_declaration" || node.kind() == "class" {
-        if let Some(name) = declared_name(&node, source) {
-            scopes.push(name.to_string());
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_js_functions(child, source, scopes, out);
-            }
-            scopes.pop();
-            return;
+    if let Some(name) = scope_name(&node, source) {
+        scopes.push(name);
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect_functions(
+                child,
+                source,
+                scopes,
+                out,
+                is_fn,
+                scope_name,
+                callee_for,
+                new_callee_for,
+            );
         }
+        scopes.pop();
+        return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_js_functions(child, source, scopes, out);
+        collect_functions(
+            child,
+            source,
+            scopes,
+            out,
+            is_fn,
+            scope_name,
+            callee_for,
+            new_callee_for,
+        );
     }
 }
 
 /// The `body` node of a function-like node (statement_block for most,
 /// any expression for concise-body arrows).
-fn function_body<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+pub(crate) fn function_body<'a>(node: &Node<'a>) -> Option<Node<'a>> {
     node.child_by_field_name("body")
 }
 
 /// Depth-first collection of `call_expression`/`new_expression` nodes.
-/// Nested function-like nodes are skipped — they produce their own
-/// `FunctionCalls` entries.
-fn collect_js_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
+/// Nested function-like nodes (per `is_fn`) are skipped — they
+/// produce their own `FunctionCalls` entries. `callee_for` and
+/// `new_callee_for` extract callees from call/new expression nodes.
+pub(crate) fn collect_calls(
+    node: Node,
+    source: &str,
+    out: &mut Vec<CallSite>,
+    is_fn: &dyn Fn(&str) -> bool,
+    callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
+    new_callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
+) {
     match node.kind() {
         "call_expression" => {
-            if let Some(callee) = js_callee_for(&node, source) {
+            if let Some(callee) = callee_for(&node, source) {
                 out.push(CallSite {
                     callee,
                     range: range_of(&node),
@@ -989,7 +1060,7 @@ fn collect_js_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
             }
         }
         "new_expression" => {
-            if let Some(callee) = js_new_callee_for(&node, source) {
+            if let Some(callee) = new_callee_for(&node, source) {
                 out.push(CallSite {
                     callee,
                     range: range_of(&node),
@@ -998,21 +1069,28 @@ fn collect_js_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
         }
         _ => {}
     }
-    if is_function_like(node.kind()) {
+    if is_fn(node.kind()) {
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_js_calls(child, source, out);
+        collect_calls(child, source, out, is_fn, callee_for, new_callee_for);
     }
 }
 
 /// Callee of a `call_expression`: the `function` field.
-fn js_callee_for(call: &Node, source: &str) -> Option<Callee> {
+pub(crate) fn js_callee_for(call: &Node, source: &str) -> Option<Callee> {
     let f = call.child_by_field_name("function")?;
+    callee_for_expr(&f, source)
+}
+
+/// Callee extracted from a call's `function` expression node.
+/// Shared with the TypeScript frontend, which unwraps TS-specific
+/// expression nodes (`x!`, `x as T`, `f<T>`) before delegating.
+pub(crate) fn callee_for_expr(f: &Node, source: &str) -> Option<Callee> {
     match f.kind() {
         "identifier" => {
-            let text = node_trimmed(&f, source);
+            let text = node_trimmed(f, source);
             if text.is_empty() {
                 None
             } else {
@@ -1039,7 +1117,7 @@ fn js_callee_for(call: &Node, source: &str) -> Option<Callee> {
         _ => {
             // Parenthesized/other callee shapes: use trimmed text when
             // it looks like a plain identifier path.
-            let text = node_trimmed(&f, source);
+            let text = node_trimmed(f, source);
             if text.is_empty() || text.contains(char::is_whitespace) {
                 None
             } else {
@@ -1051,11 +1129,17 @@ fn js_callee_for(call: &Node, source: &str) -> Option<Callee> {
 
 /// Callee of a `new_expression`: recorded as `new <name>` so it never
 /// resolves to a plain function entity (constructors are unresolved).
-fn js_new_callee_for(new_expr: &Node, source: &str) -> Option<Callee> {
+pub(crate) fn js_new_callee_for(new_expr: &Node, source: &str) -> Option<Callee> {
     let ctor = new_expr.child_by_field_name("constructor")?;
+    new_callee_for_ctor(&ctor, source)
+}
+
+/// Callee of a `new` expression from its `constructor` node.
+/// Shared with the TypeScript frontend (see [`callee_for_expr`]).
+pub(crate) fn new_callee_for_ctor(ctor: &Node, source: &str) -> Option<Callee> {
     let text = match ctor.kind() {
-        "identifier" => node_trimmed(&ctor, source).to_string(),
-        "member_expression" => member_text(&ctor, source),
+        "identifier" => node_trimmed(ctor, source).to_string(),
+        "member_expression" => member_text(ctor, source),
         _ => String::new(),
     };
     if text.is_empty() {
@@ -1067,7 +1151,7 @@ fn js_new_callee_for(new_expr: &Node, source: &str) -> Option<Callee> {
 
 /// Dotted text of an expression node for receiver positions
 /// (`a.b.c`, `this`, `ns.obj`).
-fn member_text(node: &Node, source: &str) -> String {
+pub(crate) fn member_text(node: &Node, source: &str) -> String {
     match node.kind() {
         "identifier" | "this" | "super" => node_trimmed(node, source).to_string(),
         "member_expression" => {
@@ -1086,6 +1170,13 @@ fn member_text(node: &Node, source: &str) -> String {
             }
         }
         "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .map(|c| member_text(&c, source))
+            .unwrap_or_default(),
+        // TypeScript wrapper expressions: unwrap to the inner
+        // expression (`a!.b`, `(a as T).b`, `a satisfies T`).
+        "non_null_expression" | "as_expression" | "satisfies_expression" => node
             .named_children(&mut node.walk())
             .next()
             .map(|c| member_text(&c, source))

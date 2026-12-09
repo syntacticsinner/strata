@@ -31,7 +31,7 @@ use strata_frontends::python::cfg::{
     function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
 };
 use strata_frontends::rust::cfg::{function_graphs_with_variants, CFG_ASSUMPTIONS};
-use strata_frontends::{python::PythonFile, rust::RustFile};
+use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{calls, concepts, diff, entities, facts};
 
@@ -60,14 +60,14 @@ fn usage() -> ! {
         "                           detect dependency versions in lockfiles/requirements files"
     );
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
     );
-    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js|file.ts> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity> [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
@@ -1300,6 +1300,9 @@ fn main() -> ExitCode {
                 Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                     JsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
                 }
+                Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+                    TsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
                 _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
             match result {
@@ -2233,6 +2236,9 @@ fn main() -> ExitCode {
                             Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                                 ("js-call-graph", calls::JS_CALL_GRAPH_ASSUMPTIONS)
                             }
+                            Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+                                ("ts-call-graph", calls::TS_CALL_GRAPH_ASSUMPTIONS)
+                            }
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
                         if let Err(e) = calls::store_call_edges(
@@ -3044,15 +3050,17 @@ fn main() -> ExitCode {
                         Some(v) => query.source_prefix = Some(v),
                         None => usage(),
                     },
-                    "--variant" => match args.next().and_then(|s| Variant::from_canonical_string(&s)) {
-                        Some(v) => query.variant = Some(v),
-                        None => {
-                            eprintln!(
+                    "--variant" => {
+                        match args.next().and_then(|s| Variant::from_canonical_string(&s)) {
+                            Some(v) => query.variant = Some(v),
+                            None => {
+                                eprintln!(
                                 "error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'"
                             );
-                            return variant_arg_error();
+                                return variant_arg_error();
+                            }
                         }
-                    },
+                    }
                     "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
                         Some(n) => query.limit = Some(n),
                         None => usage(),
@@ -3089,7 +3097,10 @@ fn main() -> ExitCode {
                                     .join(" ");
                                 println!(
                                     "  {:<24} {:<40} {:<28} {}",
-                                    r.fact_type, r.provenance.source, r.provenance.producer, snippet
+                                    r.fact_type,
+                                    r.provenance.source,
+                                    r.provenance.producer,
+                                    snippet
                                 );
                             }
                         }

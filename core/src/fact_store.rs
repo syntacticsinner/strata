@@ -1466,8 +1466,10 @@ impl FactStore {
             sql.push_str(" LIMIT ?");
             params.push(Box::new(limit as i64));
         }
-        let param_refs: Vec<&dyn rusqlite::ToSql> =
-            params.iter().map(|p| p.as_ref() as &dyn rusqlite::ToSql).collect();
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params
+            .iter()
+            .map(|p| p.as_ref() as &dyn rusqlite::ToSql)
+            .collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(param_refs.as_slice(), |row| {
@@ -4293,7 +4295,10 @@ mod tests {
             .unwrap();
 
         // No filters returns everything in insertion order.
-        assert_eq!(store.query_exported(&FactQuery::default()).unwrap().len(), 3);
+        assert_eq!(
+            store.query_exported(&FactQuery::default()).unwrap().len(),
+            3
+        );
 
         // fact_type + source_prefix (exact or directory prefix).
         let rows = store

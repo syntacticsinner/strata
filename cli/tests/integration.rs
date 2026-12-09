@@ -497,6 +497,73 @@ fn js_dataflow_and_concepts_cover_fixture() {
 }
 
 #[test]
+fn ts_call_graph_resolves_fixture_edges() {
+    use strata_cli::calls;
+
+    let entry = fixture("ts-sample/main.ts");
+    let graph = calls::build_call_graph(&entry).unwrap();
+
+    // Positive: named ESM imports and same-file calls resolve across
+    // the .ts module tree (roadmap 2C).
+    let resolved: Vec<_> = graph.resolved().collect();
+    for (text, suffix) in [
+        ("transformRecord", "transform.ts::transformRecord"),
+        ("decorate", "util.ts::decorate"),
+        ("render", "main.ts::render"),
+        ("helper", "main.ts::helper"),
+    ] {
+        assert!(
+            resolved
+                .iter()
+                .any(|e| e.callee_text == text && e.callee.as_deref().unwrap().ends_with(suffix)),
+            "missing resolved edge {text} -> {suffix}"
+        );
+    }
+
+    // Negative: `console.log` and globals stay unresolved; type-only
+    // imports (`type Id`) contribute no bindings.
+    assert!(graph.unresolved().any(|e| e.callee_text == "console.log"));
+    assert!(graph.unresolved().any(|e| e.callee_text == "String"));
+
+    // Persistence under the ts-call-graph producer.
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    calls::store_call_edges(
+        &store,
+        &entry,
+        &graph,
+        "ts-call-graph",
+        calls::TS_CALL_GRAPH_ASSUMPTIONS,
+        &Variant::agnostic(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        store.query_by_type("call_edge").unwrap().len(),
+        graph.edges.len()
+    );
+}
+
+#[test]
+fn ts_concepts_cover_fixture() {
+    // TypeScript files classify and carry call evidence through the
+    // same ModuleProject path as JavaScript.
+    let dir = fixture("ts-sample");
+    let (classifications, _) =
+        concepts::classify_repository(&dir, &strata_core::concepts::builtin_definitions()).unwrap();
+    assert!(classifications
+        .iter()
+        .any(|c| c.entity.id == "function:main.ts::main"));
+    let ctx = concepts::load_context(&dir).unwrap();
+    let profiles = concepts::build_profiles(&ctx);
+    let render = profiles
+        .iter()
+        .find(|p| p.entity.id == "function:main.ts::render")
+        .expect("render profile");
+    assert!(render.calls.iter().any(|c| c == "transformRecord"));
+    assert!(render.calls.iter().any(|c| c == "decorate"));
+}
+
+#[test]
 fn constant_propagation_reports_literal_and_copy_uses() {
     use std::path::PathBuf;
     use strata_core::dataflow::{constant_propagation, ConstValue};
