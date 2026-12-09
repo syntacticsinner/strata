@@ -36,10 +36,15 @@
 //! falls back to the first matching pattern rule for targets with no
 //! explicit rule, substituting the stem into prerequisite patterns.
 //!
+//! - `$(wildcard ...)` expands against the filesystem under the
+//!   Makefile's directory during variable expansion (glob patterns
+//!   `*`/`?`/`[...]`/`**`, sorted `/`-separated relative paths;
+//!   `..`/absolute patterns unmodeled). `$(shell ...)` and other
+//!   Make functions remain unsupported (expand to empty).
+//!
 //! Deliberately unsupported (rejected with an error or ignored):
-//! multi-`%` patterns, target-specific variables, and
-//! `$(shell ...)`/`$(wildcard ...)` functions. Recipes are stored
-//! raw; only prerequisites are expanded.
+//! multi-`%` patterns and target-specific variables. Recipes are
+//! stored raw; only prerequisites are expanded.
 
 pub mod cargo;
 pub mod cmake;
@@ -565,7 +570,13 @@ impl BuildModel {
     /// parsed variables. Overrides model command-line variable settings such
     /// as `make PROFILE=debug` and take precedence over file assignments.
     pub fn expand_with(&self, text: &str, overrides: &BTreeMap<String, String>) -> String {
-        expand_inner(text, &|name| self.effective_value(name, overrides), 0)
+        let dir = self.makefile_dir();
+        expand_inner(
+            text,
+            &|name| self.effective_value(name, overrides),
+            &|arg| wildcard_expand(&dir, arg),
+            0,
+        )
     }
 
     /// The effective (expanded) value of a variable, honoring `?=` semantics
@@ -575,9 +586,27 @@ impl BuildModel {
             return v.clone();
         }
         match self.variables.get(name) {
-            Some(var) => expand_inner(&var.value, &|n| self.effective_value(n, overrides), 0),
+            Some(var) => {
+                let dir = self.makefile_dir();
+                expand_inner(
+                    &var.value,
+                    &|n| self.effective_value(n, overrides),
+                    &|arg| wildcard_expand(&dir, arg),
+                    0,
+                )
+            }
             None => String::new(),
         }
+    }
+
+    /// Directory that `$(wildcard ...)` patterns resolve against —
+    /// the Makefile's parent directory (or `.` for bare names).
+    fn makefile_dir(&self) -> PathBuf {
+        self.makefile
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// Prerequisites of a target with variables expanded.
@@ -804,7 +833,74 @@ fn create_line_based_mappings(
     mappings
 }
 
-fn expand_inner(text: &str, lookup: &dyn Fn(&str) -> String, depth: usize) -> String {
+/// Expand a `$(wildcard ...)` argument: space-separated patterns are
+/// matched against the filesystem under `base` (the Makefile's
+/// directory). Glob patterns (`*`, `?`, `[...]`, `**`) walk the tree
+/// rooted at the pattern's literal directory prefix; literal names
+/// yield themselves when they exist. Matches are returned as
+/// `/`-separated paths relative to `base`, sorted and deduplicated,
+/// space-joined — approximating GNU Make's directory-order output
+/// with deterministic ordering. Patterns escaping `base` via `..`
+/// or absolute paths are unmodeled (their matches are skipped).
+fn wildcard_expand(base: &Path, arg: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for pat in arg.split_whitespace() {
+        if !pat.contains(['*', '?', '[']) {
+            if base.join(pat).exists() {
+                out.push(pat.to_string());
+            }
+            continue;
+        }
+        // Literal directory prefix: components before the first glob.
+        let comps: Vec<&str> = pat.split('/').collect();
+        let glob_idx = comps
+            .iter()
+            .position(|c| c.contains(['*', '?', '[']))
+            .unwrap_or(comps.len());
+        let mut root = base.to_path_buf();
+        let mut escaped = pat.starts_with('/');
+        for c in &comps[..glob_idx] {
+            if *c == ".." || (c.is_empty() && comps.len() > 1) {
+                escaped = true;
+            }
+            if !c.is_empty() && *c != "." {
+                root.push(c);
+            }
+        }
+        if escaped {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(base) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if cargo::glob_path_match(pat, &rel_str) {
+                    out.push(rel_str);
+                }
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.join(" ")
+}
+
+fn expand_inner(
+    text: &str,
+    lookup: &dyn Fn(&str) -> String,
+    wildcard: &dyn Fn(&str) -> String,
+    depth: usize,
+) -> String {
     if depth > 16 {
         return text.to_string();
     }
@@ -828,15 +924,16 @@ fn expand_inner(text: &str, lookup: &dyn Fn(&str) -> String, depth: usize) -> St
                     name.push(c);
                 }
                 if found {
-                    // Make functions like `$(shell cmd)` are unsupported;
-                    // anything containing whitespace is treated as a function
-                    // call and expands to empty rather than leaking garbage.
-                    let value = if name.chars().any(char::is_whitespace) {
-                        String::new()
-                    } else {
-                        lookup(&name)
+                    // `$(wildcard ...)` expands via the filesystem
+                    // resolver; other functions (`$(shell ...)`,
+                    // anything whitespace-containing) expand to empty
+                    // rather than leaking garbage.
+                    let value = match name.split_once(char::is_whitespace) {
+                        Some(("wildcard", arg)) => wildcard(arg.trim()),
+                        Some(_) => String::new(),
+                        None => lookup(&name),
                     };
-                    out.push_str(&expand_inner(&value, lookup, depth + 1));
+                    out.push_str(&expand_inner(&value, lookup, wildcard, depth + 1));
                 } else {
                     out.push('$');
                     out.push_str(&name);
@@ -1187,6 +1284,31 @@ mod tests {
             parse_makefile_str(Path::new("M"), "%.o.%.x: %.c\n"),
             Err(ParseError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn wildcard_expands_against_makefile_dir() {
+        let dir = std::env::temp_dir().join(format!("strata-mk-wild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.c"), "").unwrap();
+        std::fs::write(dir.join("src/b.c"), "").unwrap();
+        std::fs::write(dir.join("src/c.h"), "").unwrap();
+        std::fs::write(dir.join("top.c"), "").unwrap();
+        let m = parse_makefile_str(
+            &dir.join("Makefile"),
+            "SRCS := $(wildcard src/*.c)\n\
+             HDRS := $(wildcard src/*.h)\n\
+             all: $(SRCS) $(HDRS)\n",
+        )
+        .unwrap();
+        let no = std::collections::BTreeMap::new();
+        // Wildcard expands against the Makefile's directory, sorted.
+        assert_eq!(m.effective_value("SRCS", &no), "src/a.c src/b.c");
+        assert_eq!(m.effective_value("HDRS", &no), "src/c.h");
+        // `*.c` inside a wildcard only matches top-level entries.
+        assert_eq!(m.expand("$(wildcard *.c)"), "top.c".to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

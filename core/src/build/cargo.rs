@@ -1005,7 +1005,7 @@ fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
 
 /// Match a `/`-separated glob pattern against a `/`-separated path.
 /// `**` matches zero or more whole components.
-fn glob_path_match(pat: &str, path: &str) -> bool {
+pub(crate) fn glob_path_match(pat: &str, path: &str) -> bool {
     let p: Vec<&str> = pat.split('/').collect();
     let s: Vec<&str> = path.split('/').collect();
     path_components_match(&p, &s)
