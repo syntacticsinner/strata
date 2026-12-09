@@ -15,8 +15,15 @@
 //! - `.PHONY` declarations
 //! - `$(VAR)` / `${VAR}` expansion in prerequisites
 //!
+//! - `include`/`-include`/`sinclude` directives: included files are
+//!   processed as textual insertion at the include point (variables
+//!   defined so far expand the file list; paths resolve relative to
+//!   the including file's directory). Missing files error for
+//!   `include` and are skipped for `-include`/`sinclude`; recursive
+//!   includes are skipped via an in-progress path stack.
+//!
 //! Deliberately unsupported (rejected with an error or ignored):
-//! `include`/`-include`, pattern rules (`%`), order-only prerequisites (`|`),
+//! pattern rules (`%`), order-only prerequisites (`|`),
 //! target-specific variables, `$(shell ...)`/`$(wildcard ...)` functions,
 //! and conditional directives (`ifeq`, `ifdef`, ...). Recipes are stored
 //! raw; only prerequisites are expanded.
@@ -131,113 +138,188 @@ pub fn parse_makefile(path: &Path) -> Result<BuildModel, ParseError> {
     parse_makefile_str(path, &text)
 }
 
+/// Parser state shared across `include`d files (GNU Make treats
+/// includes as textual insertion at the include point).
+struct MakefileParser {
+    model: BuildModel,
+    phony: Vec<String>,
+    /// Targets of the rule currently collecting recipe lines.
+    current_targets: Vec<String>,
+    /// Canonical paths of files on the current include stack —
+    /// recursion guard (diamond includes re-process, matching GNU
+    /// Make's textual-inclusion semantics).
+    include_stack: Vec<PathBuf>,
+}
+
+impl MakefileParser {
+    /// Process the logical lines of one Makefile fragment.
+    /// `dir` is the directory `include` paths resolve against.
+    fn process_lines(&mut self, dir: &Path, logical_lines: &[String]) -> Result<(), ParseError> {
+        for (idx, raw) in logical_lines.iter().enumerate() {
+            let line_no = idx + 1;
+            // Recipe lines begin with a tab.
+            if let Some(recipe) = raw.strip_prefix('\t') {
+                if self.current_targets.is_empty() {
+                    return Err(ParseError::Malformed {
+                        line: line_no,
+                        text: raw.clone(),
+                    });
+                }
+                for name in &self.current_targets {
+                    self.model
+                        .targets
+                        .get_mut(name)
+                        .expect("current target exists")
+                        .recipe
+                        .push(recipe.trim_end().to_string());
+                }
+                continue;
+            }
+
+            let uncommented = strip_comment(raw);
+            let line = uncommented.trim();
+            if line.is_empty() {
+                continue;
+            }
+            self.current_targets.clear();
+
+            if let Some(rest) = line.strip_prefix(".PHONY:") {
+                self.phony.extend(
+                    rest.split_whitespace()
+                        .map(|p| self.model.expand(p))
+                        .filter(|p| !p.is_empty()),
+                );
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("include ")
+                .or_else(|| line.strip_prefix("-include "))
+                .or_else(|| line.strip_prefix("sinclude "))
+            {
+                let optional = !line.starts_with("include ");
+                self.process_include(dir, rest, optional)?;
+                continue;
+            }
+            if line.starts_with("ifeq")
+                || line.starts_with("ifneq")
+                || line.starts_with("ifdef")
+                || line.starts_with("ifndef")
+                || line == "else"
+                || line == "endif"
+            {
+                return Err(ParseError::Unsupported(format!("line {line_no}: {line}")));
+            }
+
+            if let Some(var) = parse_variable(line) {
+                apply_variable(&mut self.model.variables, var);
+                continue;
+            }
+
+            if let Some((targets, prereqs)) = parse_rule(line) {
+                // GNU Make expands variable references in target names at parse
+                // time, so `$(GEN_FILE): ...` defines a target named by the
+                // variable's value.
+                let names: Vec<String> = targets.iter().map(|t| self.model.expand(t)).collect();
+                for name in &names {
+                    if name.contains('%') {
+                        return Err(ParseError::Unsupported(format!(
+                            "line {line_no}: pattern rule {name}"
+                        )));
+                    }
+                    self.model
+                        .targets
+                        .entry(name.clone())
+                        .or_insert_with(|| BuildTarget {
+                            name: name.clone(),
+                            ..Default::default()
+                        })
+                        .prerequisites
+                        .extend(prereqs.iter().cloned());
+                }
+                self.current_targets = names;
+                continue;
+            }
+
+            return Err(ParseError::Malformed {
+                line: line_no,
+                text: raw.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Process an `include`/`-include`/`sinclude` directive: expand the
+    /// file list with variables defined so far, resolve each entry
+    /// relative to `dir`, and process existing files recursively.
+    /// Missing files are an error for `include` and skipped for
+    /// `-include`/`sinclude` (GNU Make semantics).
+    fn process_include(
+        &mut self,
+        dir: &Path,
+        rest: &str,
+        optional: bool,
+    ) -> Result<(), ParseError> {
+        for name in self.model.expand(rest).split_whitespace() {
+            let path = dir.join(name);
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if !path.is_file() {
+                if !optional {
+                    return Err(ParseError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("included Makefile not found: {}", path.display()),
+                    )));
+                }
+                continue;
+            }
+            if self.include_stack.contains(&canonical) {
+                // Recursive include — skip rather than loop forever.
+                continue;
+            }
+            let text = fs::read_to_string(&path)?;
+            let lines = join_continuations(&text);
+            self.include_stack.push(canonical);
+            let child_dir = path.parent().unwrap_or(dir).to_path_buf();
+            let result = self.process_lines(&child_dir, &lines);
+            self.include_stack.pop();
+            result?;
+        }
+        Ok(())
+    }
+}
+
 /// Parse Makefile content already in memory (used by tests).
+/// `include` directives resolve relative to `path`'s directory and
+/// read real files from disk.
 pub fn parse_makefile_str(path: &Path, text: &str) -> Result<BuildModel, ParseError> {
     let logical_lines = join_continuations(text);
-    let mut model = BuildModel {
+    let model = BuildModel {
         makefile: path.to_path_buf(),
         variables: BTreeMap::new(),
         targets: BTreeMap::new(),
         generated_artifacts: Vec::new(),
     };
-    let mut phony: Vec<String> = Vec::new();
-    let mut current_targets: Vec<String> = Vec::new();
+    let dir = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut parser = MakefileParser {
+        model,
+        phony: Vec::new(),
+        current_targets: Vec::new(),
+        include_stack: vec![path.canonicalize().unwrap_or_else(|_| path.to_path_buf())],
+    };
+    parser.process_lines(&dir, &logical_lines)?;
 
-    for (idx, raw) in logical_lines.iter().enumerate() {
-        let line_no = idx + 1;
-        // Recipe lines begin with a tab.
-        if let Some(recipe) = raw.strip_prefix('\t') {
-            if current_targets.is_empty() {
-                return Err(ParseError::Malformed {
-                    line: line_no,
-                    text: raw.clone(),
-                });
-            }
-            for name in &current_targets {
-                model
-                    .targets
-                    .get_mut(name)
-                    .expect("current target exists")
-                    .recipe
-                    .push(recipe.trim_end().to_string());
-            }
-            continue;
-        }
-
-        let uncommented = strip_comment(raw);
-        let line = uncommented.trim();
-        if line.is_empty() {
-            continue;
-        }
-        current_targets.clear();
-
-        if let Some(rest) = line.strip_prefix(".PHONY:") {
-            phony.extend(
-                rest.split_whitespace()
-                    .map(|p| model.expand(p))
-                    .filter(|p| !p.is_empty()),
-            );
-            continue;
-        }
-        if line.starts_with("include ") || line.starts_with("-include ") {
-            return Err(ParseError::Unsupported(format!("line {line_no}: {line}")));
-        }
-        if line.starts_with("ifeq")
-            || line.starts_with("ifneq")
-            || line.starts_with("ifdef")
-            || line.starts_with("ifndef")
-            || line == "else"
-            || line == "endif"
-        {
-            return Err(ParseError::Unsupported(format!("line {line_no}: {line}")));
-        }
-
-        if let Some(var) = parse_variable(line) {
-            apply_variable(&mut model.variables, var);
-            continue;
-        }
-
-        if let Some((targets, prereqs)) = parse_rule(line) {
-            // GNU Make expands variable references in target names at parse
-            // time, so `$(GEN_FILE): ...` defines a target named by the
-            // variable's value.
-            let names: Vec<String> = targets.iter().map(|t| model.expand(t)).collect();
-            for name in &names {
-                if name.contains('%') {
-                    return Err(ParseError::Unsupported(format!(
-                        "line {line_no}: pattern rule {name}"
-                    )));
-                }
-                model
-                    .targets
-                    .entry(name.clone())
-                    .or_insert_with(|| BuildTarget {
-                        name: name.clone(),
-                        ..Default::default()
-                    })
-                    .prerequisites
-                    .extend(prereqs.iter().cloned());
-            }
-            current_targets = names;
-            continue;
-        }
-
-        return Err(ParseError::Malformed {
-            line: line_no,
-            text: raw.clone(),
-        });
-    }
-
-    for name in phony {
-        if let Some(t) = model.targets.get_mut(&name) {
+    for name in &parser.phony {
+        if let Some(t) = parser.model.targets.get_mut(name) {
             t.phony = true;
         }
     }
 
     // Detect generated artifacts from recipes.
-    model.detect_generated_artifacts();
+    parser.model.detect_generated_artifacts();
 
-    Ok(model)
+    Ok(parser.model)
 }
 
 impl BuildModel {
@@ -715,14 +797,68 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_constructs() {
+        // `include` of a missing file is an I/O error (GNU Make
+        // semantics); conditionals remain unsupported.
         assert!(matches!(
             parse_makefile_str(Path::new("M"), "include other.mk\n"),
-            Err(ParseError::Unsupported(_))
+            Err(ParseError::Io(_))
         ));
         assert!(matches!(
             parse_makefile_str(Path::new("M"), "ifeq (a,b)\nendif\n"),
             Err(ParseError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn include_merges_targets_and_variables() {
+        let dir = std::env::temp_dir().join(format!("strata-mk-inc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vars.mk"), "NAME = included\nFLAGS := -O2\n").unwrap();
+        std::fs::write(
+            dir.join("rules.mk"),
+            ".PHONY: build\nbuild: $(NAME).o\n\tcc $(FLAGS) -o $@ $<\n",
+        )
+        .unwrap();
+        let m = parse_makefile_str(
+            &dir.join("Makefile"),
+            "include vars.mk rules.mk\nall: build\n",
+        )
+        .unwrap();
+        assert_eq!(m.variables["NAME"].value, "included");
+        assert!(m.targets["build"].phony);
+        // Prerequisites stay raw; expansion happens at query time.
+        assert_eq!(m.targets["build"].prerequisites, vec!["$(NAME).o"]);
+        assert_eq!(
+            m.expanded_prerequisites("build", &BTreeMap::new()),
+            vec!["included.o".to_string()]
+        );
+        assert_eq!(m.targets["all"].prerequisites, vec!["build"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dash_include_missing_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("strata-mk-dinc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = parse_makefile_str(
+            &dir.join("Makefile"),
+            "-include missing.mk\nsinclude also-missing.mk\nall:\n",
+        )
+        .unwrap();
+        assert!(m.targets.contains_key("all"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_recursion_is_guarded() {
+        let dir = std::env::temp_dir().join(format!("strata-mk-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mk"), "include b.mk\nA = 1\n").unwrap();
+        std::fs::write(dir.join("b.mk"), "include a.mk\nB = 2\n").unwrap();
+        let m = parse_makefile_str(&dir.join("Makefile"), "include a.mk\n").unwrap();
+        assert_eq!(m.variables["A"].value, "1");
+        assert_eq!(m.variables["B"].value, "2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
