@@ -43,7 +43,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `build::cmake::{parse_cmake, CMakeModel}`
   - `build::meson::{parse_meson, MesonModel, MesonTarget, MesonTargetKind, MesonOption}`
   - `build::package_json::{parse_package_json, PackageModel, PackageDependency, DepKind, ExportMap, ExportTarget}`
-  - `build::compile_commands::{parse_compile_commands, parse_compile_commands_str, find_compile_commands, CompileDatabase, CompileEntry, split_command}`
+  - `build::compile_commands::{parse_compile_commands, parse_compile_commands_str, find_compile_commands, find_for_file, CompileDatabase, CompileEntry, split_command}` (`CompileEntry::{defines, undefines, defined_macros}`)
   - `build::cmake_presets::{parse_cmake_presets, find_cmake_presets, CMakePresets, ConfigurePreset, BuildPreset, TestPreset, WorkflowPreset}`
   - `fact_store::{FactStore, Fact, Provenance, DefSite, ExportedFact}`
   - `fact_store::FactStore::delete_for_source`
@@ -82,7 +82,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/go/cfg.rs` (Go function-body → CFG lowering for data-flow analyses, with file-level build-constraint variant tagging)
   - `src/go_project.rs` (Go module/package discovery via `go.mod`, import bindings, call-graph extraction with per-edge build-constraint variants)
   - `src/c_project.rs` (C link-cluster + quoted-include closure discovery, call-graph extraction)
-  - `src/c/preproc.rs` (preprocessor-conditional → `Variant` derivation)
+  - `src/c/preproc.rs` (preprocessor-conditional → `Variant` derivation, incl. defines-aware evaluation against compile-command `-D`/`-U` sets)
   - `src/js.rs` (JavaScript per-file parse + symbols + imports/exports + call-site extraction + `semantic_model` + `local_imports`/`requires` bindings; `module.exports`/`exports.x` unmodeled; `pub(crate)` traversal/callee helpers shared with `ts.rs`)
   - `src/js/cfg.rs` (JavaScript function-body → CFG lowering for data-flow analyses; the `CfgBuilder` also understands TypeScript-only node kinds and is shared with `ts::cfg` via `graphs_for`)
   - `src/ts.rs` (TypeScript/TSX per-file parse + symbols + imports/exports + call-site extraction + `semantic_model`, reusing the `js` traversals with TS node kinds and expression-wrapper unwrapping; `import type`/`export type` produce no bindings)
@@ -98,11 +98,11 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `python_project::PythonProject` (`load`, `module_of`, `bindings`, `call_graph`), `python_project::Binding`
   - `go::GoFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `package_name`, `build_constraints`, `build_variant`, `semantic_model`, `has_error`)
   - `go::build::{constraints, variant, filename_variant, variant_from_go_build, variant_from_plus_build}`
-  - `c::CFile` (`parse`, `symbols`, `comments`, `imports`, `include_directives`, `call_sites`, `function_node`, `variant_for`, `semantic_model`, `has_error`)
-  - `c::cfg::{function_graphs, function_graphs_with_variants, C_CFG_ASSUMPTIONS}`
-  - `c::preproc::variant_for`
-  - `cpp::CppFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `function_node`, `variant_for`, `semantic_model`, `has_error`)
-  - `cpp::cfg::{function_graphs, function_graphs_with_variants, CPP_CFG_ASSUMPTIONS}`
+  - `c::CFile` (`parse`, `symbols`, `comments`, `imports`, `include_directives`, `call_sites`, `function_node`, `variant_for`, `variant_for_with_defines`, `semantic_model`, `has_error`)
+  - `c::cfg::{function_graphs, function_graphs_with_variants, function_graphs_with_defines, C_CFG_ASSUMPTIONS}`
+  - `c::preproc::{variant_for, variant_for_source_with_defines}`
+  - `cpp::CppFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `function_node`, `variant_for`, `variant_for_with_defines`, `semantic_model`, `has_error`)
+  - `cpp::cfg::{function_graphs, function_graphs_with_variants, function_graphs_with_defines, CPP_CFG_ASSUMPTIONS}`
   - `go::cfg::{function_graphs, function_graphs_with_variants, GO_CFG_ASSUMPTIONS}`
   - `go_project::GoProject` (`load`, `call_graph`), `c_project::CProject` (`load`, `call_graph`), `cpp_project::CppProject` (`load`, `call_graph`), `c::IncludeDirective`
   - `js::JsFile` (`parse`, `parse_str`, `symbols`, `comments`, `imports`, `exports`, `local_imports`, `requires`, `call_sites`, `semantic_model`, `has_error`), `JsExport {exported, local, source}`
@@ -404,3 +404,4 @@ Update this document when:
 2026-12-06 (Go CFG lowering + concept evidence: `frontends::go::cfg`, `strata dataflow <file.go>`, Go profiles in `cli::concepts`)
 2026-12-06 (variant satisfiability query: `FactStore::query_by_type_for_configuration`)
 2026-12-06 (Rust cfg-derived data-flow variants: `core::cfgexpr`, `Variant::merge`, `RustFile::cfg_predicates_for`, `rust::cfg::function_graphs_with_variants`)
+2026-12-09 (compile-command-driven C/C++ preprocessor variants: `compile_commands::find_for_file`/`CompileEntry::defined_macros`, `c::preproc::variant_for_source_with_defines`, `variant_for_with_defines`, `function_graphs_with_defines`, `strata dataflow` define-aware variant tagging)

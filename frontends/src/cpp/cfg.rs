@@ -67,11 +67,27 @@ pub fn function_graphs(file: &CppFile) -> Vec<FunctionGraph> {
 /// [`CppFile::variant_for`]). Functions outside any conditional get
 /// the agnostic variant.
 pub fn function_graphs_with_variants(file: &CppFile) -> Vec<(FunctionGraph, Variant)> {
+    graphs_with_variant_fn(file, |node| file.variant_for(&node))
+}
+
+/// [`function_graphs_with_variants`] evaluated against compile-command
+/// defines (see [`crate::c::preproc::variant_for_source_with_defines`]).
+pub fn function_graphs_with_defines(
+    file: &CppFile,
+    defines: &std::collections::BTreeSet<String>,
+) -> Vec<(FunctionGraph, Variant)> {
+    graphs_with_variant_fn(file, |node| file.variant_for_with_defines(&node, defines))
+}
+
+fn graphs_with_variant_fn(
+    file: &CppFile,
+    variant_for: impl Fn(Node) -> Variant,
+) -> Vec<(FunctionGraph, Variant)> {
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "function_definition" {
-            graphs.push((build_function(&file.source, node), file.variant_for(&node)));
+            graphs.push((build_function(&file.source, node), variant_for(node)));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {

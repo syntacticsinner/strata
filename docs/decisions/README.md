@@ -58,6 +58,7 @@ Each decision record should contain:
 | [`references-and-external-symbols.md`](references-and-external-symbols.md) | Proposed | 2026-12-09 | Reference fact family and `external:` symbol identity |
 | [`canonical-build-model.md`](canonical-build-model.md) | Proposed | 2026-12-09 | Canonical `BuildProject` layer above the per-system parsers |
 | [`next-frontend-depth.md`](next-frontend-depth.md) | Proposed | 2026-12-09 | C/C++ depth next; JS/TS ecosystem work folds into build-model/config |
+| [`compile-command-variants.md`](compile-command-variants.md) | Accepted | 2026-12-09 | `strata dataflow` evaluates C/C++ `#if` conditions against compile_commands.json `-D`/`-U` defines |
 | [`corpus-manifest.md`](corpus-manifest.md) | Proposed | 2026-12-09 | Corpus manifest format (`corpus/manifest.toml`) and six-project pilot selection |
 | [`plugin-payload-catalog.md`](plugin-payload-catalog.md) | Proposed | 2026-12-09 | Plugin payload catalog, trust taxonomy, and plugin-fact provenance |
 | [`structured-query-results.md`](structured-query-results.md) | Proposed | 2026-12-09 | `strata-result/1` envelope, `--format` CLI surface, error model |

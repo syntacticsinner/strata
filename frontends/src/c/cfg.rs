@@ -115,11 +115,30 @@ pub fn function_graphs(file: &CFile) -> Vec<FunctionGraph> {
 /// [`super::preproc`]). Functions outside any conditional get the
 /// agnostic variant.
 pub fn function_graphs_with_variants(file: &CFile) -> Vec<(FunctionGraph, Variant)> {
+    graphs_with_variant_fn(file, |node| file.variant_for(&node))
+}
+
+/// [`function_graphs_with_variants`] evaluated against compile-command
+/// defines (see [`super::preproc::variant_for_source_with_defines`]):
+/// `#ifdef`/`defined()` atoms naming a defined macro impose no
+/// constraint. `defines` is the macro-name set from
+/// `compile_commands::CompileEntry::defined_macros`.
+pub fn function_graphs_with_defines(
+    file: &CFile,
+    defines: &std::collections::BTreeSet<String>,
+) -> Vec<(FunctionGraph, Variant)> {
+    graphs_with_variant_fn(file, |node| file.variant_for_with_defines(&node, defines))
+}
+
+fn graphs_with_variant_fn(
+    file: &CFile,
+    variant_for: impl Fn(Node) -> Variant,
+) -> Vec<(FunctionGraph, Variant)> {
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "function_definition" {
-            graphs.push((build_function(&file.source, node), file.variant_for(&node)));
+            graphs.push((build_function(&file.source, node), variant_for(node)));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -2173,6 +2192,26 @@ int f(int x) {
         assert!(f_graph.1.features.contains("LINUX_ONLY"));
         let g_graph = graphs.iter().find(|(g, _)| g.name == "g").unwrap();
         assert!(g_graph.1.is_agnostic());
+    }
+
+    #[test]
+    fn graphs_with_defines_resolve_preproc_atoms() {
+        let f = parse_str(
+            "#ifdef LINUX_ONLY\nint f(void) {\n    return 0;\n}\n#endif\nint g(void) {\n    return 1;\n}\n",
+        );
+        let defines = std::collections::BTreeSet::from(["LINUX_ONLY".to_string()]);
+        let graphs = function_graphs_with_defines(&f, &defines);
+        assert_eq!(graphs.len(), 2);
+        let f_graph = graphs.iter().find(|(g, _)| g.name == "f").unwrap();
+        assert!(f_graph.1.is_agnostic());
+        let g_graph = graphs.iter().find(|(g, _)| g.name == "g").unwrap();
+        assert!(g_graph.1.is_agnostic());
+
+        // A different define set leaves the atom in place.
+        let defines = std::collections::BTreeSet::from(["OTHER".to_string()]);
+        let graphs = function_graphs_with_defines(&f, &defines);
+        let f_graph = graphs.iter().find(|(g, _)| g.name == "f").unwrap();
+        assert!(f_graph.1.features.contains("LINUX_ONLY"));
     }
 
     #[test]
