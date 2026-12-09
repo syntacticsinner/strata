@@ -75,8 +75,8 @@ use std::collections::{HashMap, HashSet};
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
-    SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr,
+    ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -320,23 +320,18 @@ fn closure_capture_uses(node: Node, source: &str) -> Vec<VariableUse> {
         "async_block" => build_async_block(source, node),
         _ => return Vec::new(),
     };
-    let defined: HashSet<&str> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.statements.iter())
-        .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
-        .collect();
+    // A use is a capture when no definition inside the deferred graph
+    // reaches it — this keeps locals (including later assignments like
+    // `frame = ...`) local while still capturing variables read before
+    // any in-closure definition.
     let mut seen = HashSet::new();
-    graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.statements.iter())
-        .flat_map(|s| s.uses.iter())
-        .filter(|u| !defined.contains(u.variable.as_str()))
-        .filter(|u| seen.insert(u.variable.clone()))
-        .map(|u| VariableUse {
-            variable: u.variable.clone(),
-            pos: u.pos,
+    reaching_definitions(&graph)
+        .into_iter()
+        .filter(|r| r.reaching.is_empty())
+        .filter(|r| seen.insert(r.variable.clone()))
+        .map(|r| VariableUse {
+            variable: r.variable,
+            pos: r.use_pos,
         })
         .collect()
 }
