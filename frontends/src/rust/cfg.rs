@@ -26,12 +26,13 @@
 //! # Known limitations (recorded as analysis assumptions)
 //!
 //! - Closure bodies lower to their own `<closure@LINE:COL>` graphs
-//!   (parameters are entry definitions; captured variables are uses
-//!   without definitions and are not uses of the enclosing function
-//!   either). `async` blocks lower to their own `<async@LINE:COL>`
-//!   graphs the same way. `async` closures share `closure_expression`
-//!   and lower to `<closure@LINE:COL>` graphs like plain closures;
-//!   nested items lower to their own graphs via the top-level walk
+//!   (parameters are entry definitions; variables the body reads but
+//!   does not define are recorded as capture uses of the enclosing
+//!   function at the closure expression). `async` blocks lower to
+//!   their own `<async@LINE:COL>` graphs the same way. `async`
+//!   closures share `closure_expression` and lower to
+//!   `<closure@LINE:COL>` graphs like plain closures; nested items
+//!   lower to their own graphs via the top-level walk
 //!   and bind their names in the enclosing scope, and `use`
 //!   declarations bind
 //!   their imported names (leaf identifiers, `as` aliases, `self`
@@ -70,7 +71,7 @@
 //!   stay straight-line uses
 //! - Variable identity is by name only (see `core::dataflow`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
@@ -85,7 +86,7 @@ use super::{node_text, RustFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const CFG_ASSUMPTIONS: &[&str] = &[
-    "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; nested items lower to their own graphs while binding only their names in the enclosing scope, and use declarations bind imported names (leaf/as-alias/self items; wildcards bind nothing)",
+    "closure bodies (incl. async closures, which share `closure_expression`) lower to separate <closure@LINE:COL> graphs and async blocks to <async@LINE:COL> graphs; variables read but not defined inside are recorded as capture uses of the enclosing function; nested items lower to their own graphs while binding only their names in the enclosing scope, and use declarations bind imported names (leaf/as-alias/self items; wildcards bind nothing)",
     "`?` splits the path to a shared dead-end exit block, including inside return/break/continue operands (for break/continue only the success continuation reaches the loop target) and inside macro token trees (detected as unparsed `?` tokens; attribute `?` syntax skipped)",
     "labeled break/continue resolve to the enclosing labeled loop; invalid label uses fall back to the nearest enclosing loop",
     "destructuring assignment binds leaf identifiers; place expressions inside it are uses",
@@ -281,9 +282,10 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
 }
 
 /// Build a graph for an `async_block` (`async { .. }`,
-/// `async move { .. }`): the body lowers like a function body and
-/// captured variables are uses without definitions. Named
-/// `<async@LINE:COL>`.
+/// `async move { .. }`): the body lowers like a function body;
+/// variables it reads but does not define are uses without
+/// definitions here and capture uses of the enclosing function.
+/// Named `<async@LINE:COL>`.
 fn build_async_block(source: &str, node: Node) -> FunctionGraph {
     let p = node.start_position();
     let name = format!("<async@{}:{}>", p.row + 1, p.column + 1);
@@ -305,6 +307,37 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         entry,
         blocks: b.blocks,
     }
+}
+
+/// Variables a closure/async graph reads but does not define — the
+/// captures the enclosing function must treat as used. The child graph
+/// is rebuilt here so nested deferred contexts propagate their own
+/// captures upward through the same path.
+fn closure_capture_uses(node: Node, source: &str) -> Vec<VariableUse> {
+    let graph = match node.kind() {
+        "closure_expression" => build_closure(source, node),
+        "async_block" => build_async_block(source, node),
+        _ => return Vec::new(),
+    };
+    let defined: HashSet<&str> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.statements.iter())
+        .flat_map(|s| s.defs.iter().map(|d| d.variable.as_str()))
+        .collect();
+    let mut seen = HashSet::new();
+    graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.statements.iter())
+        .flat_map(|s| s.uses.iter())
+        .filter(|u| !defined.contains(u.variable.as_str()))
+        .filter(|u| seen.insert(u.variable.clone()))
+        .map(|u| VariableUse {
+            variable: u.variable.clone(),
+            pos: u.pos,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -584,10 +617,6 @@ impl<'a> CfgBuilder<'a> {
                 let uses = tt.map(|t| self.uses_of(t)).unwrap_or_default();
                 let expr_uses = tt.map(|t| self.expr_uses_of(t)).unwrap_or_default();
                 self.emit_with_try(uses, expr_uses, vec![], contains_try(expr));
-            }
-            "closure_expression" | "async_block" => {
-                // Deferred execution contexts: not analyzed as part of
-                // this function's CFG.
             }
             "block" => self.gen_seq(expr),
             k if is_item_or_comment(k) => {}
@@ -1515,8 +1544,10 @@ fn is_item_or_comment(kind: &str) -> bool {
 /// Collect variable-use positions from an expression subtree.
 ///
 /// Counts `identifier`, `self`, and `shorthand_field_identifier` nodes,
-/// excluding path segments (`a::b`), field names, macro names, type
-/// positions, and the interiors of closures/nested items.
+/// excluding path segments (`a::b`), field names, macro names, and type
+/// positions. Closure/async interiors are not traversed; instead their
+/// free variables are emitted as capture uses via
+/// [`closure_capture_uses`]. Nested items remain skipped.
 fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     match node.kind() {
         "identifier" | "self" | "shorthand_field_identifier" => {
@@ -1528,11 +1559,13 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             }
             return;
         }
-        "closure_expression" | "async_block" | "label" | "function_item" | "struct_item"
-        | "enum_item" | "union_item" | "trait_item" | "impl_item" | "mod_item"
-        | "use_declaration" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
-            return
+        "closure_expression" | "async_block" => {
+            out.extend(closure_capture_uses(node, source));
+            return;
         }
+        "label" | "function_item" | "struct_item" | "enum_item" | "union_item" | "trait_item"
+        | "impl_item" | "mod_item" | "use_declaration" | "const_item" | "static_item"
+        | "type_item" | "macro_definition" => return,
         "string_literal" | "raw_string_literal" => {
             if in_format_macro(&node, source) {
                 let mut cursor = node.walk();
@@ -2931,11 +2964,31 @@ fn f() {
         assert!(uses.contains(&"g"), "missing use g: {uses:?}");
         assert!(uses.contains(&"z"));
         // The async interior is not part of `f`: `z` is not a def/use
-        // of the enclosing function.
+        // of the enclosing function, but the captured `g` call is.
         let f_graph = graph_for(&graphs, "f");
         assert!(!all_defs(f_graph).contains(&"z"));
         assert!(!all_uses(f_graph).contains(&"z"));
-        assert!(!all_uses(f_graph).contains(&"g"));
+        assert!(all_uses(f_graph).contains(&"g"));
+    }
+
+    #[test]
+    fn closure_captures_are_uses_of_enclosing_function() {
+        let src = r#"
+fn f() {
+    let x = 1;
+    let g = move || x + 1;
+    let h = |y| y * 2;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let f_graph = graph_for(&graphs, "f");
+        let uses = all_uses(f_graph);
+        assert!(uses.contains(&"x"), "missing capture use x: {uses:?}");
+        assert!(
+            !uses.contains(&"y"),
+            "closure param y must not leak into f: {uses:?}"
+        );
     }
 
     #[test]
