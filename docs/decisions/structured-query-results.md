@@ -1,0 +1,194 @@
+# Decision: Structured query/result envelope for CLI, plugins, LSP, and UI
+
+**Status:** Proposed
+**Date:** 2026-12-09
+
+## Context and forces
+
+`integration-contracts.md` §10 and mid-term M1 require machine-readable
+results before LSP/UI/plugin consumers exist. Current state (verified
+2026-12-09):
+
+- `--json` flags on `scan`/`symbols`/`versions`/`calls`/`concepts`/`query`/
+  `diff` emit serde-serialized internal types — useful but **not** a
+  versioned contract: shapes change with refactors, carry no schema name,
+  no truncation metadata, no limitations field.
+- `strata facts`/`reach`/`search`/`export`/`import`/`passes` expose
+  store-level queries with their own ad-hoc output.
+- Errors are human-readable strings; exit codes are inconsistent.
+- Plugin `SUPPORTED_PAYLOADS` already anticipates
+  `strata-query-result/1` (`plugin-payload-catalog.md`).
+
+Without an envelope, every new consumer (LSP custom requests, graph
+explorer, agent context bundles, plugins) will invent its own wrapper —
+the exact integration debt the contracts exist to prevent.
+
+## Decision (proposed)
+
+### 1. Result envelope `strata-result/1`
+
+Every structured command result is wrapped in a versioned envelope:
+
+```json
+{
+  "schema": "strata-result/1",
+  "command": "calls",
+  "request": { "...": "normalized request parameters" },
+  "snapshot": {
+    "root": "…",
+    "revision": "… | null",
+    "config_fingerprint": "… | null",
+    "variant": "… | null"
+  },
+  "status": "ok | partial | failed",
+  "results": [ "…typed payload items…" ],
+  "evidence": [ "…optional derivation/provenance links…" ],
+  "limitations": [ "…known gaps for this run…" ],
+  "coverage": { "…optional analyzed/unknown counts…" },
+  "page": { "limit": 100, "returned": 42, "truncated": true, "cursor": "…" }
+}
+```
+
+Field rules:
+
+- `schema` is `strata-<surface>/<int>`; additive fields are allowed within
+  a version, removals/renames require a bump.
+- `status: partial` is used when some inputs failed but results exist —
+  partial results are explicit, never silent (M6/R3).
+- `limitations` carries the pass/producer limitation strings from
+  `core::passes` plus frontend `UnsupportedConstruct` summaries.
+- `page` is present whenever results can be truncated; `cursor` is
+  opaque and deterministic for the same snapshot.
+- `evidence` entries reference fact ids/entity keys/provenance — never
+  embedded human text as the only form (contract §2 rule).
+
+### 2. Per-command payload mapping (first slice)
+
+| Command | `results[]` item | Notes |
+|---|---|---|
+| `scan` | `FileEntry` | already serde-ready |
+| `symbols` | `Symbol` + file context | entity-key qualified names |
+| `entities` | `semantic_entity`/`symbol`/`import` fact payloads | aligns with `strata-entities/1` |
+| `dataflow` | analysis results + `diagnostic` facts | include `certainty`/assumptions |
+| `calls`/`callers`/`callees`/`reach` | `CallEdge` / traversal nodes | `reach` adds depth/edge-count metadata |
+| `facts` | `ExportedFact` rows | verbatim payloads |
+| `search` | FTS5 hits with bm25 rank + snippet | rank is a score, label as such |
+| `concepts`/`query` | classifications + `EntityLocation` evidence | `strata-entities/1` reuse |
+| `diff` | `DiffEntry` records | include snapshot identities |
+| `versions`/`deps` | version/dependency records | provenance included |
+| `passes` | `AnalysisPass` records | already serde |
+| `plugin list`/`run` | manifest summaries / plugin output | output is payload-defined |
+| `build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`cmake-presets`/`generated` | native model serde | wrap native models until `BuildProject` lands, then migrate to `strata-build-model/1` |
+
+### 3. CLI surface
+
+- Standardize on `--format json|text` (default `text`); existing `--json`
+  flags become aliases during a deprecation window, then removed.
+- Text output remains a renderer over the same structured results —
+  never a separate code path (M1/Q3).
+- Errors become structured objects: `{ "schema": "strata-error/1",
+  "code": "<stable-snake-case>", "message": "…", "context": {…} }` with
+  documented exit-code classes (usage / not-found / analysis-failed /
+  internal).
+
+### 4. In-process query library
+
+- Structured results are produced by an in-process query layer in
+  `strata-core`/`strata-cli` lib that CLI, future LSP, UI, and plugins
+  consume. The contract is transport-independent; a daemon/service is
+  deferred until a concrete consumer needs one (M1/Q4).
+- Plugin `strata-query-result/1` payload = the same envelope, so plugins
+  can act as query transformers without a second schema.
+
+## Alternatives considered
+
+### Alternative 1: Keep per-command `--json` shapes, document them ad hoc
+
+**Pros:** zero work now.
+**Cons:** shapes track internal types; every consumer re-derives
+truncation/limitations/status handling; guarantees integration debt.
+Rejected — this is the status quo the contract exists to fix.
+
+### Alternative 2: JSON:API / GraphQL-style generic envelope
+
+**Pros:** ecosystem familiarity.
+**Cons:** heavier machinery than needed; Strata's needs (bounded
+traversal, evidence links, variants) are specific; a small purpose-built
+envelope is easier to keep honest.
+
+### Alternative 3: Wait for LSP/UI before defining result schemas
+
+**Pros:** learn from real consumers.
+**Cons:** CLI `--json` already exists and plugins already advertise
+payloads; defining the envelope now is cheaper than migrating three
+surfaces later. Consumers can still request additions additively.
+
+## Consequences and trade-offs
+
+### Positive consequences
+
+- One envelope serves CLI, plugins, LSP custom requests, UI projections,
+  and agent context bundles.
+- `status`/`limitations`/`coverage` make partial failure and unknowns
+  first-class in every output mode — direct evidence-first payoff.
+- Pagination/truncation becomes uniform before large-result commands
+  (facts, search, reach) hit corpus scale.
+
+### Negative consequences
+
+- Wrapping existing `--json` output is a real refactor across ~12
+  commands; text renderers must be checked for parity.
+- Envelope fields consumers don't need still cost bytes; acceptable at
+  current scale.
+- `cursor` pagination needs deterministic ordering guarantees per query —
+  some queries (FTS5 rank) need explicit tie-breakers.
+
+### Trade-offs
+
+- Envelope-first means some fields (`coverage`, `evidence`) will be sparse
+  until diagnostics/coverage work (contract §12) matures; they are
+  optional/additive for that reason.
+
+## Evidence or research links
+
+- `docs/research/lsp-and-editor-integration.md` — LSP capability/query
+  shape; structured results before UI.
+- `docs/research/agent-facing-semantic-interfaces.md` — agent context
+  bundles need citations, budgets, truncation metadata.
+- `docs/planning/integration-contracts.md` §10, §14; mid-term M1/Q1–Q4;
+  roadmap 2G/G1.
+- `docs/decisions/plugin-payload-catalog.md` — `strata-query-result/1`.
+
+## Assumptions and conditions
+
+### Assumptions
+
+- Most existing `--json` payloads are serde-serializable already (verified
+  for the listed commands).
+- Text renderers can be adapted to consume envelopes without behavior
+  changes.
+
+### Conditions for revisiting
+
+- A consumer needs streaming/incremental results → envelope gains a
+  streaming variant or protocol v2.
+- Corpus-scale queries show pagination cursors inadequate → revisit with
+  keyset-pagination design.
+- The query surface grows into a service → transport binding added behind
+  the same envelope.
+
+## Related decisions
+
+- [`plugin-payload-catalog.md`](plugin-payload-catalog.md)
+- [`provenance-evidence-envelope.md`](provenance-evidence-envelope.md)
+- [`canonical-build-model.md`](canonical-build-model.md)
+
+## Evidence basis
+
+Based on inspection of `cli/src/*.rs` `--json` output paths and
+`core/src/plugin.rs` payload advertisement on 2026-12-09. This record
+proposes the envelope; no `strata-result/1` schema exists yet.
+
+## Last updated
+
+2026-12-09

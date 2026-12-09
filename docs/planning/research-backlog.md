@@ -9,6 +9,12 @@ This document tracks external research questions that should be answered before 
 - **Open:** no sufficient evidence has been gathered yet.
 - **Deferred:** intentionally postponed until a later horizon or trigger.
 
+> **Reconciliation note (2026-12-09):** statuses below were refreshed against
+> the shipped workspace. Several questions previously marked Open or Partially
+> answered are now resolved or advanced by *implementation* rather than a
+> research note — the status reflects the remaining open decision, not whether
+> related code exists.
+
 ## Near-term research
 
 ### Contract and schema questions
@@ -16,30 +22,30 @@ This document tracks external research questions that should be answered before 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
 | How should Strata represent entity identity, declarations, references, and unresolved/external symbols? | Partially answered | SCIP/Glean/Kythe research confirms the conceptual split, but Strata still needs its own canonical schema. | Entity/reference schema decision record and semantic-model fields. |
-| How should provenance, assumptions, certainty, and derivation chains be represented in fact payloads? | Open | Every new producer will depend on this envelope. | Versioned provenance/evidence schema. |
-| How should fact families be versioned and migrated? | Open | Phase 2 will add many producers; migration debt compounds quickly. | Migration framework and fixture strategy. |
+| How should provenance, assumptions, certainty, and derivation chains be represented in fact payloads? | Partially answered | The `Provenance` envelope now carries source_kind/revision/certainty/producer_version/derived_from plus `schema_version` and `FACT_SCHEMA_VERSION`; [`provenance-evidence-envelope.md`](../decisions/provenance-evidence-envelope.md) proposes the producer policy and deferrals; `evidence-first` promotion awaits acceptance. | Promote `evidence-first` once the envelope decision is accepted. |
+| How should fact families be versioned and migrated? | Partially answered | `FACT_SCHEMA_VERSION`, a per-fact `schema_version` column, and the `PRAGMA user_version` migration registry exist; per-family payload migration rules and old-version fixture databases do not. | Migration framework completion and fixture strategy. |
 | How should variants represent platform, toolchain, feature, generated-code, and user configuration dimensions? | Partially answered | Interchange schemas do not fully solve configuration sensitivity; compile DB/build manifests are key evidence. | Variant schema decision record. |
-| What should the analysis-pass contract include for inputs, outputs, precision, cost, caching, and invalidation? | Open | Needed before scheduler/interprocedural analyses. | Analysis-pass metadata schema. |
-| How should diagnostics and known-unknowns be modeled? | Open | UI, CLI, plugins, and concepts all need the same uncertainty vocabulary. | Diagnostic/explanation schema. |
+| What should the analysis-pass contract include for inputs, outputs, precision, cost, caching, and invalidation? | Answered | `core::passes` defines the full metadata contract (name/version, inputs, outputs, scope, precision, assumptions, budget, cache keys, invalidation deps, determinism, limitations) with the in-process `PASSES` registry; a scheduler is separate future work. | — (scheduler contract is the remaining piece) |
+| How should diagnostics and known-unknowns be modeled? | Partially answered | `core::diagnostics::Diagnostic` and `diagnostic` facts exist; [`diagnostics-model.md`](../decisions/diagnostics-model.md) proposes payload v2 (rule IDs, evidence refs, coverage gaps); awaiting acceptance and producer rollout. | Diagnostic/explanation schema. |
 
 ### Frontend and language questions
 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
 | Should TypeScript use tree-sitter-only, TypeScript Compiler API, language service, or a hybrid? | Partially answered | Determines whether Node tooling is optional or required for high-fidelity TS semantics. | Tiered frontend decision and adapter boundary. |
-| Should C/C++ prioritize compile DB import before parser expansion? | Partially answered | Compile commands are the main portable source of flags/includes/defines. | Build-model importer plan and C++ tiering decision. |
+| Should C/C++ prioritize compile DB import before parser expansion? | Partially answered | `compile_commands.json` parsing is implemented (`strata compile-commands`); the remaining decision is C++ frontend tiering and libclang evaluation. | C++ tiering decision. |
 | When should Java be added, and should it use tree-sitter plus optional JavaParser/JDT/javac semantics? | Partially answered | Java is valuable but should not precede TypeScript/C++ depth unless corpus evidence changes priority. | Java frontend decision record. |
-| Which package-manager/lockfile formats deserve first-class version facts? | Open | Affects dependency/version variants and corpus realism. | Lockfile parser priority list. |
-| How should generated code and vendored dependencies be detected and excluded? | Open | Real projects are full of generated/vendor files. | Generated-code policy and fact provenance rules. |
+| Which package-manager/lockfile formats deserve first-class version facts? | Partially answered | `strata deps` covers Cargo.lock/poetry.lock/uv.lock/package-lock/yarn.lock-classic/Pipfile.lock/requirements.txt/go.sum; pnpm-lock.yaml/bun.lock* await a YAML parser decision. | Lockfile parser priority list. |
+| How should generated code and vendored dependencies be detected and excluded? | Answered | Header markers (`@generated`/`DO NOT EDIT`/`AUTOGENERATED`), `[scan] generated_dirs`, and `include_generated` are implemented; vendored-dir policy remains a corpus-manifest concern. | — |
 
 ### Storage, search, and query questions
 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
-| Should entity/reference/search data be normalized tables, JSON facts, or both? | Open | Determines query speed, migration complexity, and export fidelity. | Storage schema decision. |
-| Is SQLite FTS5 sufficient for symbol/path/content search? | Partially answered | FTS5 plus recursive CTEs may cover near-term needs without a new service. | Search benchmark plan and tokenizer choice. |
+| Should entity/reference/search data be normalized tables, JSON facts, or both? | Partially answered | [`storage-normalization.md`](../decisions/storage-normalization.md) proposes JSON-canonical + per-query-pattern columns with corpus-measurement revisit triggers; awaiting acceptance. | Storage schema decision. |
+| Is SQLite FTS5 sufficient for symbol/path/content search? | Partially answered | `search_fts` FTS5 + bm25 `strata search` is implemented with sanitized fallback; tokenizer choice and corpus-scale benchmarks remain. | Search benchmark plan and tokenizer choice. |
 | What query API should CLI, plugins, LSP, and UI share? | Open | Prevents UI/plugin surfaces from depending on text output. | Structured query/result contract. |
-| When is a materialized graph projection justified versus on-demand traversal? | Open | Needed for editor responsiveness and corpus-scale analysis. | Projection/invalidation policy. |
+| When is a materialized graph projection justified versus on-demand traversal? | Partially answered | `strata reach` (bounded recursive-CTE traversal) and endpoint indexes exist; materialized projections await corpus measurements. | Projection/invalidation policy. |
 | Should Strata import/export SCIP, Glean-like facts, or other index formats? | Partially answered | External formats are useful adapters, not canonical models. | Interchange adapter design if a concrete consumer appears. |
 
 ### Plugin and execution questions
@@ -48,7 +54,7 @@ This document tracks external research questions that should be answered before 
 |---|---|---|---|
 | What trust levels and sandbox mechanisms are required before non-local plugins? | Partially answered | Protocol v1 is trusted-local only; research recommends WASM/WASmtime for sandbox-required plugins and container/gVisor for remote workloads. | Plugin trust model and WASM sandbox spike. |
 | Should plugins run as subprocesses, WASM, containers, or a service? | Partially answered | Subprocesses remain trusted-local; WASM is preferred for sandbox-required plugins; containers/services are for remote-untrusted workloads. | Runtime isolation decision. |
-| How should plugin-produced facts record inputs, versions, and trust? | Open | Plugin facts must not bypass provenance rules. | Plugin provenance contract. |
+| How should plugin-produced facts record inputs, versions, and trust? | Partially answered | [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) proposes the provenance contract (`SourceKind::Plugin`, `plugin:<name>` producer, certainty reset, `trust:` assumption tag); awaiting acceptance. | Plugin provenance contract. |
 
 ## Mid-term research
 
@@ -65,7 +71,7 @@ This document tracks external research questions that should be answered before 
 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
-| What corpus manifest and benchmark format should be canonical? | Open | Needed for comparable performance and coverage claims. | Corpus/evaluation schema. |
+| What corpus manifest and benchmark format should be canonical? | Partially answered | [`corpus-manifest.md`](../decisions/corpus-manifest.md) proposes `corpus/manifest.toml` (`corpus_schema = 1`, `[[projects]]` with pinned revision/license/scope/expectations/baseline); awaiting acceptance and a runner. | Corpus/evaluation schema. |
 | Which real projects should be pilot targets per language? | Partially answered | Prior corpus research exists; pilots still need selection and baselines. | Corpus pilot plan. |
 | What are acceptable latency/memory budgets for editor, CLI, CI, and corpus profiles? | Open | Prevents premature optimization and UI disappointment. | Performance budget document. |
 | How should indexing handle very large files, generated code, and monorepos? | Open | Scale failures often come from edge cases, not average projects. | Large-project handling rules. |
@@ -100,13 +106,35 @@ This document tracks external research questions that should be answered before 
 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
-| Should Strata become a CLI, service, editor platform, or library? | Open | Affects API, packaging, and operational complexity. | Product surface decision. |
-| What is the minimum useful product: docs, bug finding, refactoring, architecture review, or change planning? | Open | Long-term ambition needs a focused wedge. | Product strategy decision. |
+| Should Strata become a CLI, service, editor platform, or library? | Answered | [`product-direction.md`](../decisions/product-direction.md): all surfaces — CLI first, LSP most long-term useful, library later, service on demand. | — |
+| What is the minimum useful product: docs, bug finding, refactoring, architecture review, or change planning? | Partially answered | [`product-direction.md`](../decisions/product-direction.md) sets the wedge sequence (understanding → agent-facing → memory → change); the concrete first product surface still follows the query-contract and corpus gates. | Product strategy decision. |
 | What agent-facing context surface should Strata expose first: query API, MCP tools/resources, repo-map payloads, or plugin payloads? | Partially answered | [`agent-facing-semantic-interfaces.md`](../research/agent-facing-semantic-interfaces.md) recommends transport-independent versioned tools/resources with MCP optional, but the product wedge remains open. | Agent API decision record. |
 | What should Strata's first change-planning payload contain, and which codemod/refactoring systems should it interoperate with first? | Partially answered | [`automated-refactoring-and-change-planning.md`](../research/automated-refactoring-and-change-planning.md) recommends a structured change-plan/verification contract over a universal rewrite engine. | Change-plan schema and interoperability decision. |
 | How should Strata handle proprietary code, secrets, and customer data? | Open | Important before hosted/service modes. | Privacy/security model. |
 | Which external ecosystems should Strata integrate with first? | Open | Git/GitHub exists conceptually; LSP, SCIP, package registries, CI, and issue trackers are candidates. | Integration priority list. |
 | How should Strata represent declared requirements, resolved lockfile/vendor dependencies, PURL package identity, SBOM imports/exports, and advisory evidence? | Partially answered | [`ecosystem-dependency-and-supply-chain-modeling.md`](../research/ecosystem-dependency-and-supply-chain-modeling.md) recommends layered package/dependency facts with PURL/SBOM/advisory adapters. | Package/dependency schema and adapter decisions. |
+
+## Exploratory questions from project dreaming
+
+The eight dreaming reports surfaced questions that are not yet roadmap commitments. They are tracked here so future probes have a research home; see [`project-dreaming-synthesis.md`](project-dreaming-synthesis.md) for the direction catalog and probe list.
+
+| Question | Status | Why it matters | Expected output |
+|---|---|---|---|
+| How should coverage, unknowns, freshness/decay, calibration, and producer disagreement be represented in structured query results? | Open | D2/E1/E4/E6/P2/P6/S2 all depend on honest machine-readable uncertainty. | Coverage/diagnostics schema extension. |
+| Can producer agreement/disagreement be measured reliably across frontends and analysis passes? | Open | Calibration and stereoscopic semantics are cheap only if disagreement is measurable. | Calibration/provenance schema. |
+| What change-plan/fold/crease schema can make evidence-typed refactors reviewable without becoming a universal rewrite engine? | Open | G1/G2/I2 sit between understanding and write-capable change. | Change-plan contract decision. |
+| How should spec/prose claims be represented as provenance-carrying facts and checked for drift? | Open | G4 links documentation intent to code without overclaiming. | Spec-claim fact family. |
+| What loss-accounting schema best captures translation/distillation fidelity? | Open | I1–I6/G6/N2 need explicit loss budgets rather than vague quality claims. | Loss ledger schema. |
+| Which AI-authorship/authorship-provenance signals are reliable enough for triage without overclaiming? | Open | N1/P4 timing depends on lower-bound, provenance-tagged signals. | Authorship provenance contract. |
+| How should CRA/SSDF/AI-Act-style compliance evidence be mapped to Strata facts without becoming a compliance dossier prematurely? | Open | N5 is time-sensitive but evidence requirements are unsettled. | Compliance evidence mapping note. |
+| Can anomaly/unknown-unknown reports be validated without drowning users in false positives? | Open | P6/N6 need anomaly baselines and precision discipline. | Anomaly evaluation method. |
+| How should test intent, semantic rot, and fault-enforcing tests be represented and audited? | Open | S2 is grounded in real test-rot evidence but needs Strata-native facts. | Test-intent fact family. |
+| What privacy-preserving boundary exists for behavioral, cognitive, runtime, hosted-memory, and business-rule directions? | Open | L3/P5/S1/S3/S5/S6 are high-value but easy to over-infer or surveil. | Privacy/consent model. |
+| Which latent developer needs—workarounds, hidden coupling, zombie tests, ready-to-resume—are real enough to justify product work? | Open | S1–S6 require user research before technical commitment. | User-research protocol. |
+| Can Strata model non-code substrates such as org processes, regulatory text, or knowledge artifacts without diluting the code core? | Open | N4 tests whether the substrate generalizes or remains code-specific. | Domain pilot decision. |
+| How should corpus-scale dark matter and unknowns be surfaced responsibly? | Open | N6 risks aggregate overclaims and privacy leaks. | Corpus unknowns policy. |
+| How should semantic merge/change-impact claims report precision, recall, and coverage rather than overclaiming? | Open | P2/P3 must respect CIA accuracy limits. | CIA evaluation method. |
+| How should agent-facing context be budgeted, cited, and kept transport-independent across MCP/plugin/query surfaces? | Partially answered | D1/P1–P4/S6 extend the existing agent-interface research; product wedge remains open. | Agent context contract extension. |
 
 ## Completed or in-progress research notes
 
@@ -148,4 +176,4 @@ This document tracks external research questions that should be answered before 
 
 ## Last updated
 
-2026-12-08
+2026-12-09

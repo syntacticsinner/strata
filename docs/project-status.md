@@ -47,8 +47,10 @@ All other technical direction remains in the proposed state, based on the accomp
 - Rust toolchain (Cargo workspace) and GitHub Actions CI
 - Repository scanner (`strata-core::scan`) with language detection
 - CLI with repository scanning, build-model commands, symbols, data-flow analyses, call graphs, concepts/query (incl. `--definitions` TOML concept files), semantic diff, version detection, fact export/import, project config display, plugin commands (`plugin list`/`plugin run` over the protocol-v1 JSON stdio runtime, with `classify-report` example consuming `strata-entities/1` payloads), structured `--json` output on `scan`/`symbols`/`versions`/`calls`/`concepts`/`query`/`diff`, and version reporting
-- Forward-looking planning documents under [`planning/`](planning/) covering near/mid/long-term sequencing, integration contracts, research backlog, and long-term platform directions such as interoperability, secure extensibility, and storage/query scale
+- Forward-looking planning documents under [`planning/`](planning/) covering near/mid/long-term sequencing, integration contracts, research backlog, long-term platform directions such as interoperability, secure extensibility, and storage/query scale, plus [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md) integrating the eight exploratory dreaming reports
+- Decision records drafted 2026-12-09 from a research/planning session: [`decisions/provenance-evidence-envelope.md`](decisions/provenance-evidence-envelope.md), [`references-and-external-symbols.md`](decisions/references-and-external-symbols.md), [`canonical-build-model.md`](decisions/canonical-build-model.md), [`next-frontend-depth.md`](decisions/next-frontend-depth.md), [`corpus-manifest.md`](decisions/corpus-manifest.md), [`plugin-payload-catalog.md`](decisions/plugin-payload-catalog.md), [`structured-query-results.md`](decisions/structured-query-results.md), [`analysis-orchestration.md`](decisions/analysis-orchestration.md), [`diagnostics-model.md`](decisions/diagnostics-model.md), [`storage-normalization.md`](decisions/storage-normalization.md) (all Proposed), and [`product-direction.md`](decisions/product-direction.md) (Accepted: wedge order, read-only-now boundary, temporal-identity posture, surface order); session report at [`reports/agent-session-2026-12-09-research-planning.md`](reports/agent-session-2026-12-09-research-planning.md)
 - Expanded [`research/`](research/) notes covering code-intelligence interchange schemas, frontend/search substrate options, LSP/editor integration, plugin/build sandboxing, compiler-backed semantic extraction, historical entity identity, agent-facing semantic interfaces, automated refactoring/change planning, temporal knowledge graphs/longitudinal software intelligence, and ecosystem/dependency/supply-chain modeling
+- Eight exploratory `project-dreaming` reports under [`reports/`](reports/) dated 2026-12-09; they are historical artifacts, not roadmap commitments
 
 ## What is implemented
 
@@ -208,6 +210,11 @@ The technical blueprint proposes a comprehensive software-understanding platform
 - Language server and editor integration
 - Graph and query explorer
 - APIs and plugin SDK
+
+### Exploratory far-future directions (proposed/speculative)
+- Synthesized from the eight 2026-12-09 `project-dreaming` reports; see [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md)
+- Candidate clusters: epistemic coverage/calibration, agent-facing evidence/decision support, change safety/verification, longitudinal/ecological memory, boundary/ecosystem/compliance, translation/heritage, and latent/behavioral needs
+- None are implemented or committed; each requires a bounded probe and decision record before promotion
 
 ### Reliability and security (proposed)
 - Untrusted input handling

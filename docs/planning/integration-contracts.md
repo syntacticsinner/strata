@@ -17,13 +17,14 @@ A contract should not become a public API until its schema version, compatibilit
 
 ### Current state
 
-Implemented pieces:
+Implemented pieces (updated 2026-12-09):
 
-- `core::concepts::EntityRef` has `kind`, `id`, and `name`.
-- Function IDs are currently built as `function:<file>::<name>` and disambiguated with `#<row>` on collisions.
-- `call_edge` facts store caller/callee strings rather than normalized entity references.
-- Semantic diff uses `(file, kind, name)` as symbol identity.
+- `core::entity::EntityKey` is the canonical snapshot-local identity: kind (`file`/`function`/`module`/`class`/other), repo-relative file, `::`-qualified symbol path, optional language tag, and `#`-disambiguator for collisions; it serializes to one canonical string (`function:path/to/file.rs::Container::name`) used by facts, CLI output, plugins, and concept classifications.
+- Call-graph entity ids (`call_edge` facts, `CallGraph::functions`) use `function:` canonical ids; `call_edge` rows also carry normalized `caller`/`callee` endpoint columns, and `call_candidate` facts record same-name target hints on unresolved edges.
+- Concept classifications, `strata entities`/`symbols`/`diff` entity ids, and semantic-diff comparisons use `EntityKey`-derived ids (qualified names for methods).
 - Interchange research shows mature systems distinguish declarations, references, symbol roles, qualified names, disambiguators, and external/unresolved symbols; Strata should adopt the same conceptual split without adopting an external schema as canonical.
+
+Remaining gaps: durable cross-revision identity (entity UIDs), persisted declaration-vs-reference facts and external-symbol candidates ([`references-and-external-symbols.md`](../decisions/references-and-external-symbols.md) proposes the `reference` fact family and `external:` identity form).
 
 ### Problem
 
@@ -72,14 +73,21 @@ Create a decision record for durable entity identity before adding module/class 
 
 ## 2. Provenance and evidence
 
-### Current state
+### Current state (updated 2026-12-09)
 
-`FactStore::Provenance` currently has:
+`FactStore::Provenance` now carries the evidence-envelope fields:
 
 - `source`
-- `producer`
+- `source_kind`: `SourceKind` (repository file, generated file, manifest, user input, plugin-adjacent kinds; unknown values tolerated)
+- `producer` plus `producer_version` (defaults to the crate version when unset)
 - `configuration`
+- `variant`
 - `assumptions`
+- `certainty`: `Certainty` enum (certain/likely/possible/unknown/conflicting/not-analyzed/failed; `Unknown` is the default)
+- `revision`
+- `derived_from`: entity/fact ids for derivation links
+- `created_at`
+- per-row `schema_version` (`FACT_SCHEMA_VERSION` = 1 on export/import)
 
 Classifications and concepts already carry useful evidence text, and facts carry variants.
 
@@ -112,17 +120,18 @@ Promote `evidence-first` from Proposed to Accepted only after the schema fields 
 
 ## 3. Fact envelope and storage
 
-### Current state
+### Current state (updated 2026-12-09)
 
 `FactStore` stores typed facts in SQLite with:
 
-- `fact_type`
-- JSON `data`
-- provenance columns
-- `variant`
-- normalized `caller`, `callee`, and `function` columns for selected fact families
+- `fact_type` and JSON `data`
+- provenance columns: source, producer, configuration, assumptions, variant, created_at
+- evidence-envelope columns: `certainty`, `producer_version`, `revision`, `source_kind`, `derived_from`, `schema_version`
+- normalized columns for selected families: `caller`/`callee` (`call_edge`), `function` (all eight analysis fact types), `name` (`symbol` facts), `concept` (`concept_classification`/`concept_override` facts)
+- a `search_fts` FTS5 virtual table eagerly indexed on insert and lazily reconciled by `FactStore::search`, backing `strata search` (bm25-ranked MATCH with a sanitized AND-of-terms fallback)
+- a `PRAGMA user_version`-tracked migration registry
 
-Export/import preserves rows losslessly.
+Export/import preserves rows losslessly including evidence-envelope fields and variants.
 
 ### Proposed contract
 
@@ -203,13 +212,16 @@ Investigate how SCIP/Glean/CodeQL represent configuration-sensitive facts before
 
 `core::semantic_model::SemanticFile` is the canonical per-file aggregate:
 
-- symbols
+- symbols (with `container` scope qualifiers and `qualified_name()`)
 - imports
-- calls
+- calls and derived `references()` (declaration-vs-reference view)
 - comments
 - file/symbol docs
+- `diagnostics` (structured `core::diagnostics::Diagnostic`s)
+- `extensions` namespaced language-specific payloads
+- `schema_version` (`SEMANTIC_SCHEMA_VERSION`)
 
-All five current frontends lower into it.
+All six current frontends (Rust, Python, Go, C, JavaScript, TypeScript) lower into it.
 
 ### Proposed contract
 
@@ -247,12 +259,15 @@ same-name target hints on unresolved edges, persisted as
 candidates yet).
 Item 4 is partially landed via `CallEdge.candidates`; receiver type
 hints and dynamic-call flags remain. Items 7–8 remain open.
+[`references-and-external-symbols.md`](../decisions/references-and-external-symbols.md)
+proposes the persisted `reference` fact family and `external:` identity
+form that would complete items 3–4 and 8.
 
 ## 6. Control-flow and data-flow model
 
 ### Current state
 
-`core::dataflow::FunctionGraph` is shared across Rust, Python, Go, C, and JavaScript CFG lowerings. It supports eight analyses but has documented subset limitations.
+`core::dataflow::FunctionGraph` is shared across Rust, Python, Go, C, JavaScript, and TypeScript CFG lowerings. It supports eight analyses but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
 
 ### Proposed contract
 
@@ -288,11 +303,13 @@ Strata has parsers for:
 
 - Makefile subset
 - Cargo.toml subset
-- CMakeLists.txt subset
+- CMakeLists.txt subset (+ CMakePresets.json)
 - meson.build subset
 - package.json subset
+- compile_commands.json database
+- lockfile/toolchain version detection (`core::deps`, `core::versions`)
 
-These produce command-specific models, not yet one canonical build-project model.
+These produce command-specific models, not yet one canonical build-project model. [`canonical-build-model.md`](../decisions/canonical-build-model.md) proposes the `core::build::project` canonical layer (`BuildProject`/`CanonicalTarget`/`BuildEdge`/`CanonicalPackage`/`BuildCommand`/`VariantSource`) that all parsers lower into.
 
 ### Proposed contract
 
@@ -349,7 +366,7 @@ Before concept relationships and discovery arrive:
 
 ### Current state
 
-Protocol v1 supports one-shot JSON requests, manifests, command schemas, timeouts, and bounded output. `strata-entities/1` is the first shared payload.
+Protocol v1 supports one-shot JSON requests, manifests, command schemas, timeouts, and bounded output. `PluginTrust` is enforced (only `trusted-local` runs; `sandbox-required`/`remote-untrusted` refused), `PluginContext` supplies project/entity/variant/profile/payload/trust context, and `SUPPORTED_PAYLOADS` advertises `strata-entities/1`, `strata-facts/1`, and `strata-semantic-file/1`. [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) proposes the full payload catalog and plugin-fact provenance rules.
 
 ### Proposed contract
 
@@ -384,9 +401,9 @@ Plugin requests should eventually include:
 
 ## 10. Query and API surfaces
 
-### Current state
+### Current state (updated 2026-12-09)
 
-The CLI is the only user-facing interface. Commands print human-readable text; facts can be exported/imported as JSON.
+The CLI is the only user-facing interface, but structured output has begun: `--json` flags on `scan`/`symbols`/`versions`/`calls`/`concepts`/`query`/`diff` emit serde-serialized result payloads (not yet schema-versioned envelopes), `strata facts`/`reach`/`search`/`export`/`import` expose store-level queries, and `strata concepts --export` emits `strata-entities/1`. There is still no shared query/result contract, pagination model, or stable error schema.
 
 ### Proposed contract
 
@@ -446,9 +463,9 @@ Rules for agent-facing APIs:
 
 ## 11. Analysis orchestration
 
-### Current state
+### Current state (updated 2026-12-09)
 
-Analyses run independently via CLI commands. Caching exists for dataflow CFGs and call graphs, and invalidation is producer/source scoped.
+Analyses still run independently via CLI commands, but `core::passes` now defines the pass-metadata contract (`AnalysisPass`: name/version, inputs, outputs, scope, precision, assumptions, advisory resource budget, cache-key inputs, invalidation dependencies, determinism, limitations) with an in-process `PASSES` registry covering all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, and `deps` passes — exposed via `strata passes [--json]`. Caching exists for dataflow CFGs and call graphs (`ContentCache`, version-salted keys), artifact caching covers `strata entities --cache` semantic files, and invalidation is producer/source scoped (`delete_for_source`/`delete_for_source_and_variant` plus replace-on-rerun). No scheduler, dependency graph between passes, or cancellation exists yet.
 
 ### Proposed contract
 
@@ -480,9 +497,9 @@ Define explicit profiles instead of a vague fast/slow toggle:
 
 ## 12. Diagnostics and explanations
 
-### Current state
+### Current state (updated 2026-12-09)
 
-Analyses print findings, but there is no general structured diagnostic model.
+`core::diagnostics::Diagnostic` exists: stable `DiagnosticKind` (parse_error/missing_token/unsupported_construct/analysis_finding/unknown), `Severity` (error/warning/info/unknown), message, file/row/col/end positions, display-only snippet, and producer. All six frontends extract parse diagnostics into `SemanticFile::diagnostics`; `strata dataflow --db` and `strata entities --db` persist them as `diagnostic` facts with replace-on-rerun, and they appear in `dataflow --json` output. What remains missing is the wider contract surface: stable diagnostic/rule IDs, evidence items with derivation links, certainty labels, variant applicability, related-entity references, and a presentation model shared by CLI/LSP/UI.
 
 ### Proposed contract
 
@@ -544,7 +561,7 @@ The UI should request structured data; it should not parse CLI output.
 
 ### Current state
 
-`core::diff` compares semantic snapshots between two revisions. Entity identity is snapshot-local, and there is no durable UID, revision-chain store, or entity matcher.
+`core::diff` compares semantic snapshots between two revisions. Entity identity is now canonical-but-snapshot-local (`core::entity::EntityKey`), and there is no durable UID, revision-chain store, or entity matcher.
 
 ### Proposed contract
 
