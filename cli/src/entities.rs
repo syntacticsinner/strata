@@ -26,7 +26,10 @@ use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
 use strata_core::scan::{self, Language};
 use strata_core::semantic_model::{SemanticFile, SymbolKind, TextRange, SEMANTIC_SCHEMA_VERSION};
 use strata_core::variant::Variant;
-use strata_frontends::{c::CFile, cpp::CppFile};
+use strata_frontends::c::CFile;
+use strata_frontends::cpp::CppFile;
+use strata_frontends::go::GoFile;
+use strata_frontends::rust::{cfg as rust_cfg, RustFile};
 
 use crate::concepts::semantic_file_and_diagnostics_cached;
 
@@ -103,10 +106,14 @@ pub fn extract_entities(
                 .delete_for_source(DIAG_PRODUCER, &rel)
                 .map_err(io::Error::other)?;
 
-            // C/C++ declarations carry preprocessor-conditional variants;
-            // compile_commands.json -D/-U defines resolve #ifdef/defined()
-            // atoms for the file's translation unit (decision:
-            // docs/decisions/compile-command-variants.md).
+            // Declaration-level variants tag entity facts with the
+            // configuration constraints under which they hold:
+            // C/C++ preprocessor conditionals (compile_commands.json
+            // -D/-U defines resolve #ifdef/defined() atoms for the
+            // file's translation unit — decision:
+            // docs/decisions/compile-command-variants.md), Rust
+            // #[cfg]/#![cfg] attributes, and Go //go:build file
+            // constraints.
             let compile_entry = if matches!(file.language, Language::C | Language::Cpp) {
                 compile_commands.find_for_file(&file.absolute_path)
             } else {
@@ -116,9 +123,13 @@ pub fn extract_entities(
                 Some((db, entry)) => (Some(db), Some(entry.defined_macros())),
                 None => (None, None),
             };
-            let cfamily = CFamilyFile::parse(&file.absolute_path, file.language);
+            let parsed = VariantFile::parse(&file.absolute_path, file.language);
+            let file_variant = parsed
+                .as_ref()
+                .map(VariantFile::file_variant)
+                .unwrap_or_else(Variant::agnostic);
             let extra_variant = |range: &TextRange| -> Variant {
-                cfamily
+                parsed
                     .as_ref()
                     .map(|f| f.variant_for_range(range, compile_defines.as_ref()))
                     .unwrap_or_else(Variant::agnostic)
@@ -138,7 +149,15 @@ pub fn extract_entities(
                     .insert_with_variant(&fact, variant)
                     .map_err(io::Error::other)?;
             }
-            let facts = entity_facts(&rel, &sf, call_count, &provenance, variant, &extra_variant);
+            let facts = entity_facts(
+                &rel,
+                &sf,
+                call_count,
+                &provenance,
+                variant,
+                &file_variant,
+                &extra_variant,
+            );
             for (fact, fact_variant) in &facts {
                 store
                     .insert_with_variant(fact, fact_variant)
@@ -183,24 +202,50 @@ fn file_provenance(
     provenance
 }
 
-/// A parsed C/C++ file used to derive per-declaration preprocessor
-/// variants for entity facts.
-enum CFamilyFile {
+/// A parsed source file used to derive per-declaration [`Variant`]
+/// constraints for entity facts.
+enum VariantFile {
+    Go(GoFile),
+    Rust(RustFile),
     C(CFile),
     Cpp(CppFile),
 }
 
-impl CFamilyFile {
+impl VariantFile {
     fn parse(path: &Path, language: Language) -> Option<Self> {
         match language {
+            Language::Go => GoFile::parse(path).ok().map(Self::Go),
+            Language::Rust => RustFile::parse(path).ok().map(Self::Rust),
             Language::C => CFile::parse(path).ok().map(Self::C),
             Language::Cpp => CppFile::parse(path).ok().map(Self::Cpp),
             _ => None,
         }
     }
 
+    /// File-level constraints applying to every declaration in the
+    /// file: Go `//go:build`/filename constraints and Rust `#![cfg]`
+    /// inner attributes. C/C++ have no file-level conditional
+    /// compilation dimension, so they are agnostic here.
+    fn file_variant(&self) -> Variant {
+        match self {
+            Self::Go(file) => file.build_variant(),
+            Self::Rust(file) => rust_cfg::file_variant(file),
+            Self::C(_) | Self::Cpp(_) => Variant::agnostic(),
+        }
+    }
+
+    /// Declaration-level constraints for the declaration at `range`,
+    /// conjoined on top of [`VariantFile::file_variant`]: C/C++
+    /// preprocessor conditionals and Rust `#[cfg]` attributes (which
+    /// already include enclosing `#![cfg]` gates). Go build
+    /// constraints are file-level only, so ranges are agnostic.
     fn variant_for_range(&self, range: &TextRange, defines: Option<&BTreeSet<String>>) -> Variant {
         match self {
+            Self::Go(_) => Variant::agnostic(),
+            Self::Rust(file) => match file.node_for_range(range) {
+                Some(node) => rust_cfg::function_variant(file, &node),
+                None => Variant::agnostic(),
+            },
             Self::C(file) => match file.node_for_range(range) {
                 Some(node) => match defines {
                     Some(set) => file.variant_for_with_defines(&node, set),
@@ -220,17 +265,24 @@ impl CFamilyFile {
 }
 
 /// Build the fact list for one lowered file, pairing each fact with
-/// the variant under which it holds. `extra_variant` contributes
-/// declaration-level constraints (C/C++ preprocessor conditionals);
-/// the CLI `--variant` selection is merged on top.
+/// the variant under which it holds. `file_variant` contributes
+/// file-level constraints (Go build constraints, Rust `#![cfg]`);
+/// `extra_variant` contributes declaration-level constraints (C/C++
+/// preprocessor conditionals, Rust `#[cfg]`); the CLI `--variant`
+/// selection is merged on top. When the constraints conflict the
+/// file's facts hold under no configuration and are skipped.
 fn entity_facts(
     rel: &str,
     sf: &SemanticFile,
     call_count: usize,
     provenance: &Provenance,
     variant: &Variant,
+    file_variant: &Variant,
     extra_variant: &dyn Fn(&TextRange) -> Variant,
 ) -> Vec<(Fact, Variant)> {
+    let Some(base_variant) = variant.merge(file_variant) else {
+        return Vec::new();
+    };
     let mut facts = Vec::with_capacity(sf.symbols.len() + sf.imports.len() + 1);
     facts.push((
         Fact::SemanticEntity {
@@ -241,12 +293,12 @@ fn entity_facts(
             call_count,
             provenance: provenance.clone(),
         },
-        variant.clone(),
+        base_variant.clone(),
     ));
 
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for sym in &sf.symbols {
-        let Some(fact_variant) = variant.merge(&extra_variant(&sym.range)) else {
+        let Some(fact_variant) = base_variant.merge(&extra_variant(&sym.range)) else {
             continue;
         };
         let kind = entity_kind_for(sym.kind);
@@ -276,7 +328,7 @@ fn entity_facts(
     }
 
     for import in &sf.imports {
-        let Some(fact_variant) = variant.merge(&extra_variant(&import.range)) else {
+        let Some(fact_variant) = base_variant.merge(&extra_variant(&import.range)) else {
             continue;
         };
         let names = import

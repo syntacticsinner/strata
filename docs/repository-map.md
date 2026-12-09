@@ -89,7 +89,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/ts/cfg.rs` (TypeScript function-body → CFG lowering via the shared `js::cfg::graphs_for`, plus TS parameter wrappers and expression unwrapping; `TS_CFG_ASSUMPTIONS`)
   - `src/js_project.rs` (`ModuleProject<F: ModuleFile>` — generic entry-directory module discovery, ESM/`require` import bindings, and call-graph extraction shared by `JsProject` (`.js`/`.jsx`/`.mjs`/`.cjs`) and `TsProject` (`.ts`/`.tsx`/`.mts`/`.cts`, incl. `.js`-specifier → `.ts` resolution))
 - **Key symbols:** `model::{Tier, TextRange, Symbol, SymbolKind, Comment, Callee, CallSite, FunctionCalls}`
-  - `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `cfg_predicates_for`, `call_sites`, `function_node`, `has_error`, `to_sexp`)
+  - `rust::RustFile` (`parse`, `symbols`, `comments`, `module_decls`, `cfg_predicates_for`, `call_sites`, `function_node`, `node_for_range`, `has_error`, `to_sexp`)
   - `rust::cfg::{function_graphs, function_graphs_with_variants, file_variant, function_variant, CFG_ASSUMPTIONS}`
   - `project::RustProject` (`load`, `resolve_use`, `module_of`, `call_graph`), `project::Resolution`
   - `callgraph::{CallGraph, CallEdge}` (`CallEdge::variant` — merged endpoint `#[cfg]` variants for Rust, `//go:build`/filename file variants for Go, `c::preproc` variants for C; agnostic for Python)
@@ -134,7 +134,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python/Go/C/JavaScript/TypeScript call-graph evidence), `export_entities` (`strata-entities/1` JSON for `concepts --export`), per-entity build-variant derivation (`entity_variants`) for fact tagging, and classification reporting for `strata concepts`/`strata query`
   - `src/diff.rs` — `SemanticSnapshot` builder (incl. per-symbol `body_fingerprint` — comment-masked, whitespace-collapsed FNV-1a over each declaration span) and diff reporting for `strata diff`
   - `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`
-  - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids (qualified `Container::name` paths via `Symbol::container`), C/C++ declaration/import facts tagged with preprocessor variants evaluated against compile-command defines, and per-file replace-on-rerun invalidation
+  - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids (qualified `Container::name` paths via `Symbol::container`), per-fact variant tagging via `VariantFile` (C/C++ preprocessor variants evaluated against compile-command defines, Go `//go:build`/filename file variants, Rust `#[cfg]`/`#![cfg]` variants), and per-file replace-on-rerun invalidation
   - `tests/integration.rs` — end-to-end pipeline tests
 - **Subcommands:**
   - `config <dir>` (show discovered `strata.toml`)
@@ -408,3 +408,4 @@ Update this document when:
 2026-12-09 (compile-command-driven C/C++ preprocessor variants: `compile_commands::find_for_file`/`CompileEntry::defined_macros`, `c::preproc::variant_for_source_with_defines`, `variant_for_with_defines`, `function_graphs_with_defines`, `strata dataflow` define-aware variant tagging)
 2026-12-09 (compile-command defines for C/C++ call edges: `CProject`/`CppProject::call_graph_with_defines`, `cli::calls::compile_defines`, call-graph cache fingerprinting of compile_commands.json)
 2026-12-09 (compile-command defines for concept entity variants: `cli::concepts::entity_variants` resolves C/C++ functions against `compile_commands::find_for_file` defines)
+2026-12-09 (`strata entities` Go/Rust fact variants: `cli::entities::VariantFile` generalizes per-declaration variant derivation — Go `GoFile::build_variant` file-level `//go:build`/filename constraints (incl. the `semantic_entity` anchor), Rust `rust::cfg::function_variant`/`file_variant` via new `RustFile::node_for_range` for `#[cfg]`/`#![cfg]` on symbols and imports; all conjoined with `--variant`, JS/TS/Python remain agnostic)
