@@ -19,7 +19,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use strata_core::build::BuildModel;
+use strata_core::build::{compile_commands, BuildModel};
 use strata_core::concept_file;
 use strata_core::concepts::{
     self, Classification, ConceptDefinition, EntityKind, EntityLocation, EntityProfile, EntityRef,
@@ -859,10 +859,17 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
                 let Ok(f) = CFile::parse(abs) else {
                     continue;
                 };
+                // Compile-command defines resolve #ifdef/defined()
+                // atoms for this translation unit when a
+                // compile_commands.json entry exists.
+                let defines = compile_commands::find_for_file(abs).map(|(_, e)| e.defined_macros());
                 let symbols = f.symbols();
                 for_each_function_entity(rel, &symbols, |id, sym| {
                     if let Some(node) = f.function_node(&sym.range) {
-                        let v = f.variant_for(&node);
+                        let v = match &defines {
+                            Some(set) => f.variant_for_with_defines(&node, set),
+                            None => f.variant_for(&node),
+                        };
                         if !v.is_agnostic() {
                             out.insert(id, v);
                         }
@@ -873,10 +880,14 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
                 let Ok(f) = CppFile::parse(abs) else {
                     continue;
                 };
+                let defines = compile_commands::find_for_file(abs).map(|(_, e)| e.defined_macros());
                 let symbols = f.symbols();
                 for_each_function_entity(rel, &symbols, |id, sym| {
                     if let Some(node) = f.function_node(&sym.range) {
-                        let v = f.variant_for(&node);
+                        let v = match &defines {
+                            Some(set) => f.variant_for_with_defines(&node, set),
+                            None => f.variant_for(&node),
+                        };
                         if !v.is_agnostic() {
                             out.insert(id, v);
                         }
@@ -1529,6 +1540,18 @@ mod tests {
             .get("function:gated.c::gated")
             .is_some_and(|x| x.features.contains("LINUX")));
         assert!(!v.contains_key("function:gated.c::plain"));
+
+        // A compile_commands.json entry defining LINUX resolves the
+        // atom: the gated function becomes agnostic and drops out of
+        // the map entirely.
+        std::fs::write(
+            dir.join("compile_commands.json"),
+            r#"[{"directory": ".", "file": "gated.c",
+                 "arguments": ["cc", "-DLINUX", "-c", "gated.c"]}]"#,
+        )
+        .unwrap();
+        let v = entity_variants(&load_context(&dir).unwrap());
+        assert!(!v.contains_key("function:gated.c::gated"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
