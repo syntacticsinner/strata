@@ -278,6 +278,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-09 (Makefile conditionals: `ifeq`/`ifneq` (parenthesized or comma-separated, `$(VAR)`-expanded before comparison) and `ifdef`/`ifndef` directives now select the taken `else`/`endif` arm at parse time via `MakefileParser::select_if_arm` — nested conditionals, recipes skipped in arm scanning, unclosed `if` runs to EOF; stray `else`/`endif` are malformed)
 2026-12-09 (Makefile `include` support: `core::build` parser refactored into `MakefileParser` so `include`/`-include`/`sinclude` directives process included files as textual insertion at the include point — file lists expand with variables defined so far, paths resolve relative to the including file's directory, missing files error for `include` and are skipped for `-include`/`sinclude`, and an in-progress canonical-path stack guards recursive includes while diamond includes re-process per GNU Make semantics)
 2026-12-09 (npm dependency spec classification: `DepSpecKind` + `PackageDependency::spec_kind` classify each dependency spec — semver range (via `semver_range_parses`, hyphen ranges count as semver syntax) vs `workspace:`/`file:`/`link:`/`git:`/`npm:`/`http(s):` protocol specifiers vs dist-tag; `strata package` appends `[kind]` to non-semver deps; specs stay verbatim, no range resolution)
 2026-12-09 (npm lifecycle-script ordering: `PackageModel::script_sequence(name)` returns the ordered `pre<name>`/`<name>`/`post<name>` scripts npm would run, filtered to defined entries; `strata package --run <name>` prints the sequence)

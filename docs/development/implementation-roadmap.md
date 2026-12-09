@@ -75,7 +75,7 @@ Choose a sample project that has:
 - Build model with targets and dependencies
 - Support for at least one configuration variant
 
-**Status:** Complete for the fixture's Makefile — `core::build` parses a documented Makefile subset (variables, targets, recipes, `.PHONY`, `$(VAR)` expansion, `include`/`-include`/`sinclude` followed as textual inclusion with a recursion guard) into a `BuildModel` with configuration-variant overrides (`make PROFILE=debug` equivalent via `--set`). Other build systems are deferred to Phase 2.4.
+**Status:** Complete for the fixture's Makefile — `core::build` parses a documented Makefile subset (variables, targets, recipes, `.PHONY`, `$(VAR)` expansion, `include`/`-include`/`sinclude` followed as textual inclusion with a recursion guard, and `ifeq`/`ifneq`/`ifdef`/`ifndef` conditionals selecting arms at parse time) into a `BuildModel` with configuration-variant overrides (`make PROFILE=debug` equivalent via `--set`). Other build systems are deferred to Phase 2.4.
 
 ### 1.2 First language frontend (Tier 2–3)
 - Choose a language (e.g., Rust or Go)
