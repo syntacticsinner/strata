@@ -548,6 +548,22 @@ impl PackageModel {
     pub fn dependencies_of(&self, kind: DepKind) -> impl Iterator<Item = &PackageDependency> {
         self.dependencies.iter().filter(move |d| d.kind == kind)
     }
+
+    /// The ordered script names `npm run <name>` would execute:
+    /// `pre<name>`, `<name>`, `post<name>`, filtered to entries that
+    /// exist in `scripts` (npm skips undefined hooks). Applies
+    /// uniformly to lifecycle names too (`install`, `prepare`,
+    /// `prepublish`, ...).
+    pub fn script_sequence(&self, name: &str) -> Vec<String> {
+        [
+            format!("pre{name}"),
+            name.to_string(),
+            format!("post{name}"),
+        ]
+        .into_iter()
+        .filter(|s| self.scripts.contains_key(s))
+        .collect()
+    }
 }
 
 fn get_str<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -1350,5 +1366,31 @@ mod tests {
         assert!(!sat("1.2.9", ">1.2"));
         assert!(sat("1.2.9", "<=1.2"));
         assert!(!sat("1.3.0", "<=1.2"));
+    }
+
+    #[test]
+    fn script_sequence_orders_pre_post() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-scr-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        write_manifest(
+            &dir,
+            r#"{"name": "x", "scripts": {
+                "build": "tsc",
+                "prebuild": "clean",
+                "postbuild": "notify",
+                "pretest": "setup",
+                "test": "jest"
+            }}"#,
+        );
+        let model = parse_package_json(&dir).unwrap();
+        assert_eq!(
+            model.script_sequence("build"),
+            vec!["prebuild", "build", "postbuild"]
+        );
+        // Undefined hooks are skipped.
+        assert_eq!(model.script_sequence("test"), vec!["pretest", "test"]);
+        // Unknown script -> empty.
+        assert!(model.script_sequence("lint").is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
