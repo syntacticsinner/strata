@@ -94,6 +94,7 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
     "format-string captures in std format macros are uses; non-format string arguments of those macros over-approximate",
     "control-flow expressions in value position lower to branches for if/match/for/while/loop/block nodes (block bindings ignore scoping); nested inside other expressions or under ? they stay straight-line uses",
     "uppercase-starting pattern identifiers are treated as enum-variant/constant patterns, not bindings",
+    "path heads (`HashMap` in `HashMap::new`) count as uses so import/module/type heads are not reported unused; non-head segments stay excluded",
     "variable identity is by name only",
 ];
 
@@ -1544,10 +1545,11 @@ fn is_item_or_comment(kind: &str) -> bool {
 /// Collect variable-use positions from an expression subtree.
 ///
 /// Counts `identifier`, `self`, and `shorthand_field_identifier` nodes,
-/// excluding path segments (`a::b`), field names, macro names, and type
-/// positions. Closure/async interiors are not traversed; instead their
-/// free variables are emitted as capture uses via
-/// [`closure_capture_uses`]. Nested items remain skipped.
+/// excluding non-head path segments (`b` in `a::b`), field names, macro
+/// names, and type positions; path heads count as uses. Closure/async
+/// interiors are not traversed; instead their free variables are emitted
+/// as capture uses via [`closure_capture_uses`]. Nested items remain
+/// skipped.
 fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     match node.kind() {
         "identifier" | "self" | "shorthand_field_identifier" => {
@@ -1761,14 +1763,17 @@ fn collect_format_captures(content: Node, source: &str, out: &mut Vec<VariableUs
     }
 }
 
-/// Whether an identifier-like node is a variable use (vs. a path
-/// segment, field name, macro name, or type position).
+/// Whether an identifier-like node is a variable use (vs. a non-head
+/// path segment, field name, macro name, or type position). Path heads
+/// (`HashMap` in `HashMap::new`, `calls` in `calls::store`) count as
+/// uses so `use` bindings and module/type heads are not reported
+/// unused; `self`/`crate`/`super`/`Self` path roots stay excluded.
 fn is_variable_use(node: &Node, source: &str) -> bool {
     let text = node_text(node, source);
     if matches!(text, "crate" | "super" | "Self" | "_") {
         return false;
     }
-    // Path segments: `a::b` — `a` is followed by `::`, `b` preceded by it.
+    // Non-head path segments (`b` in `a::b`) are preceded by `::`.
     if let Some(prev) = node.prev_sibling() {
         if node_text(&prev, source) == "::" {
             return false;
@@ -1776,7 +1781,11 @@ fn is_variable_use(node: &Node, source: &str) -> bool {
     }
     if let Some(next) = node.next_sibling() {
         let t = node_text(&next, source);
-        if t == "::" || t == "!" {
+        if t == "::" {
+            // `self::module` is a path root, not the receiver binding.
+            return text != "self";
+        }
+        if t == "!" {
             return false;
         }
     }
@@ -2656,6 +2665,28 @@ fn f() {
         assert!(uses.contains(&"x"));
         assert!(!uses.contains(&"lock"));
         assert!(!uses.contains(&"read"));
+    }
+
+    #[test]
+    fn path_heads_count_as_uses() {
+        let src =
+            "fn f() { HashMap::new(); calls::store_edges(); module::local(); self::other(); }";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses: Vec<&str> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        assert!(uses.contains(&"HashMap"), "uses: {uses:?}");
+        assert!(uses.contains(&"calls"), "uses: {uses:?}");
+        assert!(uses.contains(&"module"), "uses: {uses:?}");
+        assert!(!uses.contains(&"new"), "uses: {uses:?}");
+        assert!(!uses.contains(&"store_edges"), "uses: {uses:?}");
+        assert!(!uses.contains(&"local"), "uses: {uses:?}");
+        assert!(!uses.contains(&"other"), "uses: {uses:?}");
+        assert!(!uses.contains(&"self"), "uses: {uses:?}");
     }
 
     #[test]
