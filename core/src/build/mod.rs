@@ -42,9 +42,15 @@
 //!   `..`/absolute patterns unmodeled). `$(shell ...)` and other
 //!   Make functions remain unsupported (expand to empty).
 //!
+//! - Target-specific variables (`target: VAR = value`, including
+//!   `:=`/`+=`/`?=`) are recorded on
+//!   [`BuildTarget::variables`] and override globals when expanding
+//!   that target's prerequisites; `+=` appends to the effective
+//!   global value. Pattern-rule targets cannot carry them (dropped).
+//!
 //! Deliberately unsupported (rejected with an error or ignored):
-//! multi-`%` patterns and target-specific variables. Recipes are
-//! stored raw; only prerequisites are expanded.
+//! multi-`%` patterns. Recipes are stored raw; only prerequisites
+//! are expanded.
 
 pub mod cargo;
 pub mod cmake;
@@ -92,6 +98,10 @@ pub struct BuildTarget {
     /// the build to proceed but changes do not trigger a rebuild.
     /// Raw strings like `prerequisites`.
     pub order_only_prerequisites: Vec<String>,
+    /// Target-specific variable assignments (`target: VAR = value`),
+    /// applied via [`apply_variable`] semantics. These override global
+    /// variables when expanding this target's prerequisites.
+    pub variables: BTreeMap<String, Variable>,
     /// Recipe lines with leading tabs stripped; stored unexpanded.
     pub recipe: Vec<String>,
     pub phony: bool,
@@ -302,23 +312,37 @@ impl MakefileParser {
                         explicit.push(name.clone());
                     }
                 }
+                // A prerequisite side that is entirely a variable
+                // assignment (`target: VAR = value`, `VAR:=x`, `+=`,
+                // `?=`) is a target-specific variable, not prerequisites
+                // (GNU Make semantics). Order-only prerequisites mixed
+                // with an assignment are treated as normal prereqs.
+                let target_var = if order_only.is_empty() {
+                    parse_variable(&prereqs.join(" "))
+                } else {
+                    None
+                };
                 for name in &explicit {
-                    self.model
-                        .targets
-                        .entry(name.clone())
-                        .or_insert_with(|| BuildTarget {
-                            name: name.clone(),
-                            ..Default::default()
-                        })
-                        .prerequisites
-                        .extend(prereqs.iter().cloned());
-                    self.model
-                        .targets
-                        .get_mut(name)
-                        .expect("target exists")
-                        .order_only_prerequisites
-                        .extend(order_only.iter().cloned());
+                    let entry =
+                        self.model
+                            .targets
+                            .entry(name.clone())
+                            .or_insert_with(|| BuildTarget {
+                                name: name.clone(),
+                                ..Default::default()
+                            });
+                    if let Some(var) = &target_var {
+                        apply_target_variable(&mut entry.variables, var.clone());
+                    } else {
+                        entry.prerequisites.extend(prereqs.iter().cloned());
+                        entry
+                            .order_only_prerequisites
+                            .extend(order_only.iter().cloned());
+                    }
                 }
+                // Pattern-rule targets cannot carry target-specific
+                // variables in this model; the assignment is dropped
+                // for `%` names (documented approximation).
                 self.current_targets = explicit;
                 self.current_pattern_rules = patterns;
                 idx += 1;
@@ -599,6 +623,66 @@ impl BuildModel {
         }
     }
 
+    /// Expand `text` in the context of `target`: target-specific
+    /// variable assignments on the target override globals (command-line
+    /// overrides still win). Used for prerequisite expansion.
+    fn expand_for_target(
+        &self,
+        target: &str,
+        text: &str,
+        overrides: &BTreeMap<String, String>,
+    ) -> String {
+        let dir = self.makefile_dir();
+        expand_inner(
+            text,
+            &|name| self.effective_value_for(Some(target), name, overrides),
+            &|arg| wildcard_expand(&dir, arg),
+            0,
+        )
+    }
+
+    /// Effective value of `name` for `target`'s context: command-line
+    /// overrides, then target-specific variables, then globals.
+    fn effective_value_for(
+        &self,
+        target: Option<&str>,
+        name: &str,
+        overrides: &BTreeMap<String, String>,
+    ) -> String {
+        if let Some(v) = overrides.get(name) {
+            return v.clone();
+        }
+        if let Some(var) = target
+            .and_then(|n| self.targets.get(n))
+            .and_then(|t| t.variables.get(name))
+        {
+            let dir = self.makefile_dir();
+            let expand_val = |v: &str| {
+                expand_inner(
+                    v,
+                    &|n| self.effective_value_for(target, n, overrides),
+                    &|arg| wildcard_expand(&dir, arg),
+                    0,
+                )
+            };
+            // `+=` on a target-specific var appends to the effective
+            // (global) value when no earlier target assignment exists.
+            if var.flavor == Flavor::Append {
+                let base = self.effective_value(name, overrides);
+                let extra = expand_val(&var.value);
+                return if base.is_empty() {
+                    extra
+                } else if extra.is_empty() {
+                    base
+                } else {
+                    format!("{base} {extra}")
+                };
+            }
+            return expand_val(&var.value);
+        }
+        self.effective_value(name, overrides)
+    }
+
     /// Directory that `$(wildcard ...)` patterns resolve against —
     /// the Makefile's parent directory (or `.` for bare names).
     fn makefile_dir(&self) -> PathBuf {
@@ -623,7 +707,7 @@ impl BuildModel {
             Some(t) => t
                 .prerequisites
                 .iter()
-                .map(|p| self.expand_with(p, overrides))
+                .map(|p| self.expand_for_target(target, p, overrides))
                 .collect(),
             None => self
                 .pattern_match(target)
@@ -1028,6 +1112,25 @@ fn find_assignment_op(line: &str, op: &str) -> Option<usize> {
     }
 }
 
+/// Apply a variable assignment to a target-specific variable map.
+/// Like [`apply_variable`] except `+=` with no prior target
+/// assignment keeps `Flavor::Append` so the effective value can append
+/// to the global value at expansion time (GNU Make semantics).
+fn apply_target_variable(vars: &mut BTreeMap<String, Variable>, var: Variable) {
+    if var.flavor == Flavor::Append {
+        if let Some(existing) = vars.get_mut(&var.name) {
+            if !existing.value.is_empty() && !var.value.is_empty() {
+                existing.value.push(' ');
+            }
+            existing.value.push_str(&var.value);
+        } else {
+            vars.insert(var.name.clone(), var);
+        }
+        return;
+    }
+    apply_variable(vars, var);
+}
+
 fn is_valid_var_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -1309,6 +1412,25 @@ mod tests {
         // `*.c` inside a wildcard only matches top-level entries.
         assert_eq!(m.expand("$(wildcard *.c)"), "top.c".to_string());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_specific_variables() {
+        let m = parse(
+            "CFLAGS = -O2\n\
+             foo.o: CFLAGS = -O0 -g\n\
+             foo.o: foo.c\n\
+             bar.o: foo.c\n",
+        );
+        let no = std::collections::BTreeMap::new();
+        // Target-specific var overrides the global for that target's
+        // prerequisite expansion; other targets see the global value.
+        assert_eq!(m.expand_for_target("foo.o", "$(CFLAGS)", &no), "-O0 -g");
+        assert_eq!(m.expand("$(CFLAGS)"), "-O2");
+        // `+=` accumulates onto the global value for that target.
+        let m2 = parse("X = a\nt: X += b\nu: x\n");
+        assert_eq!(m2.expand_for_target("t", "$(X)", &no), "a b");
+        assert_eq!(m2.expand_for_target("u", "$(X)", &no), "a");
     }
 
     #[test]

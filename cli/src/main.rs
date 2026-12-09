@@ -427,6 +427,9 @@ fn main() -> ExitCode {
                         for line in &target.recipe {
                             println!("      \t{line}");
                         }
+                        for var in target.variables.values() {
+                            println!("      var {} = {}", var.name, var.value);
+                        }
                     }
                     for rule in &model.pattern_rules {
                         println!(
