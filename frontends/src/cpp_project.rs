@@ -10,9 +10,11 @@
 //! # Documented resolution subset
 //!
 //! - `#include "path"` resolves relative to the including file's
-//!   directory, then each ancestor directory, then each ancestor
-//!   `include`/`includes` directory (shared with [`crate::c_project`]).
-//!   `#include <...>` system headers are never resolved.
+//!   directory, then that file's `compile_commands.json` include
+//!   directories (`-I`/`-isystem`/`-iquote`), then each ancestor
+//!   directory, then each ancestor `include`/`includes` directory
+//!   (shared with [`crate::c_project`]). `#include <...>` system
+//!   headers are never resolved.
 //! - `#include_next` and preprocessor conditionals are not modeled; all
 //!   branches parse unconditionally.
 //! - Function identity is the `::`-joined qualified name
@@ -41,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::build::compile_commands::CompileCommandResolver;
 use strata_core::variant::Variant;
 
 use crate::c_project::resolve_include;
@@ -62,6 +65,10 @@ pub struct CppProject {
     pub dir: PathBuf,
     /// All loaded files keyed by canonicalized absolute path.
     pub files: BTreeMap<PathBuf, CppFile>,
+    /// Compile-command include directories per loaded file. Files
+    /// without a `compile_commands.json` entry have no entry here and
+    /// use only the heuristic search path.
+    include_dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
 }
 
 /// One resolved-or-candidate function definition: the file it lives in
@@ -99,18 +106,26 @@ impl CppProject {
 
         // Breadth-first include closure over quoted includes only.
         let mut files: BTreeMap<PathBuf, CppFile> = BTreeMap::new();
+        let mut include_dirs: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
         let mut queue: VecDeque<PathBuf> = seeds.into_iter().collect();
+        let mut compile_commands = CompileCommandResolver::new();
         while let Some(path) = queue.pop_front() {
             if !visited.insert(path.clone()) {
                 continue;
             }
+            let dirs = compile_commands
+                .find_for_file(&path)
+                .map(|(_, entry)| entry.include_directories())
+                .unwrap_or_default();
+            include_dirs.insert(path.clone(), dirs);
             let cppfile = CppFile::parse(&path)?;
             for inc in cppfile.include_directives() {
                 if !inc.quoted {
                     continue;
                 }
-                if let Some(target) = resolve_include(&inc.path, &path) {
+                let dirs = include_dirs.get(&path).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(target) = resolve_include(&inc.path, &path, dirs) {
                     if !visited.contains(&target) {
                         queue.push_back(target);
                     }
@@ -123,6 +138,7 @@ impl CppProject {
             root: entry,
             dir,
             files,
+            include_dirs,
         })
     }
 
@@ -389,7 +405,12 @@ impl CppProject {
                 if !inc.quoted {
                     continue;
                 }
-                if let Some(target) = resolve_include(&inc.path, &path) {
+                let dirs = self
+                    .include_dirs
+                    .get(&path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if let Some(target) = resolve_include(&inc.path, &path, dirs) {
                     if seen.insert(target.clone()) {
                         queue.push_back(target);
                     }
@@ -555,6 +576,20 @@ mod tests {
             .join(rel)
     }
 
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "strata-cppproj-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        dir
+    }
+
     fn edge<'a>(graph: &'a CallGraph, caller_suffix: &str, callee_text: &str) -> &'a CallEdge {
         graph
             .edges
@@ -575,6 +610,41 @@ mod tests {
         assert!(project
             .files
             .contains_key(&fixture("include/util.h").canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn quoted_include_uses_compile_command_include_dirs() {
+        let dir = temp_project("include-dirs");
+        let third_party = dir.join("third_party");
+        std::fs::create_dir_all(&third_party).unwrap();
+        std::fs::write(
+            dir.join("src").join("main.cpp"),
+            "#include \"foo.hpp\"\nint main() { return foo(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            third_party.join("foo.hpp"),
+            "inline int foo() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("compile_commands.json"),
+            r#"[{"directory": ".", "file": "src/main.cpp",
+                 "arguments": ["c++", "-Ithird_party", "-c", "src/main.cpp"]}]"#,
+        )
+        .unwrap();
+
+        let project = CppProject::load(&dir.join("src").join("main.cpp")).unwrap();
+        let header = third_party.join("foo.hpp").canonicalize().unwrap();
+        assert!(
+            project.files.contains_key(&header),
+            "compile-command -I directory should resolve the quoted include"
+        );
+        let graph = project.call_graph();
+        let e = edge(&graph, "main.cpp::main", "foo");
+        assert!(e.callee.as_deref().unwrap().ends_with("foo.hpp::foo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -78,6 +78,25 @@ pub struct CompileEntry {
 }
 
 impl CompileEntry {
+    /// Include directories with relative paths resolved against the
+    /// entry's `directory` (the compiler working directory). The parser
+    /// does not distinguish `-I`, `-isystem`, and `-iquote` spellings;
+    /// consumers needing quote-vs-angle search order must extend the
+    /// flag model first.
+    pub fn include_directories(&self) -> Vec<PathBuf> {
+        self.include_dirs
+            .iter()
+            .map(|dir| {
+                let path = PathBuf::from(dir);
+                if path.is_absolute() {
+                    path
+                } else {
+                    self.directory.join(path)
+                }
+            })
+            .collect()
+    }
+
     /// The source file path resolved against `directory` when `file`
     /// is relative.
     pub fn resolved_file(&self) -> PathBuf {
@@ -184,48 +203,77 @@ pub fn find_compile_commands(path: &Path) -> Option<PathBuf> {
 /// (distinct configurations), the first in file order is returned.
 /// Returns the database path and the entry, or `None`.
 pub fn find_for_file(file: &Path) -> Option<(PathBuf, CompileEntry)> {
-    // Walk ancestors of an absolute path: `Path::ancestors` on a
-    // relative path stops at the empty path and never reaches the
-    // working directory's parents.
-    let abs = file.canonicalize().unwrap_or_else(|_| {
-        if file.is_absolute() {
-            file.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(file)
-        }
-    });
-    let target = abs.canonicalize().unwrap_or_else(|_| abs.clone());
-    for (i, anc) in abs.ancestors().enumerate() {
-        if i > 8 {
-            break;
-        }
-        if !anc.is_dir() {
-            continue;
-        }
-        for candidate in [
-            anc.join("compile_commands.json"),
-            anc.join("build").join("compile_commands.json"),
-        ] {
-            if !candidate.is_file() {
-                continue;
-            }
-            let Ok(db) = parse_compile_commands(&candidate) else {
-                continue;
-            };
-            if let Some(entry) = db.entries.iter().find(|e| {
-                let resolved = e.resolved_file();
-                resolved.canonicalize().unwrap_or(resolved) == target
-            }) {
-                return Some((candidate, entry.clone()));
-            }
-        }
-        if anc.join(".git").exists() {
-            break;
-        }
+    CompileCommandResolver::new().find_for_file(file)
+}
+
+/// Cached compile-command lookup for repeated [`find_for_file`]
+/// queries. Databases are parsed at most once per candidate path, which
+/// matters when project loading asks about many files under the same
+/// build directory.
+#[derive(Debug, Default)]
+pub struct CompileCommandResolver {
+    databases: std::collections::BTreeMap<PathBuf, Option<CompileDatabase>>,
+}
+
+impl CompileCommandResolver {
+    /// Create an empty resolver.
+    pub fn new() -> Self {
+        Self::default()
     }
-    None
+
+    /// [`find_for_file`] with parsed databases cached across calls.
+    pub fn find_for_file(&mut self, file: &Path) -> Option<(PathBuf, CompileEntry)> {
+        // Walk ancestors of an absolute path: `Path::ancestors` on a
+        // relative path stops at the empty path and never reaches the
+        // working directory's parents.
+        let abs = file.canonicalize().unwrap_or_else(|_| {
+            if file.is_absolute() {
+                file.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(file)
+            }
+        });
+        let target = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+        for (i, anc) in abs.ancestors().enumerate() {
+            if i > 8 {
+                break;
+            }
+            if !anc.is_dir() {
+                continue;
+            }
+            for candidate in [
+                anc.join("compile_commands.json"),
+                anc.join("build").join("compile_commands.json"),
+            ] {
+                if !candidate.is_file() {
+                    continue;
+                }
+                let Some(db) = self.database(&candidate) else {
+                    continue;
+                };
+                if let Some(entry) = db.entries.iter().find(|e| {
+                    let resolved = e.resolved_file();
+                    resolved.canonicalize().unwrap_or(resolved) == target
+                }) {
+                    return Some((candidate, entry.clone()));
+                }
+            }
+            if anc.join(".git").exists() {
+                break;
+            }
+        }
+        None
+    }
+
+    fn database(&mut self, path: &Path) -> Option<&CompileDatabase> {
+        if !self.databases.contains_key(path) {
+            let db = parse_compile_commands(path).ok();
+            self.databases.insert(path.to_path_buf(), db);
+        }
+        self.databases.get(path).and_then(Option::as_ref)
+    }
 }
 
 fn parse_entry(base_dir: &Path, value: &serde_json::Value) -> Option<CompileEntry> {
@@ -436,12 +484,21 @@ mod tests {
         assert_eq!(e0.defines, vec!["FOO=1".to_string()]);
         assert_eq!(e0.include_dirs, vec!["inc".to_string()]);
         assert_eq!(e0.std.as_deref(), Some("c11"));
+        assert_eq!(
+            e0.include_directories(),
+            vec![PathBuf::from("/build/inc")],
+            "relative -I resolves against the entry directory"
+        );
 
         let e1 = &db.entries[1];
         assert_eq!(e1.compiler(), Some("clang"));
         assert_eq!(
             e1.include_dirs,
             vec!["inc space".to_string(), "/sys".to_string()]
+        );
+        assert_eq!(
+            e1.include_directories(),
+            vec![PathBuf::from("/build/inc space"), PathBuf::from("/sys")]
         );
         assert_eq!(e1.defines, Vec::<String>::new());
         assert_eq!(e1.std, None);

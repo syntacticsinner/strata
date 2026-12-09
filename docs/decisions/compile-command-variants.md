@@ -48,6 +48,16 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   entity_variants`) resolve C/C++ function entities against the file's
   compile-command defines the same way, so `concept_classification`
   facts drop satisfied preprocessor atoms.
+- `strata entities` tags C/C++ `symbol`/`import` facts with the same
+  per-declaration preprocessor variants (via `CFile`/`CppFile::
+  node_for_range` + `variant_for[_with_defines]`), conjoined with the
+  invocation `--variant`; the `semantic_entity` file anchor stays under
+  the invocation variant.
+- `CProject`/`CppProject` quoted-`#include` resolution consults the
+  including file's `CompileEntry::include_directories()` (`-I`/
+  `-isystem`/`-iquote`, resolved against the entry's working
+  directory) after the including-file directory and before the
+  ancestor/`include` heuristics.
 - When a database entry applies, fact provenance records an assumption
   naming the database path; the first matching entry wins when several
   translation units share a file.
@@ -58,11 +68,13 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   replacement value (`-DX=0` still satisfies `#if X`) — consistent with
   the existing bare-identifier≈`defined(X)` approximation.
 - `-D` values are not modeled beyond definedness; `-U` removes the name.
-- Only `strata dataflow`, `strata calls`, and concept-classification
-  entity variants consume defines; `strata entities` fact tagging and
-  include-dir-driven `#include` resolution remain future work.
-- System headers (`<...>`) are still never resolved; compile-command
-  `include_dirs` are recorded but unused here.
+- Compile-command `include_dirs` keep argv order but do not preserve
+  the `-iquote` vs `-I`/`-isystem` distinction; quoted-include
+  resolution searches them as one list after the including-file
+  directory. `#include <...>` system headers are still never resolved.
+- `strata entities` applies the same defines to C/C++ declaration and
+  import facts only; Go/Rust/JavaScript/TypeScript/Python entity facts
+  keep their existing (largely agnostic) tagging.
 
 ## Consequences
 

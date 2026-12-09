@@ -9,8 +9,10 @@
 //! # Documented resolution subset
 //!
 //! - `#include "path"` resolves relative to the including file's
-//!   directory, then each ancestor directory, then each ancestor
-//!   `include`/`includes` directory (this is what lets
+//!   directory, then that file's `compile_commands.json` include
+//!   directories (`-I`/`-isystem`/`-iquote`, resolved against the
+//!   entry's working directory), then each ancestor directory, then
+//!   each ancestor `include`/`includes` directory (this is what lets
 //!   `src/foo.c` find `include/foo.h` without build-system knowledge).
 //!   `#include <...>` system headers are never resolved.
 //! - `#include_next` and preprocessor conditionals are not modeled; all
@@ -31,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::build::compile_commands::CompileCommandResolver;
 use strata_core::variant::Variant;
 
 use crate::c::CFile;
@@ -46,6 +49,10 @@ pub struct CProject {
     pub dir: PathBuf,
     /// All loaded files keyed by canonicalized absolute path.
     pub files: BTreeMap<PathBuf, CFile>,
+    /// Compile-command include directories per loaded file. Files
+    /// without a `compile_commands.json` entry have no entry here and
+    /// use only the heuristic search path.
+    include_dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl CProject {
@@ -78,18 +85,29 @@ impl CProject {
 
         // Breadth-first include closure over quoted includes only.
         let mut files: BTreeMap<PathBuf, CFile> = BTreeMap::new();
+        let mut include_dirs: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
         let mut queue: VecDeque<PathBuf> = seeds.into_iter().collect();
+        let mut compile_commands = CompileCommandResolver::new();
         while let Some(path) = queue.pop_front() {
             if !visited.insert(path.clone()) {
                 continue;
             }
+            let dirs = compile_commands
+                .find_for_file(&path)
+                .map(|(_, entry)| entry.include_directories())
+                .unwrap_or_default();
+            include_dirs.insert(path.clone(), dirs);
             let cfile = CFile::parse(&path)?;
             for inc in cfile.include_directives() {
                 if !inc.quoted {
                     continue;
                 }
-                if let Some(target) = resolve_include(&inc.path, &path) {
+                if let Some(target) = resolve_include(
+                    &inc.path,
+                    &path,
+                    include_dirs.get(&path).map(Vec::as_slice).unwrap_or(&[]),
+                ) {
                     if !visited.contains(&target) {
                         queue.push_back(target);
                     }
@@ -102,6 +120,7 @@ impl CProject {
             root: entry,
             dir,
             files,
+            include_dirs,
         })
     }
 
@@ -290,7 +309,12 @@ impl CProject {
                 if !inc.quoted {
                     continue;
                 }
-                if let Some(target) = resolve_include(&inc.path, &path) {
+                let dirs = self
+                    .include_dirs
+                    .get(&path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if let Some(target) = resolve_include(&inc.path, &path, dirs) {
                     if seen.insert(target.clone()) {
                         queue.push_back(target);
                     }
@@ -353,15 +377,22 @@ fn is_identifier(text: &str) -> bool {
 }
 
 /// Resolve a quoted `#include` path: the including file's directory,
-/// then each ancestor directory, then each ancestor `include`/
-/// `includes` directory. Returns the canonicalized file, or `None`.
-pub(crate) fn resolve_include(path: &str, from_file: &Path) -> Option<PathBuf> {
+/// then `include_dirs` (compile-command `-I`/`-isystem`/`-iquote`
+/// directories for the including file), then each ancestor directory,
+/// then each ancestor `include`/`includes` directory. Returns the
+/// canonicalized file, or `None`.
+pub(crate) fn resolve_include(
+    path: &str,
+    from_file: &Path,
+    include_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     let rel = Path::new(path);
     if rel.as_os_str().is_empty() {
         return None;
     }
     let from_dir = from_file.parent()?;
     let mut candidates = vec![from_dir.join(rel)];
+    candidates.extend(include_dirs.iter().map(|dir| dir.join(rel)));
     for anc in from_dir.ancestors().skip(1) {
         candidates.push(anc.join(rel));
         for sub in ["include", "includes"] {
@@ -383,6 +414,20 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/fixtures/c-sample")
             .join(rel)
+    }
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "strata-cproj-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        dir
     }
 
     fn edge<'a>(graph: &'a CallGraph, caller_suffix: &str, callee_text: &str) -> &'a CallEdge {
@@ -408,6 +453,41 @@ mod tests {
         assert!(project
             .files
             .contains_key(&fixture("include/transform.h").canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn quoted_include_uses_compile_command_include_dirs() {
+        let dir = temp_project("include-dirs");
+        let third_party = dir.join("third_party");
+        std::fs::create_dir_all(&third_party).unwrap();
+        std::fs::write(
+            dir.join("src").join("main.c"),
+            "#include \"foo.h\"\nint main(void) { return foo(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            third_party.join("foo.h"),
+            "static int foo(void) { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("compile_commands.json"),
+            r#"[{"directory": ".", "file": "src/main.c",
+                 "arguments": ["cc", "-Ithird_party", "-c", "src/main.c"]}]"#,
+        )
+        .unwrap();
+
+        let project = CProject::load(&dir.join("src").join("main.c")).unwrap();
+        let header = third_party.join("foo.h").canonicalize().unwrap();
+        assert!(
+            project.files.contains_key(&header),
+            "compile-command -I directory should resolve the quoted include"
+        );
+        let graph = project.call_graph();
+        let e = edge(&graph, "main.c::main", "foo");
+        assert!(e.callee.as_deref().unwrap().ends_with("foo.h::foo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
