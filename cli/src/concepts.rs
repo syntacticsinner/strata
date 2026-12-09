@@ -35,6 +35,7 @@ use strata_frontends::c::CFile;
 use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::cpp::CppFile;
+use strata_frontends::cpp_project::CppProject;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
 use strata_frontends::js::JsFile;
@@ -309,6 +310,60 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
     out
 }
 
+/// Build call-graph evidence for C++ files. Each directory containing
+/// C++ sources seeds one [`CppProject`] from a `.cpp`/`.cc`/`.cxx`
+/// member (falling back to a header when the directory has none); the
+/// project loader pulls in the sibling source link cluster and the
+/// quoted-include closure, so overlapping seeds merge into the same
+/// evidence sets.
+fn cpp_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
+
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in &ctx.repo.files {
+        if file.language == Language::Cpp {
+            if let Some(parent) = file.absolute_path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let members: Vec<&scan::FileEntry> = ctx
+            .repo
+            .files
+            .iter()
+            .filter(|f| {
+                f.language == Language::Cpp && f.absolute_path.parent() == Some(dir.as_path())
+            })
+            .collect();
+        // Prefer a source entry (link cluster); a directory of only
+        // headers still yields a project for the header's own
+        // definitions.
+        let entry = members
+            .iter()
+            .find(|f| {
+                f.absolute_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e, "cpp" | "cc" | "cxx"))
+            })
+            .or_else(|| members.first())
+            .map(|f| f.absolute_path.clone());
+        let Some(entry) = entry else { continue };
+        let Ok(project) = CppProject::load(&entry) else {
+            continue;
+        };
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
 /// Build call-graph evidence for JavaScript/TypeScript files. Each
 /// directory containing files of `language` seeds one
 /// [`ModuleProject`] from a member file; nested directories get their
@@ -401,6 +456,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
+    merge_call_evidence(&mut call_evidence, cpp_call_evidence(ctx));
     merge_call_evidence(
         &mut call_evidence,
         js_family_call_evidence::<JsFile>(ctx, Language::JavaScript),

@@ -8,6 +8,7 @@ pub mod c;
 pub mod c_project;
 pub mod callgraph;
 pub mod cpp;
+pub mod cpp_project;
 pub mod diagnostics;
 pub mod go;
 pub mod go_project;

@@ -319,7 +319,7 @@ fn is_identifier(text: &str) -> bool {
 /// Resolve a quoted `#include` path: the including file's directory,
 /// then each ancestor directory, then each ancestor `include`/
 /// `includes` directory. Returns the canonicalized file, or `None`.
-fn resolve_include(path: &str, from_file: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_include(path: &str, from_file: &Path) -> Option<PathBuf> {
     let rel = Path::new(path);
     if rel.as_os_str().is_empty() {
         return None;

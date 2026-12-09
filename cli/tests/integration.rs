@@ -364,6 +364,56 @@ fn cpp_frontend_fixture_end_to_end() {
 }
 
 #[test]
+fn cpp_call_graph_resolves_fixture_edges() {
+    use strata_cli::calls;
+
+    let entry = fixture("cpp-sample/src/main.cpp");
+    let graph = calls::build_call_graph(&entry).unwrap();
+
+    // Positive: `identity<int>(...)` records `identity` and resolves to
+    // the template definition; `ns::clamp(...)` resolves by qualified
+    // name to the namespace-scope definition in the same file.
+    let resolved: Vec<_> = graph.resolved().collect();
+    assert!(resolved.iter().any(|e| {
+        e.caller.ends_with("main.cpp::main")
+            && e.callee_text == "identity"
+            && e.callee.as_deref().unwrap().ends_with("main.cpp::identity")
+    }));
+    assert!(resolved.iter().any(|e| {
+        e.callee_text == "ns::clamp"
+            && e.callee
+                .as_deref()
+                .unwrap()
+                .ends_with("main.cpp::ns::clamp")
+    }));
+
+    // Negative: `w.compute(...)` is a receiver call (no type
+    // information), and the bare `clamp(...)` inside `Widget::compute`
+    // cannot see `ns::clamp` — container visibility keeps it unresolved.
+    assert!(graph.unresolved().any(|e| e.callee_text == "w.compute"));
+    assert!(graph
+        .unresolved()
+        .any(|e| e.caller.ends_with("Widget::compute") && e.callee_text == "clamp"));
+
+    // Persistence under the cpp-call-graph producer.
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    calls::store_call_edges(
+        &store,
+        &entry,
+        &graph,
+        "cpp-call-graph",
+        calls::CPP_CALL_GRAPH_ASSUMPTIONS,
+        &Variant::agnostic(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        store.query_by_type("call_edge").unwrap().len(),
+        graph.edges.len()
+    );
+}
+
+#[test]
 fn go_call_graph_resolves_fixture_edges() {
     use strata_cli::calls;
 

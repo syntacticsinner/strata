@@ -8,7 +8,7 @@ Strata's frontends are responsible for extracting facts from source code and bui
 
 **Current implementation:** `strata-frontends` implements tree-sitter frontends for Rust, Python, Go, C, JavaScript, TypeScript, and C++.
 Each exposes Tier 1 syntax/comment extraction, Tier 2 symbol/import/call-site extraction, and lowers into `core::semantic_model::SemanticFile`.
-Rust, Python, Go, C, JavaScript, and TypeScript also have documented Tier 3-lite project/call-graph resolution (`RustProject`, `PythonProject`, `GoProject`, `CProject`, `JsProject`/`TsProject`); all seven frontends have CFG lowering for the shared data-flow analyses (`cpp::cfg` shares the `c::cfg` builder).
+Rust, Python, Go, C, JavaScript, TypeScript, and C++ also have documented Tier 3-lite project/call-graph resolution (`RustProject`, `PythonProject`, `GoProject`, `CProject`, `CppProject`, `JsProject`/`TsProject`); all seven frontends have CFG lowering for the shared data-flow analyses (`cpp::cfg` shares the `c::cfg` builder).
 Type information, build-variant-aware semantics, and Tier 4+ remain proposed.
 
 ## Tiered frontend model
