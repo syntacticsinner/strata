@@ -5,6 +5,13 @@
 //! as reaching definitions and dead-store detection — the C
 //! counterpart of `rust::cfg`, `python::cfg`, and `go::cfg`.
 //!
+//! The builder is shared with the C++ frontend (`cpp::cfg` calls
+//! [`build_function_inner`] with C++ name resolution); the C++-only
+//! node kinds it additionally lowers — `for_range_loop`,
+//! `try_statement`/`catch_clause`, `throw_statement`,
+//! `co_return_statement`, `condition_clause` conditions, and
+//! `structured_binding_declarator`s — never appear in C inputs.
+//!
 //! # Supported subset
 //!
 //! - Declarations: local `declaration`s (one statement per declarator)
@@ -137,7 +144,28 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     let name = name_node
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_else(|| "<anonymous>".to_string());
+    build_function_inner(
+        source,
+        func,
+        name,
+        name_node.and_then(|n| function_declarator_for(&n)),
+    )
+}
 
+/// Shared CFG lowering for one `function_definition`: `name` is the
+/// bare declared name and `func_declarator` the name's own
+/// `function_declarator` (the parameter-list source), resolved by the
+/// caller's frontend helpers. `cpp::cfg` reuses this builder — the
+/// C++-only node kinds it additionally handles (`for_range_loop`,
+/// `try_statement`/`catch_clause`, `throw_statement`,
+/// `co_return_statement`, `condition_clause` conditions, and
+/// `structured_binding_declarator`s) never appear in C inputs.
+pub(crate) fn build_function_inner(
+    source: &str,
+    func: Node,
+    name: String,
+    func_declarator: Option<Node>,
+) -> FunctionGraph {
     let mut b = CfgBuilder::new(source);
     let entry = b.new_block();
     b.current = Some(entry);
@@ -146,9 +174,20 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     // not modeled as uses. The `parameters` field lives on the inner
     // `function_declarator`, which `function_declarator_for` finds even
     // when pointer/array declarators wrap it (`const char *f(int x)`).
-    if let Some(fd) = name_node.and_then(|n| function_declarator_for(&n)) {
+    if let Some(fd) = func_declarator {
         if let Some(params) = fd.child_by_field_name("parameters") {
             b.param_defs(params);
+        }
+    }
+
+    // C++ mem-initializer lists (`: value(v), base(x)`) evaluate
+    // before the body; member names are `field_identifier`s (not
+    // uses) while argument expressions contribute uses. Inert for C
+    // inputs, which never produce `field_initializer_list`.
+    let mut fc = func.walk();
+    for child in func.named_children(&mut fc) {
+        if child.kind() == "field_initializer_list" {
+            b.emit_expr_stmt(child);
         }
     }
 
@@ -283,6 +322,28 @@ impl<'a> CfgBuilder<'a> {
             }
             "if_statement" => self.gen_if(node),
             "for_statement" => self.gen_for(node),
+            "for_range_loop" => self.gen_for_range(node),
+            // `try`/`catch` lower as a straight-line sequence: the try
+            // body and each catch clause's statements run in order.
+            // Exception edges are not modeled.
+            "try_statement" | "catch_clause" => self.gen_seq(node),
+            // `throw` contributes its operand's uses but does not kill
+            // the fallthrough path — exception edges (and the catch
+            // clauses that would receive them) are not modeled, so
+            // this over-approximates reachability.
+            "throw_statement" => {
+                if let Some(arg) = first_named_child(node) {
+                    self.gen_expression(arg);
+                }
+            }
+            // `co_return` exits the coroutine like `return`.
+            "co_return_statement" => {
+                match first_named_child(node).filter(|e| structured_value(*e)) {
+                    Some(expr) => self.gen_value(expr),
+                    None => self.emit_expr_stmt(node),
+                }
+                self.current = None;
+            }
             "while_statement" => self.gen_while(node),
             "do_statement" => self.gen_do_while(node),
             "switch_statement" => self.gen_switch(node),
@@ -361,6 +422,12 @@ impl<'a> CfgBuilder<'a> {
                 // expressions in value position).
                 self.gen_seq(n);
             }
+            // C++ `condition_clause` in value position (`switch`
+            // discriminant): unwrap to the condition expression.
+            "condition_clause" => match n.child_by_field_name("value") {
+                Some(inner) => self.gen_value(inner),
+                None => self.emit_expr_stmt(n),
+            },
             _ if short_circuit_value(n) && self.current.is_some() => {
                 let join = self.new_block();
                 self.gen_cond(n, join, join);
@@ -645,6 +712,16 @@ impl<'a> CfgBuilder<'a> {
                     }
                 }
             }
+            // C++ `if (init; cond)`/`while`/`for`/`switch` conditions
+            // wrap the expression in a `condition_clause`; the init
+            // statement (if any) is not modeled.
+            "condition_clause" => match node.child_by_field_name("value") {
+                Some(inner) => self.gen_cond(inner, tt, ft),
+                None => {
+                    self.edge(c, tt);
+                    self.edge(c, ft);
+                }
+            },
             _ => {
                 self.emit_expr_stmt(node);
                 self.edge(c, tt);
@@ -739,6 +816,62 @@ impl<'a> CfgBuilder<'a> {
             // The update always runs at the end of an iteration that
             // reaches it; simple statements cannot kill the path.
             self.edge(ub, cond_b);
+        }
+        self.current = Some(done);
+    }
+
+    /// `for (type declarator : iterable) stmt` (C++ range-for). The
+    /// iterable is evaluated once before the loop; the loop variable
+    /// binds at the top of each iteration; the has-next condition is
+    /// unknown, so the loop head branches to the body and the exit
+    /// unconditionally. `continue` re-enters the body block, so the
+    /// binding is re-emitted per iteration.
+    fn gen_for_range(&mut self, node: Node) {
+        let Some(c) = self.current else { return };
+
+        if let Some(right) = node.child_by_field_name("right") {
+            self.gen_expression(right);
+            if self.current.is_none() {
+                return;
+            }
+        }
+        let c = self.current.unwrap_or(c);
+
+        let done = self.new_block();
+        let cond_b = self.new_block();
+        let body_b = self.new_block();
+
+        self.edge(c, cond_b);
+        self.edge(cond_b, body_b);
+        self.edge(cond_b, done);
+
+        self.current = Some(body_b);
+        if let Some(declarator) = node.child_by_field_name("declarator") {
+            let mut names = Vec::new();
+            binding_names(declarator, self.source, &mut names);
+            if !names.is_empty() {
+                let defs = names
+                    .into_iter()
+                    .map(|(name, pos)| self.def(&name, pos))
+                    .collect();
+                self.emit(Statement {
+                    uses: Vec::new(),
+                    defs,
+                    expr_uses: Vec::new(),
+                });
+            }
+        }
+        self.break_stack.push(BreakCtx { target: done });
+        self.loop_stack.push(LoopCtx {
+            continue_target: cond_b,
+        });
+        if let Some(body) = node.child_by_field_name("body") {
+            self.gen_node(body);
+        }
+        self.break_stack.pop();
+        self.loop_stack.pop();
+        if let Some(t) = self.current.take() {
+            self.edge(t, cond_b);
         }
         self.current = Some(done);
     }
@@ -987,6 +1120,19 @@ impl<'a> CfgBuilder<'a> {
     /// One declarator of a local declaration: uses from the
     /// `init_declarator` value, a definition for the declared name.
     fn gen_declarator(&mut self, declarator: Node) {
+        // C++ structured bindings (`auto [a, b] = ...`): every
+        // identifier in the pattern binds a definition.
+        let binding = if declarator.kind() == "structured_binding_declarator" {
+            Some(declarator)
+        } else {
+            declarator
+                .child_by_field_name("declarator")
+                .filter(|d| d.kind() == "structured_binding_declarator")
+        };
+        if let Some(binding) = binding {
+            self.gen_binding_declarator(declarator, binding);
+            return;
+        }
         // Skip function prototypes: the declarator denotes a function,
         // not a variable.
         if let Some(name_node) = declarator_name(&declarator) {
@@ -1060,6 +1206,65 @@ impl<'a> CfgBuilder<'a> {
             defs,
             expr_uses,
         });
+    }
+
+    /// A structured-binding declarator (`auto [a, b] = value`): the
+    /// initializer's uses precede one definition per pattern
+    /// identifier. `declarator` is the `init_declarator` (or the bare
+    /// `structured_binding_declarator`), `binding` the pattern node.
+    fn gen_binding_declarator(&mut self, declarator: Node, binding: Node) {
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
+        let mut expr_uses = Vec::new();
+        let value = if declarator.kind() == "init_declarator" {
+            declarator.child_by_field_name("value")
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            if structured_value(value) {
+                // Structured RHS lowers to real control flow / ordered
+                // statements; the pattern names bind on the
+                // post-value point.
+                self.gen_value(value);
+                self.emit_binding_defs(binding);
+                return;
+            }
+            let (u, d) = self.expr_parts(value);
+            uses = u;
+            defs = d;
+            expr_uses = self.expr_uses_of(value);
+        }
+        defs.extend(self.binding_def(binding));
+        self.emit(Statement {
+            uses,
+            defs,
+            expr_uses,
+        });
+    }
+
+    /// Definitions for every name in a binding pattern, in pattern
+    /// order.
+    fn binding_def(&mut self, binding: Node) -> Vec<Definition> {
+        let mut names = Vec::new();
+        binding_names(binding, self.source, &mut names);
+        names
+            .into_iter()
+            .map(|(name, pos)| self.def(&name, pos))
+            .collect()
+    }
+
+    /// Emit the pattern bindings as a defs-only statement (used after
+    /// a structured RHS lowered to control flow).
+    fn emit_binding_defs(&mut self, binding: Node) {
+        let defs = self.binding_def(binding);
+        if !defs.is_empty() {
+            self.emit(Statement {
+                uses: Vec::new(),
+                defs,
+                expr_uses: Vec::new(),
+            });
+        }
     }
 
     /// Definitions for one `parameter_list`: every declarator's name is
@@ -1229,6 +1434,12 @@ fn is_statement_kind(kind: &str) -> bool {
             | "goto_statement"
             | "attributed_statement"
             | "else_clause"
+            // C++-only statement kinds (inert for C inputs).
+            | "for_range_loop"
+            | "try_statement"
+            | "catch_clause"
+            | "throw_statement"
+            | "co_return_statement"
             | "preproc_if"
             | "preproc_ifdef"
             | "preproc_elif"
@@ -1253,6 +1464,39 @@ fn collect_goto_targets(node: Node, source: &str, out: &mut HashSet<String>) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_goto_targets(child, source, out);
+    }
+}
+
+/// Every name bound by a declarator subtree: `identifier`s under
+/// declarator wrappers (`reference_declarator`, `pointer_declarator`,
+/// `parenthesized_declarator`, `structured_binding_declarator`, ...)
+/// and every pattern identifier inside a structured binding.
+/// `init_declarator`s contribute only their declarator side;
+/// function declarators and parameter lists are a different scope
+/// and are not descended into. Used for C++ range-`for` loop
+/// bindings (`for (auto [a, b] : v)`).
+fn binding_names(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
+    match node.kind() {
+        "identifier" => {
+            out.push((node_text(&node, source).to_string(), pos_of(&node)));
+            return;
+        }
+        "init_declarator" => {
+            if let Some(d) = node.child_by_field_name("declarator") {
+                binding_names(d, source, out);
+            }
+            return;
+        }
+        "function_declarator"
+        | "function_definition"
+        | "parameter_declaration"
+        | "parameter_list"
+        | "field_declaration_list" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        binding_names(child, source, out);
     }
 }
 

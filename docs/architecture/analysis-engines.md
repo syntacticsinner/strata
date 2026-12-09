@@ -20,7 +20,7 @@ Different bug classes and software concepts require different reasoning techniqu
 - available-definitions (must-analysis over definition sites; the must-counterpart of reaching definitions)
 - available-expressions (must-analysis over the compound `Expr` trees recorded in `Definition.value`, reporting per-block entry/exit expression sets plus definitions that recompute an already-available expression — common-subexpression candidates)
 - constant-propagation (a forward must-analysis over a per-variable {constant, overdefined} lattice fed by `Definition.value` RHS summaries — literal constants, bare-identifier copies, and arithmetic/logical expression trees recorded by the frontend CFG lowerings)
-- `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg`, and `frontends::js::cfg` lower documented Rust, Python, Go, C, and JavaScript function-body subsets to CFGs (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`/`GO_CFG_ASSUMPTIONS`/`C_CFG_ASSUMPTIONS`/`JS_CFG_ASSUMPTIONS`).
+- `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg` (shared with `frontends::cpp::cfg`), and `frontends::js::cfg` (shared with `frontends::ts::cfg`) lower documented Rust, Python, Go, C/C++, and JavaScript/TypeScript function-body subsets to CFGs (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`/`GO_CFG_ASSUMPTIONS`/`C_CFG_ASSUMPTIONS`/`CPP_CFG_ASSUMPTIONS`/`JS_CFG_ASSUMPTIONS`/`TS_CFG_ASSUMPTIONS`).
 - Variable identity is by name only.
 - Expression availability covers definition right-hand sides only (condition and call-argument expressions are not recorded as `Expr` uses); interprocedural analysis and other languages remain proposed.
 
@@ -220,8 +220,8 @@ Test not only whether the expected warning appears, but also whether its evidenc
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for Rust, Python, Go, C, and JavaScript (reaching definitions, liveness, dead stores, use-def chains, available variables, and available definitions).
+This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for Rust, Python, Go, C, JavaScript/TypeScript, and C++ (reaching definitions, liveness, dead stores, use-def chains, available variables, available definitions, available expressions, constant propagation, unused variables, and unreachable blocks).
 
 ## Last updated
 
-2026-12-08
+2026-12-09

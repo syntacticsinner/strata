@@ -63,6 +63,8 @@
 //!   ref-qualifiers) and constructor/destructor return types are not
 //!   part of recorded signatures.
 
+pub mod cfg;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

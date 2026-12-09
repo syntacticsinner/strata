@@ -96,7 +96,7 @@ Types, visibility, overloads, macros, and generics remain unmodeled.
 - Used by concept model for workflow understanding
 - Annotated with source locations from source model
 
-**Current implementation (partial):** `core::dataflow::FunctionGraph` is a language-agnostic per-function CFG; `frontends::rust::cfg`, `frontends::python::cfg`, and `frontends::go::cfg` lower documented function-body subsets into it. Interprocedural flow, exceptions as first-class edges, and richer control-flow queries remain proposed.
+**Current implementation (partial):** `core::dataflow::FunctionGraph` is a language-agnostic per-function CFG; `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg` (shared with `frontends::cpp::cfg`), and `frontends::js::cfg` (shared with `frontends::ts::cfg`) lower documented function-body subsets into it. Interprocedural flow, exceptions as first-class edges, and richer control-flow queries remain proposed.
 
 **Implementation notes:**
 - May use SSA (Static Single Assignment) internally for analysis
@@ -126,7 +126,7 @@ Types, visibility, overloads, macros, and generics remain unmodeled.
 - Used by concept model for data-centric concepts
 - Supports analysis engines like abstract interpretation
 
-**Current implementation (partial):** `core::dataflow` implements reaching definitions, may-liveness, dead-store detection, use-def chains, available variables, available definitions, and constant propagation over the shared CFG for documented Rust, Python, Go, C, and JavaScript subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
+**Current implementation (partial):** `core::dataflow` implements reaching definitions, may-liveness, dead-store detection, use-def chains, available variables, available definitions, and constant propagation over the shared CFG for documented Rust, Python, Go, C/C++, JavaScript/TypeScript, and C++ subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
 
 **Implementation notes:**
 - Precision varies by analysis (flow-insensitive vs. flow-sensitive)
@@ -330,4 +330,4 @@ This document is based on the accompanying technical blueprint plus the current 
 
 ## Last updated
 
-2026-12-08
+2026-12-09
