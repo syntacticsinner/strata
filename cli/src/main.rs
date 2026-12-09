@@ -857,6 +857,28 @@ fn main() -> ExitCode {
                             println!("{}: {} entries", label, map.entries.len());
                             for (key, target) in &map.entries {
                                 println!("  {key} -> {}", target.summary());
+                                // For pattern keys, probe with a
+                                // concrete request (`*` -> `x`).
+                                let probe = if key.contains('*') {
+                                    key.replacen('*', "x", 1)
+                                } else {
+                                    key.clone()
+                                };
+                                if key.contains('*') {
+                                    for (ctx_name, ctx) in [
+                                        ("import", package_json::ResolutionContext::node_import()),
+                                        (
+                                            "require",
+                                            package_json::ResolutionContext::node_require(),
+                                        ),
+                                    ] {
+                                        let resolved = map
+                                            .resolve(&probe, &ctx)
+                                            .map(|r| r.summary())
+                                            .unwrap_or_else(|| "absent".to_string());
+                                        println!("    {ctx_name} e.g. {probe}: {resolved}");
+                                    }
+                                }
                                 if matches!(
                                     target,
                                     package_json::ExportTarget::Conditions(_)
@@ -870,7 +892,7 @@ fn main() -> ExitCode {
                                         ),
                                     ] {
                                         let resolved = map
-                                            .resolve(key, &ctx)
+                                            .resolve(&probe, &ctx)
                                             .map(|r| r.summary())
                                             .unwrap_or_else(|| "absent".to_string());
                                         println!("    {ctx_name}: {resolved}");

@@ -29,10 +29,11 @@
 //!   (paths, `null` blocks, condition objects, array fallbacks).
 //!   [`ExportTarget::resolve`] evaluates conditions in declaration
 //!   order against a caller-supplied [`ResolutionContext`] (exact-name
-//!   matching; `"default"` always matches). Versioned conditions
-//!   (`"node@>=18"`), wildcard subpath patterns (`"./features/*"` →
-//!   `*` substitution), and external-specifier rewriting are not
-//!   evaluated.
+//!   matching; `"default"` always matches), and
+//!   [`ExportMap::resolve`] also matches wildcard subpath patterns
+//!   (`"./features/*"` → `*` substitution, longest-prefix wins).
+//!   Versioned conditions (`"node@>=18"`) and external-specifier
+//!   rewriting are not evaluated.
 //! - Lifecycle scripts (`preinstall`, `prepare`, ...) live in `scripts`
 //!   like any other entry; no script is executed or interpreted.
 
@@ -112,8 +113,9 @@ pub enum ExportTarget {
     Blocked,
     /// A condition object evaluated in declaration order: the first
     /// condition active in the [`ResolutionContext`] wins (`"default"`
-    /// always matches). Versioned conditions (`"node@>=18"`) and
-    /// wildcard subpath patterns are not evaluated.
+    /// always matches). Versioned conditions (`"node@>=18"`) are not
+    /// evaluated; `*` substitution for pattern keys happens at the
+    /// [`ExportMap`] level.
     Conditions(ConditionList),
     /// An array fallback list; entries are tried in order and the
     /// first that resolves wins (unresolvable entries are skipped).
@@ -142,20 +144,29 @@ impl ExportTarget {
     /// that is active (or `"default"`), and fallback arrays return the
     /// first entry that resolves to a path or an explicit block.
     pub fn resolve(&self, ctx: &ResolutionContext) -> Resolution {
+        self.resolve_subst(ctx, None)
+    }
+
+    /// `resolve` with an optional `*` capture (from a pattern key)
+    /// substituted for every `*` in path targets.
+    fn resolve_subst(&self, ctx: &ResolutionContext, capture: Option<&str>) -> Resolution {
         match self {
-            ExportTarget::Path(p) => Resolution::Path(p.clone()),
+            ExportTarget::Path(p) => Resolution::Path(match capture {
+                Some(c) => p.replace('*', c),
+                None => p.clone(),
+            }),
             ExportTarget::Blocked => Resolution::Blocked,
             ExportTarget::Conditions(list) => {
                 for (name, target) in &list.0 {
                     if name == "default" || ctx.conditions.contains(name) {
-                        return target.resolve(ctx);
+                        return target.resolve_subst(ctx, capture);
                     }
                 }
                 Resolution::Unresolved
             }
             ExportTarget::Fallbacks(items) => {
                 for item in items {
-                    match item.resolve(ctx) {
+                    match item.resolve_subst(ctx, capture) {
                         Resolution::Unresolved => continue,
                         other => return other,
                     }
@@ -232,11 +243,44 @@ pub struct ExportMap {
 
 impl ExportMap {
     /// Resolve one entry-point key (`"."`, `"./feature"`, `"#dep"`,
-    /// ...) under `ctx`. Returns `None` when the key is absent;
-    /// wildcard subpath patterns (`"./features/*"`) are not matched —
-    /// only literal keys resolve.
+    /// ...) under `ctx`. Returns `None` when no literal key or
+    /// wildcard pattern matches. Literal keys win over patterns;
+    /// among pattern keys (`"./features/*"`) the one with the longest
+    /// literal prefix before `*` wins, and the captured substring is
+    /// substituted for every `*` in the target path.
     pub fn resolve(&self, key: &str, ctx: &ResolutionContext) -> Option<Resolution> {
-        self.entries.get(key).map(|t| t.resolve(ctx))
+        if let Some(t) = self.entries.get(key) {
+            return Some(t.resolve(ctx));
+        }
+        self.resolve_pattern(key, ctx)
+    }
+
+    /// Match `key` against `*`-containing pattern keys. Only the
+    /// first `*` in a key acts as the capture point (Node allows a
+    /// single `*` per pattern key).
+    fn resolve_pattern(&self, key: &str, ctx: &ResolutionContext) -> Option<Resolution> {
+        let mut best: Option<(&String, &str)> = None;
+        for k in self.entries.keys() {
+            let Some(star) = k.find('*') else { continue };
+            let (prefix, rest) = k.split_at(star);
+            let suffix = &rest[1..];
+            if !key.starts_with(prefix)
+                || !key.ends_with(suffix)
+                || key.len() < prefix.len() + suffix.len()
+            {
+                continue;
+            }
+            let capture = &key[prefix.len()..key.len() - suffix.len()];
+            let better = match best {
+                None => true,
+                Some((bk, _)) => prefix.len() > bk.find('*').unwrap_or(0),
+            };
+            if better {
+                best = Some((k, capture));
+            }
+        }
+        let (pattern, capture) = best?;
+        Some(self.entries.get(pattern)?.resolve_subst(ctx, Some(capture)))
     }
 }
 
@@ -959,6 +1003,56 @@ mod tests {
         );
         // Missing key -> None.
         assert_eq!(exports.resolve("./absent", &import_ctx), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wildcard_subpath_patterns() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-glob-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = write_manifest(
+            &dir,
+            r#"{"name": "x", "exports": {
+                "./features/*": "./dist/features/*.js",
+                "./features/auth/*": "./auth/*.js",
+                "./features/special": "./dist/special.js",
+                "./deep/*": {"node": "./deep-node/*.mjs", "default": "./deep/*/alt-*.js"},
+                "./dep": null
+            }}"#,
+        );
+        let model = parse_package_json(&manifest).unwrap();
+        let exports = model.exports.unwrap();
+        let ctx = ResolutionContext::node_import();
+
+        // `*` captures the request tail; every `*` in the target is
+        // replaced (multiple `*` in the target is supported).
+        assert_eq!(
+            exports.resolve("./features/ui/button", &ctx),
+            Some(Resolution::Path("./dist/features/ui/button.js".to_string()))
+        );
+        // Among matching patterns the longest literal prefix wins.
+        assert_eq!(
+            exports.resolve("./features/auth/login", &ctx),
+            Some(Resolution::Path("./auth/login.js".to_string()))
+        );
+        // A literal key wins over a pattern.
+        assert_eq!(
+            exports.resolve("./features/special", &ctx),
+            Some(Resolution::Path("./dist/special.js".to_string()))
+        );
+        // Conditions inside a pattern target still evaluate; capture
+        // propagates through them.
+        assert_eq!(
+            exports.resolve("./deep/a/b", &ctx),
+            Some(Resolution::Path("./deep-node/a/b.mjs".to_string()))
+        );
+        assert_eq!(
+            exports.resolve("./deep/a/b", &ResolutionContext::browser_import()),
+            Some(Resolution::Path("./deep/a/b/alt-a/b.js".to_string()))
+        );
+        // Pattern keys do not shadow unrelated literals.
+        assert_eq!(exports.resolve("./dep", &ctx), Some(Resolution::Blocked));
+        assert_eq!(exports.resolve("./other/x", &ctx), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
