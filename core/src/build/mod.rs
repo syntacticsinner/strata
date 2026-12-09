@@ -22,11 +22,17 @@
 //!   `include` and are skipped for `-include`/`sinclude`; recursive
 //!   includes are skipped via an in-progress path stack.
 //!
+//! - Conditional directives `ifeq`/`ifneq` (parenthesized or
+//!   comma-separated, `$(VAR)`-expanded before comparison) and
+//!   `ifdef`/`ifndef` select the taken `else`/`endif` arm at parse
+//!   time; nested conditionals and unclosed `if`s are handled
+//!   (unclosed runs to EOF).
+//!
 //! Deliberately unsupported (rejected with an error or ignored):
 //! pattern rules (`%`), order-only prerequisites (`|`),
-//! target-specific variables, `$(shell ...)`/`$(wildcard ...)` functions,
-//! and conditional directives (`ifeq`, `ifdef`, ...). Recipes are stored
-//! raw; only prerequisites are expanded.
+//! target-specific variables, and `$(shell ...)`/`$(wildcard ...)`
+//! functions. Recipes are stored raw; only prerequisites are
+//! expanded.
 
 pub mod cargo;
 pub mod cmake;
@@ -155,7 +161,9 @@ impl MakefileParser {
     /// Process the logical lines of one Makefile fragment.
     /// `dir` is the directory `include` paths resolve against.
     fn process_lines(&mut self, dir: &Path, logical_lines: &[String]) -> Result<(), ParseError> {
-        for (idx, raw) in logical_lines.iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < logical_lines.len() {
+            let raw = &logical_lines[idx];
             let line_no = idx + 1;
             // Recipe lines begin with a tab.
             if let Some(recipe) = raw.strip_prefix('\t') {
@@ -173,12 +181,14 @@ impl MakefileParser {
                         .recipe
                         .push(recipe.trim_end().to_string());
                 }
+                idx += 1;
                 continue;
             }
 
             let uncommented = strip_comment(raw);
             let line = uncommented.trim();
             if line.is_empty() {
+                idx += 1;
                 continue;
             }
             self.current_targets.clear();
@@ -189,6 +199,7 @@ impl MakefileParser {
                         .map(|p| self.model.expand(p))
                         .filter(|p| !p.is_empty()),
                 );
+                idx += 1;
                 continue;
             }
             if let Some(rest) = line
@@ -198,20 +209,25 @@ impl MakefileParser {
             {
                 let optional = !line.starts_with("include ");
                 self.process_include(dir, rest, optional)?;
+                idx += 1;
                 continue;
             }
-            if line.starts_with("ifeq")
-                || line.starts_with("ifneq")
-                || line.starts_with("ifdef")
-                || line.starts_with("ifndef")
-                || line == "else"
-                || line == "endif"
-            {
-                return Err(ParseError::Unsupported(format!("line {line_no}: {line}")));
+            if make_conditional(line).is_some() {
+                let (arm, next) = self.select_if_arm(logical_lines, idx)?;
+                self.process_lines(dir, &logical_lines[arm])?;
+                idx = next;
+                continue;
+            }
+            if line == "else" || line == "endif" {
+                return Err(ParseError::Malformed {
+                    line: line_no,
+                    text: raw.clone(),
+                });
             }
 
             if let Some(var) = parse_variable(line) {
                 apply_variable(&mut self.model.variables, var);
+                idx += 1;
                 continue;
             }
 
@@ -237,6 +253,7 @@ impl MakefileParser {
                         .extend(prereqs.iter().cloned());
                 }
                 self.current_targets = names;
+                idx += 1;
                 continue;
             }
 
@@ -284,6 +301,153 @@ impl MakefileParser {
             result?;
         }
         Ok(())
+    }
+
+    /// Select the taken arm of an `if`/`else`/`endif` chain starting
+    /// at `logical_lines[if_idx]`. Returns `(arm_range, next_idx)` —
+    /// the winning arm's line range and the index just past `endif`
+    /// (or `logical_lines.len()` when unclosed).
+    fn select_if_arm(
+        &self,
+        logical_lines: &[String],
+        if_idx: usize,
+    ) -> Result<(std::ops::Range<usize>, usize), ParseError> {
+        // Arms as (condition line index or None for `else`, start, end).
+        let mut arms: Vec<(Option<usize>, usize, usize)> =
+            vec![(Some(if_idx), if_idx + 1, if_idx + 1)];
+        let mut depth = 0usize;
+        let mut j = if_idx + 1;
+        while j <= logical_lines.len() {
+            if j == logical_lines.len() {
+                // Unclosed `if` — last arm runs to EOF.
+                let last = arms.last_mut().unwrap();
+                last.2 = j;
+                break;
+            }
+            // Skip recipe lines (leading tab) — their text is literal.
+            if logical_lines[j].starts_with('\t') {
+                j += 1;
+                continue;
+            }
+            let uncommented = strip_comment(&logical_lines[j]);
+            let line = uncommented.trim();
+            if make_conditional(line).is_some() {
+                depth += 1;
+            } else if line == "endif" {
+                if depth == 0 {
+                    let last = arms.last_mut().unwrap();
+                    last.2 = j;
+                    break;
+                }
+                depth -= 1;
+            } else if line == "else" && depth == 0 {
+                if arms.last().unwrap().0.is_none() {
+                    return Err(ParseError::Malformed {
+                        line: j + 1,
+                        text: logical_lines[j].clone(),
+                    });
+                }
+                let last = arms.last_mut().unwrap();
+                last.2 = j;
+                arms.push((None, j + 1, j + 1));
+            }
+            j += 1;
+        }
+        let end_idx = if j < logical_lines.len() { j + 1 } else { j };
+        // Pick the first arm whose condition holds (`else` always).
+        for (cond_idx, start, end) in &arms {
+            let taken = match cond_idx {
+                None => true,
+                Some(ci) => {
+                    let uncommented = strip_comment(&logical_lines[*ci]);
+                    let c = make_conditional(uncommented.trim()).expect("arm condition line");
+                    self.eval_make_cond(c).unwrap_or(true)
+                }
+            };
+            if taken {
+                return Ok((*start..*end, end_idx));
+            }
+        }
+        // No arm taken (false `if`, no `else`) — empty range.
+        Ok((arms.last().unwrap().1..arms.last().unwrap().1, end_idx))
+    }
+
+    /// Evaluate an `ifeq`/`ifneq`/`ifdef`/`ifndef` condition against
+    /// variables defined so far. `None` for unrecognized forms.
+    fn eval_make_cond(&self, cond: MakeCond) -> Option<bool> {
+        let is_eq = matches!(cond, MakeCond::Eq(..));
+        match cond {
+            MakeCond::IfDef(name) => Some(self.model.variables.contains_key(&name)),
+            MakeCond::IfNDef(name) => Some(!self.model.variables.contains_key(&name)),
+            MakeCond::Eq(a, b) | MakeCond::Neq(a, b) => {
+                let lhs = self.model.expand(&a);
+                let rhs = self.model.expand(&b);
+                Some(if is_eq { lhs == rhs } else { lhs != rhs })
+            }
+        }
+    }
+}
+
+/// A Makefile conditional directive parsed from a line.
+#[derive(Debug, Clone)]
+enum MakeCond {
+    /// `ifdef NAME`
+    IfDef(String),
+    /// `ifndef NAME`
+    IfNDef(String),
+    /// `ifeq (a,b)` / `ifeq a,b`
+    Eq(String, String),
+    /// `ifneq (a,b)` / `ifneq a,b`
+    Neq(String, String),
+}
+
+/// Parse a conditional directive line (`ifeq`/`ifneq`/`ifdef`/`ifndef`).
+/// Returns `None` for non-conditional lines.
+fn make_conditional(line: &str) -> Option<MakeCond> {
+    // The directive word must be followed by whitespace (or `(` for
+    // `ifeq`/`ifneq`) so target/variable names like `ifeqfoo` don't
+    // misfire.
+    let (kind, rest) = ["ifeq", "ifneq", "ifdef", "ifndef"].iter().find_map(|d| {
+        line.strip_prefix(d).and_then(|r| {
+            if r.starts_with(char::is_whitespace) || r.starts_with('(') {
+                Some((*d, r))
+            } else {
+                None
+            }
+        })
+    })?;
+    let rest = rest.trim();
+    match kind {
+        "ifdef" | "ifndef" => {
+            let name = rest.split_whitespace().next()?.to_string();
+            Some(if kind == "ifdef" {
+                MakeCond::IfDef(name)
+            } else {
+                MakeCond::IfNDef(name)
+            })
+        }
+        _ => {
+            // `ifeq (a,b)`, `ifeq a,b`, or `ifeq "a" "b"`.
+            let inner =
+                if let Some(stripped) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                    stripped.to_string()
+                } else {
+                    rest.to_string()
+                };
+            let (a, b) = if let Some((a, b)) = inner.split_once(',') {
+                (a.trim().to_string(), b.trim().to_string())
+            } else {
+                let mut parts = inner.split_whitespace();
+                (parts.next()?.to_string(), parts.next()?.to_string())
+            };
+            let unquote = |s: &str| s.trim().trim_matches('"').trim_matches('\'').to_string();
+            let (a, b) = (unquote(&a), unquote(&b));
+            Some(if kind == "ifeq" {
+                MakeCond::Eq(a, b)
+            } else {
+                MakeCond::Neq(a, b)
+            })
+        }
     }
 }
 
@@ -796,6 +960,64 @@ mod tests {
     }
 
     #[test]
+    fn conditionals_select_arms() {
+        let m = parse(
+            "MODE = debug\n\
+             ifdef MODE\n\
+             T1 = yes\n\
+             else\n\
+             T1 = no\n\
+             endif\n\
+             ifndef MISSING\n\
+             T2 = yes\n\
+             endif\n\
+             ifeq ($(MODE),debug)\n\
+             T3 = yes\n\
+             else\n\
+             T3 = no\n\
+             endif\n\
+             ifneq (a,b)\n\
+             T4 = yes\n\
+             endif\n",
+        );
+        assert_eq!(m.variables["T1"].value, "yes");
+        assert_eq!(m.variables["T2"].value, "yes");
+        assert_eq!(m.variables["T3"].value, "yes");
+        assert_eq!(m.variables["T4"].value, "yes");
+    }
+
+    #[test]
+    fn conditional_nested_and_unclosed() {
+        let m = parse(
+            "A = 1\n\
+             ifeq ($(A),1)\n\
+             ifdef A\n\
+             N = inner\n\
+             endif\n\
+             endif\n\
+             ifeq ($(A),2)\n\
+             SKIP = bad\n",
+        );
+        assert_eq!(m.variables["N"].value, "inner");
+        assert!(!m.variables.contains_key("SKIP"));
+    }
+
+    #[test]
+    fn conditional_targets_and_recipes() {
+        let m = parse(
+            "DEBUG = 1\n\
+             ifdef DEBUG\n\
+             all: dbg\n\
+             \t@echo dbg\n\
+             else\n\
+             all: rel\n\
+             endif\n",
+        );
+        assert_eq!(m.targets["all"].prerequisites, vec!["dbg"]);
+        assert_eq!(m.targets["all"].recipe, vec!["@echo dbg"]);
+    }
+
+    #[test]
     fn rejects_unsupported_constructs() {
         // `include` of a missing file is an I/O error (GNU Make
         // semantics); conditionals remain unsupported.
@@ -803,9 +1025,10 @@ mod tests {
             parse_makefile_str(Path::new("M"), "include other.mk\n"),
             Err(ParseError::Io(_))
         ));
+        // Conditionals are supported; stray `else`/`endif` are malformed.
         assert!(matches!(
-            parse_makefile_str(Path::new("M"), "ifeq (a,b)\nendif\n"),
-            Err(ParseError::Unsupported(_))
+            parse_makefile_str(Path::new("M"), "else\n"),
+            Err(ParseError::Malformed { .. })
         ));
     }
 
