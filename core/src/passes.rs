@@ -276,7 +276,7 @@ pub static PASSES: &[AnalysisPass] = &[
         determinism: Determinism::Deterministic,
         limitations: &[
             "versions and provenance only; no dependency-graph resolution",
-            "pnpm-lock.yaml/bun.lock* unsupported",
+            "bun.lockb (binary) unsupported",
         ],
     },
 ];
