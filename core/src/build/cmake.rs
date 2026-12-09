@@ -49,11 +49,17 @@
 //!   inherits a copy of the parent's variables, `set()` inside the
 //!   child does not leak back, and `set(... PARENT_SCOPE ...)` writes
 //!   are applied to the enclosing scope when the child finishes.
-//!   `include()` shares the includer's scope. `CACHE` variables are
-//!   not modeled: `set(... CACHE ...)` behaves like a plain `set()`
-//!   in the current scope, and `DEFINED CACHE{...}` is unknown.
-//!   `option(VAR doc [value])` sets `VAR` to `value` (default `OFF`)
-//!   when undefined.
+//!   `include()` shares the includer's scope. Cache variables are
+//!   modeled as a single global map shared by all directory scopes:
+//!   `set(VAR v... CACHE|INTERNAL ...)` writes the cache entry
+//!   (without `FORCE` an existing entry is kept), `option()` creates
+//!   a cache entry when the name is undefined, and `unset(VAR CACHE)`
+//!   removes it. Normal variables shadow cache entries; `unset(VAR)`
+//!   removes only the normal variable, revealing the cache entry.
+//!   `DEFINED VAR` is true when either scope defines the name and
+//!   `DEFINED CACHE{VAR}` checks the cache only. `unset(VAR
+//!   PARENT_SCOPE)` and cache types other than `CACHE`/`INTERNAL`
+//!   are approximated.
 //! - Unknown commands are ignored.
 
 use serde::Serialize;
@@ -111,6 +117,10 @@ pub struct CMakeModel {
     pub project_name: Option<String>,
     /// `set()` variables (last write wins), `${VAR}`-expanded values.
     pub variables: BTreeMap<String, String>,
+    /// Cache variables (`set(... CACHE|INTERNAL ...)`, `option()`),
+    /// shared by all directory scopes. Normal `variables` shadow
+    /// cache entries of the same name.
+    pub cache_variables: BTreeMap<String, String>,
     /// Targets in declaration order.
     pub targets: Vec<CMakeTarget>,
     pub generated: Vec<CMakeGenerated>,
@@ -128,6 +138,7 @@ impl CMakeModel {
             min_version: None,
             project_name: None,
             variables: BTreeMap::new(),
+            cache_variables: BTreeMap::new(),
             targets: Vec::new(),
             generated: Vec::new(),
             includes: Vec::new(),
@@ -148,7 +159,7 @@ impl CMakeModel {
                 if name.starts_with("ENV{") {
                     out.push_str(&rest[..start + end + 3]);
                 } else {
-                    out.push_str(&self.variables.get(name).cloned().unwrap_or_default());
+                    out.push_str(&self.var_value(name).cloned().unwrap_or_default());
                 }
                 rest = &after[end + 1..];
             } else {
@@ -158,6 +169,19 @@ impl CMakeModel {
         }
         out.push_str(rest);
         out
+    }
+
+    /// Value visible to `${VAR}` expansion: the normal variable when
+    /// set, otherwise the cache entry.
+    fn var_value(&self, name: &str) -> Option<&String> {
+        self.variables
+            .get(name)
+            .or_else(|| self.cache_variables.get(name))
+    }
+
+    /// Whether `name` is defined in either the normal or cache scope.
+    fn var_defined(&self, name: &str) -> bool {
+        self.variables.contains_key(name) || self.cache_variables.contains_key(name)
     }
 
     /// Target by name.
@@ -420,7 +444,7 @@ impl Processor<'_> {
             }
             return Ok(());
         }
-        let module_path = self.model.variables.get("CMAKE_MODULE_PATH").cloned();
+        let module_path = self.model.var_value("CMAKE_MODULE_PATH").cloned();
         if let Some(module_path) = module_path {
             for entry in module_path.split(';').filter(|e| !e.is_empty()) {
                 let candidate = self.dir.join(entry).join(&expanded);
@@ -643,26 +667,60 @@ impl Processor<'_> {
                     };
                     let value = value_args.join(" ");
                     let expanded = self.model.expand(&value);
-                    if scope == Some("PARENT_SCOPE") {
-                        if let Some(pw) = self.parent_writes.as_mut() {
-                            pw.push((args[0].clone(), expanded));
-                            return;
+                    match scope {
+                        Some("PARENT_SCOPE") => {
+                            if let Some(pw) = self.parent_writes.as_mut() {
+                                pw.push((args[0].clone(), expanded));
+                                return;
+                            }
+                            // No enclosing directory scope: degrade to a
+                            // normal set (documented approximation).
+                            self.model.variables.insert(args[0].clone(), expanded);
                         }
-                        // No enclosing directory scope: degrade to a
-                        // normal set (documented approximation).
+                        Some("CACHE") | Some("INTERNAL") => {
+                            // Cache entries are global. Without FORCE an
+                            // existing entry keeps its value.
+                            let force = args[1..].iter().any(|a| a.eq_ignore_ascii_case("FORCE"));
+                            if force || !self.model.cache_variables.contains_key(&args[0]) {
+                                self.model.cache_variables.insert(args[0].clone(), expanded);
+                            }
+                        }
+                        _ => {
+                            self.model.variables.insert(args[0].clone(), expanded);
+                        }
                     }
-                    // CACHE/INTERNAL are unmodeled: the write lands in
-                    // the current directory scope.
-                    self.model.variables.insert(args[0].clone(), expanded);
+                }
+            }
+            "unset" => {
+                // unset(var... [CACHE|PARENT_SCOPE]) — removes the named
+                // variables from the given scope (normal scope by
+                // default). PARENT_SCOPE unsets degrade to a normal-scope
+                // unset (documented approximation).
+                let scope_pos = args
+                    .iter()
+                    .position(|a| matches!(a.as_str(), "CACHE" | "PARENT_SCOPE"));
+                let (names, scope) = match scope_pos {
+                    Some(p) => (&args[..p], Some(args[p].as_str())),
+                    None => (args, None),
+                };
+                for name in names {
+                    match scope {
+                        Some("CACHE") => {
+                            self.model.cache_variables.remove(name);
+                        }
+                        _ => {
+                            self.model.variables.remove(name);
+                        }
+                    }
                 }
             }
             "option" => {
-                // option(VAR "help" [value]) — sets VAR only when
-                // undefined; cache-entry semantics unmodeled.
-                if args.len() >= 2 && !self.model.variables.contains_key(&args[0]) {
+                // option(VAR "help" [value]) — creates a cache entry when
+                // the name is undefined in either scope.
+                if args.len() >= 2 && !self.model.var_defined(&args[0]) {
                     let raw = args.get(2).cloned().unwrap_or_else(|| "OFF".to_string());
                     let expanded = self.model.expand(&raw);
-                    self.model.variables.insert(args[0].clone(), expanded);
+                    self.model.cache_variables.insert(args[0].clone(), expanded);
                 }
             }
             "add_executable" | "add_library" | "add_custom_target" => {
@@ -706,11 +764,15 @@ impl Processor<'_> {
                         .map(|a| self.model.expand(a))
                         .collect::<Vec<_>>()
                         .join(";");
-                    let entry = self.model.variables.entry(args[1].clone()).or_default();
+                    // Seed from the effective value so appending to a
+                    // cache-only variable keeps its contents (the result
+                    // lands in the normal scope, shadowing the cache).
+                    let mut entry = self.model.var_value(&args[1]).cloned().unwrap_or_default();
                     if !entry.is_empty() && !items.is_empty() {
                         entry.push(';');
                     }
                     entry.push_str(&items);
+                    self.model.variables.insert(args[1].clone(), entry);
                 }
             }
             "add_subdirectory" => {
@@ -1070,7 +1132,7 @@ impl Processor<'_> {
         if let Some(b) = const_truth(word) {
             return Some(b);
         }
-        match self.model.variables.get(word) {
+        match self.model.var_value(word) {
             Some(v) => Some(const_truth(v).unwrap_or(false)),
             None => {
                 if is_platform_var(word) {
@@ -1083,9 +1145,10 @@ impl Processor<'_> {
     }
 
     /// Resolve a comparison operand: a defined variable dereferences
-    /// to its value; anything else is used literally (CMake behavior
-    /// for `STREQUAL`-family operands). `ENV{...}`/`$ENV{...}` read
-    /// the process environment; `CACHE{...}` is unmodeled → empty.
+    /// to its value (normal scope first, then cache); anything else is
+    /// used literally (CMake behavior for `STREQUAL`-family operands).
+    /// `ENV{...}`/`$ENV{...}` read the process environment;
+    /// `CACHE{...}` reads the cache entry (empty when undefined).
     fn resolve_operand(&self, word: &str) -> String {
         if let Some(name) = env_ref(word) {
             return std::env::var(name).unwrap_or_default();
@@ -1094,12 +1157,15 @@ impl Processor<'_> {
             .strip_prefix("CACHE{")
             .and_then(|s| s.strip_suffix('}'))
         {
-            let _ = name;
-            return String::new();
+            return self
+                .model
+                .cache_variables
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
         }
         self.model
-            .variables
-            .get(word)
+            .var_value(word)
             .cloned()
             .unwrap_or_else(|| word.to_string())
     }
@@ -1122,10 +1188,10 @@ impl Processor<'_> {
                 if let Some(name) = env_ref(arg) {
                     return Some(std::env::var_os(name).is_some());
                 }
-                if arg.starts_with("CACHE{") {
-                    return None; // cache variables unmodeled
+                if let Some(name) = arg.strip_prefix("CACHE{").and_then(|s| s.strip_suffix('}')) {
+                    return Some(self.model.cache_variables.contains_key(name));
                 }
-                Some(self.model.variables.contains_key(arg))
+                Some(self.model.var_defined(arg))
             }
             "EXISTS" => Some(self.resolve_path(arg).try_exists().unwrap_or(false)),
             "IS_ABSOLUTE" => Some(Path::new(&self.resolve_operand(arg)).is_absolute()),
@@ -1165,7 +1231,7 @@ impl Processor<'_> {
             // `if(<element> IN_LIST <var>)`: the right operand names a
             // variable holding a semicolon-separated list.
             let element = self.resolve_operand(left);
-            let Some(list) = self.model.variables.get(right) else {
+            let Some(list) = self.model.var_value(right) else {
                 return Some(false);
             };
             return Some(list.split(';').any(|item| item == element));
@@ -1554,12 +1620,94 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
     }
 
     #[test]
-    fn option_sets_default_only_when_undefined() {
+    fn option_creates_cache_entry_only_when_undefined() {
         let m = parse(
             "option(BUILD_TESTS \"build tests\" ON)\noption(BUILD_TESTS \"again\" OFF)\nset(PRESET OFF)\noption(PRESET \"doc\" ON)\n",
         );
-        assert_eq!(m.variables.get("BUILD_TESTS").unwrap(), "ON");
+        // option() writes a cache entry; a normal variable of the same
+        // name counts as defined and blocks it.
+        assert_eq!(m.cache_variables.get("BUILD_TESTS").unwrap(), "ON");
+        assert!(!m.cache_variables.contains_key("PRESET"));
         assert_eq!(m.variables.get("PRESET").unwrap(), "OFF");
+        assert_eq!(m.expand("${BUILD_TESTS}"), "ON");
+    }
+
+    #[test]
+    fn cache_variables_are_global_and_shadowed() {
+        let m = parse(
+            "set(BUILD_SHARED_LIBS ON CACHE BOOL \"shared?\")\nset(VERBOSE OFF CACHE STRING \"v\")\nset(VERBOSE ON)\nif(BUILD_SHARED_LIBS)\nadd_executable(a a.c)\nendif()\n",
+        );
+        // CACHE writes land in the global cache map, not `variables`.
+        assert_eq!(m.cache_variables.get("BUILD_SHARED_LIBS").unwrap(), "ON");
+        assert!(!m.variables.contains_key("BUILD_SHARED_LIBS"));
+        // A normal set() shadows the cache entry for expansion.
+        assert_eq!(m.variables.get("VERBOSE").unwrap(), "ON");
+        assert_eq!(m.expand("${VERBOSE}"), "ON");
+        // Cache entries still drive conditions via the fallback lookup.
+        assert!(m.target("a").is_some());
+    }
+
+    #[test]
+    fn cache_set_without_force_keeps_existing_entry() {
+        let m = parse(
+            "set(MODE fast CACHE STRING \"mode\")\nset(MODE slow CACHE STRING \"mode\")\nset(MODE fast CACHE STRING \"mode\" FORCE)\nset(OTHER x INTERNAL \"doc\")\n",
+        );
+        // First write wins without FORCE; FORCE overwrites; INTERNAL is
+        // also a cache write.
+        assert_eq!(m.cache_variables.get("MODE").unwrap(), "fast");
+        assert_eq!(m.cache_variables.get("OTHER").unwrap(), "x");
+    }
+
+    #[test]
+    fn unset_scopes_reveal_or_remove_entries() {
+        let m = parse(
+            "set(V cache-val CACHE STRING \"doc\")\nset(V normal-val)\nset(W only-cache CACHE STRING \"doc\")\nunset(V)\nset(X x CACHE STRING \"doc\")\nset(Y y CACHE STRING \"doc\")\nunset(X CACHE)\n",
+        );
+        // unset(V) removes the normal variable, revealing the cache.
+        assert!(!m.variables.contains_key("V"));
+        assert_eq!(m.expand("${V}"), "cache-val");
+        // W keeps only its cache entry.
+        assert_eq!(m.expand("${W}"), "only-cache");
+        // unset(X CACHE) removes the cache entry entirely.
+        assert!(!m.cache_variables.contains_key("X"));
+        assert_eq!(m.expand("${X}"), "");
+        assert_eq!(m.expand("${Y}"), "y");
+    }
+
+    #[test]
+    fn defined_checks_both_scopes_and_cache_brace() {
+        let m = parse(
+            "set(CV cv CACHE STRING \"doc\")\nset(NV nv)\nif(DEFINED CV)\nadd_executable(a a.c)\nendif()\nif(DEFINED CACHE{CV})\nadd_executable(b b.c)\nendif()\nif(DEFINED CACHE{NV})\nadd_executable(c c.c)\nendif()\nif(DEFINED MISSING)\nadd_executable(d d.c)\nendif()\n",
+        );
+        assert!(m.target("a").is_some());
+        assert!(m.target("b").is_some());
+        assert!(m.target("c").is_none());
+        assert!(m.target("d").is_none());
+    }
+
+    #[test]
+    fn cache_entries_visible_in_subdirectories_and_persist() {
+        let dir = temp_project("cache-scope");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(
+            dir.join("sub/CMakeLists.txt"),
+            "if(DEFINED CACHE{FEATURE_X})\nadd_executable(subexe s.c)\nendif()\nset(FEATURE_X sub-write CACHE STRING \"doc\" FORCE)\n",
+        )
+        .unwrap();
+        let main = dir.join("CMakeLists.txt");
+        fs::write(
+            &main,
+            "project(x)\nset(FEATURE_X root-val CACHE STRING \"doc\")\nadd_subdirectory(sub)\nset(AFTER ${FEATURE_X})\n",
+        )
+        .unwrap();
+        let m = parse_cmake(&main).unwrap();
+        // The child's FORCE cache write is global: it overwrites the
+        // parent's entry and is visible after the subdirectory returns.
+        assert_eq!(m.cache_variables.get("FEATURE_X").unwrap(), "sub-write");
+        assert_eq!(m.expand("${FEATURE_X}"), "sub-write");
+        assert_eq!(m.variables.get("AFTER").unwrap(), "sub-write");
+        assert!(m.target("subexe").is_some());
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
