@@ -683,6 +683,12 @@ pub fn use_def_chains(func: &FunctionGraph) -> Vec<UseDefChain> {
     chains
 }
 
+/// Whether a binding name is intentionally unused by convention
+/// (`_`, `_name`, and Rust's `self` receiver parameter).
+fn is_intentional_unused(name: &str) -> bool {
+    name == "self" || name.starts_with('_')
+}
+
 /// A dead store: a definition whose value is never used.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DeadStore {
@@ -703,6 +709,7 @@ pub struct DeadStore {
 /// analysis is conservative in the safe direction and does not flag
 /// stores whose values may be used. Variable identity is by name, so a
 /// store is only dead if no same-named variable is used later either.
+/// Intentionally-unused names (`_`, `_name`, `self`) are not reported.
 pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
     // live_out per block from the block-level liveness fixpoint.
     let live_out: HashMap<usize, BTreeSet<String>> = liveness(func)
@@ -716,7 +723,7 @@ pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
         let mut live = live_out.get(&block.id).cloned().unwrap_or_default();
         for stmt in block.statements.iter().rev() {
             for def in &stmt.defs {
-                if !live.contains(&def.variable) {
+                if !live.contains(&def.variable) && !is_intentional_unused(&def.variable) {
                     results.push(DeadStore {
                         function: func.name.clone(),
                         variable: def.variable.clone(),
@@ -761,8 +768,8 @@ pub struct UnusedVariable {
 /// path, while an unused binding's variable is never read at all.
 /// Variable identity is by name (same caveat as the other analyses): a
 /// shadowed or same-named variable anywhere in the function counts as
-/// a use. Bindings named `_` or prefixed `_` are reported like any
-/// other; consumers may filter by convention.
+/// a use. Intentionally-unused names (`_`, `_name`, `self`) are not
+/// reported.
 pub fn unused_variables(func: &FunctionGraph) -> Vec<UnusedVariable> {
     let used: HashSet<&str> = func
         .blocks
@@ -776,7 +783,7 @@ pub fn unused_variables(func: &FunctionGraph) -> Vec<UnusedVariable> {
     for block in &func.blocks {
         for stmt in &block.statements {
             for def in &stmt.defs {
-                if !used.contains(def.variable.as_str()) {
+                if !used.contains(def.variable.as_str()) && !is_intentional_unused(&def.variable) {
                     results.push(UnusedVariable {
                         function: func.name.clone(),
                         variable: def.variable.clone(),
@@ -811,6 +818,9 @@ pub struct UnreachableBlock {
 /// only structurally reachable blocks for straight-line lowering, so
 /// findings typically indicate genuine dead branches (constant-folded
 /// conditions the frontend did not eliminate, `if false` bodies, etc.).
+/// Blocks with no statements (pure structural joins, e.g. unused
+/// loop-exit blocks) are not reported; any statement — including an
+/// inert `return`/`break`/`continue` — still counts as dead code.
 pub fn unreachable_blocks(func: &FunctionGraph) -> Vec<UnreachableBlock> {
     let mut reachable = vec![false; func.blocks.len()];
     let mut stack = vec![func.entry];
@@ -826,7 +836,7 @@ pub fn unreachable_blocks(func: &FunctionGraph) -> Vec<UnreachableBlock> {
 
     func.blocks
         .iter()
-        .filter(|b| !reachable[b.id])
+        .filter(|b| !reachable[b.id] && !b.statements.is_empty())
         .map(|b| UnreachableBlock {
             function: func.name.clone(),
             block: b.id,
@@ -1807,7 +1817,10 @@ mod tests {
                 statements: vec![
                     stmt(vec![], vec![def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![def(2, "y", 1)]),
-                    stmt(vec![], vec![def(3, "z", 2)]),
+                    stmt(
+                        vec![],
+                        vec![def(3, "z", 2), def(4, "_ignored", 2), def(5, "self", 2)],
+                    ),
                 ],
                 successors: vec![],
             }],
@@ -2851,7 +2864,15 @@ mod tests {
                     // Parameters (entry defs): `used` is read later,
                     // `unused_param` never is.
                     stmt(vec![], vec![def(1, "used", 0), def(2, "unused_param", 0)]),
-                    stmt(vec![], vec![def(3, "dead_local", 1)]),
+                    stmt(
+                        vec![],
+                        vec![
+                            def(3, "dead_local", 1),
+                            def(5, "_ignored", 1),
+                            def(6, "_", 1),
+                            def(7, "self", 1),
+                        ],
+                    ),
                     stmt(vec![use_("used", 2), use_("dead_local_later", 2)], vec![]),
                     stmt(vec![], vec![def(4, "dead_local_later", 3)]),
                 ],
@@ -2929,7 +2950,7 @@ mod tests {
                 },
                 BasicBlock {
                     id: 2,
-                    statements: vec![],
+                    statements: vec![stmt(vec![], vec![def(1, "dead", 0)])],
                     successors: vec![3],
                 },
                 BasicBlock {
@@ -2943,6 +2964,54 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].block, 2);
         assert_eq!(results[0].function, "f");
+    }
+
+    /// Empty structural blocks (e.g. unused loop-exit joins) are not
+    /// reported even when unreachable.
+    #[test]
+    fn unreachable_blocks_ignores_empty_blocks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert!(unreachable_blocks(&func).is_empty());
+    }
+
+    /// An unreachable block containing even an inert statement (e.g. a
+    /// lowered `return;`) is still dead code and is reported.
+    #[test]
+    fn unreachable_blocks_reports_inert_statement_blocks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![])],
+                    successors: vec![],
+                },
+            ],
+        };
+        let results = unreachable_blocks(&func);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].block, 1);
     }
 
     /// A fully connected CFG (incl. a loop back-edge) has no

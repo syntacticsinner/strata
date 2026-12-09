@@ -28,8 +28,8 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-SELF-001 | `strata calls` panicked on `use super::*`/`crate::*`/`self::*` glob imports — `resolve_single` indexed empty `segments` | frontends/src/project.rs, frontends/src/callgraph.rs | Observed defect | High | Very high | Resolved | Fixed in working tree; add `use super::*` fixture coverage for `call_graph` |
 | AUDIT-SELF-002 | Closure captures invisible to data-flow analyses — captured vars flagged unused/dead-store across all six CFG lowerings | frontends/*/cfg.rs, core::dataflow | Observed gap | Medium | Certain | Open | Record closure-capture uses in CFG lowering |
 | AUDIT-SELF-003 | Import bindings reported unused — path-head and trait-method uses not recorded | frontends/src/rust/cfg.rs | Observed gap | Medium | Certain | Open | Record import/path/trait uses; prerequisite for unused-import analysis |
-| AUDIT-SELF-004 | `_`-prefixed names, `self` receivers, and `None`/`Some` pattern bindings flagged as unused | core::dataflow, CFG lowerings | Observed gap | Medium | Certain | Open | Exempt intentional-unused names; stop recording variant patterns as bindings |
-| AUDIT-SELF-005 | `unreachable-blocks` false positives on `loop { ... return }` constructs — phantom join blocks | CFG lowerings, core parsers | Observed gap | Low | Certain | Open | Fix `loop` lowering to emit exit join only on break/fallthrough |
+| AUDIT-SELF-004 | `_`-prefixed names, `self` receivers, and `None`/`Some` pattern bindings flagged as unused | core::dataflow, CFG lowerings | Observed gap | Medium | Certain | Resolved | Done: intentional `_`/`self` names exempted; Rust uppercase pattern identifiers treated as variant/constant patterns |
+| AUDIT-SELF-005 | `unreachable-blocks` false positives on `loop { ... return }` constructs — phantom join blocks | CFG lowerings, core parsers | Observed gap | Low | Certain | Resolved | Done: `unreachable_blocks` reports only non-empty unreachable blocks |
 | AUDIT-SELF-006 | Clean baseline: build/clippy/test green, zero parse diagnostics self-scan, call graphs build on all crate roots | workspace | Positive observation | N/A | Certain | N/A | Re-run after use-recording fixes |
 
 *Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md)*
@@ -37,9 +37,9 @@ This index provides a centralized view of all audit findings, their status, and 
 ## Summary statistics
 
 **Total findings:** 17
-**Open:** 10
+**Open:** 8
 **In progress:** 2
-**Resolved:** 2
+**Resolved:** 4
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3
@@ -118,7 +118,7 @@ Once audits are conducted, entries will look like:
 
 ## Evidence basis
 
-Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version/capability semantics are only partially implemented. Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification. Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps (closure captures, import uses, intentional-unused names, loop join blocks) that dominate data-flow false positives on idiomatic Rust.
+Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version/capability semantics are only partially implemented. Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification. Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps. Two noise classes are now resolved — intentional `_`/`self`/variant-pattern names and empty structural unreachable blocks — while closure-capture and import/path-use gaps remain open.
 
 ## Last updated
 
