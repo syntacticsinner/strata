@@ -839,8 +839,13 @@ fn main() -> ExitCode {
                             println!("  {name} {range}");
                         }
                     }
-                    if model.has_exports {
-                        println!("exports field present (unmodeled)");
+                    for (label, map) in [("exports", &model.exports), ("imports", &model.imports)] {
+                        if let Some(map) = map {
+                            println!("{}: {} entries", label, map.entries.len());
+                            for (key, target) in &map.entries {
+                                println!("  {key} -> {}", target.summary());
+                            }
+                        }
                     }
                     ExitCode::SUCCESS
                 }

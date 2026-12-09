@@ -830,10 +830,20 @@ fn package_json_fixture_models_workspace_and_bins() {
             .count(),
         2
     );
-    assert!(!app.has_exports);
+    assert!(app.exports.is_none());
+    // `imports` `#`-specifier map is modeled.
+    let app_imports = app.imports.as_ref().expect("app imports map");
+    assert_eq!(app_imports.entries.len(), 2);
+    assert!(app_imports.entries.contains_key("#helpers"));
     let lib =
         strata_core::build::package_json::parse_package_json(&root.join("packages/lib")).unwrap();
-    assert!(lib.has_exports);
+    let lib_exports = lib.exports.as_ref().expect("lib exports map");
+    assert_eq!(lib_exports.entries.len(), 4);
+    assert!(lib_exports.entries.contains_key("./feature"));
+    assert!(lib_exports
+        .entries
+        .values()
+        .any(|t| matches!(t, strata_core::build::package_json::ExportTarget::Blocked)));
     let tool =
         strata_core::build::package_json::parse_package_json(&root.join("packages/tool")).unwrap();
     // String bin binds the unscoped package name.

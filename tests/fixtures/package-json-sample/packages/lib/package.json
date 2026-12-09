@@ -3,7 +3,14 @@
   "version": "0.1.0",
   "main": "src/index.js",
   "exports": {
-    ".": "./src/index.js"
+    ".": {
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs",
+      "default": "./src/index.js"
+    },
+    "./feature": "./src/feature.js",
+    "./internal": null,
+    "./fallback": ["./src/missing.js", {"node": "./src/node.js", "default": "./src/fb.js"}]
   },
   "scripts": {
     "build": "node build.js"
