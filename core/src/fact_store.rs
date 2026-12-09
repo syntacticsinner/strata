@@ -212,6 +212,17 @@ pub struct DefSite {
     pub col: usize,
 }
 
+/// One statement-granularity liveness entry inside a `liveness` fact.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StmtLive {
+    /// Index into the block's statement list.
+    pub stmt: usize,
+    /// Variables live immediately before the statement.
+    pub live_in: Vec<String>,
+    /// Variables live immediately after the statement.
+    pub live_out: Vec<String>,
+}
+
 /// A typed fact with provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
@@ -306,6 +317,10 @@ pub enum Fact {
         live_in: Vec<String>,
         /// Variables live at block exit.
         live_out: Vec<String>,
+        /// Per-statement live sets within the block (statement
+        /// granularity); empty for facts written before statement
+        /// liveness was recorded.
+        stmts: Vec<StmtLive>,
         provenance: Provenance,
     },
     /// A use-def chain result: a definition and the uses it may reach.
@@ -1031,6 +1046,7 @@ impl FactStore {
                 block,
                 live_in,
                 live_out,
+                stmts,
                 provenance,
             } => (
                 "liveness",
@@ -1039,7 +1055,8 @@ impl FactStore {
                     "function": function,
                     "block": block,
                     "live_in": live_in,
-                    "live_out": live_out
+                    "live_out": live_out,
+                    "stmts": stmts
                 })
                 .to_string(),
                 provenance,
@@ -2236,6 +2253,30 @@ impl FactStore {
                         })
                         .collect()
                 };
+                // `stmts` is optional: facts written before
+                // statement-granularity liveness lack the key.
+                let stmts = value["stmts"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| {
+                                Some(StmtLive {
+                                    stmt: v["stmt"].as_u64()? as usize,
+                                    live_in: v["live_in"]
+                                        .as_array()?
+                                        .iter()
+                                        .filter_map(|s| s.as_str().map(str::to_string))
+                                        .collect(),
+                                    live_out: v["live_out"]
+                                        .as_array()?
+                                        .iter()
+                                        .filter_map(|s| s.as_str().map(str::to_string))
+                                        .collect(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok(Fact::Liveness {
                     analysis: value["analysis"]
                         .as_str()
@@ -2248,6 +2289,7 @@ impl FactStore {
                     block: value["block"].as_u64().ok_or("missing block")? as usize,
                     live_in: vars("live_in")?,
                     live_out: vars("live_out")?,
+                    stmts,
                     provenance,
                 })
             }
@@ -3147,6 +3189,81 @@ mod tests {
                 assert_eq!(p.producer, "dead-stores");
             }
             _ => panic!("expected dead_store fact"),
+        }
+    }
+
+    #[test]
+    fn liveness_facts_round_trip_statement_sets() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "liveness".to_string(),
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::Liveness {
+                analysis: "liveness".to_string(),
+                function: "f".to_string(),
+                block: 0,
+                live_in: vec!["x".to_string()],
+                live_out: vec![],
+                stmts: vec![
+                    StmtLive {
+                        stmt: 0,
+                        live_in: vec!["x".to_string()],
+                        live_out: vec![],
+                    },
+                    StmtLive {
+                        stmt: 1,
+                        live_in: vec![],
+                        live_out: vec![],
+                    },
+                ],
+                provenance,
+            })
+            .unwrap();
+        let facts = store.query_by_type("liveness").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::Liveness { stmts, block, .. } => {
+                assert_eq!(*block, 0);
+                assert_eq!(stmts.len(), 2);
+                assert_eq!(stmts[0].stmt, 0);
+                assert_eq!(stmts[0].live_in, vec!["x".to_string()]);
+            }
+            _ => panic!("expected liveness fact"),
+        }
+    }
+
+    #[test]
+    fn liveness_fact_without_stmts_still_parses() {
+        // Payloads written before statement-granularity liveness lack
+        // the `stmts` key; import must tolerate them.
+        let store = temp_store();
+        store
+            .import_facts(&[ExportedFact {
+                fact_type: "liveness".to_string(),
+                data: serde_json::json!({
+                    "analysis": "liveness",
+                    "function": "f",
+                    "block": 3,
+                    "live_in": ["a"],
+                    "live_out": []
+                })
+                .to_string(),
+                variant: None,
+                schema_version: None,
+                provenance: Provenance::default(),
+            }])
+            .unwrap();
+        let facts = store.query_by_type("liveness").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::Liveness { stmts, block, .. } => {
+                assert_eq!(*block, 3);
+                assert!(stmts.is_empty());
+            }
+            _ => panic!("expected liveness fact"),
         }
     }
 
