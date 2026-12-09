@@ -11,7 +11,7 @@ use strata_core::dataflow::{
     dead_stores, liveness, reaching_definitions, unreachable_blocks, unused_variables,
     use_def_chains,
 };
-use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
+use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_core::{build, config, deps, plugin, scan, versions};
 use strata_frontends::c::cfg::{
@@ -89,6 +89,9 @@ fn usage() -> ! {
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  search <facts.db> <query> [--limit N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
+    eprintln!("  facts <facts.db> [--type T] [--producer P] [--function F] [--source PREFIX]");
+    eprintln!("        [--variant JSON] [--limit N] [--json]");
+    eprintln!("                           structured fact query over stored facts (2E)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
     eprintln!(
@@ -3008,6 +3011,92 @@ fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("error searching fact store {db}: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("facts") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut query = FactQuery::default();
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--type" => match args.next() {
+                        Some(v) => query.fact_type = Some(v),
+                        None => usage(),
+                    },
+                    "--producer" => match args.next() {
+                        Some(v) => query.producer = Some(v),
+                        None => usage(),
+                    },
+                    "--function" => match args.next() {
+                        Some(v) => query.function = Some(v),
+                        None => usage(),
+                    },
+                    "--source" => match args.next() {
+                        Some(v) => query.source_prefix = Some(v),
+                        None => usage(),
+                    },
+                    "--variant" => match args.next().and_then(|s| Variant::from_canonical_string(&s)) {
+                        Some(v) => query.variant = Some(v),
+                        None => {
+                            eprintln!(
+                                "error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'"
+                            );
+                            return variant_arg_error();
+                        }
+                    },
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => query.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            match FactStore::open(Path::new(&db)) {
+                Ok(store) => match store.query_exported(&query) {
+                    Ok(rows) => {
+                        if json {
+                            let values: Vec<serde_json::Value> =
+                                rows.iter().map(facts::exported_to_json).collect();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "db": db,
+                                    "count": rows.len(),
+                                    "facts": values,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        } else {
+                            println!("{} fact(s)", rows.len());
+                            for r in &rows {
+                                let snippet: String = r
+                                    .data
+                                    .chars()
+                                    .take(100)
+                                    .collect::<String>()
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                println!(
+                                    "  {:<24} {:<40} {:<28} {}",
+                                    r.fact_type, r.provenance.source, r.provenance.producer, snippet
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error querying fact store {db}: {e}");
                         ExitCode::FAILURE
                     }
                 },
