@@ -1785,6 +1785,17 @@ fn main() -> ExitCode {
                                 b.live_in.iter().cloned().collect::<Vec<_>>().join(", "),
                                 b.live_out.iter().cloned().collect::<Vec<_>>().join(", ")
                             );
+                            let fmt_set = |set: &std::collections::BTreeSet<String>| {
+                                set.iter().cloned().collect::<Vec<_>>().join(", ")
+                            };
+                            for s in &b.stmts {
+                                println!(
+                                    "    stmt {}: in {{{}}} out {{{}}}",
+                                    s.stmt,
+                                    fmt_set(&s.live_in),
+                                    fmt_set(&s.live_out)
+                                );
+                            }
                         }
                         if let Some(s) = &store {
                             let fact = Fact::Liveness {
@@ -1793,6 +1804,15 @@ fn main() -> ExitCode {
                                 block: b.block,
                                 live_in: b.live_in.iter().cloned().collect(),
                                 live_out: b.live_out.iter().cloned().collect(),
+                                stmts: b
+                                    .stmts
+                                    .iter()
+                                    .map(|s| strata_core::fact_store::StmtLive {
+                                        stmt: s.stmt,
+                                        live_in: s.live_in.iter().cloned().collect(),
+                                        live_out: s.live_out.iter().cloned().collect(),
+                                    })
+                                    .collect(),
                                 provenance: provenance.clone(),
                             };
                             if let Some(fact_variant) = &stored_variant {
