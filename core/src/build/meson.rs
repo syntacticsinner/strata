@@ -26,10 +26,13 @@
 //!   method calls, `run_command()`, `configuration_data()`,
 //!   `custom_target()`/`generator()` objects, `and`/`or`/`in`
 //!   short-circuit logic — evaluates to [`MValue::Unknown`].
-//! - `if`/`elif`/`else`/`endif` and `foreach`/`endforeach` blocks are
-//!   processed transparently: every branch's statements are collected
-//!   once (an over-approximation — conditions and loop semantics are
-//!   not modeled).
+//! - `if`/`elif`/`else`/`endif` conditions that evaluate to a boolean
+//!   (or `"true"`/`"false"` string, e.g. feature options) select a
+//!   single branch; undecidable conditions keep the over-approximation
+//!   of processing every arm. `foreach var : iterable` iterates
+//!   evaluable arrays (dictionaries yield their keys; multi-variable
+//!   loops destructure array items); non-iterable values get a single
+//!   pass.
 //! - `subdir('dir')` processes `<dir>/meson.build` recursively with a
 //!   copy of the parent's variables (Meson subdir scope: children see
 //!   parent variables; child assignments do not leak back). Each file
@@ -361,11 +364,11 @@ enum Lit {
 enum Stmt {
     Assign { name: String, expr: Expr },
     Expr(Expr),
-    If,
-    Elif,
+    If(Expr),
+    Elif(Expr),
     Else,
     EndIf,
-    Foreach,
+    Foreach { vars: Vec<String>, iterable: Expr },
     EndFor,
 }
 
@@ -432,11 +435,12 @@ impl Parser {
                 Tok::Ident(ref kw) if kw == "if" || kw == "elif" => {
                     let is_if = kw == "if";
                     self.next();
-                    // Condition/iterable expressions are parsed (to keep
-                    // the token stream aligned) but discarded — block
-                    // semantics are not modeled.
-                    let _ = self.parse_expr()?;
-                    stmts.push(if is_if { Stmt::If } else { Stmt::Elif });
+                    let cond = self.parse_expr()?;
+                    stmts.push(if is_if {
+                        Stmt::If(cond)
+                    } else {
+                        Stmt::Elif(cond)
+                    });
                     self.skip_to_newline();
                 }
                 Tok::Ident(ref kw) if kw == "else" => {
@@ -451,11 +455,19 @@ impl Parser {
                 }
                 Tok::Ident(ref kw) if kw == "foreach" => {
                     self.next();
-                    // `foreach var : iterable` — discard both parts.
-                    let _ = self.next();
+                    // `foreach var[, var...] : iterable` — multi-variable
+                    // loops destructure array items positionally.
+                    let mut vars = Vec::new();
+                    while let Tok::Ident(name) = self.next() {
+                        vars.push(name);
+                        if !matches!(self.peek(), Tok::Punct(",")) {
+                            break;
+                        }
+                        self.next();
+                    }
                     self.expect_punct(":")?;
-                    let _ = self.parse_expr()?;
-                    stmts.push(Stmt::Foreach);
+                    let iterable = self.parse_expr()?;
+                    stmts.push(Stmt::Foreach { vars, iterable });
                     self.skip_to_newline();
                 }
                 Tok::Ident(ref kw) if kw == "endforeach" => {
@@ -1000,6 +1012,85 @@ fn eval_call(
     }
 }
 
+/// Truthiness of an evaluated `if` condition. Meson requires boolean
+/// conditions; `"true"`/`"false"` strings (e.g. stringified feature
+/// options) are accepted as a documented approximation. Anything else
+/// is unknown.
+fn cond_truthy(v: &MValue) -> Option<bool> {
+    match v {
+        MValue::Bool(b) => Some(*b),
+        MValue::Str(s) => match s.to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Collect the arms of an `if`/`elif`/`else`/`endif` chain starting at
+/// `stmts[if_idx]` (`Stmt::If`). Returns `(cond, body_start, body_end)`
+/// per arm — `cond` is `None` for `else` — plus the index just past
+/// `endif` (or `stmts.len()` when unclosed).
+fn collect_if_arms(
+    stmts: &[Stmt],
+    if_idx: usize,
+    if_cond: Expr,
+) -> (Vec<(Option<Expr>, usize, usize)>, usize) {
+    let mut arms = vec![(Some(if_cond), if_idx + 1, if_idx + 1)];
+    let mut depth = 0usize;
+    let mut j = if_idx + 1;
+    while j < stmts.len() {
+        match &stmts[j] {
+            Stmt::If(_) => depth += 1,
+            Stmt::EndIf => {
+                if depth == 0 {
+                    let last = arms.last_mut().unwrap();
+                    last.2 = j;
+                    return (arms, j + 1);
+                }
+                depth -= 1;
+            }
+            Stmt::Elif(cond) if depth == 0 => {
+                let last = arms.last_mut().unwrap();
+                last.2 = j;
+                arms.push((Some(cond.clone()), j + 1, j + 1));
+            }
+            Stmt::Else if depth == 0 => {
+                let last = arms.last_mut().unwrap();
+                last.2 = j;
+                arms.push((None, j + 1, j + 1));
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let last = arms.last_mut().unwrap();
+    last.2 = stmts.len();
+    (arms, stmts.len())
+}
+
+/// Body range `(start, end)` and next index for a `foreach` statement
+/// at `stmts[for_idx]`, skipping nested `foreach`/`endforeach` pairs.
+fn collect_for_body(stmts: &[Stmt], for_idx: usize) -> (usize, usize, usize) {
+    let mut depth = 0usize;
+    let mut j = for_idx + 1;
+    while j < stmts.len() {
+        match &stmts[j] {
+            Stmt::Foreach { .. } => depth += 1,
+            Stmt::EndFor => {
+                if depth == 0 {
+                    return (for_idx + 1, j, j + 1);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    (for_idx + 1, stmts.len(), stmts.len())
+}
+
 /// Flatten an evaluated value into strings (for sources, include
 /// dirs, dependency names). Arrays flatten one level; non-string
 /// scalars are stringified only for integers.
@@ -1058,8 +1149,105 @@ impl<'a> Interp<'a> {
         let toks = lex(&src)?;
         let mut parser = Parser::new(toks);
         let stmts = parser.parse_file()?;
-        for stmt in &stmts {
-            self.exec(stmt, path, vars, depth)?;
+        self.exec_stmts(&stmts, path, vars, depth)?;
+        Ok(())
+    }
+
+    /// Execute a statement list, resolving `if`/`elif`/`else`/`endif`
+    /// and `foreach`/`endforeach` blocks. Decidable conditions select
+    /// a single branch; unknown conditions keep the over-approximation
+    /// of processing every arm. `foreach` iterates evaluable arrays
+    /// (dictionaries iterate their keys); non-iterable values get a
+    /// single pass.
+    fn exec_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        file: &Path,
+        vars: &mut BTreeMap<String, MValue>,
+        depth: usize,
+    ) -> io::Result<()> {
+        let mut i = 0;
+        while i < stmts.len() {
+            match &stmts[i] {
+                Stmt::If(cond) => {
+                    let (arms, next) = collect_if_arms(stmts, i, cond.clone());
+                    let mut decided = false;
+                    for (arm_cond, start, end) in arms {
+                        if decided {
+                            break;
+                        }
+                        match arm_cond {
+                            // `else` is terminal.
+                            None => {
+                                self.exec_stmts(&stmts[start..end], file, vars, depth)?;
+                                decided = true;
+                            }
+                            Some(e) => match cond_truthy(&eval(&e, vars, self.options)) {
+                                Some(true) => {
+                                    self.exec_stmts(&stmts[start..end], file, vars, depth)?;
+                                    decided = true;
+                                }
+                                Some(false) => {}
+                                // Unknown: process the body without
+                                // deciding the chain.
+                                None => {
+                                    self.exec_stmts(&stmts[start..end], file, vars, depth)?;
+                                }
+                            },
+                        }
+                    }
+                    i = next;
+                }
+                Stmt::Foreach {
+                    vars: names,
+                    iterable,
+                } => {
+                    let (start, end, next) = collect_for_body(stmts, i);
+                    let items = match eval(iterable, vars, self.options) {
+                        MValue::Array(items) => items,
+                        MValue::Dict(d) => d.keys().map(|k| MValue::Str(k.clone())).collect(),
+                        other => vec![other],
+                    };
+                    for item in items {
+                        let saved: Vec<Option<MValue>> =
+                            names.iter().map(|n| vars.get(n).cloned()).collect();
+                        if names.len() > 1 {
+                            // Multi-variable foreach destructures array
+                            // items positionally.
+                            if let MValue::Array(elems) = &item {
+                                for (idx, n) in names.iter().enumerate() {
+                                    vars.insert(
+                                        n.clone(),
+                                        elems.get(idx).cloned().unwrap_or(MValue::Unknown),
+                                    );
+                                }
+                            } else {
+                                for n in names {
+                                    vars.insert(n.clone(), MValue::Unknown);
+                                }
+                            }
+                        } else if let Some(n) = names.first() {
+                            vars.insert(n.clone(), item);
+                        }
+                        self.exec_stmts(&stmts[start..end], file, vars, depth)?;
+                        for (n, old) in names.iter().zip(saved) {
+                            match old {
+                                Some(v) => {
+                                    vars.insert(n.clone(), v);
+                                }
+                                None => {
+                                    vars.remove(n);
+                                }
+                            }
+                        }
+                    }
+                    i = next;
+                }
+                stmt => {
+                    self.exec(stmt, file, vars, depth)?;
+                    i += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -1083,8 +1271,6 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            // Block markers are transparent: all branches are processed.
-            Stmt::If | Stmt::Elif | Stmt::Else | Stmt::EndIf | Stmt::Foreach | Stmt::EndFor => {}
             Stmt::Expr(expr) => {
                 if let Expr::Call(func, args, kwargs) = expr {
                     if let Expr::Var(fname) = func.as_ref() {
@@ -1092,6 +1278,13 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            // Block markers are consumed by `exec_stmts`.
+            Stmt::If(_)
+            | Stmt::Elif(_)
+            | Stmt::Else
+            | Stmt::EndIf
+            | Stmt::Foreach { .. }
+            | Stmt::EndFor => {}
         }
         Ok(())
     }
@@ -1400,12 +1593,70 @@ mod tests {
             "if x == 1\n  y = 2\nelif x == 2\nelse\nendif\nforeach i : [1,2]\nendforeach\n",
         )
         .unwrap();
-        assert!(matches!(stmts[0], Stmt::If));
-        assert!(matches!(stmts[2], Stmt::Elif));
+        assert!(matches!(stmts[0], Stmt::If(..)));
+        assert!(matches!(stmts[2], Stmt::Elif(..)));
         assert!(matches!(stmts[3], Stmt::Else));
         assert!(matches!(stmts[4], Stmt::EndIf));
-        assert!(matches!(stmts[5], Stmt::Foreach));
+        assert!(matches!(stmts[5], Stmt::Foreach { .. }));
         assert!(matches!(stmts[6], Stmt::EndFor));
+    }
+
+    #[test]
+    fn if_elif_else_selects_decidable_branch() {
+        let dir = temp_dir("if-branches");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('x', 'c')\nx = 2\nif x == 1\n  executable('one', 'a.c')\nelif x == 2\n  executable('two', 'b.c')\nelse\n  executable('other', 'c.c')\nendif\n",
+        );
+        let m = parse_meson(&path).unwrap();
+        let names: Vec<&str> = m.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["two"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_condition_keeps_all_branches() {
+        let dir = temp_dir("if-unknown");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('x', 'c')\nif meson.is_cross_build()\n  executable('a', 'a.c')\nelse\n  executable('b', 'b.c')\nendif\n",
+        );
+        let m = parse_meson(&path).unwrap();
+        let names: Vec<&str> = m.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn foreach_iterates_array_binding_loop_var() {
+        let dir = temp_dir("foreach-array");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('x', 'c')\nforeach dep : ['m', 'pthread']\n  executable('app-' + dep, 'main.c', dependencies : dep)\nendforeach\n",
+        );
+        let m = parse_meson(&path).unwrap();
+        let app_m = m.targets.iter().find(|t| t.name == "app-m").unwrap();
+        assert_eq!(app_m.dependencies, vec!["m"]);
+        let app_p = m.targets.iter().find(|t| t.name == "app-pthread").unwrap();
+        assert_eq!(app_p.dependencies, vec!["pthread"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn foreach_multi_var_destructures_items() {
+        let dir = temp_dir("foreach-multi");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            "project('x', 'c')\nforeach name, src : [['a', 'a.c'], ['b', 'b.c']]\n  executable(name, src)\nendforeach\n",
+        );
+        let m = parse_meson(&path).unwrap();
+        let names: Vec<&str> = m.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1569,9 +1820,9 @@ subdir('sub')
         assert_eq!(exe.kind, MesonTargetKind::Executable);
         assert!(exe.install);
 
-        // `if get_option('extra_tools')` is false → still collected
-        // (transparent branch over-approximation).
-        assert!(model.targets.iter().any(|t| t.name == "tool"));
+        // `if get_option('extra_tools')` is decidable: the option
+        // defaults to false, so the branch is skipped.
+        assert!(!model.targets.iter().any(|t| t.name == "tool"));
 
         // `subdir('sub')` recursion picks up the child target.
         let sub = model
