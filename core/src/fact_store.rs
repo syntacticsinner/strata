@@ -550,6 +550,12 @@ pub struct FactQuery {
     /// Restrict to analysis facts whose normalized `function` column
     /// equals this value.
     pub function: Option<String>,
+    /// Restrict to `symbol` facts whose normalized `name` column
+    /// equals this value (roadmap 2.3).
+    pub name: Option<String>,
+    /// Restrict to `concept_classification`/`concept_override` facts
+    /// whose normalized `concept` column equals this value.
+    pub concept: Option<String>,
     /// Restrict to facts extracted under this variant (canonical
     /// matching: untagged rows match only the agnostic variant).
     pub variant: Option<Variant>,
@@ -605,6 +611,29 @@ fn function_column(data: &str) -> Option<String> {
     value["function"].as_str().map(str::to_string)
 }
 
+/// Extract the normalized `name`/`concept` index columns from a fact's
+/// JSON payload (roadmap 2.3). `name` is populated for `symbol` facts;
+/// `concept` for `concept_classification` and `concept_override`
+/// facts. Returns `(name, concept)` — `(None, None)` for other types
+/// and malformed payloads.
+fn index_columns(fact_type: &str, data: &str) -> (Option<String>, Option<String>) {
+    let value: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return (None, None),
+    };
+    let name = if fact_type == "symbol" {
+        value["name"].as_str().map(str::to_string)
+    } else {
+        None
+    };
+    let concept = if matches!(fact_type, "concept_classification" | "concept_override") {
+        value["concept"].as_str().map(str::to_string)
+    } else {
+        None
+    };
+    (name, concept)
+}
+
 /// Column names of the `facts` table.
 fn fact_columns(conn: &Connection) -> SqliteResult<Vec<String>> {
     conn.prepare("PRAGMA table_info(facts)")?
@@ -635,6 +664,7 @@ const MIGRATIONS: &[Migration] = &[
     add_call_edge_endpoint_columns,
     add_function_column,
     create_search_fts,
+    add_name_concept_columns,
 ];
 
 /// Migrate stores created before the variant column existed.
@@ -710,6 +740,36 @@ fn add_function_column(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
+/// Migrate stores created before the `name`/`concept` index columns
+/// existed, then backfill them from the JSON payloads (roadmap 2.3:
+/// symbol-name and concept-classification lookups).
+fn add_name_concept_columns(conn: &Connection) -> SqliteResult<()> {
+    let columns = fact_columns(conn)?;
+    if columns.iter().any(|c| c == "name") {
+        return Ok(());
+    }
+    conn.execute("ALTER TABLE facts ADD COLUMN name TEXT", [])?;
+    conn.execute("ALTER TABLE facts ADD COLUMN concept TEXT", [])?;
+    let mut stmt = conn.prepare("SELECT id, fact_type, data FROM facts")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<SqliteResult<Vec<_>>>()?;
+    for (id, fact_type, data) in rows {
+        let (name, concept) = index_columns(&fact_type, &data);
+        conn.execute(
+            "UPDATE facts SET name = ?2, concept = ?3 WHERE id = ?1",
+            params![id, name, concept],
+        )?;
+    }
+    Ok(())
+}
+
 /// Create the FTS5 search index (roadmap 2E/E4). The index is a flat
 /// `(rowid = facts.id, text)` table reconciled lazily by
 /// [`FactStore::sync_search_index`]; external-content FTS5 is avoided
@@ -757,6 +817,8 @@ impl FactStore {
                 caller TEXT,
                 callee TEXT,
                 function TEXT,
+                name TEXT,
+                concept TEXT,
                 created_at INTEGER NOT NULL
             )",
             [],
@@ -801,6 +863,14 @@ impl FactStore {
         // (roadmap 2.3; variant-dimension decision's noted next step).
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_variant ON facts(variant)",
+            [],
+        )?;
+        // Backs symbol-name and concept-classification lookups
+        // (FactQuery::name / FactQuery::concept; roadmap 2.3).
+        self.conn
+            .execute("CREATE INDEX IF NOT EXISTS idx_name ON facts(name)", [])?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_concept ON facts(concept)",
             [],
         )?;
         Ok(())
@@ -1267,6 +1337,7 @@ impl FactStore {
             (None, None)
         };
         let function = function_column(&data);
+        let (name, concept) = index_columns(fact_type, &data);
         let derived_from_json = serde_json::to_string(&provenance.derived_from).unwrap_or_default();
         // Stamp the producing strata version when the producer did not
         // supply one (evidence envelope `producer_version`).
@@ -1276,8 +1347,8 @@ impl FactStore {
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
         self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 fact_type,
                 data,
@@ -1289,6 +1360,8 @@ impl FactStore {
                 caller,
                 callee,
                 function,
+                name,
+                concept,
                 created_at,
                 provenance.certainty.as_str(),
                 producer_version,
@@ -1445,6 +1518,14 @@ impl FactStore {
             sql.push_str(" AND function = ?");
             params.push(Box::new(f.clone()));
         }
+        if let Some(n) = &query.name {
+            sql.push_str(" AND name = ?");
+            params.push(Box::new(n.clone()));
+        }
+        if let Some(c) = &query.concept {
+            sql.push_str(" AND concept = ?");
+            params.push(Box::new(c.clone()));
+        }
         if let Some(v) = &query.variant {
             // NULL-variant rows (pre-variant stores) match only the
             // agnostic variant, mirroring query_fact_rows.
@@ -1558,11 +1639,12 @@ impl FactStore {
                 (None, None)
             };
             let function = function_column(&fact.data);
+            let (name, concept) = index_columns(&fact.fact_type, &fact.data);
             let derived_from_json =
                 serde_json::to_string(&fact.provenance.derived_from).unwrap_or_default();
             self.conn.execute(
-                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     fact.fact_type,
                     fact.data,
@@ -1574,6 +1656,8 @@ impl FactStore {
                     caller,
                     callee,
                     function,
+                    name,
+                    concept,
                     created_at,
                     fact.provenance.certainty.as_str(),
                     fact.provenance.producer_version,
@@ -3545,6 +3629,234 @@ mod tests {
         store.import_facts(&exported).unwrap();
         assert_eq!(store.callers_of("src/lib.rs::g").unwrap().len(), 1);
         assert_eq!(store.callees_of("src/lib.rs::f").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn insert_and_query_filter_by_name_and_concept() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "test".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::Symbol {
+                id: "src/lib.rs::foo".to_string(),
+                name: "foo".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Symbol {
+                id: "src/lib.rs::bar".to_string(),
+                name: "bar".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::ConceptClassification {
+                concept: "data-transformer".to_string(),
+                concept_version: 1,
+                entity_kind: "function".to_string(),
+                entity_id: "src/lib.rs::foo".to_string(),
+                entity_name: "foo".to_string(),
+                verdict: "match".to_string(),
+                evidence: "{}".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::ConceptOverride {
+                concept: "data-transformer".to_string(),
+                entity_id: "src/lib.rs::bar".to_string(),
+                verdict: "rejected".to_string(),
+                note: None,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        // Non-indexed fact types leave both columns NULL.
+        store
+            .insert(&Fact::CallEdge {
+                caller: "src/lib.rs::f".to_string(),
+                callee_text: "g".to_string(),
+                callee: Some("src/lib.rs::g".to_string()),
+                row: 1,
+                col: 2,
+                provenance,
+            })
+            .unwrap();
+
+        let by_name = store
+            .query_exported(&FactQuery {
+                name: Some("foo".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].fact_type, "symbol");
+        assert!(by_name[0].data.contains("\"foo\""));
+
+        let by_concept = store
+            .query_exported(&FactQuery {
+                concept: Some("data-transformer".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Classification + override share the concept column.
+        assert_eq!(by_concept.len(), 2);
+        assert!(by_concept.iter().all(|f| matches!(
+            f.fact_type.as_str(),
+            "concept_classification" | "concept_override"
+        )));
+
+        // Combined filters still apply.
+        let both = store
+            .query_exported(&FactQuery {
+                fact_type: Some("symbol".to_string()),
+                name: Some("bar".to_string()),
+                concept: Some("data-transformer".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(both.is_empty());
+    }
+
+    #[test]
+    fn import_populates_name_and_concept_columns() {
+        let store = temp_store();
+        let other = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "test".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        other
+            .insert(&Fact::Symbol {
+                id: "src/lib.rs::foo".to_string(),
+                name: "foo".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        other
+            .insert(&Fact::ConceptClassification {
+                concept: "io-handler".to_string(),
+                concept_version: 1,
+                entity_kind: "function".to_string(),
+                entity_id: "src/lib.rs::foo".to_string(),
+                entity_name: "foo".to_string(),
+                verdict: "candidate".to_string(),
+                evidence: "{}".to_string(),
+                provenance,
+            })
+            .unwrap();
+        store.import_facts(&other.export_facts().unwrap()).unwrap();
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    name: Some("foo".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    concept: Some("io-handler".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn name_concept_columns_backfill_on_open() {
+        // A store predating the name/concept columns gets them added
+        // and backfilled from JSON payloads on open.
+        let path = std::env::temp_dir().join(format!(
+            "strata-facts-nameconcept-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_type TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    configuration TEXT,
+                    assumptions TEXT,
+                    variant TEXT,
+                    created_at INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('symbol', ?1, 'src/lib.rs', 'test', NULL, '[]', '{}', 0)",
+                params![serde_json::json!({
+                    "id": "src/lib.rs::foo",
+                    "name": "foo",
+                    "kind": "function",
+                    "file_path": "src/lib.rs"
+                })
+                .to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('concept_classification', ?1, 'src/lib.rs', 'concept-engine', NULL, '[]', '{}', 0)",
+                params![serde_json::json!({
+                    "concept": "retry-policy",
+                    "concept_version": 1,
+                    "entity": { "kind": "function", "id": "src/lib.rs::foo", "name": "foo" },
+                    "verdict": "match",
+                    "evidence": {}
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = FactStore::open(&path).unwrap();
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    name: Some("foo".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    concept: Some("retry-policy".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

@@ -92,8 +92,10 @@ fn usage() -> ! {
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  search <facts.db> <query> [--limit N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
-    eprintln!("  facts <facts.db> [--type T] [--producer P] [--function F] [--source PREFIX]");
-    eprintln!("        [--variant JSON] [--limit N] [--json]");
+    eprintln!(
+        "  facts <facts.db> [--type T] [--producer P] [--function F] [--name N] [--concept C]"
+    );
+    eprintln!("        [--source PREFIX] [--variant JSON] [--limit N] [--json]");
     eprintln!("                           structured fact query over stored facts (2E)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
@@ -3076,6 +3078,14 @@ fn main() -> ExitCode {
                     },
                     "--function" => match args.next() {
                         Some(v) => query.function = Some(v),
+                        None => usage(),
+                    },
+                    "--name" => match args.next() {
+                        Some(v) => query.name = Some(v),
+                        None => usage(),
+                    },
+                    "--concept" => match args.next() {
+                        Some(v) => query.concept = Some(v),
                         None => usage(),
                     },
                     "--source" => match args.next() {
