@@ -747,6 +747,12 @@ fn main() -> ExitCode {
                         if !t.outputs.is_empty() {
                             println!("      outputs: {}", t.outputs.join(", "));
                         }
+                        if !t.inputs.is_empty() {
+                            println!("      inputs: {}", t.inputs.join(", "));
+                        }
+                        if !t.command.is_empty() {
+                            println!("      command: {}", t.command.join(" "));
+                        }
                         if !t.include_directories.is_empty() {
                             println!("      includes: {}", t.include_directories.join(", "));
                         }
