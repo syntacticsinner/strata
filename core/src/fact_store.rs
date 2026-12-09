@@ -568,12 +568,22 @@ pub struct FactQuery {
     /// Restrict to analysis facts whose normalized `function` column
     /// equals this value.
     pub function: Option<String>,
-    /// Restrict to `symbol` facts whose normalized `name` column
-    /// equals this value (roadmap 2.3).
+    /// Restrict to named-entity facts (`symbol`, `build_target`,
+    /// `language_version`, `dependency_version`) whose normalized
+    /// `name` column equals this value (roadmap 2.3).
     pub name: Option<String>,
     /// Restrict to `concept_classification`/`concept_override` facts
     /// whose normalized `concept` column equals this value.
     pub concept: Option<String>,
+    /// Restrict to `import` facts whose normalized `module` column
+    /// equals this value (roadmap 2.3).
+    pub module: Option<String>,
+    /// Restrict to `dependency_version` facts whose normalized
+    /// `ecosystem` column equals this value (roadmap 2.3).
+    pub ecosystem: Option<String>,
+    /// Restrict to `diagnostic` facts whose normalized `diag_kind`
+    /// column equals this value (roadmap 2.3).
+    pub diag_kind: Option<String>,
     /// Restrict to facts extracted under this variant (canonical
     /// matching: untagged rows match only the agnostic variant).
     pub variant: Option<Variant>,
@@ -629,27 +639,59 @@ fn function_column(data: &str) -> Option<String> {
     value["function"].as_str().map(str::to_string)
 }
 
-/// Extract the normalized `name`/`concept` index columns from a fact's
-/// JSON payload (roadmap 2.3). `name` is populated for `symbol` facts;
-/// `concept` for `concept_classification` and `concept_override`
-/// facts. Returns `(name, concept)` — `(None, None)` for other types
-/// and malformed payloads.
-fn index_columns(fact_type: &str, data: &str) -> (Option<String>, Option<String>) {
+/// Normalized lookup columns extracted from a fact's JSON payload
+/// (roadmap 2.3). `name` is populated for named entity facts
+/// (`symbol`, `build_target`, `language_version`, `dependency_version`);
+/// `concept` for `concept_classification`/`concept_override` facts;
+/// `module` for `import` facts; `ecosystem` for `dependency_version`
+/// facts; and `diag_kind` for `diagnostic` facts. Fields are `None`
+/// for other types and malformed payloads.
+#[derive(Debug, Default)]
+struct IndexColumns {
+    name: Option<String>,
+    concept: Option<String>,
+    module: Option<String>,
+    ecosystem: Option<String>,
+    diag_kind: Option<String>,
+}
+
+fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
     let value: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
-        Err(_) => return (None, None),
+        Err(_) => return IndexColumns::default(),
     };
-    let name = if fact_type == "symbol" {
-        value["name"].as_str().map(str::to_string)
-    } else {
-        None
+    let str_field = |key: &str| value[key].as_str().map(str::to_string);
+    let name = match fact_type {
+        "symbol" | "build_target" | "language_version" | "dependency_version" => str_field("name"),
+        _ => None,
     };
     let concept = if matches!(fact_type, "concept_classification" | "concept_override") {
-        value["concept"].as_str().map(str::to_string)
+        str_field("concept")
     } else {
         None
     };
-    (name, concept)
+    let module = if fact_type == "import" {
+        str_field("module")
+    } else {
+        None
+    };
+    let ecosystem = if fact_type == "dependency_version" {
+        str_field("ecosystem")
+    } else {
+        None
+    };
+    let diag_kind = if fact_type == "diagnostic" {
+        str_field("kind")
+    } else {
+        None
+    };
+    IndexColumns {
+        name,
+        concept,
+        module,
+        ecosystem,
+        diag_kind,
+    }
 }
 
 /// Column names of the `facts` table.
@@ -683,6 +725,7 @@ const MIGRATIONS: &[Migration] = &[
     add_function_column,
     create_search_fts,
     add_name_concept_columns,
+    add_lookup_columns,
 ];
 
 /// Migrate stores created before the variant column existed.
@@ -760,7 +803,7 @@ fn add_function_column(conn: &Connection) -> SqliteResult<()> {
 
 /// Migrate stores created before the `name`/`concept` index columns
 /// existed, then backfill them from the JSON payloads (roadmap 2.3:
-/// symbol-name and concept-classification lookups).
+/// named-entity and concept-classification lookups).
 fn add_name_concept_columns(conn: &Connection) -> SqliteResult<()> {
     let columns = fact_columns(conn)?;
     if columns.iter().any(|c| c == "name") {
@@ -779,10 +822,42 @@ fn add_name_concept_columns(conn: &Connection) -> SqliteResult<()> {
         })?
         .collect::<SqliteResult<Vec<_>>>()?;
     for (id, fact_type, data) in rows {
-        let (name, concept) = index_columns(&fact_type, &data);
+        let cols = index_columns(&fact_type, &data);
         conn.execute(
             "UPDATE facts SET name = ?2, concept = ?3 WHERE id = ?1",
-            params![id, name, concept],
+            params![id, cols.name, cols.concept],
+        )?;
+    }
+    Ok(())
+}
+
+/// Migrate stores created before the `module`/`ecosystem`/`diag_kind`
+/// lookup columns existed (roadmap 2.3: import-module, dependency
+/// ecosystem, and diagnostic-kind queries), then backfill them — and
+/// `name` for the fact families that gained name indexing
+/// (`build_target`, `language_version`, `dependency_version`) — from
+/// the JSON payloads.
+fn add_lookup_columns(conn: &Connection) -> SqliteResult<()> {
+    for column in ["module", "ecosystem", "diag_kind"] {
+        add_column_if_missing(conn, column, "TEXT")?;
+    }
+    let mut stmt = conn.prepare("SELECT id, fact_type, data FROM facts")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<SqliteResult<Vec<_>>>()?;
+    for (id, fact_type, data) in rows {
+        let cols = index_columns(&fact_type, &data);
+        // `name` fills only NULLs so symbol rows keep their value and
+        // the migration stays idempotent on re-run.
+        conn.execute(
+            "UPDATE facts SET module = ?2, ecosystem = ?3, diag_kind = ?4, name = COALESCE(name, ?5) WHERE id = ?1",
+            params![id, cols.module, cols.ecosystem, cols.diag_kind, cols.name],
         )?;
     }
     Ok(())
@@ -837,6 +912,9 @@ impl FactStore {
                 function TEXT,
                 name TEXT,
                 concept TEXT,
+                module TEXT,
+                ecosystem TEXT,
+                diag_kind TEXT,
                 created_at INTEGER NOT NULL
             )",
             [],
@@ -883,12 +961,25 @@ impl FactStore {
             "CREATE INDEX IF NOT EXISTS idx_variant ON facts(variant)",
             [],
         )?;
-        // Backs symbol-name and concept-classification lookups
+        // Backs named-entity and concept-classification lookups
         // (FactQuery::name / FactQuery::concept; roadmap 2.3).
         self.conn
             .execute("CREATE INDEX IF NOT EXISTS idx_name ON facts(name)", [])?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_concept ON facts(concept)",
+            [],
+        )?;
+        // Backs import-module, dependency-ecosystem, and
+        // diagnostic-kind lookups (FactQuery::module/::ecosystem/
+        // ::diag_kind; roadmap 2.3).
+        self.conn
+            .execute("CREATE INDEX IF NOT EXISTS idx_module ON facts(module)", [])?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ecosystem ON facts(ecosystem)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_diag_kind ON facts(diag_kind)",
             [],
         )?;
         Ok(())
@@ -1359,7 +1450,7 @@ impl FactStore {
             (None, None)
         };
         let function = function_column(&data);
-        let (name, concept) = index_columns(fact_type, &data);
+        let idx = index_columns(fact_type, &data);
         let derived_from_json = serde_json::to_string(&provenance.derived_from).unwrap_or_default();
         // Stamp the producing strata version when the producer did not
         // supply one (evidence envelope `producer_version`).
@@ -1369,8 +1460,8 @@ impl FactStore {
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
         self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, module, ecosystem, diag_kind, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 fact_type,
                 data,
@@ -1382,8 +1473,11 @@ impl FactStore {
                 caller,
                 callee,
                 function,
-                name,
-                concept,
+                idx.name,
+                idx.concept,
+                idx.module,
+                idx.ecosystem,
+                idx.diag_kind,
                 created_at,
                 provenance.certainty.as_str(),
                 producer_version,
@@ -1548,6 +1642,18 @@ impl FactStore {
             sql.push_str(" AND concept = ?");
             params.push(Box::new(c.clone()));
         }
+        if let Some(m) = &query.module {
+            sql.push_str(" AND module = ?");
+            params.push(Box::new(m.clone()));
+        }
+        if let Some(e) = &query.ecosystem {
+            sql.push_str(" AND ecosystem = ?");
+            params.push(Box::new(e.clone()));
+        }
+        if let Some(k) = &query.diag_kind {
+            sql.push_str(" AND diag_kind = ?");
+            params.push(Box::new(k.clone()));
+        }
         if let Some(v) = &query.variant {
             // NULL-variant rows (pre-variant stores) match only the
             // agnostic variant, mirroring query_fact_rows.
@@ -1661,12 +1767,12 @@ impl FactStore {
                 (None, None)
             };
             let function = function_column(&fact.data);
-            let (name, concept) = index_columns(&fact.fact_type, &fact.data);
+            let idx = index_columns(&fact.fact_type, &fact.data);
             let derived_from_json =
                 serde_json::to_string(&fact.provenance.derived_from).unwrap_or_default();
             self.conn.execute(
-                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, module, ecosystem, diag_kind, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     fact.fact_type,
                     fact.data,
@@ -1678,8 +1784,11 @@ impl FactStore {
                     caller,
                     callee,
                     function,
-                    name,
-                    concept,
+                    idx.name,
+                    idx.concept,
+                    idx.module,
+                    idx.ecosystem,
+                    idx.diag_kind,
                     created_at,
                     fact.provenance.certainty.as_str(),
                     fact.provenance.producer_version,
@@ -3979,6 +4088,32 @@ mod tests {
                 .to_string()],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('import', ?1, 'src/lib.rs', 'entities', NULL, '[]', '{}', 0)",
+                params![serde_json::json!({
+                    "file_path": "src/lib.rs",
+                    "module": "std::fmt",
+                    "names": ["Debug"],
+                    "level": 0,
+                    "wildcard": false,
+                    "position": { "row": 0, "col": 0 }
+                })
+                .to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, created_at)
+                 VALUES ('dependency_version', ?1, 'Cargo.lock', 'versions', NULL, '[]', '{}', 0)",
+                params![serde_json::json!({
+                    "name": "serde",
+                    "version": "1.0.0",
+                    "ecosystem": "cargo",
+                    "source_file": "Cargo.lock"
+                })
+                .to_string()],
+            )
+            .unwrap();
         }
 
         let store = FactStore::open(&path).unwrap();
@@ -4002,7 +4137,174 @@ mod tests {
                 .len(),
             1
         );
+        // The module/ecosystem/diag_kind migration backfills the new
+        // lookup columns (and `name` for version facts) on open.
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    module: Some("std::fmt".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    ecosystem: Some("cargo".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_exported(&FactQuery {
+                    name: Some("serde".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn lookup_columns_cover_import_version_build_and_diagnostic_facts() {
+        // Roadmap 2.3: normalized lookup columns beyond symbol/concept —
+        // import module, dependency ecosystem, diagnostic kind, and
+        // name indexing for build targets and version facts.
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "test".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::Import {
+                file_path: "src/lib.rs".to_string(),
+                module: "std::fmt".to_string(),
+                alias: None,
+                names: vec!["Debug".to_string()],
+                level: 0,
+                wildcard: false,
+                row: 0,
+                col: 0,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Import {
+                file_path: "src/lib.rs".to_string(),
+                module: "serde".to_string(),
+                alias: None,
+                names: vec!["Serialize".to_string()],
+                level: 0,
+                wildcard: false,
+                row: 1,
+                col: 0,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::DependencyVersion {
+                name: "serde".to_string(),
+                version: "1.0.0".to_string(),
+                ecosystem: "cargo".to_string(),
+                source_file: "Cargo.lock".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::LanguageVersion {
+                name: "rust".to_string(),
+                version: "1.85".to_string(),
+                kind: "language".to_string(),
+                source_file: "Cargo.toml".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::BuildTarget {
+                name: "build".to_string(),
+                makefile: "Makefile".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Diagnostic {
+                diagnostic: crate::diagnostics::Diagnostic::new(
+                    crate::diagnostics::DiagnosticKind::ParseError,
+                    crate::diagnostics::Severity::Error,
+                    "unexpected token",
+                    "src/lib.rs",
+                    3,
+                    4,
+                    "test",
+                ),
+                provenance,
+            })
+            .unwrap();
+
+        let count = |q: FactQuery| store.query_exported(&q).unwrap().len();
+        assert_eq!(
+            count(FactQuery {
+                module: Some("std::fmt".to_string()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            count(FactQuery {
+                fact_type: Some("import".to_string()),
+                module: Some("serde".to_string()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            count(FactQuery {
+                ecosystem: Some("cargo".to_string()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            count(FactQuery {
+                diag_kind: Some("parse_error".to_string()),
+                ..Default::default()
+            }),
+            1
+        );
+        // `name` now indexes build targets and version facts too.
+        for (name, fact_type) in [
+            ("serde", "dependency_version"),
+            ("rust", "language_version"),
+            ("build", "build_target"),
+        ] {
+            let rows = store
+                .query_exported(&FactQuery {
+                    name: Some(name.to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 1, "name={name}");
+            assert_eq!(rows[0].fact_type, fact_type);
+        }
+        // Filters combine with AND semantics.
+        assert_eq!(
+            count(FactQuery {
+                name: Some("serde".to_string()),
+                ecosystem: Some("npm".to_string()),
+                ..Default::default()
+            }),
+            0
+        );
     }
 
     #[test]
