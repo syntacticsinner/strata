@@ -28,11 +28,13 @@
 //!   time; nested conditionals and unclosed `if`s are handled
 //!   (unclosed runs to EOF).
 //!
+//! - Order-only prerequisites (`target: normal | order-only`) are
+//!   recorded separately on [`BuildTarget::order_only_prerequisites`].
+//!
 //! Deliberately unsupported (rejected with an error or ignored):
-//! pattern rules (`%`), order-only prerequisites (`|`),
-//! target-specific variables, and `$(shell ...)`/`$(wildcard ...)`
-//! functions. Recipes are stored raw; only prerequisites are
-//! expanded.
+//! pattern rules (`%`), target-specific variables, and
+//! `$(shell ...)`/`$(wildcard ...)` functions. Recipes are stored
+//! raw; only prerequisites are expanded.
 
 pub mod cargo;
 pub mod cmake;
@@ -76,6 +78,10 @@ pub struct BuildTarget {
     pub name: String,
     /// Raw prerequisite strings; expand via [`BuildModel::expand`].
     pub prerequisites: Vec<String>,
+    /// Order-only prerequisites (after `|` in the rule): needed for
+    /// the build to proceed but changes do not trigger a rebuild.
+    /// Raw strings like `prerequisites`.
+    pub order_only_prerequisites: Vec<String>,
     /// Recipe lines with leading tabs stripped; stored unexpanded.
     pub recipe: Vec<String>,
     pub phony: bool,
@@ -231,7 +237,7 @@ impl MakefileParser {
                 continue;
             }
 
-            if let Some((targets, prereqs)) = parse_rule(line) {
+            if let Some((targets, prereqs, order_only)) = parse_rule(line) {
                 // GNU Make expands variable references in target names at parse
                 // time, so `$(GEN_FILE): ...` defines a target named by the
                 // variable's value.
@@ -251,6 +257,12 @@ impl MakefileParser {
                         })
                         .prerequisites
                         .extend(prereqs.iter().cloned());
+                    self.model
+                        .targets
+                        .get_mut(name)
+                        .expect("target exists")
+                        .order_only_prerequisites
+                        .extend(order_only.iter().cloned());
                 }
                 self.current_targets = names;
                 idx += 1;
@@ -872,9 +884,10 @@ fn apply_variable(vars: &mut BTreeMap<String, Variable>, var: Variable) {
     }
 }
 
-/// Parse a `target: prereqs` rule. Returns target names and raw prereq
-/// strings. Returns `None` for non-rule lines.
-fn parse_rule(line: &str) -> Option<(Vec<String>, Vec<String>)> {
+/// Parse a `target: prereqs | order-only` rule. Returns target names,
+/// raw prereq strings, and raw order-only prereq strings. Returns
+/// `None` for non-rule lines.
+fn parse_rule(line: &str) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
     let colon = line.find(':')?;
     let targets = line[..colon].trim();
     // Other dot-targets (.DELETE_ON_ERROR, etc.) are special rules we don't
@@ -882,8 +895,14 @@ fn parse_rule(line: &str) -> Option<(Vec<String>, Vec<String>)> {
     if targets.is_empty() || targets.split_whitespace().any(|t| t.starts_with('.')) {
         return None;
     }
-    let prereqs = line[colon + 1..]
-        .split('|')
+    let mut parts = line[colon + 1..].splitn(2, '|');
+    let prereqs = parts
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let order_only = parts
         .next()
         .unwrap_or("")
         .split_whitespace()
@@ -892,6 +911,7 @@ fn parse_rule(line: &str) -> Option<(Vec<String>, Vec<String>)> {
     Some((
         targets.split_whitespace().map(str::to_string).collect(),
         prereqs,
+        order_only,
     ))
 }
 
@@ -1015,6 +1035,14 @@ mod tests {
         );
         assert_eq!(m.targets["all"].prerequisites, vec!["dbg"]);
         assert_eq!(m.targets["all"].recipe, vec!["@echo dbg"]);
+    }
+
+    #[test]
+    fn order_only_prerequisites() {
+        let m = parse("all: app | $(BUILD_DIR)\n\t@echo ok\n");
+        let t = &m.targets["all"];
+        assert_eq!(t.prerequisites, vec!["app"]);
+        assert_eq!(t.order_only_prerequisites, vec!["$(BUILD_DIR)"]);
     }
 
     #[test]
