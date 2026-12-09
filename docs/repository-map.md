@@ -406,3 +406,4 @@ Update this document when:
 2026-12-06 (Rust cfg-derived data-flow variants: `core::cfgexpr`, `Variant::merge`, `RustFile::cfg_predicates_for`, `rust::cfg::function_graphs_with_variants`)
 2026-12-09 (compile-command-driven C/C++ preprocessor variants: `compile_commands::find_for_file`/`CompileEntry::defined_macros`, `c::preproc::variant_for_source_with_defines`, `variant_for_with_defines`, `function_graphs_with_defines`, `strata dataflow` define-aware variant tagging)
 2026-12-09 (compile-command defines for C/C++ call edges: `CProject`/`CppProject::call_graph_with_defines`, `cli::calls::compile_defines`, call-graph cache fingerprinting of compile_commands.json)
+2026-12-09 (compile-command defines for concept entity variants: `cli::concepts::entity_variants` resolves C/C++ functions against `compile_commands::find_for_file` defines)

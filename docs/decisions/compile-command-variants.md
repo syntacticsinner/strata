@@ -44,6 +44,10 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   per-file macro-set map, `cli::calls` resolves each loaded file's
   `compile_commands.json` entry, and the call-graph `--cache` key
   fingerprints every discoverable database under the project roots.
+- Concept classification entity variants (`cli::concepts::
+  entity_variants`) resolve C/C++ function entities against the file's
+  compile-command defines the same way, so `concept_classification`
+  facts drop satisfied preprocessor atoms.
 - When a database entry applies, fact provenance records an assumption
   naming the database path; the first matching entry wins when several
   translation units share a file.
@@ -54,9 +58,9 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   replacement value (`-DX=0` still satisfies `#if X`) — consistent with
   the existing bare-identifier≈`defined(X)` approximation.
 - `-D` values are not modeled beyond definedness; `-U` removes the name.
-- Only `strata dataflow` and `strata calls` consume defines; `strata
-  entities`, concept-classification evidence, and include-dir-driven
-  `#include` resolution remain future work.
+- Only `strata dataflow`, `strata calls`, and concept-classification
+  entity variants consume defines; `strata entities` fact tagging and
+  include-dir-driven `#include` resolution remain future work.
 - System headers (`<...>`) are still never resolved; compile-command
   `include_dirs` are recorded but unused here.
 
