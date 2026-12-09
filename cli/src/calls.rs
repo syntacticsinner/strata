@@ -7,7 +7,9 @@
 //! loads the module containing the file via
 //! `strata_frontends::go_project::GoProject`. For `.c`/`.h` paths, loads
 //! the link cluster and include closure via
-//! `strata_frontends::c_project::CProject`. For `.js`/`.jsx`/`.mjs`/`.cjs`
+//! `strata_frontends::c_project::CProject`. For C++ paths, loads the
+//! link cluster and include closure via
+//! `strata_frontends::cpp_project::CppProject`. For `.js`/`.jsx`/`.mjs`/`.cjs`
 //! paths, loads the module tree via `strata_frontends::js_project::JsProject`.
 //! Prints edges,
 //! optionally stores them as `call_edge` facts, and supports
@@ -21,6 +23,7 @@ use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
+use strata_frontends::cpp_project::CppProject;
 use strata_frontends::go_project::GoProject;
 use strata_frontends::js_project::{JsProject, TsProject};
 use strata_frontends::project::RustProject;
@@ -64,6 +67,17 @@ pub const C_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "quoted includes resolve relative to the including file, its ancestors, and ancestor include/ dirs",
     "angle-bracket system includes, #include_next, and preprocessor conditionals are not modeled",
     "receiver/field calls (s.f(), p->f()) and function pointers are unresolved",
+    "linkage is not modeled: static functions may resolve across translation units; ambiguous names stay unresolved",
+];
+
+/// Assumptions attached to stored C++ call-edge facts.
+pub const CPP_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
+    "syntax-directed resolution, not type-checked",
+    "the entry directory's .cpp/.cc/.cxx files form one link cluster; quoted includes add headers",
+    "function identity is the ::-joined qualified name (container::name); bare callees match leaf names only in visible scopes (global or caller-container prefixes)",
+    "quoted includes resolve relative to the including file, its ancestors, and ancestor include/ dirs",
+    "angle-bracket system includes, #include_next, and preprocessor conditionals are not modeled",
+    "receiver/field calls (s.f(), p->f()), using-directives, ADL, and function pointers are unresolved",
     "linkage is not modeled: static functions may resolve across translation units; ambiguous names stay unresolved",
 ];
 
@@ -117,6 +131,10 @@ pub fn call_graph_cache_key(path: &Path) -> String {
             (vec![root], &["go"])
         }
         "c" | "h" => (c_project_roots(&parent), &["c", "h"]),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => (
+            c_project_roots(&parent),
+            &["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        ),
         "js" | "jsx" | "mjs" | "cjs" => (vec![parent], &["js", "jsx", "mjs", "cjs"]),
         "ts" | "tsx" | "mts" | "cts" => (vec![parent], &["ts", "tsx", "mts", "cts"]),
         _ => {
@@ -176,6 +194,9 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
         Some("py") => PythonProject::load(root).map(|p| p.call_graph()),
         Some("go") => GoProject::load(root).map(|p| p.call_graph()),
         Some("c") | Some("h") => CProject::load(root).map(|p| p.call_graph()),
+        Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+            CppProject::load(root).map(|p| p.call_graph())
+        }
         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
             JsProject::load(root).map(|p| p.call_graph())
         }
