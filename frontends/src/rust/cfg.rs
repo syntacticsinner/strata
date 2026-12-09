@@ -1600,6 +1600,13 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             return;
         }
         k if k.contains("comment") => return,
+        _ if token_tree_keyword_use(&node, source) => {
+            out.push(VariableUse {
+                variable: node_text(&node, source).to_string(),
+                pos: pos_of(&node),
+            });
+            return;
+        }
         _ => {}
     }
 
@@ -1607,6 +1614,55 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     for child in node.children(&mut cursor) {
         collect_uses(child, source, out);
     }
+}
+
+/// Whether an anonymous token inside a macro `token_tree` spells a
+/// valid identifier. Tree-sitter emits edition keywords (`gen`,
+/// `async`, `await`, `union`, ...) as anonymous tokens there even
+/// though pre-reservation editions allow them as variable names, so
+/// `let gen = ...; assert!(gen(..))` would otherwise lose the use.
+/// Path heads/non-heads and macro names (`foo!`) follow the same
+/// rules as [`is_variable_use`].
+fn token_tree_keyword_use(node: &Node, source: &str) -> bool {
+    if node.is_named() {
+        return false;
+    }
+    let mut in_tt = false;
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "token_tree" => {
+                in_tt = true;
+                break;
+            }
+            "macro_invocation" | "source_file" => break,
+            _ => cur = n.parent(),
+        }
+    }
+    if !in_tt {
+        return false;
+    }
+    let text = node_text(node, source);
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !is_ident_start(bytes[0]) || !bytes.iter().all(|b| is_ident_continue(*b))
+    {
+        return false;
+    }
+    if matches!(text, "crate" | "super" | "Self" | "_") {
+        return false;
+    }
+    if let Some(prev) = node.prev_sibling() {
+        if node_text(&prev, source) == "::" {
+            return false;
+        }
+    }
+    if let Some(next) = node.next_sibling() {
+        let t = node_text(&next, source);
+        if t == "!" || (t == "::" && text == "self") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Collect compound-expression uses from an expression subtree.
@@ -2782,6 +2838,36 @@ fn f(x: Fact, y: Opt) {
         }
         assert!(!uses.contains(&"CallEdge"), "uses: {uses:?}");
         assert!(!uses.contains(&"Function"), "uses: {uses:?}");
+    }
+
+    #[test]
+    fn macro_token_tree_keyword_names_count_as_uses() {
+        // `gen` is a reserved keyword in edition 2024, so tree-sitter
+        // emits it as an anonymous token inside macro token trees even
+        // though earlier editions allow it as a variable name.
+        let src = r#"
+fn f() {
+    let gen = || 1;
+    assert!(gen() > 0);
+    let v = vec![gen()];
+    m!(gen!(x), plain(y));
+    let _ = (v, y);
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let uses: Vec<&str> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        assert!(uses.contains(&"gen"), "uses: {uses:?}");
+        assert!(uses.contains(&"plain"), "uses: {uses:?}");
+        assert!(uses.contains(&"y"), "uses: {uses:?}");
+        // `x` is the inner macro's argument — still a use.
+        assert!(uses.contains(&"x"), "uses: {uses:?}");
     }
 
     #[test]
