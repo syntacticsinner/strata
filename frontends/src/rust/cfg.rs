@@ -1539,15 +1539,17 @@ fn is_item_or_comment(kind: &str) -> bool {
 
 /// Collect variable-use positions from an expression subtree.
 ///
-/// Counts `identifier`, `self`, and `shorthand_field_identifier` nodes,
-/// excluding non-head path segments (`b` in `a::b`), field names, macro
-/// names, and type positions; path heads count as uses. Closure/async
+/// Counts `identifier`, `self`, `shorthand_field_identifier`, and
+/// `type_identifier` nodes (type positions and struct-literal names
+/// count as uses for import tracking), excluding non-head path
+/// segments (`b` in `a::b`), field names, and macro names; path heads
+/// count as uses. Closure/async
 /// interiors are not traversed; instead their free variables are emitted
 /// as capture uses via [`closure_capture_uses`]. Nested items remain
 /// skipped.
 fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     match node.kind() {
-        "identifier" | "self" | "shorthand_field_identifier" => {
+        "identifier" | "self" | "shorthand_field_identifier" | "type_identifier" => {
             if is_variable_use(&node, source) {
                 out.push(VariableUse {
                     variable: node_text(&node, source).to_string(),
