@@ -30,9 +30,12 @@
 //!   parameters are entry definitions, `:=` targets bind in the
 //!   lambda's own scope, and the single-expression body contributes
 //!   uses and walrus definitions (captured variables are uses
-//!   without definitions). Nested `def` bodies are not
-//!   analyzed as part of the enclosing function (each `def` still
-//!   gets its own graph); identifiers inside them are not uses.
+//!   without definitions). Free variables used inside a lambda also
+//!   count as uses of the enclosing function (computed from the
+//!   lambda graph's reaching definitions). Nested `def` bodies are
+//!   not analyzed as part of the enclosing function (each `def`
+//!   still gets its own graph); identifiers inside them are not
+//!   uses.
 //!   `class` bodies contribute uses evaluated at class-creation
 //!   time: the class name binds a local definition, base-class and
 //!   keyword header arguments plus each top-level body statement's
@@ -63,8 +66,8 @@
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
-    SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr,
+    ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use tree_sitter::{Node, Tree};
 
@@ -73,7 +76,7 @@ use super::{node_text, PythonFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
-    "lambda bodies lower to separate <lambda@LINE:COL> graphs; nested def bodies lower to their own graphs (skipped within the enclosing function's CFG); def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
+    "lambda bodies lower to separate <lambda@LINE:COL> graphs whose free variables count as uses of the enclosing function; nested def bodies lower to their own graphs (skipped within the enclosing function's CFG); def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
     "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "comprehension loop targets are not definitions",
@@ -1423,7 +1426,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
 
     fn uses_of(&self, node: Node) -> Vec<VariableUse> {
         let mut out = Vec::new();
-        collect_uses(node, self.source, &mut out);
+        collect_uses(node, self.source, self.tree, &mut out);
         out
     }
 
@@ -1523,8 +1526,10 @@ fn collect_walrus(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) 
 /// Counts `identifier`/`keyword_identifier` nodes, excluding attribute
 /// names, keyword-argument names, walrus targets, `as` aliases,
 /// comprehension loop targets, dotted-name tail segments, and the
-/// interiors of lambdas and nested scopes.
-fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+/// interiors of nested defs/classes. Lambda interiors contribute
+/// their free variables as capture uses via
+/// [`lambda_capture_uses`].
+fn collect_uses(node: Node, source: &str, tree: &Tree, out: &mut Vec<VariableUse>) {
     match node.kind() {
         "identifier" | "keyword_identifier" => {
             out.push(VariableUse {
@@ -1536,14 +1541,14 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
         "attribute" => {
             // `a.b`: only the object is a use; `b` is a field name.
             if let Some(obj) = node.child_by_field_name("object") {
-                collect_uses(obj, source, out);
+                collect_uses(obj, source, tree, out);
             }
             return;
         }
         "named_expression" => {
             // `x := e`: the target is a definition, not a use.
             if let Some(value) = node.child_by_field_name("value") {
-                collect_uses(value, source, out);
+                collect_uses(value, source, tree, out);
             }
             return;
         }
@@ -1557,13 +1562,13 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
                 if Some(child) == left {
                     continue;
                 }
-                collect_uses(child, source, out);
+                collect_uses(child, source, tree, out);
             }
             return;
         }
         "keyword_argument" => {
             if let Some(value) = node.child_by_field_name("value") {
-                collect_uses(value, source, out);
+                collect_uses(value, source, tree, out);
             }
             return;
         }
@@ -1572,22 +1577,40 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             // plausible variable use.
             let mut cursor = node.walk();
             if let Some(first) = node.named_children(&mut cursor).next() {
-                collect_uses(first, source, out);
+                collect_uses(first, source, tree, out);
             }
             return;
         }
-        "lambda"
-        | "function_definition"
-        | "class_definition"
-        | "decorated_definition"
-        | "comment" => return,
+        "lambda" => {
+            out.extend(lambda_capture_uses(node, source, tree));
+            return;
+        }
+        "function_definition" | "class_definition" | "decorated_definition" | "comment" => return,
         _ => {}
     }
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_uses(child, source, out);
+        collect_uses(child, source, tree, out);
     }
+}
+
+/// Variables a `lambda` body reads from the enclosing scope: uses in
+/// the lambda's own graph with no reaching definition inside it
+/// (parameters and walrus targets are local to the lambda). Mirrors
+/// the Rust closure-capture rule in `rust::cfg`.
+fn lambda_capture_uses(lambda: Node, source: &str, tree: &Tree) -> Vec<VariableUse> {
+    let graph = build_lambda(source, lambda, tree);
+    let mut seen = std::collections::HashSet::new();
+    reaching_definitions(&graph)
+        .into_iter()
+        .filter(|r| r.reaching.is_empty())
+        .filter(|r| seen.insert(r.variable.clone()))
+        .map(|r| VariableUse {
+            variable: r.variable,
+            pos: r.use_pos,
+        })
+        .collect()
 }
 
 /// Summarize an assignment right-hand side for constant propagation:
@@ -2248,9 +2271,12 @@ def f(x):
         for v in ["x", "y", "z"] {
             assert!(uses.contains(&v), "missing use {v}: {uses:?}");
         }
-        // The lambda interior is not part of `f`: `z` is not a use of f.
+        // `z` is a free variable of the lambda: a use of `f` too.
+        // Parameters `x`/`y` have reaching defs inside the lambda and
+        // are not captures.
         let f_uses = all_uses(graph_for(&graphs, "f"));
-        assert!(!f_uses.contains(&"z"), "uses: {f_uses:?}");
+        assert!(f_uses.contains(&"z"), "uses: {f_uses:?}");
+        assert!(!f_uses.contains(&"x"), "uses: {f_uses:?}");
         assert!(f_uses.contains(&"g"));
     }
 
@@ -2261,9 +2287,14 @@ def f(x):
         assert_eq!(graphs.len(), 2);
         let names: std::collections::HashSet<_> = graphs.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names.len(), 2, "lambda names must be unique");
-        // `h` is a use of the inner lambda only.
-        let inner = graphs.iter().find(|g| all_uses(g).contains(&"h")).unwrap();
-        assert!(inner.name.starts_with("<lambda@"));
+        // `h` is a use of the inner lambda; being free there, it
+        // propagates to the outer lambda's captures as well.
+        let with_h: Vec<_> = graphs
+            .iter()
+            .filter(|g| all_uses(g).contains(&"h"))
+            .collect();
+        assert_eq!(with_h.len(), 2, "both lambdas should use h");
+        assert!(with_h.iter().all(|g| g.name.starts_with("<lambda@")));
     }
 
     #[test]
