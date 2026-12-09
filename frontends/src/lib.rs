@@ -17,3 +17,4 @@ pub mod project;
 pub mod python;
 pub mod python_project;
 pub mod rust;
+pub mod ts;

@@ -22,7 +22,7 @@ use strata_core::variant::Variant;
 use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go_project::GoProject;
-use strata_frontends::js_project::JsProject;
+use strata_frontends::js_project::{JsProject, TsProject};
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
 
@@ -67,6 +67,17 @@ pub const C_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "linkage is not modeled: static functions may resolve across translation units; ambiguous names stay unresolved",
 ];
 
+/// Assumptions attached to stored TypeScript call-edge facts.
+pub const TS_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
+    "syntax-directed resolution, not type-checked",
+    "the entry file's directory is the project root; the whole tree is one module namespace",
+    "bare specifiers (node_modules, package.json exports/imports) are not resolved",
+    "dynamic import() and export = assignments are not modeled",
+    "type-only imports/exports and interfaces contribute no call targets",
+    "calls on receivers other than this, classes, and imported namespaces are unresolved",
+    "constructor (new) calls are recorded but unresolved",
+];
+
 /// Assumptions attached to stored JavaScript call-edge facts.
 pub const JS_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "syntax-directed resolution, not type-checked",
@@ -107,6 +118,7 @@ pub fn call_graph_cache_key(path: &Path) -> String {
         }
         "c" | "h" => (c_project_roots(&parent), &["c", "h"]),
         "js" | "jsx" | "mjs" | "cjs" => (vec![parent], &["js", "jsx", "mjs", "cjs"]),
+        "ts" | "tsx" | "mts" | "cts" => (vec![parent], &["ts", "tsx", "mts", "cts"]),
         _ => {
             let root = path
                 .ancestors()
@@ -166,6 +178,9 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
         Some("c") | Some("h") => CProject::load(root).map(|p| p.call_graph()),
         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
             JsProject::load(root).map(|p| p.call_graph())
+        }
+        Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+            TsProject::load(root).map(|p| p.call_graph())
         }
         _ => RustProject::load(root).map(|p| p.call_graph()),
     }

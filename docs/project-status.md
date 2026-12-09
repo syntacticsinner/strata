@@ -1,12 +1,12 @@
 # Project Status
 
-Current state of the Strata repository as of 2026-12-08.
+Current state of the Strata repository as of 2026-12-09.
 
 ## Summary
 
 **Status:** Phase 1 vertical slice complete — all roadmap items 1.1–1.11 done. Phase 2 started:
 
-- Rust, Python, Go, C, and JavaScript frontends, call graphs for all five languages, data-flow analyses over Rust/Python/Go/C/JavaScript CFGs, Cargo.toml/CMakeLists.txt/meson.build/package.json/compile_commands.json parsing, lockfile dependency-version detection, language/toolchain version detection, fact export/import, the canonical cross-language semantic model, configuration variants, `strata.toml` project configuration, `[analysis] enabled` engine selection, and Go/C build-constraint variant tagging implemented
+- Rust, Python, Go, C, JavaScript, and TypeScript frontends, call graphs for all six languages, data-flow analyses over Rust/Python/Go/C/JavaScript CFGs, Cargo.toml/CMakeLists.txt/meson.build/package.json/compile_commands.json parsing, lockfile dependency-version detection, language/toolchain version detection, fact export/import, the canonical cross-language semantic model, configuration variants, `strata.toml` project configuration, `[analysis] enabled` engine selection, and Go/C build-constraint variant tagging implemented
 - First incremental-invalidation slice: `FactStore::delete_for_source` (all variants) plus variant-scoped `delete_for_source_and_variant` (used by `strata versions`) with replace-on-rerun fact storage for `strata dataflow`/`calls`/`versions`/`concepts --db`
 - Deeper CMake conditionals/`option()`/directory scopes, Cargo patch compatibility + unused-patch reporting, expression-aware constant propagation and available-expressions across all five languages, `strata calls --cache` project-graph caching, and a `function` fact index for analysis facts
 - First plugin-system slice: `core::plugin` out-of-process JSON-stdio plugin runtime (protocol v1, `plugin.toml` manifests, timeout + capability enforcement) with `strata plugin list`/`run` and an example Python plugin at `plugins/echo/`
@@ -20,10 +20,12 @@ Current state of the Strata repository as of 2026-12-08.
 - Phase 2F/F1: concept profiles now cover module and type-container entities (struct/enum/union/trait/class) with canonical `module:`/`class:` ids alongside file/function entities; per-entity variants extended to Go module/type entities
 - Phase 2E/E2 + 2D/D6: `strata entities <dir> [--db]` extracts canonical semantic entities per parsed file — `semantic_entity`/`symbol`/`import` facts with `EntityKey` ids and per-file replace-on-rerun; new `unused-variables` and `unreachable-blocks` data-flow analyses (`unused_variable`/`unreachable_block` facts) report never-read bindings (incl. parameters) and CFG blocks unreachable from entry; `ANALYSES` now also lists `available-expressions` so `dataflow.available-expressions` is configurable
 - Phase 2A contract/schema hardening: canonical snapshot-local entity identity (`core::entity::EntityKey` — `file:`/`module:`/`function:`/`class:` ids with disambiguators) now backs call edges, concept classifications, and semantic diff; the fact-store provenance envelope gained certainty/revision/source-kind/producer-version/derivation fields with `FACT_SCHEMA_VERSION` on exports; `SemanticFile` carries `SEMANTIC_SCHEMA_VERSION`; fact-store schema migrations run through a `PRAGMA user_version`-tracked registry (2E/E1); `strata.toml` `[concepts] paths` declares project-local concept definition directories (2F/F6)
+- Phase 2E/E2 structured fact queries: `FactStore::query_exported` filters stored rows (ExportedFact, verbatim payloads) by fact type, producer, function, source scope, variant, and limit; `strata facts <db> [--type T] [--producer P] [--function F] [--source PREFIX] [--variant JSON] [--limit N] [--json]`
+- Phase 2C TypeScript frontend (first slice): `frontends::ts` (`TsFile`, tree-sitter-typescript) implements Tier 1–2 over `.ts`/`.tsx`/`.mts`/`.cts` — symbols incl. TS-specific declarations (interfaces, enums, type aliases, namespaces), ESM/`require` imports and exports with `import type`/`export type` producing no bindings, and per-function call sites with TS expression wrappers (`x!`, `x as T`, `f<T>`) unwrapped; `js_project` generalized to `ModuleProject<F: ModuleFile>` shared by `JsProject`/`TsProject` so `strata calls` and concept call-evidence cover TypeScript projects (`ts-call-graph` producer); fixture at `tests/fixtures/ts-sample/`; TypeScript CFG lowering and type-aware resolution remain unmodeled
 
 The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation.
 The Phase 1 vertical slice is complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, data-flow analyses over Rust and Python CFGs (reaching definitions, liveness, dead-store detection, use-def chains), and an executable concept system are implemented.
-Phase 2 has added Rust, Python, Go, C, and JavaScript frontends, Rust+Python+Go+C+JavaScript call graphs and data-flow analyses, Cargo.toml, CMakeLists.txt, meson.build, package.json, and compile_commands.json parsing, language/toolchain version detection, fact export/import, the canonical language semantic model (`core::semantic_model`) that all frontends lower into, and a variant dimension tagging facts by configuration with exact and constraint-satisfaction queries (`core::variant`).
+Phase 2 has added Rust, Python, Go, C, JavaScript, and TypeScript frontends, Rust+Python+Go+C+JavaScript+TypeScript call graphs and Rust+Python+Go+C+JavaScript data-flow analyses, Cargo.toml, CMakeLists.txt, meson.build, package.json, and compile_commands.json parsing, language/toolchain version detection, fact export/import, the canonical language semantic model (`core::semantic_model`) that all frontends lower into, and a variant dimension tagging facts by configuration with exact and constraint-satisfaction queries (`core::variant`).
 Go `//go:build`/`// +build` constraints and C `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else` conditionals now tag `strata dataflow` facts via `frontends::go::build` and `frontends::c::preproc`, and Go call edges carry variants derived from merged endpoint file build variants (`CallEdge::variant`); Rust and C call edges likewise merge endpoint `#[cfg]`/preprocessor-conditional variants, and `concept_classification` facts carry per-entity variants (`cli::concepts::entity_variants`).
 All other technical direction remains in the proposed state, based on the accompanying technical blueprint.
 
@@ -280,8 +282,8 @@ See [`development/implementation-roadmap.md`](development/implementation-roadmap
 
 ## Evidence basis
 
-This status document is based on direct inspection of the Cargo workspace, CLI, core/frontend modules, fixtures, CI configuration, and documentation on 2026-12-08.
+This status document is based on direct inspection of the Cargo workspace, CLI, core/frontend modules, fixtures, CI configuration, and documentation on 2026-12-09.
 
 ## Last updated
 
-2026-12-08
+2026-12-09

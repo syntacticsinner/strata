@@ -535,6 +535,31 @@ pub struct ReachableEntity {
     pub depth: usize,
 }
 
+/// Filters for [`FactStore::query_exported`] (roadmap 2E storage/query:
+/// structured fact queries without reparsing source).
+///
+/// All fields are optional and combine with AND semantics. Results are
+/// returned as [`ExportedFact`] rows — verbatim payloads — so queries
+/// work for fact types this build cannot deserialize.
+#[derive(Debug, Clone, Default)]
+pub struct FactQuery {
+    /// Restrict to one fact type (e.g., `call_edge`).
+    pub fact_type: Option<String>,
+    /// Restrict to facts produced by this producer.
+    pub producer: Option<String>,
+    /// Restrict to analysis facts whose normalized `function` column
+    /// equals this value.
+    pub function: Option<String>,
+    /// Restrict to facts extracted under this variant (canonical
+    /// matching: untagged rows match only the agnostic variant).
+    pub variant: Option<Variant>,
+    /// Restrict to facts whose provenance `source` equals this path or
+    /// lies beneath it as a directory prefix.
+    pub source_prefix: Option<String>,
+    /// Maximum number of rows returned (insertion order).
+    pub limit: Option<usize>,
+}
+
 /// A fact row exported for portability (roadmap 2.6).
 ///
 /// Unlike [`Fact`], this preserves the stored JSON payload verbatim, so
@@ -1369,6 +1394,85 @@ impl FactStore {
         )?;
         let rows = stmt
             .query_map(params![query, limit as i64], |row| {
+                let derived_from: Option<String> = row.get(11)?;
+                Ok(ExportedFact {
+                    fact_type: row.get(0)?,
+                    data: row.get(1)?,
+                    variant: row.get(6)?,
+                    schema_version: row.get(12)?,
+                    provenance: Provenance::from_columns(
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        &row.get::<_, String>(5)?,
+                        row.get(10)?,
+                        row.get(9)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        derived_from.as_deref(),
+                    ),
+                })
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Structured fact query (roadmap 2E): returns stored rows as
+    /// [`ExportedFact`]s matching every filter in `query`, in insertion
+    /// order, capped by `query.limit`.
+    ///
+    /// Unlike [`FactStore::query_by_type`], this works for fact types
+    /// this build cannot deserialize and can filter on producer,
+    /// function, source scope, and variant without loading every row.
+    /// Variant matching mirrors [`FactStore::query_by_type_for_variant`]:
+    /// untagged (pre-variant) rows match only the agnostic variant.
+    pub fn query_exported(&self, query: &FactQuery) -> SqliteResult<Vec<ExportedFact>> {
+        let mut sql = String::from(
+            "SELECT fact_type, data, source, producer, configuration, assumptions, variant,
+                    certainty, producer_version, revision, source_kind, derived_from, schema_version
+             FROM facts WHERE 1 = 1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(t) = &query.fact_type {
+            sql.push_str(" AND fact_type = ?");
+            params.push(Box::new(t.clone()));
+        }
+        if let Some(p) = &query.producer {
+            sql.push_str(" AND producer = ?");
+            params.push(Box::new(p.clone()));
+        }
+        if let Some(f) = &query.function {
+            sql.push_str(" AND function = ?");
+            params.push(Box::new(f.clone()));
+        }
+        if let Some(v) = &query.variant {
+            // NULL-variant rows (pre-variant stores) match only the
+            // agnostic variant, mirroring query_fact_rows.
+            sql.push_str(" AND (variant = ? OR (variant IS NULL AND ? = ?))");
+            let canonical = v.to_canonical_string();
+            let agnostic = Variant::agnostic().to_canonical_string();
+            params.push(Box::new(canonical.clone()));
+            params.push(Box::new(canonical));
+            params.push(Box::new(agnostic));
+        }
+        if let Some(prefix) = &query.source_prefix {
+            let (source, pattern) = source_scope_params(prefix);
+            sql.push_str(" AND (source = ? OR source LIKE ? ESCAPE '\\')");
+            params.push(Box::new(source));
+            params.push(Box::new(pattern));
+        }
+        sql.push_str(" ORDER BY id");
+        if let Some(limit) = query.limit {
+            sql.push_str(" LIMIT ?");
+            params.push(Box::new(limit as i64));
+        }
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params
+            .iter()
+            .map(|p| p.as_ref() as &dyn rusqlite::ToSql)
+            .collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(param_refs.as_slice(), |row| {
                 let derived_from: Option<String> = row.get(11)?;
                 Ok(ExportedFact {
                     fact_type: row.get(0)?,
@@ -4162,5 +4266,95 @@ mod tests {
             .unwrap();
         assert_eq!(facts.len(), 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn query_exported_filters_by_type_producer_source_variant_and_limit() {
+        let store = temp_store();
+        let prov = |source: &str, producer: &str| Provenance {
+            source: source.to_string(),
+            producer: producer.to_string(),
+            ..Default::default()
+        };
+        let file_fact = |path: &str, language: &str, p: Provenance| Fact::File {
+            path: path.to_string(),
+            language: language.to_string(),
+            provenance: p,
+        };
+        store
+            .insert(&file_fact("src/a.rs", "Rust", prov("src/a.rs", "scan")))
+            .unwrap();
+        store
+            .insert(&file_fact("src/b.py", "Python", prov("src/b.py", "scan")))
+            .unwrap();
+        store
+            .insert_with_variant(
+                &file_fact("src/c.go", "Go", prov("src/c.go", "scan")),
+                &Variant::platform("linux"),
+            )
+            .unwrap();
+
+        // No filters returns everything in insertion order.
+        assert_eq!(
+            store.query_exported(&FactQuery::default()).unwrap().len(),
+            3
+        );
+
+        // fact_type + source_prefix (exact or directory prefix).
+        let rows = store
+            .query_exported(&FactQuery {
+                fact_type: Some("file".to_string()),
+                source_prefix: Some("src".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        let rows = store
+            .query_exported(&FactQuery {
+                source_prefix: Some("src/b.py".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provenance.source, "src/b.py");
+
+        // producer filter.
+        let rows = store
+            .query_exported(&FactQuery {
+                producer: Some("other".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(rows.is_empty());
+
+        // Variant filter: exact canonical match; agnostic filter matches
+        // only untagged rows.
+        let linux = Variant::platform("linux");
+        let rows = store
+            .query_exported(&FactQuery {
+                variant: Some(linux.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provenance.source, "src/c.go");
+        let rows = store
+            .query_exported(&FactQuery {
+                variant: Some(Variant::agnostic()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        // limit caps results.
+        let rows = store
+            .query_exported(&FactQuery {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].provenance.source, "src/a.rs");
+        assert_eq!(rows[1].provenance.source, "src/b.py");
     }
 }

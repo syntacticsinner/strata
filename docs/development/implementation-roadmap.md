@@ -270,7 +270,9 @@ After the vertical slice works for one project:
 - A JavaScript frontend (`frontends::js`, tree-sitter-javascript) now implements Tier 1–2 — function/arrow/`method_definition` symbols, ESM `import`/`export` (incl. `export ... from` re-exports and namespace/default bindings), `require()` bindings (`module.exports`/`exports.x` and dynamic `import()` unmodeled), comments, and per-function call sites — exposed via `strata symbols <file.js>`; fixture at `tests/fixtures/js-sample/`.
 - `js_project::JsProject` provides Tier 3-lite project resolution: the entry directory's `.js`/`.jsx`/`.mjs`/`.cjs` files (dot-dirs and `node_modules` skipped) form the project, ESM named/namespace/default and `require` imports resolve to same-project exports, and a call graph resolves identifier and member callees — exposed via `strata calls <file.js>` (`call_edge` facts, `js-call-graph` producer) with JavaScript call edges feeding concept-classification evidence.
 - `js::cfg` lowers function declarations/expressions, arrow functions, and methods to CFGs (`const`/`let`/`var`/`using` declarators and destructuring, assignments/op-assigns/`++`/`--`, `if`/`else`, all `for` forms, `while`/`do`, `switch` with fallthrough, `try`/`catch`/`finally`, labeled `break`/`continue`, `return`/`throw`; nested function-likes as separate graphs; `class` binds only its name; `&&`/`||`/`??`/ternary short-circuiting and `await`/`yield` unmodeled — see `JS_CFG_ASSUMPTIONS`), so all six shared data-flow analyses run on `.js`/`.jsx`/`.mjs`/`.cjs` via `strata dataflow`.
-- TypeScript syntax and Tier 4+ (types, build variants) for all languages remain.
+- A TypeScript frontend (`frontends::ts`, tree-sitter-typescript) now implements Tier 1–2 over `.ts`/`.tsx`/`.mts`/`.cts` — the same symbol/import/export/call-site surface as the JavaScript frontend plus TS-specific declarations (interfaces, enums, type aliases, namespaces) and expression-wrapper unwrapping (`x!`, `x as T`, `satisfies`, `f<T>` instantiation); `import type`/`export type` produce no call bindings — exposed via `strata symbols`; fixture at `tests/fixtures/ts-sample/`.
+- `js_project` is generalized to `ModuleProject<F: ModuleFile>` shared by `JsProject` and `TsProject`: TypeScript projects get the same Tier 3-lite resolution (relative-specifier module map, ESM/`require` bindings, `.js`-specifier → `.ts` file fallback, call graph) via `strata calls <file.ts>` (`call_edge` facts, `ts-call-graph` producer) with TypeScript call edges feeding concept-classification evidence.
+- TypeScript CFG lowering (data-flow analyses) and type-aware resolution, plus Tier 4+ (types, build variants) for all languages, remain.
 
 ### 2.2 More analysis engines
 - Add additional data-flow analyses
@@ -442,4 +444,4 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 
 ## Last updated
 
-2026-12-08
+2026-12-09

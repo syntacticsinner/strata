@@ -11,7 +11,7 @@ use strata_core::dataflow::{
     dead_stores, liveness, reaching_definitions, unreachable_blocks, unused_variables,
     use_def_chains,
 };
-use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
+use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Provenance};
 use strata_core::variant::Variant;
 use strata_core::{build, config, deps, plugin, scan, versions};
 use strata_frontends::c::cfg::{
@@ -31,7 +31,7 @@ use strata_frontends::python::cfg::{
     function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
 };
 use strata_frontends::rust::cfg::{function_graphs_with_variants, CFG_ASSUMPTIONS};
-use strata_frontends::{python::PythonFile, rust::RustFile};
+use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{calls, concepts, diff, entities, facts};
 
@@ -60,14 +60,14 @@ fn usage() -> ! {
         "                           detect dependency versions in lockfiles/requirements files"
     );
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
     );
-    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.js|file.ts> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity> [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
@@ -89,6 +89,9 @@ fn usage() -> ! {
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  search <facts.db> <query> [--limit N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
+    eprintln!("  facts <facts.db> [--type T] [--producer P] [--function F] [--source PREFIX]");
+    eprintln!("        [--variant JSON] [--limit N] [--json]");
+    eprintln!("                           structured fact query over stored facts (2E)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
     eprintln!(
@@ -1297,6 +1300,9 @@ fn main() -> ExitCode {
                 Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                     JsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
                 }
+                Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+                    TsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
                 _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
             match result {
@@ -2230,6 +2236,9 @@ fn main() -> ExitCode {
                             Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                                 ("js-call-graph", calls::JS_CALL_GRAPH_ASSUMPTIONS)
                             }
+                            Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+                                ("ts-call-graph", calls::TS_CALL_GRAPH_ASSUMPTIONS)
+                            }
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
                         if let Err(e) = calls::store_call_edges(
@@ -3008,6 +3017,97 @@ fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("error searching fact store {db}: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error opening fact store {db}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("facts") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut query = FactQuery::default();
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--type" => match args.next() {
+                        Some(v) => query.fact_type = Some(v),
+                        None => usage(),
+                    },
+                    "--producer" => match args.next() {
+                        Some(v) => query.producer = Some(v),
+                        None => usage(),
+                    },
+                    "--function" => match args.next() {
+                        Some(v) => query.function = Some(v),
+                        None => usage(),
+                    },
+                    "--source" => match args.next() {
+                        Some(v) => query.source_prefix = Some(v),
+                        None => usage(),
+                    },
+                    "--variant" => {
+                        match args.next().and_then(|s| Variant::from_canonical_string(&s)) {
+                            Some(v) => query.variant = Some(v),
+                            None => {
+                                eprintln!(
+                                "error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'"
+                            );
+                                return variant_arg_error();
+                            }
+                        }
+                    }
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => query.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            match FactStore::open(Path::new(&db)) {
+                Ok(store) => match store.query_exported(&query) {
+                    Ok(rows) => {
+                        if json {
+                            let values: Vec<serde_json::Value> =
+                                rows.iter().map(facts::exported_to_json).collect();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "db": db,
+                                    "count": rows.len(),
+                                    "facts": values,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        } else {
+                            println!("{} fact(s)", rows.len());
+                            for r in &rows {
+                                let snippet: String = r
+                                    .data
+                                    .chars()
+                                    .take(100)
+                                    .collect::<String>()
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                println!(
+                                    "  {:<24} {:<40} {:<28} {}",
+                                    r.fact_type,
+                                    r.provenance.source,
+                                    r.provenance.producer,
+                                    snippet
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error querying fact store {db}: {e}");
                         ExitCode::FAILURE
                     }
                 },

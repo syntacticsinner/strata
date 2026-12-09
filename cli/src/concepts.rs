@@ -37,10 +37,10 @@ use strata_frontends::callgraph::CallGraph;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
 use strata_frontends::js::JsFile;
-use strata_frontends::js_project::JsProject;
+use strata_frontends::js_project::{ModuleFile, ModuleProject};
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
-use strata_frontends::{python::PythonFile, rust::RustFile};
+use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 /// Parsed inputs shared by profile construction.
 pub struct ProjectContext {
@@ -308,11 +308,15 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
     out
 }
 
-/// Build call-graph evidence for JavaScript files. Each directory
-/// containing `.js`/`.jsx`/`.mjs`/`.cjs` files seeds one [`JsProject`]
-/// from a member file; nested directories get their own project in
-/// addition to any ancestor project that also reaches them.
-fn js_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+/// Build call-graph evidence for JavaScript/TypeScript files. Each
+/// directory containing files of `language` seeds one
+/// [`ModuleProject`] from a member file; nested directories get their
+/// own project in addition to any ancestor project that also reaches
+/// them.
+fn js_family_call_evidence<F: ModuleFile>(
+    ctx: &ProjectContext,
+    language: Language,
+) -> BTreeMap<(String, String), CallEvidence> {
     let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
     let Ok(repo_root) = ctx.repo.root.canonicalize() else {
         return out;
@@ -322,7 +326,7 @@ fn js_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvid
 
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for file in &ctx.repo.files {
-        if file.language == Language::JavaScript {
+        if file.language == language {
             if let Some(parent) = file.absolute_path.parent() {
                 dirs.insert(parent.to_path_buf());
             }
@@ -333,11 +337,11 @@ fn js_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvid
             .repo
             .files
             .iter()
-            .filter(|f| f.language == Language::JavaScript)
+            .filter(|f| f.language == language)
             .map(|f| f.absolute_path.clone())
             .find(|p| p.parent() == Some(dir.as_path()));
         let Some(entry) = entry else { continue };
-        let Ok(project) = JsProject::load(&entry) else {
+        let Ok(project) = ModuleProject::<F>::load(&entry) else {
             continue;
         };
         let graph = project.call_graph();
@@ -396,7 +400,14 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, js_call_evidence(ctx));
+    merge_call_evidence(
+        &mut call_evidence,
+        js_family_call_evidence::<JsFile>(ctx, Language::JavaScript),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        js_family_call_evidence::<strata_frontends::ts::TsFile>(ctx, Language::TypeScript),
+    );
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
@@ -593,6 +604,9 @@ pub(crate) fn semantic_file_and_diagnostics_for(
             .ok()
             .map(|f| (f.semantic_model(), f.diagnostics())),
         Language::JavaScript => JsFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::TypeScript => TsFile::parse(abs)
             .ok()
             .map(|f| (f.semantic_model(), f.diagnostics())),
         _ => None,

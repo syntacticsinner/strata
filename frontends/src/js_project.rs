@@ -35,11 +35,88 @@ use std::path::{Path, PathBuf};
 use strata_core::variant::Variant;
 
 use crate::callgraph::{CallEdge, CallGraph};
-use crate::js::JsFile;
-use crate::model::{Callee, SymbolKind};
+use crate::js::{JsExport, JsFile, JsRequire};
+use crate::model::{Callee, FunctionCalls, Import, Symbol, SymbolKind};
+use crate::ts::TsFile;
 
-/// File extensions discovered as JavaScript modules.
-const EXTS: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
+/// A parsed module file usable by [`ModuleProject`]: the JavaScript
+/// and TypeScript frontends both qualify (roadmap 2C).
+pub trait ModuleFile: Sized {
+    /// File extensions discovered as project modules.
+    const EXTS: &'static [&'static str];
+    /// Parse a file from disk.
+    fn parse_file(path: &Path) -> io::Result<Self>;
+    /// `import` statements only (no `export ... from` re-exports).
+    fn local_imports(&self) -> Vec<Import>;
+    /// All imports including `export ... from` re-exports.
+    fn imports(&self) -> Vec<Import>;
+    /// CommonJS `require()` bindings.
+    fn requires(&self) -> Vec<JsRequire>;
+    /// Export bindings (`exported` -> `local`).
+    fn exports(&self) -> Vec<JsExport>;
+    /// Call expressions grouped by enclosing function-like.
+    fn call_sites(&self) -> Vec<FunctionCalls>;
+    /// Symbol declarations (used for class/namespace receiver checks).
+    fn symbols(&self) -> Vec<Symbol>;
+}
+
+impl ModuleFile for JsFile {
+    const EXTS: &'static [&'static str] = &["js", "jsx", "mjs", "cjs"];
+    fn parse_file(path: &Path) -> io::Result<Self> {
+        JsFile::parse(path)
+    }
+    fn local_imports(&self) -> Vec<Import> {
+        JsFile::local_imports(self)
+    }
+    fn imports(&self) -> Vec<Import> {
+        JsFile::imports(self)
+    }
+    fn requires(&self) -> Vec<JsRequire> {
+        JsFile::requires(self)
+    }
+    fn exports(&self) -> Vec<JsExport> {
+        JsFile::exports(self)
+    }
+    fn call_sites(&self) -> Vec<FunctionCalls> {
+        JsFile::call_sites(self)
+    }
+    fn symbols(&self) -> Vec<Symbol> {
+        JsFile::symbols(self)
+    }
+}
+
+impl ModuleFile for TsFile {
+    const EXTS: &'static [&'static str] = &["ts", "tsx", "mts", "cts"];
+    fn parse_file(path: &Path) -> io::Result<Self> {
+        TsFile::parse(path)
+    }
+    fn local_imports(&self) -> Vec<Import> {
+        TsFile::local_imports(self)
+    }
+    fn imports(&self) -> Vec<Import> {
+        TsFile::imports(self)
+    }
+    fn requires(&self) -> Vec<JsRequire> {
+        TsFile::requires(self)
+    }
+    fn exports(&self) -> Vec<JsExport> {
+        TsFile::exports(self)
+    }
+    fn call_sites(&self) -> Vec<FunctionCalls> {
+        TsFile::call_sites(self)
+    }
+    fn symbols(&self) -> Vec<Symbol> {
+        TsFile::symbols(self)
+    }
+}
+
+/// JavaScript project (all discovered `.js`/`.jsx`/`.mjs`/`.cjs`
+/// files).
+pub type JsProject = ModuleProject<JsFile>;
+
+/// TypeScript project (all discovered `.ts`/`.tsx`/`.mts`/`.cts`
+/// files).
+pub type TsProject = ModuleProject<TsFile>;
 
 /// A name bound by an import or `require` in one file.
 #[doc(hidden)]
@@ -67,21 +144,22 @@ enum Resolved {
     Namespace(PathBuf),
 }
 
-/// A loaded JavaScript project: all discovered files under the entry's
-/// directory.
-pub struct JsProject {
+/// A loaded module project: all discovered files under the entry's
+/// directory, parameterized over the module file type (JavaScript or
+/// TypeScript).
+pub struct ModuleProject<F: ModuleFile> {
     /// Entry file the project was loaded from.
     pub root: PathBuf,
     /// Project root directory (the entry file's parent).
     pub dir: PathBuf,
     /// All discovered files keyed by canonicalized absolute path.
-    pub files: BTreeMap<PathBuf, JsFile>,
+    pub files: BTreeMap<PathBuf, F>,
 }
 
-impl JsProject {
-    /// Load a JavaScript project from an entry file. The file's parent
-    /// directory is scanned recursively for `.js`/`.jsx`/`.mjs`/`.cjs`
-    /// files.
+impl<F: ModuleFile> ModuleProject<F> {
+    /// Load a module project from an entry file. The file's parent
+    /// directory is scanned recursively for the module extensions in
+    /// `F::EXTS`.
     pub fn load(entry: &Path) -> io::Result<Self> {
         let entry = entry.canonicalize()?;
         let dir = entry
@@ -104,7 +182,7 @@ impl JsProject {
                     if !name.starts_with('.') && name != "node_modules" {
                         queue.push_back(path);
                     }
-                } else if EXTS.iter().any(|e| name.ends_with(&format!(".{e}"))) {
+                } else if F::EXTS.iter().any(|e| name.ends_with(&format!(".{e}"))) {
                     paths.push(path);
                 }
             }
@@ -115,11 +193,11 @@ impl JsProject {
         for path in paths {
             let canon = path.canonicalize().unwrap_or(path);
             if let std::collections::btree_map::Entry::Vacant(slot) = files.entry(canon.clone()) {
-                slot.insert(JsFile::parse(&canon)?);
+                slot.insert(F::parse_file(&canon)?);
             }
         }
 
-        Ok(JsProject {
+        Ok(ModuleProject {
             root: entry,
             dir,
             files,
@@ -128,8 +206,11 @@ impl JsProject {
 
     /// Resolve a module specifier relative to `from_file`'s directory.
     /// Only relative specifiers (`./`, `../`) resolve; bare specifiers
-    /// are external. Candidates: the literal path, `+ .js/.jsx/.mjs/
-    /// .cjs`, then `/index.*`.
+    /// are external. Candidates: the literal path, `+ <module exts>`,
+    /// then `/index.*`. Specifiers ending in a JavaScript extension
+    /// are also tried with each module extension — TypeScript sources
+    /// conventionally import `./x.js` while the file on disk is
+    /// `x.ts`.
     fn resolve_specifier(&self, from_file: &Path, spec: &str) -> Option<PathBuf> {
         let relative =
             spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
@@ -139,11 +220,19 @@ impl JsProject {
         let base = from_file.parent()?;
         let joined = base.join(spec);
         let mut candidates = vec![joined.clone()];
-        for ext in EXTS {
+        for ext in F::EXTS {
             candidates.push(joined.with_extension(ext));
         }
-        for ext in EXTS {
+        for ext in F::EXTS {
             candidates.push(joined.join("index").with_extension(ext));
+        }
+        const JS_EXTS: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
+        if let Some(ext) = joined.extension().and_then(|e| e.to_str()) {
+            if JS_EXTS.contains(&ext) {
+                for target in F::EXTS {
+                    candidates.push(joined.with_extension(target));
+                }
+            }
         }
         for cand in candidates {
             if let Ok(canon) = cand.canonicalize() {
@@ -469,7 +558,7 @@ fn entity_id(file: &Path, entity: &str) -> String {
 }
 
 /// All function-likes in a file with qualified entity names.
-fn file_functions(file: &JsFile) -> Vec<FuncInfo> {
+fn file_functions<F: ModuleFile>(file: &F) -> Vec<FuncInfo> {
     file.call_sites()
         .iter()
         .map(|fc| FuncInfo {
