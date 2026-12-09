@@ -88,11 +88,19 @@ pub fn function_graphs(file: &JsFile) -> Vec<FunctionGraph> {
 /// agnostic; the pairing keeps the CLI uniform with constrained
 /// languages.
 pub fn function_graphs_with_variants(file: &JsFile) -> Vec<(FunctionGraph, Variant)> {
+    graphs_for(file.tree.root_node(), &file.source)
+}
+
+/// Lower every function-like node under `root` into a
+/// [`FunctionGraph`]/[`Variant`] pair, in source order. Shared with the
+/// TypeScript frontend (`ts::cfg`), whose grammar reuses the
+/// JavaScript function-like node kinds.
+pub(crate) fn graphs_for(root: Node, source: &str) -> Vec<(FunctionGraph, Variant)> {
     let mut graphs = Vec::new();
-    let mut stack = vec![file.tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if is_function_like(node.kind()) {
-            graphs.push((build_function(file, node), Variant::agnostic()));
+            graphs.push((build_function(source, node), Variant::agnostic()));
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -111,10 +119,10 @@ fn pos_of(node: &Node) -> SourcePos {
     }
 }
 
-fn build_function(file: &JsFile, func: Node) -> FunctionGraph {
-    let name = function_name(&func, &file.source);
+fn build_function(source: &str, func: Node) -> FunctionGraph {
+    let name = function_name(&func, source);
 
-    let mut b = CfgBuilder::new(&file.source);
+    let mut b = CfgBuilder::new(source);
     let entry = b.new_block();
     b.current = Some(entry);
 
@@ -283,12 +291,22 @@ impl<'a> CfgBuilder<'a> {
             }
             "break_statement" | "continue_statement" => self.gen_jump(node),
             "labeled_statement" => self.gen_labeled(node),
-            "class_declaration" | "class" => self.gen_class_decl(node),
+            "class_declaration" | "class" | "abstract_class_declaration" => {
+                self.gen_class_decl(node)
+            }
             // Nested function declarations bind only their name in the
             // enclosing scope; the body is a separate graph.
             "function_declaration" | "generator_function_declaration" => {
                 self.gen_nested_function_decl(node)
             }
+            // TypeScript declarations without runtime CFG semantics
+            // (types never exist at runtime; enum/namespace member
+            // details are not modeled) bind only their name.
+            "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration"
+            | "internal_module"
+            | "ambient_declaration" => self.gen_nested_function_decl(node),
             "with_statement" => {
                 // `with (obj) stmt`: object uses, body statements.
                 if let Some(obj) = node.child_by_field_name("object") {
@@ -315,6 +333,11 @@ impl<'a> CfgBuilder<'a> {
         match node.kind() {
             "assignment_expression" | "augmented_assignment_expression" => self.gen_assign(node),
             "update_expression" => self.gen_update(node),
+            // `for (let i = 0; ...)` initializers are declarations:
+            // bound names are definitions, initializer expressions uses.
+            "lexical_declaration" | "variable_declaration" | "using_declaration" => {
+                self.gen_declaration(node)
+            }
             "sequence_expression" | "parenthesized_expression" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -436,6 +459,19 @@ impl<'a> CfgBuilder<'a> {
                 let inner = node.named_children(&mut node.walk()).next().unwrap_or(node);
                 self.assign_target_parts(inner, reads_target)
             }
+            // TypeScript wrappers around assignment targets
+            // (`(x as T) = v`, `x! = v`).
+            "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "instantiation_expression" => {
+                if let Some(inner) = ts_value_child(node) {
+                    self.assign_target_parts(inner, reads_target)
+                } else {
+                    (self.node_uses(node), Vec::new())
+                }
+            }
             "object_pattern" | "array_pattern" => self.pattern_parts(node),
             _ => (self.node_uses(node), Vec::new()),
         }
@@ -515,6 +551,22 @@ impl<'a> CfgBuilder<'a> {
                     let (u, d) = self.pattern_parts(child);
                     uses.extend(u);
                     defs.extend(d);
+                }
+            }
+            // TypeScript parameter wrappers: `x: T`, `x?: T`,
+            // `x: T = v`, `{a}: T`. The `type` annotation contributes
+            // no uses; `value` is the default expression.
+            "required_parameter" | "optional_parameter" => {
+                let target = node
+                    .child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name"));
+                if let Some(target) = target {
+                    let (u, d) = self.pattern_parts(target);
+                    uses.extend(u);
+                    defs.extend(d);
+                }
+                if let Some(value) = node.child_by_field_name("value") {
+                    uses.extend(self.node_uses(value));
                 }
             }
             // Member/subscript destructuring targets and anything else
@@ -707,6 +759,15 @@ impl<'a> CfgBuilder<'a> {
                 let inner = left.named_children(&mut left.walk()).next().unwrap_or(left);
                 self.for_left_parts(inner)
             }
+            // TypeScript wrappers in `for` left positions.
+            "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "instantiation_expression" => match ts_value_child(left) {
+                Some(inner) => self.for_left_parts(inner),
+                None => (self.node_uses(left), Vec::new()),
+            },
             _ => (self.node_uses(left), Vec::new()),
         }
     }
@@ -1041,16 +1102,54 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             });
             return;
         }
+        // TypeScript wrappers contribute the uses of their value
+        // expression only; the type side is erased.
+        "non_null_expression" | "as_expression" | "satisfies_expression"
+        | "type_assertion" | "instantiation_expression" => {
+            if let Some(inner) = ts_value_child(node) {
+                collect_uses(inner, source, out);
+            }
+            return;
+        }
         // Nested scopes: function bodies and class bodies are analyzed
         // as separate graphs; heritage is handled by gen_class_decl.
         k if is_function_like(k) => return,
-        "class_body" | "class_static_block" | "method_definition" | "field_definition"
+        "class_body"
+        | "class_static_block"
+        | "method_definition"
+        | "field_definition"
+        | "public_field_definition"
+        // TypeScript type positions never produce value uses.
+        | "type_annotation"
+        | "type_arguments"
+        | "type_parameters"
+        | "implements_clause"
+        | "extends_type_clause"
+        | "type_predicate_annotation"
+        | "asserts_annotation"
+        | "interface_body"
+        | "enum_body"
         | "comment" => return,
         _ => {}
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_uses(child, source, out);
+    }
+}
+
+/// The value expression inside a TypeScript wrapper node
+/// (`x!`, `x as T`, `x satisfies T`, `<T>x`, `f<T>`); `None` for other
+/// kinds. Type-side children are never returned.
+fn ts_value_child(node: Node) -> Option<Node> {
+    match node.kind() {
+        "instantiation_expression" => node.child_by_field_name("function"),
+        // `<T>expr`: the type precedes the expression.
+        "type_assertion" => node.named_children(&mut node.walk()).last(),
+        "non_null_expression" | "as_expression" | "satisfies_expression" => {
+            node.named_children(&mut node.walk()).next()
+        }
+        _ => None,
     }
 }
 
@@ -1061,6 +1160,14 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
 /// (calls, arithmetic, templates, `null`, floats, bigints) is `None`.
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
     match node.kind() {
+        // TypeScript wrappers are transparent for the summarized value.
+        "non_null_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "type_assertion"
+        | "instantiation_expression" => {
+            ts_value_child(node).and_then(|inner| rhs_value(inner, source))
+        }
         "parenthesized_expression" => node
             .named_children(&mut node.walk())
             .next()
