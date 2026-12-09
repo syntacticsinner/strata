@@ -870,7 +870,13 @@ fn main() -> ExitCode {
                         }
                         println!("{} {}", deps.len(), kind.name());
                         for d in deps {
-                            println!("  {:<28} {}", d.name, d.spec);
+                            let spec_kind = d.spec_kind();
+                            let tag = if spec_kind == package_json::DepSpecKind::SemverRange {
+                                String::new()
+                            } else {
+                                format!("  [{}]", spec_kind.name())
+                            };
+                            println!("  {:<28} {}{}", d.name, d.spec, tag);
                         }
                     }
                     if !model.workspaces.is_empty() {

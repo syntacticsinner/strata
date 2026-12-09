@@ -15,8 +15,10 @@
 //!   object. Unknown keys are ignored; known keys with unexpected JSON
 //!   types are skipped rather than errors.
 //! - Dependency values are recorded verbatim as version spec strings
-//!   (`^1.2.3`, `workspace:*`, `file:../x`, git URLs); spec semantics
-//!   are not interpreted.
+//!   (`^1.2.3`, `workspace:*`, `file:../x`, git URLs);
+//!   [`PackageDependency::spec_kind`] classifies each spec (semver
+//!   range, `workspace:`/`file:`/`git:`/`npm:`/URL protocol, or
+//!   dist-tag) but no range resolution is performed.
 //! - `bin` accepts both forms: a string (bound to the package's
 //!   unscoped name, per npm) or an object of `name -> path`.
 //! - `workspaces` accepts the array form and the object form
@@ -71,6 +73,40 @@ impl DepKind {
     }
 }
 
+/// Classification of a dependency version spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepSpecKind {
+    /// Semver range (`^1.2.3`, `~1`, `>=1 <2`, `1.x`, `*`, ...).
+    SemverRange,
+    /// `workspace:` protocol.
+    Workspace,
+    /// `file:`/`link:` local path.
+    LocalPath,
+    /// `git:`/`git+`/`github:`/`gitlab:`/`bitbucket:`/`gist:` source.
+    Git,
+    /// `npm:` alias (`npm:pkg@^1.0.0`).
+    Alias,
+    /// `http(s):` tarball URL.
+    Url,
+    /// Dist-tag or other non-semver specifier (`latest`, `beta`, ...).
+    Tag,
+}
+
+impl DepSpecKind {
+    /// Stable name for reporting.
+    pub fn name(self) -> &'static str {
+        match self {
+            DepSpecKind::SemverRange => "semver",
+            DepSpecKind::Workspace => "workspace",
+            DepSpecKind::LocalPath => "path",
+            DepSpecKind::Git => "git",
+            DepSpecKind::Alias => "alias",
+            DepSpecKind::Url => "url",
+            DepSpecKind::Tag => "tag",
+        }
+    }
+}
+
 /// One dependency entry: package name -> version spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PackageDependency {
@@ -78,6 +114,37 @@ pub struct PackageDependency {
     /// Version spec exactly as written (`^1.0.0`, `workspace:*`, ...).
     pub spec: String,
     pub kind: DepKind,
+}
+
+impl PackageDependency {
+    /// Classify the version spec: semver range vs. protocol specifier
+    /// (`workspace:`/`file:`/`git:`/`npm:`/URL) vs. dist-tag. Specs
+    /// stay verbatim — no range resolution is performed.
+    pub fn spec_kind(&self) -> DepSpecKind {
+        let s = self.spec.trim();
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("workspace:") {
+            DepSpecKind::Workspace
+        } else if lower.starts_with("file:") || lower.starts_with("link:") {
+            DepSpecKind::LocalPath
+        } else if lower.starts_with("npm:") {
+            DepSpecKind::Alias
+        } else if lower.starts_with("git:")
+            || lower.starts_with("git+")
+            || lower.starts_with("github:")
+            || lower.starts_with("gitlab:")
+            || lower.starts_with("bitbucket:")
+            || lower.starts_with("gist:")
+        {
+            DepSpecKind::Git
+        } else if lower.starts_with("http://") || lower.starts_with("https://") {
+            DepSpecKind::Url
+        } else if semver_range_parses(s) {
+            DepSpecKind::SemverRange
+        } else {
+            DepSpecKind::Tag
+        }
+    }
 }
 
 /// Ordered condition -> target pairs inside an `exports`/`imports`
@@ -305,6 +372,33 @@ fn parse_ver(s: &str) -> Option<Ver> {
 /// Compare two fully-specified triples.
 fn cmp_ver(a: [u64; 3], b: [u64; 3]) -> std::cmp::Ordering {
     a.cmp(&b)
+}
+
+/// Strip a leading comparator operator, returning the version atom.
+fn comparator_version(comp: &str) -> &str {
+    for op in [">=", "<=", ">", "<", "=", "^", "~"] {
+        if let Some(r) = comp.strip_prefix(op) {
+            return r;
+        }
+    }
+    comp
+}
+
+/// Whether `range` parses as a semver range in the documented
+/// subset — used to distinguish semver specs from dist-tags.
+/// Hyphen ranges (`1.2.3 - 2.0.0`) count as semver syntax even
+/// though `version_satisfies` does not evaluate them.
+fn semver_range_parses(range: &str) -> bool {
+    if range.trim().is_empty() {
+        return false;
+    }
+    if range.split_whitespace().any(|c| c == "-") {
+        return true;
+    }
+    range.split("||").all(|alt| {
+        alt.split_whitespace()
+            .all(|comp| parse_ver(comparator_version(comp)).is_some())
+    })
 }
 
 /// Does `version` (a concrete version string) satisfy the semver
@@ -1391,6 +1485,48 @@ mod tests {
         assert_eq!(model.script_sequence("test"), vec!["pretest", "test"]);
         // Unknown script -> empty.
         assert!(model.script_sequence("lint").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_spec_kinds() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-spec-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        write_manifest(
+            &dir,
+            r#"{"name": "x", "dependencies": {
+                "react": "^18.2.0",
+                "left-pad": "1.3.0 - 1.4.0",
+                "internal": "workspace:*",
+                "local": "file:../local",
+                "linked": "link:./vendor/x",
+                "aliased": "npm:real-pkg@^2.0.0",
+                "gh": "github:user/repo",
+                "tarball": "https://example.com/x.tgz",
+                "beta": "beta"
+            }}"#,
+        );
+        let model = parse_package_json(&dir).unwrap();
+        let kinds: Vec<(&str, DepSpecKind)> = model
+            .dependencies
+            .iter()
+            .map(|d| (d.name.as_str(), d.spec_kind()))
+            .collect();
+        // `dependencies` is a BTreeMap-backed list — sorted by name.
+        assert_eq!(
+            kinds,
+            vec![
+                ("aliased", DepSpecKind::Alias),
+                ("beta", DepSpecKind::Tag),
+                ("gh", DepSpecKind::Git),
+                ("internal", DepSpecKind::Workspace),
+                ("left-pad", DepSpecKind::SemverRange),
+                ("linked", DepSpecKind::LocalPath),
+                ("local", DepSpecKind::LocalPath),
+                ("react", DepSpecKind::SemverRange),
+                ("tarball", DepSpecKind::Url),
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
