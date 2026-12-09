@@ -27,13 +27,19 @@
 //! - `exports`/`imports` conditional maps are modeled structurally:
 //!   subpath/`#`-specifier keys map to [`ExportTarget`] trees
 //!   (paths, `null` blocks, condition objects, array fallbacks).
-//!   Condition *evaluation* (which condition wins for a given
-//!   resolver) is not performed.
+//!   [`ExportTarget::resolve`] evaluates conditions in declaration
+//!   order against a caller-supplied [`ResolutionContext`] (exact-name
+//!   matching; `"default"` always matches). Versioned conditions
+//!   (`"node@>=18"`), wildcard subpath patterns (`"./features/*"` →
+//!   `*` substitution), and external-specifier rewriting are not
+//!   evaluated.
 //! - Lifecycle scripts (`preinstall`, `prepare`, ...) live in `scripts`
 //!   like any other entry; no script is executed or interpreted.
 
-use serde::Serialize;
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -71,6 +77,31 @@ pub struct PackageDependency {
     pub kind: DepKind,
 }
 
+/// Ordered condition -> target pairs inside an `exports`/`imports`
+/// condition object. npm evaluates conditions in declaration order —
+/// the first matching condition wins — so insertion order is
+/// significant (unlike subpath keys, which resolve by exact match).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionList(pub Vec<(String, ExportTarget)>);
+
+impl ConditionList {
+    /// Look up a condition's target by name (first occurrence wins).
+    pub fn get(&self, name: &str) -> Option<&ExportTarget> {
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+}
+
+impl serde::Serialize for ConditionList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, target) in &self.0 {
+            map.serialize_entry(key, target)?;
+        }
+        map.end()
+    }
+}
+
 /// One target inside an `exports`/`imports` conditional map.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -79,12 +110,13 @@ pub enum ExportTarget {
     Path(String),
     /// `null` — the entry point is explicitly blocked.
     Blocked,
-    /// A condition object: condition name (`"import"`, `"require"`,
-    /// `"node"`, `"browser"`, `"default"`, custom) -> nested target.
-    /// Evaluation order is resolver-defined and not modeled.
-    Conditions(BTreeMap<String, ExportTarget>),
-    /// An array fallback list; the first resolvable entry wins at
-    /// runtime (all entries are recorded).
+    /// A condition object evaluated in declaration order: the first
+    /// condition active in the [`ResolutionContext`] wins (`"default"`
+    /// always matches). Versioned conditions (`"node@>=18"`) and
+    /// wildcard subpath patterns are not evaluated.
+    Conditions(ConditionList),
+    /// An array fallback list; entries are tried in order and the
+    /// first that resolves wins (unresolvable entries are skipped).
     Fallbacks(Vec<ExportTarget>),
 }
 
@@ -96,9 +128,96 @@ impl ExportTarget {
             ExportTarget::Blocked => "blocked".to_string(),
             ExportTarget::Conditions(m) => format!(
                 "conditions: {}",
-                m.keys().cloned().collect::<Vec<_>>().join(", ")
+                m.0.iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             ExportTarget::Fallbacks(v) => format!("fallbacks: {} entries", v.len()),
+        }
+    }
+
+    /// Resolve this target under `ctx`, following npm's condition
+    /// semantics: condition objects pick the first declared condition
+    /// that is active (or `"default"`), and fallback arrays return the
+    /// first entry that resolves to a path or an explicit block.
+    pub fn resolve(&self, ctx: &ResolutionContext) -> Resolution {
+        match self {
+            ExportTarget::Path(p) => Resolution::Path(p.clone()),
+            ExportTarget::Blocked => Resolution::Blocked,
+            ExportTarget::Conditions(list) => {
+                for (name, target) in &list.0 {
+                    if name == "default" || ctx.conditions.contains(name) {
+                        return target.resolve(ctx);
+                    }
+                }
+                Resolution::Unresolved
+            }
+            ExportTarget::Fallbacks(items) => {
+                for item in items {
+                    match item.resolve(ctx) {
+                        Resolution::Unresolved => continue,
+                        other => return other,
+                    }
+                }
+                Resolution::Unresolved
+            }
+        }
+    }
+}
+
+/// The set of npm resolution conditions active for one resolution
+/// context. Exact-name matching only — versioned conditions such as
+/// `"node@>=18"` never match (semver evaluation is unmodeled).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolutionContext {
+    /// Active condition names: `"node"`, `"import"`, `"require"`,
+    /// `"browser"`, `"types"`, `"module"`, custom names, ... .
+    /// `"default"` need not be listed; it always matches.
+    pub conditions: std::collections::BTreeSet<String>,
+}
+
+impl ResolutionContext {
+    /// Node.js ESM resolution context (`"node"` + `"import"`).
+    pub fn node_import() -> Self {
+        Self::with(&["node", "import"])
+    }
+
+    /// Node.js CommonJS resolution context (`"node"` + `"require"`).
+    pub fn node_require() -> Self {
+        Self::with(&["node", "require"])
+    }
+
+    /// Browser-bundler context (`"browser"` + `"import"`).
+    pub fn browser_import() -> Self {
+        Self::with(&["browser", "import"])
+    }
+
+    fn with(names: &[&str]) -> Self {
+        ResolutionContext {
+            conditions: names.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+/// Outcome of resolving one `exports`/`imports` target.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resolution {
+    /// A concrete target path or external specifier.
+    Path(String),
+    /// `null` — the entry point is explicitly blocked.
+    Blocked,
+    /// No condition matched (and no `"default"` fallback resolved).
+    Unresolved,
+}
+
+impl Resolution {
+    /// One-line summary for text output.
+    pub fn summary(&self) -> String {
+        match self {
+            Resolution::Path(p) => p.clone(),
+            Resolution::Blocked => "blocked".to_string(),
+            Resolution::Unresolved => "unresolved".to_string(),
         }
     }
 }
@@ -109,6 +228,16 @@ impl ExportTarget {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExportMap {
     pub entries: BTreeMap<String, ExportTarget>,
+}
+
+impl ExportMap {
+    /// Resolve one entry-point key (`"."`, `"./feature"`, `"#dep"`,
+    /// ...) under `ctx`. Returns `None` when the key is absent;
+    /// wildcard subpath patterns (`"./features/*"`) are not matched —
+    /// only literal keys resolve.
+    pub fn resolve(&self, key: &str, ctx: &ResolutionContext) -> Option<Resolution> {
+        self.entries.get(key).map(|t| t.resolve(ctx))
+    }
 }
 
 /// A parsed package.json manifest.
@@ -220,6 +349,11 @@ pub fn parse_package_json(path: &Path) -> io::Result<PackageModel> {
     };
     let root = serde_json::Value::Object(obj.clone());
 
+    // `exports`/`imports` re-parse from the raw text: `Value` sorts
+    // object keys, which would corrupt condition evaluation order.
+    // The tolerant visitors above cannot fail on well-formed JSON.
+    let conditional_maps: ExportsImports = serde_json::from_str(&text).unwrap_or_default();
+
     let name = get_str(&root, "name").map(str::to_string);
     let private = get_bool(&root, "private");
 
@@ -310,59 +444,177 @@ pub fn parse_package_json(path: &Path) -> io::Result<PackageModel> {
         workspaces,
         workspace_dirs,
         engines: get_str_map(&root, "engines"),
-        exports: root.get("exports").and_then(|v| parse_export_map(v, false)),
-        imports: root.get("imports").and_then(|v| parse_export_map(v, true)),
+        exports: conditional_maps.exports.and_then(|m| m.0),
+        imports: conditional_maps.imports.and_then(|m| m.0),
         dependencies,
     })
 }
 
-/// Parse an `exports`/`imports` field into an [`ExportMap`].
-///
-/// Documented subset:
-/// - A bare string is the `"."` subpath sugar (`"exports": "./i.js"`).
-/// - An object whose keys include a `.`-prefixed subpath (exports) or
-///   `#`-prefixed specifier (imports) maps each key to a target.
-/// - An `exports` object with no `.`-prefixed keys is the conditions
-///   sugar for `"."` (`{"import": ..., "require": ...}`).
-/// - Mixed/invalid key forms are recorded verbatim rather than
-///   rejected.
-fn parse_export_map(value: &serde_json::Value, is_imports: bool) -> Option<ExportMap> {
-    match value {
-        serde_json::Value::String(s) => Some(ExportMap {
-            entries: BTreeMap::from([(".".to_string(), ExportTarget::Path(s.clone()))]),
-        }),
-        serde_json::Value::Object(m) => {
-            let has_subpaths = m.keys().any(|k| k.starts_with('.'));
-            let entries = if is_imports || has_subpaths {
-                // `#`-specifier keys (imports) or `.`-prefixed subpath
-                // keys (exports); other keys are recorded verbatim.
-                m.iter()
-                    .map(|(k, v)| (k.clone(), parse_export_target(v)))
-                    .collect()
-            } else {
-                // Bare conditions object -> sugar for ".".
-                BTreeMap::from([(".".to_string(), parse_export_target(value))])
-            };
-            Some(ExportMap { entries })
+/// `exports`/`imports` fields parsed with declaration order intact.
+/// `serde_json::Value`/`Map` sorts object keys (the `preserve_order`
+/// feature is intentionally not enabled workspace-wide — it would
+/// change `Variant::to_canonical_string`, a persisted fact key), but
+/// streaming deserialization still yields map entries in document
+/// order, which condition evaluation requires.
+#[derive(Deserialize, Default)]
+struct ExportsImports {
+    #[serde(default)]
+    exports: Option<OrderedExportMap<false>>,
+    #[serde(default)]
+    imports: Option<OrderedExportMap<true>>,
+}
+
+/// One `exports`/`imports` field deserialized in document order.
+/// `IMPORTS` distinguishes `#`-specifier maps from `.`-subpath maps.
+/// Unsupported shapes (numbers, arrays at the top level, ...) map to
+/// `None`, matching the previous tolerant subset behavior.
+struct OrderedExportMap<const IMPORTS: bool>(Option<ExportMap>);
+
+impl<'de, const IMPORTS: bool> Deserialize<'de> for OrderedExportMap<IMPORTS> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V<const I: bool>;
+        impl<'de, const I: bool> Visitor<'de> for V<I> {
+            type Value = OrderedExportMap<I>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string or object")
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                // Bare string -> "." subpath sugar.
+                Ok(OrderedExportMap(Some(ExportMap {
+                    entries: BTreeMap::from([(".".to_string(), ExportTarget::Path(s.to_string()))]),
+                })))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut pairs = Vec::new();
+                while let Some((key, target)) = map.next_entry::<String, ExportTarget>()? {
+                    pairs.push((key, target));
+                }
+                let entries = if I || pairs.iter().any(|(k, _)| k.starts_with('.')) {
+                    // `#`-specifier keys (imports) or `.`-prefixed
+                    // subpath keys (exports); other keys are recorded
+                    // verbatim. Key lookup is exact-match, so sorting
+                    // is harmless here.
+                    pairs.into_iter().collect()
+                } else {
+                    // Bare conditions object -> sugar for ".".
+                    BTreeMap::from([(
+                        ".".to_string(),
+                        ExportTarget::Conditions(ConditionList(pairs)),
+                    )])
+                };
+                Ok(OrderedExportMap(Some(ExportMap { entries })))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedExportMap(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedExportMap(None))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OrderedExportMap(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OrderedExportMap(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OrderedExportMap(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OrderedExportMap(None))
+            }
+
+            fn visit_seq<A>(self, _: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                Ok(OrderedExportMap(None))
+            }
         }
-        _ => None,
+        deserializer.deserialize_any(V::<IMPORTS>)
     }
 }
 
-/// Parse one `exports`/`imports` target value.
-fn parse_export_target(value: &serde_json::Value) -> ExportTarget {
-    match value {
-        serde_json::Value::String(s) => ExportTarget::Path(s.clone()),
-        serde_json::Value::Null => ExportTarget::Blocked,
-        serde_json::Value::Array(items) => {
-            ExportTarget::Fallbacks(items.iter().map(parse_export_target).collect())
+impl<'de> Deserialize<'de> for ExportTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ExportTarget;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string, null, array, or object")
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Path(s.to_string()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Blocked)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Blocked)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<ExportTarget>()? {
+                    items.push(item);
+                }
+                Ok(ExportTarget::Fallbacks(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut pairs = Vec::new();
+                while let Some((key, target)) = map.next_entry::<String, ExportTarget>()? {
+                    pairs.push((key, target));
+                }
+                Ok(ExportTarget::Conditions(ConditionList(pairs)))
+            }
+
+            // Scalars other than strings are invalid targets; record
+            // them as blocked rather than failing the whole manifest.
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Blocked)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Blocked)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Blocked)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ExportTarget::Blocked)
+            }
         }
-        serde_json::Value::Object(m) => ExportTarget::Conditions(
-            m.iter()
-                .map(|(k, v)| (k.clone(), parse_export_target(v)))
-                .collect(),
-        ),
-        _ => ExportTarget::Blocked,
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -622,6 +874,91 @@ mod tests {
         write_manifest(&dir, r#"{"name": "dirarg"}"#);
         let model = parse_package_json(&dir).unwrap();
         assert_eq!(model.name.as_deref(), Some("dirarg"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn condition_order_is_declaration_order() {
+        // `"node"` precedes `"import"` in the file; sorted key order
+        // would pick `"import"` first. npm semantics pick `"node"`.
+        let dir = std::env::temp_dir().join(format!("strata-pkg-ord-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = write_manifest(
+            &dir,
+            r#"{"name": "x", "exports": {".": {"node": "./n.js", "import": "./i.js", "default": "./d.js"}}}"#,
+        );
+        let model = parse_package_json(&manifest).unwrap();
+        let exports = model.exports.unwrap();
+        let target = exports.entries.get(".").unwrap();
+        assert_eq!(
+            target.resolve(&ResolutionContext::node_import()),
+            Resolution::Path("./n.js".to_string())
+        );
+        assert_eq!(
+            target.resolve(&ResolutionContext::browser_import()),
+            Resolution::Path("./i.js".to_string())
+        );
+        // No active condition -> default.
+        assert_eq!(
+            target.resolve(&ResolutionContext::default()),
+            Resolution::Path("./d.js".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_blocked_fallbacks_and_unresolved() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-res-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = write_manifest(
+            &dir,
+            r#"{"name": "x", "exports": {
+                ".": {"import": "./esm.js", "require": "./cjs.js"},
+                "./secret": null,
+                "./fb": [{"browser": "./web.js"}, "./fb.js"],
+                "./strict": {"browser": "./web.js"},
+                "./nested": {"node": {"import": "./n-esm.js", "default": "./n.js"}, "default": "./d.js"}
+            }}"#,
+        );
+        let model = parse_package_json(&manifest).unwrap();
+        let exports = model.exports.unwrap();
+        let import_ctx = ResolutionContext::node_import();
+        let require_ctx = ResolutionContext::node_require();
+
+        assert_eq!(
+            exports.resolve(".", &import_ctx),
+            Some(Resolution::Path("./esm.js".to_string()))
+        );
+        assert_eq!(
+            exports.resolve(".", &require_ctx),
+            Some(Resolution::Path("./cjs.js".to_string()))
+        );
+        // `null` blocks the subpath.
+        assert_eq!(
+            exports.resolve("./secret", &import_ctx),
+            Some(Resolution::Blocked)
+        );
+        // Fallback array: first entry unresolvable under node -> second wins.
+        assert_eq!(
+            exports.resolve("./fb", &import_ctx),
+            Some(Resolution::Path("./fb.js".to_string()))
+        );
+        // No matching condition and no default -> unresolved.
+        assert_eq!(
+            exports.resolve("./strict", &import_ctx),
+            Some(Resolution::Unresolved)
+        );
+        // Nested condition objects resolve recursively.
+        assert_eq!(
+            exports.resolve("./nested", &import_ctx),
+            Some(Resolution::Path("./n-esm.js".to_string()))
+        );
+        assert_eq!(
+            exports.resolve("./nested", &require_ctx),
+            Some(Resolution::Path("./n.js".to_string()))
+        );
+        // Missing key -> None.
+        assert_eq!(exports.resolve("./absent", &import_ctx), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
