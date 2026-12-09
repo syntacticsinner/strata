@@ -564,6 +564,47 @@ fn ts_concepts_cover_fixture() {
 }
 
 #[test]
+fn ts_dataflow_covers_fixture() {
+    // TypeScript CFG lowering feeds the shared data-flow analyses
+    // (roadmap 2C continuation): reaching definitions over the
+    // ts-sample fixture.
+    use strata_core::dataflow::{constant_propagation, reaching_definitions, ConstValue};
+    use strata_frontends::ts::cfg::function_graphs;
+    use strata_frontends::ts::TsFile;
+
+    let file = TsFile::parse(&fixture("ts-sample/main.ts")).unwrap();
+    let graphs = function_graphs(&file);
+    for name in ["render", "helper", "main"] {
+        assert!(graphs.iter().any(|g| g.name == name), "missing {name}");
+    }
+    let render = graphs.iter().find(|g| g.name == "render").unwrap();
+    let results = reaching_definitions(render);
+    assert!(!results.is_empty());
+
+    // Constant propagation sees through `as` expressions and type
+    // annotations.
+    let file = TsFile::parse_str(
+        PathBuf::from("t.ts"),
+        "function f(c: boolean) {\n\
+         \tconst x = 5 as const;\n\
+         \tlet y = x as number;\n\
+         \tif (c) { y = 5; } else { y = 5; }\n\
+         \treturn x + y;\n\
+         }\n"
+        .to_string(),
+    );
+    let graphs = function_graphs(&file);
+    let g = graphs.iter().find(|g| g.name == "f").unwrap();
+    let facts = constant_propagation(g);
+    let by_var: std::collections::HashMap<&str, &ConstValue> = facts
+        .iter()
+        .map(|f| (f.variable.as_str(), &f.value))
+        .collect();
+    assert_eq!(by_var.get("x"), Some(&&ConstValue::Int(5)));
+    assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
+}
+
+#[test]
 fn constant_propagation_reports_literal_and_copy_uses() {
     use std::path::PathBuf;
     use strata_core::dataflow::{constant_propagation, ConstValue};

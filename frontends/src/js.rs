@@ -367,6 +367,20 @@ pub(crate) fn function_name(node: &Node, source: &str) -> String {
                 return node_trimmed(&key, source).to_string();
             }
         }
+        // Class field initializer: `class K { f = () => {} }` binds
+        // `f` (`field_definition` in JS, `public_field_definition` in
+        // TypeScript).
+        if matches!(
+            parent.kind(),
+            "field_definition" | "public_field_definition"
+        ) {
+            if let Some(name) = parent
+                .child_by_field_name("name")
+                .or_else(|| parent.child_by_field_name("property"))
+            {
+                return node_trimmed(&name, source).to_string();
+            }
+        }
     }
     let p = node.start_position();
     format!("<anonymous@{}:{}>", p.row + 1, p.column + 1)
