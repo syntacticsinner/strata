@@ -206,10 +206,16 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
             match param.kind() {
                 "parameter" => {
                     if let Some(pattern) = param.child_by_field_name("pattern") {
-                        let defs = b.pattern_defs(pattern);
+                        let mut defs = b.pattern_defs(pattern);
                         let uses = b.pattern_uses_of(pattern);
                         params.push(if defs.len() == 1 {
-                            defs[0].variable.clone()
+                            let name = defs[0].variable.clone();
+                            // `x = x` keeps the incoming environment
+                            // value: interprocedural summaries seed
+                            // parameter bindings, and analyses without
+                            // a seed see `Overdefined` as before.
+                            defs[0].value = Some(DefValue::Var(name.clone()));
+                            name
                         } else {
                             format!("<param{}>", params.len())
                         });
@@ -224,7 +230,8 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                 }
                 k if k.contains("self") => {
                     params.push("self".to_string());
-                    let def = b.def("self", pos_of(&param));
+                    let mut def = b.def("self", pos_of(&param));
+                    def.value = Some(DefValue::Var("self".to_string()));
                     b.emit(Statement {
                         uses: vec![],
                         defs: vec![def],
@@ -277,10 +284,12 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
                 Some(param)
             };
             if let Some(pattern) = pattern {
-                let defs = b.pattern_defs(pattern);
+                let mut defs = b.pattern_defs(pattern);
                 let uses = b.pattern_uses_of(pattern);
                 params.push(if defs.len() == 1 {
-                    defs[0].variable.clone()
+                    let name = defs[0].variable.clone();
+                    defs[0].value = Some(DefValue::Var(name.clone()));
+                    name
                 } else {
                     format!("<param{}>", params.len())
                 });

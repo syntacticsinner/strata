@@ -1360,7 +1360,7 @@ pub(crate) enum ConstLat {
 impl ConstLat {
     /// Lattice meet: equal constants keep the constant, everything
     /// else collapses to `Overdefined`.
-    fn meet(&self, other: &ConstLat) -> ConstLat {
+    pub(crate) fn meet(&self, other: &ConstLat) -> ConstLat {
         match (self, other) {
             (ConstLat::Const(a), ConstLat::Const(b)) if a == b => ConstLat::Const(a.clone()),
             _ => ConstLat::Overdefined,
@@ -1372,7 +1372,7 @@ impl ConstLat {
 /// environment. Definitions without a summarized value
 /// ([`Definition::value`] `None`) are `Overdefined`: the variable was
 /// assigned something that is not a known constant.
-fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) -> ConstLat {
+pub(crate) fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) -> ConstLat {
     match &def.value {
         Some(DefValue::Const(c)) => ConstLat::Const(c.clone()),
         Some(DefValue::Var(u)) => match env.get(u) {
