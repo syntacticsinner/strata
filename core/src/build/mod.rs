@@ -31,8 +31,13 @@
 //! - Order-only prerequisites (`target: normal | order-only`) are
 //!   recorded separately on [`BuildTarget::order_only_prerequisites`].
 //!
+//! Pattern rules with a single `%` stem (`%.o: %.c`) are recorded on
+//! [`BuildModel::pattern_rules`]; [`BuildModel::expanded_prerequisites`]
+//! falls back to the first matching pattern rule for targets with no
+//! explicit rule, substituting the stem into prerequisite patterns.
+//!
 //! Deliberately unsupported (rejected with an error or ignored):
-//! pattern rules (`%`), target-specific variables, and
+//! multi-`%` patterns, target-specific variables, and
 //! `$(shell ...)`/`$(wildcard ...)` functions. Recipes are stored
 //! raw; only prerequisites are expanded.
 
@@ -103,6 +108,25 @@ pub struct GeneratedArtifact {
     pub range_mappings: Vec<(usize, PathBuf, usize)>,
 }
 
+/// A pattern rule (`%.o: %.c`): targets and prerequisites contain a
+/// single `%` stem wildcard. When [`BuildModel::expanded_prerequisites`]
+/// is asked about a target with no explicit rule, the first pattern
+/// rule whose target pattern matches (longest stem is not modeled —
+/// file order wins, matching GNU Make's first-match approximation for
+/// our subset) supplies substituted prerequisites.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct BuildPatternRule {
+    /// Target pattern containing exactly one `%`, e.g. `%.o`.
+    pub target_pattern: String,
+    /// Prerequisite patterns; `%` substitutes the matched stem, and
+    /// entries without `%` are static prerequisites.
+    pub prerequisites: Vec<String>,
+    /// Order-only prerequisite patterns, same substitution rules.
+    pub order_only_prerequisites: Vec<String>,
+    /// Recipe lines with leading tabs stripped; stored unexpanded.
+    pub recipe: Vec<String>,
+}
+
 /// A parsed Makefile: variables plus targets.
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildModel {
@@ -112,6 +136,8 @@ pub struct BuildModel {
     pub variables: BTreeMap<String, Variable>,
     /// Targets keyed by name.
     pub targets: BTreeMap<String, BuildTarget>,
+    /// Pattern rules (`%`) in file order.
+    pub pattern_rules: Vec<BuildPatternRule>,
     /// Generated artifacts identified from build recipes.
     pub generated_artifacts: Vec<GeneratedArtifact>,
 }
@@ -157,6 +183,9 @@ struct MakefileParser {
     phony: Vec<String>,
     /// Targets of the rule currently collecting recipe lines.
     current_targets: Vec<String>,
+    /// Indices into `model.pattern_rules` of pattern rules currently
+    /// collecting recipe lines.
+    current_pattern_rules: Vec<usize>,
     /// Canonical paths of files on the current include stack —
     /// recursion guard (diamond includes re-process, matching GNU
     /// Make's textual-inclusion semantics).
@@ -173,7 +202,7 @@ impl MakefileParser {
             let line_no = idx + 1;
             // Recipe lines begin with a tab.
             if let Some(recipe) = raw.strip_prefix('\t') {
-                if self.current_targets.is_empty() {
+                if self.current_targets.is_empty() && self.current_pattern_rules.is_empty() {
                     return Err(ParseError::Malformed {
                         line: line_no,
                         text: raw.clone(),
@@ -184,6 +213,11 @@ impl MakefileParser {
                         .targets
                         .get_mut(name)
                         .expect("current target exists")
+                        .recipe
+                        .push(recipe.trim_end().to_string());
+                }
+                for idx in &self.current_pattern_rules {
+                    self.model.pattern_rules[*idx]
                         .recipe
                         .push(recipe.trim_end().to_string());
                 }
@@ -198,6 +232,7 @@ impl MakefileParser {
                 continue;
             }
             self.current_targets.clear();
+            self.current_pattern_rules.clear();
 
             if let Some(rest) = line.strip_prefix(".PHONY:") {
                 self.phony.extend(
@@ -242,12 +277,27 @@ impl MakefileParser {
                 // time, so `$(GEN_FILE): ...` defines a target named by the
                 // variable's value.
                 let names: Vec<String> = targets.iter().map(|t| self.model.expand(t)).collect();
+                let mut explicit = Vec::new();
+                let mut patterns = Vec::new();
                 for name in &names {
                     if name.contains('%') {
-                        return Err(ParseError::Unsupported(format!(
-                            "line {line_no}: pattern rule {name}"
-                        )));
+                        if name.matches('%').count() > 1 {
+                            return Err(ParseError::Unsupported(format!(
+                                "line {line_no}: multi-% pattern rule {name}"
+                            )));
+                        }
+                        self.model.pattern_rules.push(BuildPatternRule {
+                            target_pattern: name.clone(),
+                            prerequisites: prereqs.clone(),
+                            order_only_prerequisites: order_only.clone(),
+                            recipe: Vec::new(),
+                        });
+                        patterns.push(self.model.pattern_rules.len() - 1);
+                    } else {
+                        explicit.push(name.clone());
                     }
+                }
+                for name in &explicit {
                     self.model
                         .targets
                         .entry(name.clone())
@@ -264,7 +314,8 @@ impl MakefileParser {
                         .order_only_prerequisites
                         .extend(order_only.iter().cloned());
                 }
-                self.current_targets = names;
+                self.current_targets = explicit;
+                self.current_pattern_rules = patterns;
                 idx += 1;
                 continue;
             }
@@ -472,6 +523,7 @@ pub fn parse_makefile_str(path: &Path, text: &str) -> Result<BuildModel, ParseEr
         makefile: path.to_path_buf(),
         variables: BTreeMap::new(),
         targets: BTreeMap::new(),
+        pattern_rules: Vec::new(),
         generated_artifacts: Vec::new(),
     };
     let dir = path
@@ -482,6 +534,7 @@ pub fn parse_makefile_str(path: &Path, text: &str) -> Result<BuildModel, ParseEr
         model,
         phony: Vec::new(),
         current_targets: Vec::new(),
+        current_pattern_rules: Vec::new(),
         include_stack: vec![path.canonicalize().unwrap_or_else(|_| path.to_path_buf())],
     };
     parser.process_lines(&dir, &logical_lines)?;
@@ -528,20 +581,53 @@ impl BuildModel {
     }
 
     /// Prerequisites of a target with variables expanded.
+    ///
+    /// For targets with no explicit rule, the first matching pattern
+    /// rule (file order) supplies prerequisites with the `%` stem
+    /// substituted. See [`BuildModel::pattern_match`].
     pub fn expanded_prerequisites(
         &self,
         target: &str,
         overrides: &BTreeMap<String, String>,
     ) -> Vec<String> {
-        self.targets
-            .get(target)
-            .map(|t| {
-                t.prerequisites
-                    .iter()
-                    .map(|p| self.expand_with(p, overrides))
-                    .collect()
-            })
-            .unwrap_or_default()
+        match self.targets.get(target) {
+            Some(t) => t
+                .prerequisites
+                .iter()
+                .map(|p| self.expand_with(p, overrides))
+                .collect(),
+            None => self
+                .pattern_match(target)
+                .map(|(stem, rule)| {
+                    rule.prerequisites
+                        .iter()
+                        .map(|p| self.expand_with(&subst_stem(p, &stem), overrides))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Match `target` against `pattern_rules`, returning the matched
+    /// stem and rule reference. A pattern `pre%post` matches a name
+    /// starting with `pre` and ending with `post`; the stem is the
+    /// middle portion. First match in file order wins.
+    pub fn pattern_match(&self, target: &str) -> Option<(String, &BuildPatternRule)> {
+        self.pattern_rules.iter().find_map(|rule| {
+            let (pre, post) = rule.target_pattern.split_once('%')?;
+            if post.contains('%') {
+                return None;
+            }
+            if target.starts_with(pre)
+                && target.ends_with(post)
+                && target.len() >= pre.len() + post.len()
+            {
+                let stem = &target[pre.len()..target.len() - post.len()];
+                Some((stem.to_string(), rule))
+            } else {
+                None
+            }
+        })
     }
 
     /// Extract a dependency graph from the build model.
@@ -884,6 +970,12 @@ fn apply_variable(vars: &mut BTreeMap<String, Variable>, var: Variable) {
     }
 }
 
+/// Substitute the matched `%` stem into a prerequisite pattern.
+/// Entries without `%` are static prerequisites returned unchanged.
+fn subst_stem(pattern: &str, stem: &str) -> String {
+    pattern.replace('%', stem)
+}
+
 /// Parse a `target: prereqs | order-only` rule. Returns target names,
 /// raw prereq strings, and raw order-only prereq strings. Returns
 /// `None` for non-rule lines.
@@ -1043,6 +1135,58 @@ mod tests {
         let t = &m.targets["all"];
         assert_eq!(t.prerequisites, vec!["app"]);
         assert_eq!(t.order_only_prerequisites, vec!["$(BUILD_DIR)"]);
+    }
+
+    #[test]
+    fn pattern_rules_match_stems() {
+        let m = parse(
+            "%.o: %.c | %.h\n\
+             \t@cc -c $< -o $@\n\
+             %.h: %.h.in\n",
+        );
+        assert_eq!(m.pattern_rules.len(), 2);
+        let rule = &m.pattern_rules[0];
+        assert_eq!(rule.target_pattern, "%.o");
+        assert_eq!(rule.prerequisites, vec!["%.c"]);
+        assert_eq!(rule.order_only_prerequisites, vec!["%.h"]);
+        assert_eq!(rule.recipe, vec!["@cc -c $< -o $@"]);
+
+        let no = std::collections::BTreeMap::new();
+        // `foo.o` matches `%.o` with stem `foo`.
+        assert_eq!(
+            m.expanded_prerequisites("foo.o", &no),
+            vec!["foo.c".to_string()]
+        );
+        // `bar.h` doesn't match `%.o` but does match `%.h` (stem `bar`).
+        assert_eq!(
+            m.expanded_prerequisites("bar.h", &no),
+            vec!["bar.h.in".to_string()]
+        );
+    }
+
+    #[test]
+    fn explicit_targets_override_pattern_rules() {
+        let m = parse(
+            "%.o: %.c\n\
+             special.o: special.asm\n",
+        );
+        let no = std::collections::BTreeMap::new();
+        assert_eq!(
+            m.expanded_prerequisites("special.o", &no),
+            vec!["special.asm".to_string()]
+        );
+        assert_eq!(
+            m.expanded_prerequisites("plain.o", &no),
+            vec!["plain.c".to_string()]
+        );
+    }
+
+    #[test]
+    fn multi_percent_pattern_is_rejected() {
+        assert!(matches!(
+            parse_makefile_str(Path::new("M"), "%.o.%.x: %.c\n"),
+            Err(ParseError::Unsupported(_))
+        ));
     }
 
     #[test]

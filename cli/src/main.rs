@@ -407,9 +407,10 @@ fn main() -> ExitCode {
                     }
                     println!("makefile {}", model.makefile.display());
                     println!(
-                        "{} variables, {} targets",
+                        "{} variables, {} targets, {} pattern rules",
                         model.variables.len(),
-                        model.targets.len()
+                        model.targets.len(),
+                        model.pattern_rules.len()
                     );
                     for name in model.variables.keys() {
                         let value = model.effective_value(name, &overrides);
@@ -424,6 +425,16 @@ fn main() -> ExitCode {
                             prereqs.join(", ")
                         );
                         for line in &target.recipe {
+                            println!("      \t{line}");
+                        }
+                    }
+                    for rule in &model.pattern_rules {
+                        println!(
+                            "  pattern {:<22} <- {}",
+                            rule.target_pattern,
+                            rule.prerequisites.join(", ")
+                        );
+                        for line in &rule.recipe {
                             println!("      \t{line}");
                         }
                     }
