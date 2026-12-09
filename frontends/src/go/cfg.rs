@@ -158,6 +158,8 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -296,6 +298,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs: vec![],
+
+                    ..Default::default()
                 });
             }
             "expression_statement" => self.emit_expr_stmt(node),
@@ -332,6 +336,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs: vec![],
+
+            ..Default::default()
         });
     }
 
@@ -376,6 +382,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses: self.expr_uses_of(node),
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -426,6 +434,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses: self.expr_uses_of(node),
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -452,6 +462,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses: self.expr_uses_of(node),
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -476,6 +488,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs: vec![],
+
+                    ..Default::default()
                 });
             }
         }
@@ -586,6 +600,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs: vec![],
+
+                    ..Default::default()
                 });
             }
             self.edge(cond_b, body_b);
@@ -638,6 +654,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs: vec![],
+
+                    ..Default::default()
                 });
             }
         }
@@ -660,6 +678,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
         self.register_label_targets(done, Some(loop_b));
@@ -706,6 +726,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs: vec![],
+
+                    ..Default::default()
                 });
             }
         }
@@ -725,6 +747,8 @@ impl<'a> CfgBuilder<'a> {
                                 uses,
                                 expr_uses,
                                 defs: vec![],
+
+                                ..Default::default()
                             });
                         }
                     }
@@ -813,6 +837,8 @@ impl<'a> CfgBuilder<'a> {
                                         uses,
                                         expr_uses,
                                         defs: vec![],
+
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -831,6 +857,8 @@ impl<'a> CfgBuilder<'a> {
                                     uses,
                                     expr_uses,
                                     defs: vec![],
+
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -862,6 +890,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs,
+
+                    ..Default::default()
                 });
             }
             self.gen_case_body(case);
@@ -1012,6 +1042,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
     }

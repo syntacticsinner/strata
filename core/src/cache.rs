@@ -287,9 +287,13 @@ mod tests {
                     }],
 
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 }],
                 successors: vec![],
             }],
+
+            ..Default::default()
         }
     }
 

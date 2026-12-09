@@ -144,6 +144,8 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
                     uses,
                     expr_uses,
                     defs,
+
+                    ..Default::default()
                 });
             }
         }
@@ -158,6 +160,8 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
                 uses,
                 expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
         }
     }
@@ -170,6 +174,8 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -194,6 +200,8 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
                     uses,
                     expr_uses,
                     defs,
+
+                    ..Default::default()
                 });
             }
         }
@@ -212,6 +220,8 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
     }
@@ -220,6 +230,8 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -350,6 +362,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                         uses,
                         expr_uses,
                         defs: vec![],
+
+                        ..Default::default()
                     });
                 }
                 let mut cursor = node.walk();
@@ -405,6 +419,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -416,6 +432,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -598,6 +616,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses: iter_uses,
             expr_uses: iter_expr_uses,
             defs: iter_defs,
+
+            ..Default::default()
         });
 
         self.current = Some(body_b);
@@ -609,6 +629,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                     uses,
                     expr_uses,
                     defs,
+
+                    ..Default::default()
                 });
             }
         }
@@ -843,6 +865,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
         if let Some(body) = node
@@ -891,6 +915,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
         if let Some(body) = node.child_by_field_name("body") {
@@ -943,6 +969,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -1000,6 +1028,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
         if let Some(body) = node.child_by_field_name("body") {
@@ -1012,6 +1042,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                         uses,
                         expr_uses,
                         defs: vec![],
+
+                        ..Default::default()
                     });
                 }
             }
@@ -1087,6 +1119,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
 
@@ -1120,6 +1154,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                         defs: p_defs,
 
                         expr_uses: Vec::new(),
+
+                        ..Default::default()
                     });
                 }
                 if let Some(guard) = case.child_by_field_name("guard") {
@@ -1290,6 +1326,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 

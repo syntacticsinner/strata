@@ -312,6 +312,45 @@ pub struct ExprUse {
     pub pos: SourcePos,
 }
 
+/// A call expression evaluated by a statement, recorded for
+/// interprocedural summaries (roadmap 2D/D4). Populated by frontend
+/// CFG lowerings; consumers match records to call-graph edges by
+/// [`CallRecord::pos`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CallRecord {
+    /// Callee as written at the call site (`foo`, `a::b::c`,
+    /// `recv.name`, `Type::method`, ...). Informational — resolution
+    /// is the call graph's job.
+    pub callee: String,
+    /// `true` for receiver calls (`recv.f(...)`) where `args`
+    /// excludes the receiver; the receiver expression is in
+    /// [`CallRecord::receiver`].
+    pub method: bool,
+    /// Receiver expression for method calls, summarized like an
+    /// argument (`Expr::Var("x")` for `x.f()`).
+    pub receiver: Option<Expr>,
+    /// Argument expressions in source order. Entries are `None` for
+    /// arguments the frontend could not summarize (nested calls,
+    /// member access, ...); positions are preserved so arguments
+    /// align with callee parameters.
+    pub args: Vec<Option<Expr>>,
+    /// Source position of the call expression (matches the position
+    /// basis used by call-graph edges).
+    pub pos: SourcePos,
+}
+
+/// A `return` operand (or function body tail expression) summarized
+/// for interprocedural constant summaries (roadmap 2D/D4).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ReturnValue {
+    /// Summarized operand expression; `None` when the return has no
+    /// value or the operand could not be summarized — consumers must
+    /// treat `None` as "not a known constant".
+    pub expr: Option<Expr>,
+    /// Source position of the return/tail expression.
+    pub pos: SourcePos,
+}
+
 /// One statement inside a basic block.
 ///
 /// Uses are observed before the statement's definitions take effect,
@@ -324,6 +363,16 @@ pub struct Statement {
     /// its definitions take effect (same ordering as `uses`).
     #[serde(default)]
     pub expr_uses: Vec<ExprUse>,
+    /// Call expressions evaluated by this statement, in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<CallRecord>,
+    /// Return operands leaving the function at this statement
+    /// (explicit `return`s and body tail expressions), for
+    /// interprocedural summaries. The operand expression is
+    /// evaluated against the environment *before* this statement's
+    /// definitions take effect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<ReturnValue>,
     pub defs: Vec<Definition>,
 }
 
@@ -338,7 +387,7 @@ pub struct BasicBlock {
 }
 
 /// A function lowered to a control-flow graph.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionGraph {
     /// Function name (for reporting).
     pub name: String,
@@ -346,6 +395,18 @@ pub struct FunctionGraph {
     pub entry: usize,
     /// Blocks indexed by block id.
     pub blocks: Vec<BasicBlock>,
+    /// Ordered parameter names, when the frontend records them
+    /// (interprocedural summaries, roadmap 2D/D4). Empty for
+    /// parameterless functions and deferred contexts (closures,
+    /// async blocks) that have no call-graph entity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    /// Entity qualifier matching call-graph entity ids (`name` for
+    /// free functions, `Type::method`/`Class::method` for members),
+    /// when the frontend can determine it. `None` for deferred
+    /// contexts and ambiguous cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
 }
 
 /// One reaching-definitions result: which definitions of `variable`
@@ -1480,6 +1541,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 2);
@@ -1516,6 +1579,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 1);
@@ -1555,6 +1620,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let results = reaching_definitions(&func);
         // use at row 1 (loop head): sees def 1 (first iter) and def 2 (later iters)
@@ -1584,6 +1651,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = reaching_definitions(&func);
         assert_eq!(results[0].reaching, vec![def(1, "x", 0)]);
@@ -1601,6 +1670,8 @@ mod tests {
                 statements: vec![stmt(vec![use_("y", 0)], vec![])],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 1);
@@ -1628,6 +1699,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let live = liveness(&func);
         assert_eq!(live.len(), 1);
@@ -1663,6 +1736,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let live = liveness(&func);
         // After stmt 1 (the redefinition with self-use) x is dead;
@@ -1690,6 +1765,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let live = liveness(&func);
         assert_eq!(names(&live[0].live_out), vec!["x"]);
@@ -1727,6 +1804,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let live = liveness(&func);
         assert_eq!(names(&live[0].live_out), vec!["x"]); // union over successors
@@ -1764,6 +1843,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let live = liveness(&func);
         // Head block: x live in (used in body on some iteration) and out
@@ -1793,6 +1874,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let live = liveness(&func);
         // Block 1 uses x before defining it: x is upward-exposed → live_in.
@@ -1824,6 +1907,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let stores = dead_stores(&func);
         // x is used at row 1, y is used... no — y is defined but never
@@ -1847,6 +1932,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let stores = dead_stores(&func);
         assert_eq!(stores.len(), 1);
@@ -1872,6 +1959,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(dead_stores(&func).is_empty());
     }
@@ -1891,6 +1980,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let stores = dead_stores(&func);
         assert_eq!(stores.len(), 1);
@@ -1927,6 +2018,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(dead_stores(&func).is_empty());
     }
@@ -1961,6 +2054,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(dead_stores(&func).is_empty());
     }
@@ -1983,6 +2078,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let chains = use_def_chains(&func);
         // def 3 (y) reaches no use and is omitted.
@@ -2025,6 +2122,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let chains = use_def_chains(&func);
         // def 1 reaches the use via block 1; def 2 via block 2.
@@ -2049,6 +2148,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let chains = use_def_chains(&func);
         assert_eq!(chains.len(), 1);
@@ -2086,6 +2187,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let avail = available_variables(&func);
         let join = avail.iter().find(|a| a.block == 3).unwrap();
@@ -2121,6 +2224,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let avail = available_variables(&func);
         let join = avail.iter().find(|a| a.block == 3).unwrap();
@@ -2165,6 +2270,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let avail = available_variables(&func);
         let head = avail.iter().find(|a| a.block == 1).unwrap();
@@ -2193,6 +2300,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let avail = available_definitions(&func);
         assert_eq!(avail.len(), 1);
@@ -2236,6 +2345,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let avail = available_definitions(&func);
         let join = avail.iter().find(|a| a.block == 3).unwrap();
@@ -2273,6 +2384,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let avail = available_definitions(&func);
         // Block 1: incoming x@0 is killed by its own redefinition.
@@ -2317,6 +2430,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let avail = available_definitions(&func);
         let head = avail.iter().find(|a| a.block == 1).unwrap();
@@ -2364,6 +2479,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let facts = constant_propagation(&func);
         assert_eq!(facts.len(), 2);
@@ -2445,6 +2562,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let facts = constant_propagation(&func);
         let val = |var: &str| {
@@ -2503,6 +2622,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(constant_propagation(&func).is_empty());
     }
@@ -2551,6 +2672,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let facts = constant_propagation(&func);
         assert_eq!(facts.len(), 1);
@@ -2571,6 +2694,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         assert!(constant_propagation(&func).is_empty());
     }
@@ -2609,6 +2734,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(constant_propagation(&func).is_empty());
     }
@@ -2654,6 +2781,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         let join = results.iter().find(|b| b.block == 3).unwrap();
@@ -2689,6 +2818,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         let join = results.iter().find(|b| b.block == 3).unwrap();
@@ -2718,6 +2849,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         assert!(results[0].available_out.is_empty());
@@ -2739,6 +2872,8 @@ mod tests {
                 statements: vec![stmt(vec![], vec![expr_def(1, "x", 0, inc())])],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         assert!(results[0].available_out.is_empty());
@@ -2760,6 +2895,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         assert_eq!(results[0].available_out, vec![x_plus_y()]);
@@ -2777,6 +2914,8 @@ mod tests {
                 expr: e,
                 pos: pos(row),
             }],
+
+            ..Default::default()
         }
     }
 
@@ -2808,6 +2947,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         let uses = &results[0].expr_uses;
@@ -2844,6 +2985,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = available_expressions(&func);
         assert!(results[0].available_in.is_empty());
@@ -2878,6 +3021,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         let results = unused_variables(&func);
         let vars: Vec<&str> = results.iter().map(|u| u.variable.as_str()).collect();
@@ -2901,6 +3046,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         assert!(unused_variables(&func).is_empty());
         // Same name used in a *different* function does not count.
@@ -2915,6 +3062,8 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         assert_eq!(unused_variables(&other).len(), 0);
         let lonely = FunctionGraph {
@@ -2925,6 +3074,8 @@ mod tests {
                 statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
                 successors: vec![],
             }],
+
+            ..Default::default()
         };
         assert_eq!(unused_variables(&lonely).len(), 1);
     }
@@ -2959,6 +3110,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let results = unreachable_blocks(&func);
         assert_eq!(results.len(), 1);
@@ -2985,6 +3138,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(unreachable_blocks(&func).is_empty());
     }
@@ -3008,6 +3163,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         let results = unreachable_blocks(&func);
         assert_eq!(results.len(), 1);
@@ -3049,6 +3206,8 @@ mod tests {
                     successors: vec![],
                 },
             ],
+
+            ..Default::default()
         };
         assert!(unreachable_blocks(&func).is_empty());
     }

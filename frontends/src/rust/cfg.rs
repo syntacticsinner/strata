@@ -213,6 +213,8 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                         defs: vec![def],
 
                         expr_uses: Vec::new(),
+
+                        ..Default::default()
                     });
                 }
                 _ => {}
@@ -228,6 +230,8 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -281,6 +285,8 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -309,6 +315,8 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -448,6 +456,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
             return;
         }
@@ -456,6 +466,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
         }
         if self.current.is_none() {
@@ -565,6 +577,8 @@ impl<'a> CfgBuilder<'a> {
                     defs: vec![d],
 
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 });
             }
             return;
@@ -591,6 +605,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: vec![d],
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }
@@ -777,6 +793,8 @@ impl<'a> CfgBuilder<'a> {
                     defs,
 
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 });
             }
             return;
@@ -852,6 +870,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: cond_uses,
                 expr_uses: cond_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             // A `?` in the condition early-returns: the then/else
             // edges leave the success continuation.
@@ -881,6 +901,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
         if let Some(cons) = node.child_by_field_name("consequence") {
@@ -905,6 +927,8 @@ impl<'a> CfgBuilder<'a> {
                             uses,
                             expr_uses,
                             defs: vec![],
+
+                            ..Default::default()
                         });
                     }
                 }
@@ -943,6 +967,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: cond_uses,
                 expr_uses: cond_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             // A `?` in the condition early-returns: body/exit edges
             // leave the success continuation. `continue` still
@@ -967,6 +993,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
         let ctx = LoopCtx {
@@ -1045,6 +1073,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: iter_uses,
                 expr_uses: iter_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             if iter.is_some_and(contains_try) {
                 self.try_split()
@@ -1067,6 +1097,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
         let ctx = LoopCtx {
@@ -1108,6 +1140,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: scrut_uses,
                 expr_uses: scrut_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             // A `?` in the scrutinee early-returns: arm edges leave
             // the success continuation.

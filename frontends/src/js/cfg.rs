@@ -155,6 +155,8 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+
+        ..Default::default()
     }
 }
 
@@ -366,6 +368,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs: vec![],
+
+            ..Default::default()
         });
     }
 
@@ -411,6 +415,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs,
+
+                    ..Default::default()
                 });
             }
         }
@@ -449,6 +455,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -468,6 +476,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -1099,6 +1109,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
     }
@@ -1115,6 +1127,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: vec![def],
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }
