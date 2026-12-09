@@ -21,10 +21,15 @@
 //!   CMake's precedence (parens > unary > binary > `NOT` > `AND`/`OR`
 //!   left-to-right). `AND`/`OR` do not short-circuit. Conditions that
 //!   cannot be decided (unknown commands like `MATCHES`, `COMMAND`,
-//!   `POLICY`, `TARGET`, `VERSION_*` comparisons, platform variables
-//!   such as `WIN32`/`UNIX`/`APPLE`/`MSVC`/`CMAKE_*`) are treated as
+//!   `POLICY`, `TARGET`, `VERSION_*` comparisons, toolchain/generator
+//!   variables such as `MSVC`/`CMAKE_GENERATOR`) are treated as
 //!   unknown and every branch's commands are collected — the same
-//!   over-approximation as before.
+//!   over-approximation as before. Platform-identity variables
+//!   (`WIN32`/`UNIX`/`APPLE`/`CMAKE_SYSTEM_NAME`, ...) stay unknown
+//!   by default but become decided when a platform preset is applied
+//!   via [`CMakeModel::set_platform`] / `parse_cmake_with_platform`
+//!   (`windows`, `linux`, `macos`, `unix`); unset identity vars are
+//!   then false while toolchain vars remain unknown.
 //! - `foreach`, `while`, `function`/`macro` blocks are processed
 //!   transparently: every iteration's commands are collected once
 //!   (an over-approximation — loop and function semantics are not
@@ -136,6 +141,14 @@ pub struct CMakeModel {
     /// `add_subdirectory()` directory arguments, `${VAR}`-expanded,
     /// in order.
     pub subdirectories: Vec<String>,
+    /// Platform/toolchain built-in variables (`WIN32`, `UNIX`,
+    /// `APPLE`, `CMAKE_SYSTEM_NAME`, ...) populated by
+    /// [`CMakeModel::set_platform`]. Empty means platform-dependent
+    /// conditions stay unknown (both `if` arms kept) — the sound
+    /// default. When populated, `if(WIN32)`-style conditions and
+    /// `${WIN32}` references resolve to decided values.
+    #[serde(default)]
+    pub platform_vars: BTreeMap<String, String>,
 }
 
 impl CMakeModel {
@@ -150,7 +163,35 @@ impl CMakeModel {
             generated: Vec::new(),
             includes: Vec::new(),
             subdirectories: Vec::new(),
+            platform_vars: BTreeMap::new(),
         }
+    }
+
+    /// Populate platform built-in variables for a named target
+    /// platform, replacing any previous platform selection. Supported
+    /// names: `windows`, `linux`, `macos` (alias `darwin`), and `unix`
+    /// (generic UNIX without OS specifics). Unknown names leave the
+    /// map unchanged.
+    ///
+    /// Only variables certain for the platform are set; compiler- and
+    /// generator-specific built-ins (`MSVC`, `CMAKE_GENERATOR`, ...)
+    /// remain unknown so their conditions keep both arms.
+    pub fn set_platform(&mut self, platform: &str) {
+        let (system, mut vars) = match platform.to_ascii_lowercase().as_str() {
+            "windows" => (
+                "Windows",
+                vec![("WIN32", "TRUE"), ("CMAKE_HOST_WIN32", "TRUE")],
+            ),
+            "linux" => ("Linux", vec![("UNIX", "TRUE"), ("LINUX", "TRUE")]),
+            "macos" | "darwin" => ("Darwin", vec![("UNIX", "TRUE"), ("APPLE", "TRUE")]),
+            "unix" => ("Linux", vec![("UNIX", "TRUE")]),
+            _ => return,
+        };
+        vars.push(("CMAKE_SYSTEM_NAME", system));
+        self.platform_vars = vars
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
     }
 
     /// Expand `${VAR}` references in `text` using model variables,
@@ -214,6 +255,7 @@ impl CMakeModel {
         self.variables
             .get(name)
             .or_else(|| self.cache_variables.get(name))
+            .or_else(|| self.platform_vars.get(name))
     }
 
     /// Whether `name` is defined in either the normal or cache scope.
@@ -256,7 +298,22 @@ impl From<io::Error> for CMakeError {
 /// Parse a CMakeLists.txt file, following `include()` and
 /// `add_subdirectory()` references that resolve on disk.
 pub fn parse_cmake(path: &Path) -> Result<CMakeModel, CMakeError> {
+    parse_cmake_with_platform(path, None)
+}
+
+/// [`parse_cmake`] with a target platform preset applied before
+/// processing: `platform` names a preset for
+/// [`CMakeModel::set_platform`] (`windows`, `linux`, `macos`, `unix`).
+/// Platform-dependent `if()` conditions then resolve to decided
+/// values instead of keeping both arms.
+pub fn parse_cmake_with_platform(
+    path: &Path,
+    platform: Option<&str>,
+) -> Result<CMakeModel, CMakeError> {
     let mut model = CMakeModel::empty(path.to_path_buf());
+    if let Some(p) = platform {
+        model.set_platform(p);
+    }
     let mut visited = HashSet::new();
     process_file(path, &mut model, &mut visited)?;
     Ok(model)
@@ -1173,7 +1230,16 @@ impl Processor<'_> {
             Some(v) => Some(const_truth(v).unwrap_or(false)),
             None => {
                 if is_platform_var(word) {
-                    None
+                    // With a platform preset selected, platform-identity
+                    // variables have definite values — an unset one is
+                    // false (`if(WIN32)` on linux). Toolchain/generator
+                    // variables (`MSVC`, `CMAKE_GENERATOR`, ...) stay
+                    // unknown.
+                    if !self.model.platform_vars.is_empty() && is_platform_identity_var(word) {
+                        Some(false)
+                    } else {
+                        None
+                    }
                 } else {
                     Some(false)
                 }
@@ -1499,6 +1565,31 @@ fn is_platform_var(word: &str) -> bool {
                 | "TVOS"
                 | "WATCHOS"
                 | "LINUX"
+        )
+}
+
+/// Platform-identity variables: decided once a platform preset is
+/// selected via [`CMakeModel::set_platform`] (unset ⇒ false), unlike
+/// toolchain/generator variables which stay unknown. `CMAKE_HOST_*`
+/// and `CMAKE_SYSTEM_NAME` are also decided (the presets always set
+/// `CMAKE_SYSTEM_NAME`).
+fn is_platform_identity_var(word: &str) -> bool {
+    let u = word.to_ascii_uppercase();
+    u.starts_with("CMAKE_HOST_")
+        || u == "CMAKE_SYSTEM_NAME"
+        || matches!(
+            u.as_str(),
+            "WIN32"
+                | "WIN64"
+                | "UNIX"
+                | "APPLE"
+                | "MACOSX"
+                | "LINUX"
+                | "EMSCRIPTEN"
+                | "ANDROID"
+                | "IOS"
+                | "TVOS"
+                | "WATCHOS"
         )
 }
 
@@ -1857,6 +1948,47 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         let m = parse("if(WIN32)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n");
         assert!(m.target("a").is_some());
         assert!(m.target("b").is_some());
+    }
+
+    #[test]
+    fn platform_preset_decides_conditions() {
+        // Presets must be applied before command processing (as
+        // `parse_cmake_with_platform` does) — `if(WIN32)` then keeps
+        // only the taken arm.
+        let src = "if(WIN32)\nadd_executable(a a.c)\nelse()\nadd_executable(b b.c)\nendif()\n";
+        let cmds = commands(src).unwrap();
+
+        let mut win = CMakeModel::empty(PathBuf::from("CMakeLists.txt"));
+        win.set_platform("windows");
+        assert_eq!(win.var_value("WIN32").map(String::as_str), Some("TRUE"));
+        assert_eq!(win.var_value("UNIX"), None);
+        let mut visited = HashSet::new();
+        Processor {
+            model: &mut win,
+            dir: PathBuf::from("."),
+            visited: &mut visited,
+            parent_writes: None,
+            follow_files: false,
+        }
+        .process_commands(&cmds)
+        .unwrap();
+        assert!(win.target("a").is_some());
+        assert!(win.target("b").is_none());
+
+        // Linux: UNIX/LINUX true, WIN32/APPLE false → else arm only.
+        let mut lin = CMakeModel::empty(PathBuf::from("CMakeLists.txt"));
+        lin.set_platform("linux");
+        Processor {
+            model: &mut lin,
+            dir: PathBuf::from("."),
+            visited: &mut visited,
+            parent_writes: None,
+            follow_files: false,
+        }
+        .process_commands(&cmds)
+        .unwrap();
+        assert!(lin.target("a").is_none());
+        assert!(lin.target("b").is_some());
     }
 
     #[test]

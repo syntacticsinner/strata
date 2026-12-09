@@ -607,9 +607,17 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut json = false;
-            for arg in args.by_ref() {
+            let mut platform: Option<String> = None;
+            let args_iter = args.by_ref();
+            while let Some(arg) = args_iter.next() {
                 match arg.as_str() {
                     "--json" => json = true,
+                    "--platform" => {
+                        platform = args_iter.next();
+                        if platform.is_none() {
+                            usage();
+                        }
+                    }
                     _ => usage(),
                 }
             }
@@ -617,7 +625,7 @@ fn main() -> ExitCode {
             if engine_disabled(&cfg, "build-model") {
                 return ExitCode::SUCCESS;
             }
-            match cmake::parse_cmake(Path::new(&path)) {
+            match cmake::parse_cmake_with_platform(Path::new(&path), platform.as_deref()) {
                 Ok(model) => {
                     if json {
                         return print_model_json(&model);
@@ -628,6 +636,9 @@ fn main() -> ExitCode {
                     }
                     if let Some(p) = &model.project_name {
                         println!("project {p}");
+                    }
+                    for (k, v) in &model.platform_vars {
+                        println!("  platform {:<24} = {v}", k);
                     }
                     println!("{} targets", model.targets.len());
                     for t in &model.targets {
