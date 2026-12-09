@@ -30,10 +30,17 @@
 //!   (an over-approximation — loop and function semantics are not
 //!   modeled). `return()` stops processing of the current file,
 //!   including when nested inside a taken `if` branch.
-//! - Generator expressions (`$<...>`), lists with `;` separators are
-//!   preserved as single strings; `ENV{...}` references are expanded
-//!   from the process environment where the evaluation context
-//!   requires a value.
+//! - Generator expressions (`$<...>`) are evaluated where decidable:
+//!   `expand` resolves the statically-decidable subset — `BOOL`,
+//!   `IF`, `AND`/`OR`/`NOT`, the `STREQUAL`/`STRLESS`/`STRGREATER`/
+//!   `EQUAL`/`LESS`/`LESS_EQUAL`/`GREATER`/`GREATER_EQUAL` comparisons,
+//!   `JOIN`, `LOWER_CASE`/`UPPER_CASE`, and `REMOVE_DUPLICATES`.
+//!   Config-, target-, and platform-dependent expressions
+//!   (`$<CONFIG>`, `$<TARGET_FILE:t>`, `$<PLATFORM_ID>`, ...) are
+//!   left verbatim. Lists with `;` separators are preserved as
+//!   single strings; `ENV{...}` references are expanded from the
+//!   process environment where the evaluation context requires a
+//!   value.
 //! - `include()` files that exist on disk are processed recursively,
 //!   resolved relative to the including file's directory first and then
 //!   each entry of `CMAKE_MODULE_PATH` (semicolon-separated; relative
@@ -146,7 +153,8 @@ impl CMakeModel {
         }
     }
 
-    /// Expand `${VAR}` references in `text` using model variables.
+    /// Expand `${VAR}` references in `text` using model variables,
+    /// then evaluate decidable generator expressions (`$<...>`).
     /// Unknown variables expand to empty. `$ENV{...}` is left as-is.
     pub fn expand(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
@@ -165,6 +173,35 @@ impl CMakeModel {
             } else {
                 out.push_str(&rest[start..]);
                 return out;
+            }
+        }
+        out.push_str(rest);
+        self.expand_genex(&out)
+    }
+
+    /// Evaluate generator expressions (`$<OP:args>`) that are
+    /// decidable without configure/generate-time knowledge. See the
+    /// module docs for the supported subset; everything else is left
+    /// verbatim.
+    fn expand_genex(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find("$<") {
+            out.push_str(&rest[..start]);
+            let inner_start = start + 2;
+            match genex_end(&rest[inner_start..]) {
+                Some(end) => {
+                    let body = &rest[inner_start..inner_start + end];
+                    match eval_genex(self, body) {
+                        Some(v) => out.push_str(&v),
+                        None => out.push_str(&rest[start..inner_start + end + 1]),
+                    }
+                    rest = &rest[inner_start + end + 1..];
+                }
+                None => {
+                    out.push_str(&rest[start..]);
+                    return out;
+                }
             }
         }
         out.push_str(rest);
@@ -1277,6 +1314,148 @@ impl Processor<'_> {
 /// numbers are true; `0`/`OFF`/`NO`/`FALSE`/`N`/`IGNORE`/`NOTFOUND`,
 /// the empty string, and `*-NOTFOUND` are false. Returns `None` for
 /// non-constant strings (treated as variable names by callers).
+/// Find the offset of the `>` closing a `$<...>` body starting at
+/// `text` (which begins just after `$<`), honoring nested `$<`.
+/// Returns `None` when unbalanced.
+fn genex_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '$' if text[i..].starts_with("$<") => depth += 1,
+            '>' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split a `$<...>` body on top-level commas (nested `$<...>` commas
+/// do not split).
+fn genex_args(body: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut cur = String::new();
+    for (i, c) in body.char_indices() {
+        match c {
+            '$' if body[i..].starts_with("$<") => {
+                depth += 1;
+                cur.push(c);
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                args.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    args.push(cur);
+    args
+}
+
+/// Generator-expression truthiness: CMake's false constants
+/// (`""`, `0`, `false`, `no`, `off`, `n`, `ignore`, `notfound`,
+/// `*-NOTFOUND`) are false; any other non-empty value is true.
+fn genex_bool(s: &str) -> bool {
+    let u = s.trim().to_ascii_uppercase();
+    if u.is_empty() || u.ends_with("-NOTFOUND") {
+        return false;
+    }
+    !matches!(
+        u.as_str(),
+        "0" | "FALSE" | "NO" | "OFF" | "N" | "IGNORE" | "NOTFOUND"
+    )
+}
+
+/// Evaluate one `$<...>` body (`OP:arg,...` or bare `OP`). Returns
+/// `None` for expressions that need configure/generate-time
+/// knowledge (config, target, platform, ...) — the caller then
+/// preserves the expression verbatim.
+fn eval_genex(model: &CMakeModel, body: &str) -> Option<String> {
+    let (name, rest) = match body.find(':') {
+        Some(i) => (&body[..i], &body[i + 1..]),
+        None => (body, ""),
+    };
+    let op = name.trim().to_ascii_uppercase();
+    let args: Vec<String> = if rest.is_empty() && !body.contains(':') {
+        Vec::new()
+    } else {
+        genex_args(rest)
+            .into_iter()
+            .map(|a| model.expand_genex(&a))
+            .collect()
+    };
+    let truth = |i: usize| args.get(i).map(|a| genex_bool(a));
+    match op.as_str() {
+        "BOOL" => Some(if truth(0).unwrap_or(false) { "1" } else { "0" }.to_string()),
+        "IF" => {
+            let c = truth(0)?;
+            let pick = if c { args.get(1) } else { args.get(2) };
+            pick.cloned()
+        }
+        "AND" => {
+            if args.iter().all(|a| genex_bool(a)) {
+                Some("1".to_string())
+            } else {
+                Some("0".to_string())
+            }
+        }
+        "OR" => {
+            if args.iter().any(|a| genex_bool(a)) {
+                Some("1".to_string())
+            } else {
+                Some("0".to_string())
+            }
+        }
+        "NOT" => Some(if truth(0).unwrap_or(false) { "0" } else { "1" }.to_string()),
+        "STREQUAL" | "STRLESS" | "STRGREATER" => {
+            let (a, b) = (args.first()?, args.get(1)?);
+            let ord = a.cmp(b);
+            let r = match op.as_str() {
+                "STREQUAL" => ord == std::cmp::Ordering::Equal,
+                "STRLESS" => ord == std::cmp::Ordering::Less,
+                _ => ord == std::cmp::Ordering::Greater,
+            };
+            Some(if r { "1" } else { "0" }.to_string())
+        }
+        "EQUAL" | "LESS" | "LESS_EQUAL" | "GREATER" | "GREATER_EQUAL" => {
+            let (a, b) = (args.first()?, args.get(1)?);
+            let (x, y) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+            let r = match op.as_str() {
+                "EQUAL" => x == y,
+                "LESS" => x < y,
+                "LESS_EQUAL" => x <= y,
+                "GREATER" => x > y,
+                _ => x >= y,
+            };
+            Some(if r { "1" } else { "0" }.to_string())
+        }
+        "JOIN" => {
+            let sep = args.get(1).cloned().unwrap_or_default();
+            Some(args.first()?.split(';').collect::<Vec<_>>().join(&sep))
+        }
+        "LOWER_CASE" => Some(args.first()?.to_ascii_lowercase()),
+        "UPPER_CASE" => Some(args.first()?.to_ascii_uppercase()),
+        "REMOVE_DUPLICATES" => {
+            let mut seen = HashSet::new();
+            let items: Vec<&str> = args
+                .first()?
+                .split(';')
+                .filter(|s| seen.insert(*s))
+                .collect();
+            Some(items.join(";"))
+        }
+        _ => None,
+    }
+}
+
 fn const_truth(s: &str) -> Option<bool> {
     let u = s.to_ascii_uppercase();
     if u.is_empty() {
@@ -1393,6 +1572,67 @@ add_custom_command(
         assert_eq!(g.outputs, vec!["gen.rs"]);
         assert!(g.command.iter().any(|c| c.contains("sed")));
         assert_eq!(g.depends_on, vec!["in.txt"]);
+    }
+
+    #[test]
+    fn evaluates_decidable_generator_expressions() {
+        let src = r#"
+set(VERBOSE ON)
+add_custom_command(
+    OUTPUT gen.rs
+    COMMAND tool
+        $<BOOL:${VERBOSE}>
+        $<BOOL:0>
+        $<IF:0,yes,no>
+        $<IF:$<BOOL:1>,t,f>
+        $<AND:1,ON,true>
+        $<OR:0,false,YES>
+        $<NOT:OFF>
+        $<STREQUAL:foo,foo>
+        $<STREQUAL:foo,bar>
+        $<EQUAL:2,2>
+        $<LESS:1,2>
+        $<JOIN:a;b;c,->
+        $<LOWER_CASE:AbC>
+        $<UPPER_CASE:aBc>
+        $<REMOVE_DUPLICATES:x;y;x;z>
+        $<CONFIG:Debug>
+        $<TARGET_FILE:tgt>
+)
+"#;
+        let m = parse(src);
+        let cmd = &m.generated[0].command;
+        // `tool` then the evaluated expressions; `$<CONFIG:Debug>`
+        // and `$<TARGET_FILE:tgt>` stay verbatim (generate-time).
+        let expected = vec![
+            "tool",
+            "1",
+            "0",
+            "no",
+            "t",
+            "1",
+            "1",
+            "1",
+            "1",
+            "0",
+            "1",
+            "1",
+            "a-b-c",
+            "abc",
+            "ABC",
+            "x;y;z",
+            "$<CONFIG:Debug>",
+            "$<TARGET_FILE:tgt>",
+        ];
+        assert_eq!(cmd, &expected);
+    }
+
+    #[test]
+    fn generator_expressions_in_set_values() {
+        let src = "set(MSG $<UPPER_CASE:hi>-$<STREQUAL:a,a>)\nset(PLAIN pre$<BOOL:1>post)\n";
+        let m = parse(src);
+        assert_eq!(m.variables.get("MSG").unwrap(), "HI-1");
+        assert_eq!(m.variables.get("PLAIN").unwrap(), "pre1post");
     }
 
     #[test]
