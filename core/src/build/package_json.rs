@@ -31,9 +31,11 @@
 //!   order against a caller-supplied [`ResolutionContext`] (exact-name
 //!   matching; `"default"` always matches), and
 //!   [`ExportMap::resolve`] also matches wildcard subpath patterns
-//!   (`"./features/*"` → `*` substitution, longest-prefix wins).
-//!   Versioned conditions (`"node@>=18"`) and external-specifier
-//!   rewriting are not evaluated.
+//!   (`"./features/*"` → `*` substitution, longest-prefix wins), and
+//!   versioned conditions (`"node@>=18"`) match when the base
+//!   condition is active and [`ResolutionContext::versions`] records
+//!   a satisfying runtime version. External-specifier rewriting is
+//!   not evaluated.
 //! - Lifecycle scripts (`preinstall`, `prepare`, ...) live in `scripts`
 //!   like any other entry; no script is executed or interpreted.
 
@@ -113,9 +115,9 @@ pub enum ExportTarget {
     Blocked,
     /// A condition object evaluated in declaration order: the first
     /// condition active in the [`ResolutionContext`] wins (`"default"`
-    /// always matches). Versioned conditions (`"node@>=18"`) are not
-    /// evaluated; `*` substitution for pattern keys happens at the
-    /// [`ExportMap`] level.
+    /// always matches; `"base@range"` versioned conditions check
+    /// [`ResolutionContext::versions`]). `*` substitution for pattern
+    /// keys happens at the [`ExportMap`] level.
     Conditions(ConditionList),
     /// An array fallback list; entries are tried in order and the
     /// first that resolves wins (unresolvable entries are skipped).
@@ -158,7 +160,7 @@ impl ExportTarget {
             ExportTarget::Blocked => Resolution::Blocked,
             ExportTarget::Conditions(list) => {
                 for (name, target) in &list.0 {
-                    if name == "default" || ctx.conditions.contains(name) {
+                    if ctx.condition_matches(name) {
                         return target.resolve_subst(ctx, capture);
                     }
                 }
@@ -178,14 +180,19 @@ impl ExportTarget {
 }
 
 /// The set of npm resolution conditions active for one resolution
-/// context. Exact-name matching only — versioned conditions such as
-/// `"node@>=18"` never match (semver evaluation is unmodeled).
+/// context, plus runtime versions for versioned conditions such as
+/// `"node@>=18"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolutionContext {
     /// Active condition names: `"node"`, `"import"`, `"require"`,
     /// `"browser"`, `"types"`, `"module"`, custom names, ... .
     /// `"default"` need not be listed; it always matches.
     pub conditions: std::collections::BTreeSet<String>,
+    /// Runtime versions for versioned conditions, keyed by runtime
+    /// name (`"node"`, `"deno"`, `"bun"`, `"electron"`, ...). A
+    /// versioned condition matches only when its base condition is
+    /// active and the recorded version satisfies the range.
+    pub versions: std::collections::BTreeMap<String, String>,
 }
 
 impl ResolutionContext {
@@ -204,9 +211,39 @@ impl ResolutionContext {
         Self::with(&["browser", "import"])
     }
 
+    /// Record a runtime version for versioned conditions
+    /// (`"node@>=18"` matches when `"node"` is active and the given
+    /// version satisfies the range).
+    pub fn with_version(mut self, runtime: &str, version: &str) -> Self {
+        self.versions
+            .insert(runtime.to_string(), version.to_string());
+        self
+    }
+
+    /// Whether condition `name` is active under this context.
+    /// `"base@range"` is a versioned condition: the base must be
+    /// active and `versions[base]` must satisfy `range`.
+    /// `"default"` always matches.
+    pub fn condition_matches(&self, name: &str) -> bool {
+        if name == "default" {
+            return true;
+        }
+        match name.split_once('@') {
+            Some((base, range)) => {
+                self.conditions.contains(base)
+                    && self
+                        .versions
+                        .get(base)
+                        .is_some_and(|v| version_satisfies(v, range))
+            }
+            None => self.conditions.contains(name),
+        }
+    }
+
     fn with(names: &[&str]) -> Self {
         ResolutionContext {
             conditions: names.iter().map(|s| s.to_string()).collect(),
+            versions: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -230,6 +267,184 @@ impl Resolution {
             Resolution::Blocked => "blocked".to_string(),
             Resolution::Unresolved => "unresolved".to_string(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal semver ranges for versioned conditions (`"node@>=18"`)
+// ---------------------------------------------------------------------------
+
+/// A parsed `major[.minor[.patch]]` triple; missing components are
+/// `None` (wildcard position in a range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ver {
+    parts: [Option<u64>; 3],
+}
+
+/// Parse a dotted numeric version/range atom (`18`, `18.2`,
+/// `18.2.3`, `v18.2.3`, `18.x`, `*`). Returns `None` for anything
+/// else (prerelease tags are ignored — `18.2.3-rc.1` parses as
+/// `18.2.3`).
+fn parse_ver(s: &str) -> Option<Ver> {
+    let s = s.trim().trim_start_matches('v');
+    let s = s.split(['-', '+']).next().unwrap_or(s);
+    let mut parts = [None; 3];
+    let segs: Vec<&str> = s.split('.').collect();
+    if segs.is_empty() || segs.len() > 3 {
+        return None;
+    }
+    for (i, seg) in segs.iter().enumerate() {
+        parts[i] = match *seg {
+            "x" | "X" | "*" => None,
+            n => Some(n.parse::<u64>().ok()?),
+        };
+    }
+    Some(Ver { parts })
+}
+
+/// Compare two fully-specified triples.
+fn cmp_ver(a: [u64; 3], b: [u64; 3]) -> std::cmp::Ordering {
+    a.cmp(&b)
+}
+
+/// Does `version` (a concrete version string) satisfy the semver
+/// `range` used by npm versioned conditions? Supports `||`
+/// alternatives, comparator sets (`>=`, `<=`, `>`, `<`, `=`, `^`,
+/// `~`, bare), partial versions, and `x`/`*` wildcards. Hyphen
+/// ranges and prerelease matching are unmodeled (documented
+/// approximation).
+pub fn version_satisfies(version: &str, range: &str) -> bool {
+    let v = match parse_ver(version) {
+        // Missing trailing components count as 0 (`"18"` == `18.0.0`).
+        Some(v) => [
+            v.parts[0].unwrap_or(0),
+            v.parts[1].unwrap_or(0),
+            v.parts[2].unwrap_or(0),
+        ],
+        None => return false,
+    };
+    range
+        .split("||")
+        .any(|alt| alt.split_whitespace().all(|comp| comparator_holds(v, comp)))
+}
+
+/// Evaluate one range comparator (`>=1.2`, `^1.2.3`, `1.x`, ...)
+/// against concrete version `v`.
+fn comparator_holds(v: [u64; 3], comp: &str) -> bool {
+    let (op, rest) = if let Some(r) = comp.strip_prefix(">=") {
+        (">=", r)
+    } else if let Some(r) = comp.strip_prefix("<=") {
+        ("<=", r)
+    } else if let Some(r) = comp.strip_prefix('>') {
+        (">", r)
+    } else if let Some(r) = comp.strip_prefix('<') {
+        ("<", r)
+    } else if let Some(r) = comp.strip_prefix('=') {
+        ("=", r)
+    } else if let Some(r) = comp.strip_prefix('^') {
+        ("^", r)
+    } else if let Some(r) = comp.strip_prefix('~') {
+        ("~", r)
+    } else {
+        ("=", comp)
+    };
+    let Some(req) = parse_ver(rest) else {
+        // Unparseable comparator: conservatively unsatisfied.
+        return false;
+    };
+    let full = |default: u64| {
+        [
+            req.parts[0].unwrap_or(default),
+            req.parts[1].unwrap_or(default),
+            req.parts[2].unwrap_or(default),
+        ]
+    };
+    // Quantized upper bound for partial-version inequalities:
+    // `>1.2` means `>=1.3.0`, `<=1.2` means `<1.3.0`.
+    let next = |i: usize| {
+        let mut b = full(0);
+        for j in (i..3).rev() {
+            if req.parts[j].is_none() {
+                b[j] = 0;
+            } else {
+                b[j] += 1;
+                for slot in b.iter_mut().skip(j + 1) {
+                    *slot = 0;
+                }
+                return b;
+            }
+        }
+        b
+    };
+    let ord = cmp_ver(v, full(0));
+    let partial_minor = req.parts[1].is_none();
+    let partial_patch = req.parts[2].is_none();
+    match op {
+        ">=" => ord != std::cmp::Ordering::Less,
+        "<=" => {
+            if partial_minor {
+                cmp_ver(v, next(0)) == std::cmp::Ordering::Less
+            } else if partial_patch {
+                cmp_ver(v, next(1)) == std::cmp::Ordering::Less
+            } else {
+                ord != std::cmp::Ordering::Greater
+            }
+        }
+        ">" => {
+            if partial_minor {
+                cmp_ver(v, next(0)) != std::cmp::Ordering::Less
+            } else if partial_patch {
+                cmp_ver(v, next(1)) != std::cmp::Ordering::Less
+            } else {
+                ord == std::cmp::Ordering::Greater
+            }
+        }
+        "<" => ord == std::cmp::Ordering::Less,
+        "=" => {
+            if req.parts.iter().all(Option::is_some) {
+                ord == std::cmp::Ordering::Equal
+            } else {
+                // Partial: match the specified prefix.
+                let mut ok = true;
+                for i in 0..3 {
+                    if let Some(p) = req.parts[i] {
+                        ok &= v[i] == p;
+                    } else {
+                        break;
+                    }
+                }
+                ok
+            }
+        }
+        "^" => {
+            // >= req, < breaking version: major>0 bumps major;
+            // major 0 bumps minor (or patch when minor is 0).
+            if ord == std::cmp::Ordering::Less {
+                return false;
+            }
+            let upper = match req.parts {
+                [None, ..] => return true,
+                [Some(0), None, _] => [1, 0, 0],
+                [Some(0), Some(0), None] => [0, 1, 0],
+                [Some(0), Some(0), Some(p)] => [0, 0, p + 1],
+                [Some(0), Some(m), _] => [0, m + 1, 0],
+                [Some(mj), _, _] => [mj + 1, 0, 0],
+            };
+            cmp_ver(v, upper) == std::cmp::Ordering::Less
+        }
+        "~" => {
+            // >= req, < next minor (or next major when minor absent).
+            if ord == std::cmp::Ordering::Less {
+                return false;
+            }
+            let upper = if req.parts[1].is_some() {
+                [req.parts[0].unwrap_or(0), req.parts[1].unwrap() + 1, 0]
+            } else {
+                [req.parts[0].unwrap_or(0) + 1, 0, 0]
+            };
+            cmp_ver(v, upper) == std::cmp::Ordering::Less
+        }
+        _ => false,
     }
 }
 
@@ -1054,5 +1269,86 @@ mod tests {
         assert_eq!(exports.resolve("./dep", &ctx), Some(Resolution::Blocked));
         assert_eq!(exports.resolve("./other/x", &ctx), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versioned_conditions() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-ver-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = write_manifest(
+            &dir,
+            r#"{"name": "x", "exports": {".": {
+                "node@>=20": "./node20.mjs",
+                "node@>=18": "./node18.mjs",
+                "deno@>=2": "./deno.mjs",
+                "default": "./fallback.js"
+            }}}"#,
+        );
+        let model = parse_package_json(&manifest).unwrap();
+        let exports = model.exports.unwrap();
+
+        // No recorded version: versioned conditions never match.
+        assert_eq!(
+            exports.resolve(".", &ResolutionContext::node_import()),
+            Some(Resolution::Path("./fallback.js".to_string()))
+        );
+        // First satisfying versioned condition wins (declaration order).
+        let ctx = ResolutionContext::node_import().with_version("node", "20.5.1");
+        assert_eq!(
+            exports.resolve(".", &ctx),
+            Some(Resolution::Path("./node20.mjs".to_string()))
+        );
+        let ctx = ResolutionContext::node_import().with_version("node", "18.19.0");
+        assert_eq!(
+            exports.resolve(".", &ctx),
+            Some(Resolution::Path("./node18.mjs".to_string()))
+        );
+        let ctx = ResolutionContext::node_import().with_version("node", "16.0.0");
+        assert_eq!(
+            exports.resolve(".", &ctx),
+            Some(Resolution::Path("./fallback.js".to_string()))
+        );
+        // Other runtimes' versioned conditions need their own base.
+        let ctx = ResolutionContext {
+            conditions: ["deno".to_string()].into_iter().collect(),
+            versions: [("deno".to_string(), "2.1.0".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            exports.resolve(".", &ctx),
+            Some(Resolution::Path("./deno.mjs".to_string()))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_ranges() {
+        use super::version_satisfies as sat;
+        assert!(sat("20.1.0", ">=18"));
+        assert!(sat("18.0.0", ">=18.0.0 <19"));
+        assert!(!sat("17.9.9", ">=18"));
+        assert!(sat("1.2.3", "^1.2.0"));
+        assert!(!sat("2.0.0", "^1.2.0"));
+        assert!(sat("0.2.9", "^0.2.0"));
+        assert!(!sat("0.3.0", "^0.2.0"));
+        assert!(sat("0.0.3", "^0.0.3"));
+        assert!(!sat("0.0.9", "^0.0.3"));
+        assert!(sat("1.2.9", "~1.2.0"));
+        assert!(!sat("1.3.0", "~1.2.0"));
+        assert!(sat("1.9.0", "~1"));
+        assert!(sat("2.0.0", ">=1 <3 || >=4"));
+        assert!(sat("5.0.0", ">=1 <3 || >=4"));
+        assert!(!sat("3.5.0", ">=1 <3 || >=4"));
+        assert!(sat("1.2.3", "1.2.x"));
+        assert!(!sat("1.3.0", "1.2.x"));
+        assert!(sat("9.9.9", "*"));
+        assert!(sat("1.0.0", ""));
+        assert!(!sat("not-a-version", ">=1"));
+        // Partial-version inequalities quantize per npm rules.
+        assert!(sat("1.3.0", ">1.2"));
+        assert!(!sat("1.2.9", ">1.2"));
+        assert!(sat("1.2.9", "<=1.2"));
+        assert!(!sat("1.3.0", "<=1.2"));
     }
 }

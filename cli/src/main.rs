@@ -51,7 +51,7 @@ fn usage() -> ! {
         "  cmake <CMakeLists.txt> [--json]  parse a CMakeLists.txt and print the build model"
     );
     eprintln!("  meson <meson.build> [--json]  parse a meson.build and print the build model");
-    eprintln!("  package <package.json|dir> [--json]  parse an npm package.json and print the build model");
+    eprintln!("  package <package.json|dir> [--json] [--node <version>]  parse an npm package.json and print the build model (--node sets the runtime version for versioned exports/imports conditions)");
     eprintln!("  compile-commands <compile_commands.json|dir> [--json]");
     eprintln!("                           parse a compile_commands.json database and print the build model");
     eprintln!("  cmake-presets <CMakePresets.json|dir> [--json]");
@@ -769,9 +769,15 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut json = false;
-            for arg in args.by_ref() {
+            let mut node_version: Option<String> = None;
+            let argv = args.by_ref();
+            while let Some(arg) = argv.next() {
                 match arg.as_str() {
                     "--json" => json = true,
+                    "--node" => match argv.next() {
+                        Some(v) => node_version = Some(v),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -852,6 +858,20 @@ fn main() -> ExitCode {
                             println!("  {name} {range}");
                         }
                     }
+                    let with_node = |ctx: package_json::ResolutionContext| match &node_version {
+                        Some(v) => ctx.with_version("node", v),
+                        None => ctx,
+                    };
+                    let resolutions = [
+                        (
+                            "import",
+                            with_node(package_json::ResolutionContext::node_import()),
+                        ),
+                        (
+                            "require",
+                            with_node(package_json::ResolutionContext::node_require()),
+                        ),
+                    ];
                     for (label, map) in [("exports", &model.exports), ("imports", &model.imports)] {
                         if let Some(map) = map {
                             println!("{}: {} entries", label, map.entries.len());
@@ -865,15 +885,9 @@ fn main() -> ExitCode {
                                     key.clone()
                                 };
                                 if key.contains('*') {
-                                    for (ctx_name, ctx) in [
-                                        ("import", package_json::ResolutionContext::node_import()),
-                                        (
-                                            "require",
-                                            package_json::ResolutionContext::node_require(),
-                                        ),
-                                    ] {
+                                    for (ctx_name, ctx) in resolutions.iter() {
                                         let resolved = map
-                                            .resolve(&probe, &ctx)
+                                            .resolve(&probe, ctx)
                                             .map(|r| r.summary())
                                             .unwrap_or_else(|| "absent".to_string());
                                         println!("    {ctx_name} e.g. {probe}: {resolved}");
@@ -884,15 +898,9 @@ fn main() -> ExitCode {
                                     package_json::ExportTarget::Conditions(_)
                                         | package_json::ExportTarget::Fallbacks(_)
                                 ) {
-                                    for (ctx_name, ctx) in [
-                                        ("import", package_json::ResolutionContext::node_import()),
-                                        (
-                                            "require",
-                                            package_json::ResolutionContext::node_require(),
-                                        ),
-                                    ] {
+                                    for (ctx_name, ctx) in resolutions.iter() {
                                         let resolved = map
-                                            .resolve(&probe, &ctx)
+                                            .resolve(&probe, ctx)
                                             .map(|r| r.summary())
                                             .unwrap_or_else(|| "absent".to_string());
                                         println!("    {ctx_name}: {resolved}");
