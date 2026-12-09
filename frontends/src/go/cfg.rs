@@ -25,13 +25,15 @@
 //!   entry-block definitions
 //! - `func_literal` bodies lower to their own `FunctionGraph`s
 //!   (named `<func_literal@LINE:COL>`); captured variables appear as
-//!   uses with no matching definition in that graph
+//!   uses with no matching definition in that graph and also count
+//!   as uses of the enclosing function
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
-//! - `func_literal` bodies are analyzed as separate graphs; captured
-//!   (free) variables are uses without definitions, and the literal's
-//!   value flow back to the enclosing scope is not modeled
+//! - `func_literal` bodies are analyzed as separate graphs; their
+//!   free variables count as uses of the enclosing function (via the
+//!   literal graph's reaching definitions), and the literal's value
+//!   flow back to the enclosing scope is not modeled
 //! - Type expressions (parameter/result types, `case` type lists,
 //!   conversions) are not modeled as uses
 //! - `select` is approximated: every case body and the continuation
@@ -54,8 +56,8 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
-    SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr,
+    ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -65,7 +67,7 @@ use super::{node_text, GoFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const GO_CFG_ASSUMPTIONS: &[&str] = &[
-    "func_literal bodies are analyzed as separate graphs; captured variables are uses without definitions",
+    "func_literal bodies are analyzed as separate graphs whose free variables count as uses of the enclosing function",
     "type expressions are not modeled as uses",
     "select is approximated: every case body and the continuation are reachable",
     "switch case expressions are evaluated in the head block; expression-switch fallthrough edges to the next clause in source order, a trailing fallthrough falls back to the join; type-switch aliases bind the same name in every case",
@@ -1157,13 +1159,35 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             });
             return;
         }
-        "func_literal" | "comment" => return,
+        "func_literal" => {
+            out.extend(func_literal_capture_uses(node, source));
+            return;
+        }
+        "comment" => return,
         _ => {}
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_uses(child, source, out);
     }
+}
+
+/// Variables a `func_literal` body reads from the enclosing scope:
+/// uses in the literal's own graph with no reaching definition
+/// inside it (parameters are local to the literal). Mirrors the Rust
+/// closure-capture rule in `rust::cfg`.
+fn func_literal_capture_uses(lit: Node, source: &str) -> Vec<VariableUse> {
+    let graph = build_function(source, lit);
+    let mut seen = HashSet::new();
+    reaching_definitions(&graph)
+        .into_iter()
+        .filter(|r| r.reaching.is_empty())
+        .filter(|r| seen.insert(r.variable.clone()))
+        .map(|r| VariableUse {
+            variable: r.variable,
+            pos: r.use_pos,
+        })
+        .collect()
 }
 
 /// Collect compound-expression uses from an expression subtree.
@@ -1628,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn func_literal_body_is_not_part_of_enclosing_function() {
+    fn func_literal_captures_are_uses_of_enclosing_function() {
         let src = "package p\n\nfunc f() {\n\tg := func() {\n\t\th()\n\t}\n\tg()\n}\n";
         let f = parse_str(src);
         let graphs = function_graphs(&f);
@@ -1636,9 +1660,9 @@ mod tests {
         assert_eq!(graphs.len(), 2);
         let f_graph = graph_for(&graphs, "f");
         let uses = all_uses(f_graph);
-        // `h` inside the literal is not a use of f; `g` is.
+        // `h` is free inside the literal: a capture use of `f` too.
         assert!(uses.contains(&"g"));
-        assert!(!uses.contains(&"h"));
+        assert!(uses.contains(&"h"));
     }
 
     #[test]
@@ -1673,9 +1697,14 @@ mod tests {
         assert!(graphs.iter().all(|g| g.name.starts_with("<func_literal@")));
         let names: std::collections::HashSet<_> = graphs.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names.len(), 2, "literal names must be unique");
-        // The inner literal's `g` call is a use in its own graph only.
-        let inner = graphs.iter().find(|g| all_uses(g).contains(&"g")).unwrap();
-        assert!(inner.name.starts_with("<func_literal@"));
+        // `g` is used by the inner literal; being free there, it
+        // propagates to the outer literal's captures as well.
+        let with_g: Vec<_> = graphs
+            .iter()
+            .filter(|g| all_uses(g).contains(&"g"))
+            .collect();
+        assert_eq!(with_g.len(), 2, "both literals should use g");
+        assert!(with_g.iter().all(|g| g.name.starts_with("<func_literal@")));
     }
 
     #[test]
