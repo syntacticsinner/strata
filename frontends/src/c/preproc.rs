@@ -152,6 +152,28 @@ pub fn variant_for(file: &CFile, node: &Node) -> Variant {
 /// frontend (the preprocessor conditional node kinds are identical in
 /// the tree-sitter-cpp grammar).
 pub fn variant_for_source(source: &str, node: &Node) -> Variant {
+    variant_for_source_opt(source, node, None)
+}
+
+/// [`variant_for_source`] evaluated against compile-command defines
+/// (macro names from `-D` minus `-U`, see
+/// `strata_core::build::compile_commands::CompileEntry::defined_macros`):
+/// atoms naming a defined macro simplify to true before lowering, so
+/// `#ifdef FOO` under `-DFOO` imposes no constraint and `#ifndef FOO`
+/// becomes unsatisfiable.
+pub fn variant_for_source_with_defines(
+    source: &str,
+    node: &Node,
+    defines: &BTreeSet<String>,
+) -> Variant {
+    variant_for_source_opt(source, node, Some(defines))
+}
+
+fn variant_for_source_opt(
+    source: &str,
+    node: &Node,
+    defines: Option<&BTreeSet<String>>,
+) -> Variant {
     let mut features = BTreeSet::new();
     let mut child = *node;
     let mut current = node.parent();
@@ -162,7 +184,7 @@ pub fn variant_for_source(source: &str, node: &Node) -> Variant {
                     .child_by_field_name("alternative")
                     .is_some_and(|alt| alt.id() == child.id());
                 if let Some(cond) = branch_condition(&parent, in_alternative, source) {
-                    features.extend(atoms(&cond));
+                    features.extend(atoms(&eval_cond(&cond, defines)));
                 }
             }
             "preproc_elif" => {
@@ -171,7 +193,8 @@ pub fn variant_for_source(source: &str, node: &Node) -> Variant {
                     .is_some_and(|alt| alt.id() == child.id());
                 if let Some(cond_node) = parent.child_by_field_name("condition") {
                     let cond = parse_cond(&cond_node, source);
-                    features.extend(atoms(&if in_alternative { cond.negated() } else { cond }));
+                    let cond = if in_alternative { cond.negated() } else { cond };
+                    features.extend(atoms(&eval_cond(&cond, defines)));
                 }
             }
             // `preproc_else` carries no condition of its own; the
@@ -273,6 +296,54 @@ fn parse_cond(node: &Node, source: &str) -> Cond {
     }
 }
 
+/// Simplify a [`Cond`] against compile-command `defines`: `Atom`s
+/// naming a defined macro become [`Cond::True`], and `And`/`Or`/`Not`
+/// propagate the simplification (empty `And` → `True`, empty `Or` →
+/// `False`). Unparsed expressions and unknown macros are unchanged —
+/// they stay conservative opaque atoms. A defined macro counts as true
+/// regardless of its `-D` value (the existing bare-identifier≈
+/// `defined(X)` approximation extends to values).
+fn eval_cond(cond: &Cond, defines: Option<&BTreeSet<String>>) -> Cond {
+    let Some(defines) = defines else {
+        return cond.clone();
+    };
+    match cond {
+        Cond::Atom(name) if defines.contains(name) => Cond::True,
+        Cond::And(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                match eval_cond(part, Some(defines)) {
+                    Cond::False => return Cond::False,
+                    Cond::True => {}
+                    other => out.push(other),
+                }
+            }
+            match out.len() {
+                0 => Cond::True,
+                1 => out.pop().unwrap(),
+                _ => Cond::And(out),
+            }
+        }
+        Cond::Or(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                match eval_cond(part, Some(defines)) {
+                    Cond::True => return Cond::True,
+                    Cond::False => {}
+                    other => out.push(other),
+                }
+            }
+            match out.len() {
+                0 => Cond::False,
+                1 => out.pop().unwrap(),
+                _ => Cond::Or(out),
+            }
+        }
+        Cond::Not(inner) => eval_cond(inner, Some(defines)).negated(),
+        other => other.clone(),
+    }
+}
+
 fn unparsed(node: &Node, source: &str) -> Cond {
     Cond::Unparsed(normalize_ws(node_text(node, source)))
 }
@@ -307,6 +378,13 @@ mod tests {
         let f = file(src);
         let node = first_function(&f);
         variant_for(&f, &node).features
+    }
+
+    fn features_of_with_defines(src: &str, defines: &[&str]) -> BTreeSet<String> {
+        let f = file(src);
+        let node = first_function(&f);
+        let defines: BTreeSet<String> = defines.iter().map(|d| d.to_string()).collect();
+        variant_for_source_with_defines(&f.source, &node, &defines).features
     }
 
     #[test]
@@ -385,5 +463,55 @@ mod tests {
     fn unconstrained_function_is_agnostic() {
         let f = file("int f(void) { return 0; }\n");
         assert!(variant_for(&f, &first_function(&f)).is_agnostic());
+    }
+
+    #[test]
+    fn compile_command_defines_satisfy_ifdef() {
+        // `-DFOO` makes `#ifdef FOO` unconditional for this TU.
+        let feats =
+            features_of_with_defines("#ifdef FOO\nint f(void) { return 0; }\n#endif\n", &["FOO"]);
+        assert!(feats.is_empty(), "features: {feats:?}");
+
+        // `#ifndef FOO` under `-DFOO` can never hold.
+        let feats =
+            features_of_with_defines("#ifndef FOO\nint f(void) { return 0; }\n#endif\n", &["FOO"]);
+        assert_eq!(feats, BTreeSet::from([FALSE_ATOM.to_string()]));
+
+        // `#else` under `#ifdef FOO` is the not-defined branch.
+        let feats = features_of_with_defines(
+            "#ifdef FOO\nint g(void);\n#else\nint f(void) { return 0; }\n#endif\n",
+            &["FOO"],
+        );
+        assert_eq!(feats, BTreeSet::from([FALSE_ATOM.to_string()]));
+    }
+
+    #[test]
+    fn compile_command_defines_simplify_expressions() {
+        // `defined(A) && defined(B)` under `-DA` keeps only `B`.
+        let feats = features_of_with_defines(
+            "#if defined(A) && defined(B)\nint f(void) { return 0; }\n#endif\n",
+            &["A"],
+        );
+        assert_eq!(feats, BTreeSet::from(["B".to_string()]));
+
+        // `A || B` under `-DA` holds unconditionally.
+        let feats =
+            features_of_with_defines("#if A || B\nint f(void) { return 0; }\n#endif\n", &["A"]);
+        assert!(feats.is_empty(), "features: {feats:?}");
+
+        // `!A` under `-DA` is unsatisfiable.
+        let feats = features_of_with_defines(
+            "#if !defined(A)\nint f(void) { return 0; }\n#endif\n",
+            &["A"],
+        );
+        assert_eq!(feats, BTreeSet::from([FALSE_ATOM.to_string()]));
+
+        // Macros not in the define set keep their atom constraint —
+        // headers may still define them.
+        let feats = features_of_with_defines(
+            "#ifdef UNKNOWN\nint f(void) { return 0; }\n#endif\n",
+            &["A"],
+        );
+        assert_eq!(feats, BTreeSet::from(["UNKNOWN".to_string()]));
     }
 }

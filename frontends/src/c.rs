@@ -299,6 +299,16 @@ impl CFile {
         preproc::variant_for(self, node)
     }
 
+    /// [`Self::variant_for`] evaluated against compile-command defines
+    /// (see [`preproc::variant_for_source_with_defines`]).
+    pub fn variant_for_with_defines(
+        &self,
+        node: &Node,
+        defines: &std::collections::BTreeSet<String>,
+    ) -> Variant {
+        preproc::variant_for_source_with_defines(&self.source, node, defines)
+    }
+
     /// The `function_definition` node spanning `range` — as reported
     /// by [`FunctionCalls::range`] or a function [`Symbol::range`] —
     /// or `None` when no such node exists.

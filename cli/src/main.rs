@@ -15,10 +15,12 @@ use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Pr
 use strata_core::variant::Variant;
 use strata_core::{build, config, deps, plugin, scan, versions};
 use strata_frontends::c::cfg::{
+    function_graphs_with_defines as c_graphs_with_defines,
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
 use strata_frontends::c::CFile;
 use strata_frontends::cpp::cfg::{
+    function_graphs_with_defines as cpp_graphs_with_defines,
     function_graphs_with_variants as cpp_graphs_with_variants, CPP_CFG_ASSUMPTIONS,
 };
 use strata_frontends::cpp::CppFile;
@@ -1538,6 +1540,27 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let ext = path.extension().and_then(|e| e.to_str());
+
+            // Compile-command-driven preprocessor variants (C/C++):
+            // discover the file's compile_commands.json entry and
+            // evaluate #ifdef/defined() conditions against its -D/-U
+            // defines (decision: docs/decisions/compile-command-variants.md).
+            let compile_defines: Option<(std::collections::BTreeSet<String>, PathBuf)> = if matches!(
+                ext,
+                Some("c")
+                    | Some("h")
+                    | Some("cpp")
+                    | Some("cc")
+                    | Some("cxx")
+                    | Some("hpp")
+                    | Some("hh")
+                    | Some("hxx")
+            ) {
+                compile_commands::find_for_file(path)
+                    .map(|(db, entry)| (entry.defined_macros(), db))
+            } else {
+                None
+            };
             let assumptions: Vec<String> = match ext {
                 Some("rs") => CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                 Some("py") => PYTHON_CFG_ASSUMPTIONS
@@ -1579,11 +1602,18 @@ fn main() -> ExitCode {
             };
             let cache_key = cache.as_ref().and_then(|_| {
                 fs::read(path).ok().map(|bytes| {
-                    ContentCache::graphs_key(
-                        ext.unwrap_or(""),
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                        &bytes,
-                    )
+                    // Compile-command defines change the lowered
+                    // variants, so they are part of the cache identity.
+                    let mut name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some((defines, _)) = &compile_defines {
+                        name.push_str("|defines=");
+                        name.push_str(&defines.iter().cloned().collect::<Vec<_>>().join(","));
+                    }
+                    ContentCache::graphs_key(ext.unwrap_or(""), &name, &bytes)
                 })
             });
             let cached = cache_key
@@ -1661,7 +1691,11 @@ fn main() -> ExitCode {
                             };
                             let he = file.has_error();
                             let diags = file.diagnostics();
-                            (c_graphs_with_variants(&file), he, diags)
+                            let graphs = match &compile_defines {
+                                Some((defines, _)) => c_graphs_with_defines(&file, defines),
+                                None => c_graphs_with_variants(&file),
+                            };
+                            (graphs, he, diags)
                         }
                         Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh")
                         | Some("hxx") => {
@@ -1674,7 +1708,11 @@ fn main() -> ExitCode {
                             };
                             let he = file.has_error();
                             let diags = file.diagnostics();
-                            (cpp_graphs_with_variants(&file), he, diags)
+                            let graphs = match &compile_defines {
+                                Some((defines, _)) => cpp_graphs_with_defines(&file, defines),
+                                None => cpp_graphs_with_variants(&file),
+                            };
+                            (graphs, he, diags)
                         }
                         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                             let file = match JsFile::parse(path) {
@@ -1732,6 +1770,12 @@ fn main() -> ExitCode {
             };
             if let Some(c) = &cfg {
                 provenance.assumptions.push(c.provenance_assumption());
+            }
+            if let Some((_, db)) = &compile_defines {
+                provenance.assumptions.push(format!(
+                    "compile-command defines applied from {} (first matching entry)",
+                    db.display()
+                ));
             }
             // Replace-on-rerun: drop this analysis's prior facts for the
             // file before inserting fresh ones (roadmap 2.3).

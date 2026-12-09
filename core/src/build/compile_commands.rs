@@ -22,13 +22,16 @@
 //!   `file` is kept as written; [`CompileEntry::resolved_file`]
 //!   joins it to `directory` when relative.
 //! - Flag extraction covers a documented subset: `-D` defines,
-//!   `-I`/`-isystem`/`-iquote` include directories (joined or
-//!   separate-argument forms), and `-std=`/`-std`. All other
+//!   `-U` undefines, `-I`/`-isystem`/`-iquote` include directories
+//!   (joined or separate-argument forms), and `-std=`/`-std`. All other
 //!   arguments are preserved verbatim in [`CompileEntry::arguments`]
 //!   but not interpreted.
 //! - Multiple entries for the same `file` are distinct translation
 //!   units/configurations (e.g. different `-D` sets); they are all
 //!   retained, in file order.
+//! - [`find_for_file`] locates the entry compiling a given source
+//!   file by walking ancestor directories for a database; the first
+//!   matching entry wins when several exist.
 
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -65,6 +68,8 @@ pub struct CompileEntry {
     pub output: Option<PathBuf>,
     /// `-D` defines found in the arguments (deduplicated, sorted).
     pub defines: Vec<String>,
+    /// `-U` undefines found in the arguments (deduplicated, sorted).
+    pub undefines: Vec<String>,
     /// `-I`/`-isystem`/`-iquote` directory arguments, in argv order.
     /// Values are the raw strings as written (not resolved).
     pub include_dirs: Vec<String>,
@@ -97,6 +102,23 @@ impl CompileEntry {
     /// argv[0] — the compiler/driver name, when present.
     pub fn compiler(&self) -> Option<&str> {
         self.arguments.first().map(String::as_str)
+    }
+
+    /// The macro names this entry defines: `-D` names (text before
+    /// `=`) minus `-U` names. Values are not modeled — only
+    /// definedness.
+    pub fn defined_macros(&self) -> BTreeSet<String> {
+        let undefine: BTreeSet<&str> = self
+            .undefines
+            .iter()
+            .map(|u| u.split('=').next().unwrap_or(u.as_str()))
+            .collect();
+        self.defines
+            .iter()
+            .map(|d| d.split('=').next().unwrap_or(d.as_str()))
+            .filter(|name| !name.is_empty() && !undefine.contains(name))
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -151,6 +173,61 @@ pub fn find_compile_commands(path: &Path) -> Option<PathBuf> {
     .find(|c| c.is_file())
 }
 
+/// Locate the [`CompileEntry`] that compiles `file`.
+///
+/// Walks `file`'s ancestor directories (bounded at eight levels,
+/// stopping early at a `.git` root) probing each directory's
+/// `compile_commands.json` and `build/compile_commands.json` — the
+/// same locations [`find_compile_commands`] checks for a directory.
+/// The first database containing an entry whose `resolved_file`
+/// matches `file` wins; when several entries compile the same file
+/// (distinct configurations), the first in file order is returned.
+/// Returns the database path and the entry, or `None`.
+pub fn find_for_file(file: &Path) -> Option<(PathBuf, CompileEntry)> {
+    // Walk ancestors of an absolute path: `Path::ancestors` on a
+    // relative path stops at the empty path and never reaches the
+    // working directory's parents.
+    let abs = file.canonicalize().unwrap_or_else(|_| {
+        if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(file)
+        }
+    });
+    let target = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+    for (i, anc) in abs.ancestors().enumerate() {
+        if i > 8 {
+            break;
+        }
+        if !anc.is_dir() {
+            continue;
+        }
+        for candidate in [
+            anc.join("compile_commands.json"),
+            anc.join("build").join("compile_commands.json"),
+        ] {
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(db) = parse_compile_commands(&candidate) else {
+                continue;
+            };
+            if let Some(entry) = db.entries.iter().find(|e| {
+                let resolved = e.resolved_file();
+                resolved.canonicalize().unwrap_or(resolved) == target
+            }) {
+                return Some((candidate, entry.clone()));
+            }
+        }
+        if anc.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
 fn parse_entry(base_dir: &Path, value: &serde_json::Value) -> Option<CompileEntry> {
     let obj = value.as_object()?;
     let file = obj.get("file")?.as_str()?;
@@ -180,9 +257,16 @@ fn parse_entry(base_dir: &Path, value: &serde_json::Value) -> Option<CompileEntr
         .map(PathBuf::from);
 
     let mut defines = BTreeSet::new();
+    let mut undefines = BTreeSet::new();
     let mut include_dirs: Vec<String> = Vec::new();
     let mut std = None;
-    extract_flags(&arguments, &mut defines, &mut include_dirs, &mut std);
+    extract_flags(
+        &arguments,
+        &mut defines,
+        &mut undefines,
+        &mut include_dirs,
+        &mut std,
+    );
 
     Some(CompileEntry {
         directory,
@@ -190,6 +274,7 @@ fn parse_entry(base_dir: &Path, value: &serde_json::Value) -> Option<CompileEntr
         arguments,
         output,
         defines: defines.into_iter().collect(),
+        undefines: undefines.into_iter().collect(),
         include_dirs,
         std,
     })
@@ -203,6 +288,7 @@ fn parse_entry(base_dir: &Path, value: &serde_json::Value) -> Option<CompileEntr
 fn extract_flags(
     arguments: &[String],
     defines: &mut BTreeSet<String>,
+    undefines: &mut BTreeSet<String>,
     include_dirs: &mut Vec<String>,
     std: &mut Option<String>,
 ) {
@@ -215,7 +301,9 @@ fn extract_flags(
                     "-D" => {
                         defines.insert(value.clone());
                     }
-                    "-U" => {}
+                    "-U" => {
+                        undefines.insert(value.clone());
+                    }
                     _ => {
                         if !include_dirs.contains(value) {
                             include_dirs.push(value.clone());
@@ -226,6 +314,10 @@ fn extract_flags(
             }
         } else if let Some(def) = arg.strip_prefix("-D") {
             defines.insert(def.to_string());
+        } else if let Some(undef) = arg.strip_prefix("-U") {
+            if !undef.is_empty() {
+                undefines.insert(undef.to_string());
+            }
         } else if let Some(dir) = arg.strip_prefix("-I") {
             if !dir.is_empty() && !include_dirs.contains(&dir.to_string()) {
                 include_dirs.push(dir.to_string());
@@ -394,5 +486,87 @@ mod tests {
         assert!(parse_compile_commands_str(Path::new("db.json"), "{not json").is_err());
         // Non-array top level also errors.
         assert!(parse_compile_commands_str(Path::new("db.json"), "{}").is_err());
+    }
+
+    #[test]
+    fn defined_macros_collects_dash_d_minus_dash_u() {
+        let db = parse_compile_commands_str(
+            Path::new("/proj/build/compile_commands.json"),
+            r#"[
+                {"directory": "/proj", "file": "a.c",
+                 "arguments": ["cc", "-DFOO=1", "-DBAR", "-DBAZ=2", "-UFOO", "-c", "a.c"]},
+                {"directory": "/proj", "file": "b.c",
+                 "command": "cc -DQUX -UQUX -DENABLED -c b.c"}
+            ]"#,
+        )
+        .unwrap();
+        // `-DFOO=1` contributes the name `FOO`; a later `-UFOO`
+        // removes it. Values are ignored.
+        assert_eq!(
+            db.entries[0].defined_macros(),
+            BTreeSet::from(["BAR".to_string(), "BAZ".to_string()])
+        );
+        // `-DQUX -UQUX` nets to nothing; `-DENABLED` survives.
+        assert_eq!(
+            db.entries[1].defined_macros(),
+            BTreeSet::from(["ENABLED".to_string()])
+        );
+    }
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strata-cc-find-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_for_file_matches_resolved_entry() {
+        let dir = temp_project("match");
+        let db_path = dir.join("build").join("compile_commands.json");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        fs::write(
+            &db_path,
+            r#"[
+                {"directory": "/elsewhere", "file": "unrelated.c",
+                 "arguments": ["cc", "-c", "unrelated.c"]},
+                {"directory": ".", "file": "../src/main.c",
+                 "arguments": ["cc", "-DFEATURE", "-c", "../src/main.c"]}
+            ]"#,
+        )
+        .unwrap();
+        let source = dir.join("src").join("main.c");
+        fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        // A sibling file not named in the database finds nothing.
+        let other = dir.join("src").join("other.c");
+        fs::write(&other, "int other(void) { return 0; }\n").unwrap();
+        assert!(find_for_file(&other).is_none());
+
+        let (found_db, entry) = find_for_file(&source).expect("entry for main.c");
+        assert_eq!(found_db, db_path);
+        assert_eq!(entry.file, PathBuf::from("../src/main.c"));
+        assert_eq!(
+            entry.defined_macros(),
+            BTreeSet::from(["FEATURE".to_string()])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_for_file_stops_at_git_root() {
+        let dir = temp_project("gitroot");
+        // A database above the .git boundary must not be consulted.
+        fs::write(
+            dir.join("compile_commands.json"),
+            r#"[{"directory": ".", "file": "src/x.c",
+                 "arguments": ["cc", "-c", "src/x.c"]}]"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("proj/.git")).unwrap();
+        let source = dir.join("proj/src/x.c");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "int x(void) { return 0; }\n").unwrap();
+        assert!(find_for_file(&source).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
