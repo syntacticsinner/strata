@@ -24,8 +24,11 @@
 //!   single-segment `*` wildcards; `**` and extglob syntax are not
 //!   resolved (the pattern is still recorded). Resolved directories
 //!   must contain a `package.json`.
-//! - `exports` conditional-export maps are recorded only as a presence
-//!   flag; their structure is not modeled.
+//! - `exports`/`imports` conditional maps are modeled structurally:
+//!   subpath/`#`-specifier keys map to [`ExportTarget`] trees
+//!   (paths, `null` blocks, condition objects, array fallbacks).
+//!   Condition *evaluation* (which condition wins for a given
+//!   resolver) is not performed.
 //! - Lifecycle scripts (`preinstall`, `prepare`, ...) live in `scripts`
 //!   like any other entry; no script is executed or interpreted.
 
@@ -68,6 +71,46 @@ pub struct PackageDependency {
     pub kind: DepKind,
 }
 
+/// One target inside an `exports`/`imports` conditional map.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExportTarget {
+    /// A file target (`"./dist/index.js"`).
+    Path(String),
+    /// `null` — the entry point is explicitly blocked.
+    Blocked,
+    /// A condition object: condition name (`"import"`, `"require"`,
+    /// `"node"`, `"browser"`, `"default"`, custom) -> nested target.
+    /// Evaluation order is resolver-defined and not modeled.
+    Conditions(BTreeMap<String, ExportTarget>),
+    /// An array fallback list; the first resolvable entry wins at
+    /// runtime (all entries are recorded).
+    Fallbacks(Vec<ExportTarget>),
+}
+
+impl ExportTarget {
+    /// One-line summary for text output.
+    pub fn summary(&self) -> String {
+        match self {
+            ExportTarget::Path(p) => p.clone(),
+            ExportTarget::Blocked => "blocked".to_string(),
+            ExportTarget::Conditions(m) => format!(
+                "conditions: {}",
+                m.keys().cloned().collect::<Vec<_>>().join(", ")
+            ),
+            ExportTarget::Fallbacks(v) => format!("fallbacks: {} entries", v.len()),
+        }
+    }
+}
+
+/// A parsed `exports` or `imports` field: entry-point key -> target
+/// tree. For `exports` the keys are subpaths (`"."`, `"./feature"`); for
+/// `imports` they are `#`-prefixed specifiers (`"#dep"`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExportMap {
+    pub entries: BTreeMap<String, ExportTarget>,
+}
+
 /// A parsed package.json manifest.
 #[derive(Debug, Clone, Serialize)]
 pub struct PackageModel {
@@ -100,8 +143,10 @@ pub struct PackageModel {
     pub workspace_dirs: Vec<PathBuf>,
     /// `engines`: tool name -> version range (`node`, `npm`, ...).
     pub engines: BTreeMap<String, String>,
-    /// Whether an `exports` field is present (contents unmodeled).
-    pub has_exports: bool,
+    /// `exports` conditional-export map, when present.
+    pub exports: Option<ExportMap>,
+    /// `imports` `#`-specifier map, when present.
+    pub imports: Option<ExportMap>,
     /// All dependency entries across the four sections.
     pub dependencies: Vec<PackageDependency>,
 }
@@ -265,9 +310,60 @@ pub fn parse_package_json(path: &Path) -> io::Result<PackageModel> {
         workspaces,
         workspace_dirs,
         engines: get_str_map(&root, "engines"),
-        has_exports: root.get("exports").is_some(),
+        exports: root.get("exports").and_then(|v| parse_export_map(v, false)),
+        imports: root.get("imports").and_then(|v| parse_export_map(v, true)),
         dependencies,
     })
+}
+
+/// Parse an `exports`/`imports` field into an [`ExportMap`].
+///
+/// Documented subset:
+/// - A bare string is the `"."` subpath sugar (`"exports": "./i.js"`).
+/// - An object whose keys include a `.`-prefixed subpath (exports) or
+///   `#`-prefixed specifier (imports) maps each key to a target.
+/// - An `exports` object with no `.`-prefixed keys is the conditions
+///   sugar for `"."` (`{"import": ..., "require": ...}`).
+/// - Mixed/invalid key forms are recorded verbatim rather than
+///   rejected.
+fn parse_export_map(value: &serde_json::Value, is_imports: bool) -> Option<ExportMap> {
+    match value {
+        serde_json::Value::String(s) => Some(ExportMap {
+            entries: BTreeMap::from([(".".to_string(), ExportTarget::Path(s.clone()))]),
+        }),
+        serde_json::Value::Object(m) => {
+            let has_subpaths = m.keys().any(|k| k.starts_with('.'));
+            let entries = if is_imports || has_subpaths {
+                // `#`-specifier keys (imports) or `.`-prefixed subpath
+                // keys (exports); other keys are recorded verbatim.
+                m.iter()
+                    .map(|(k, v)| (k.clone(), parse_export_target(v)))
+                    .collect()
+            } else {
+                // Bare conditions object -> sugar for ".".
+                BTreeMap::from([(".".to_string(), parse_export_target(value))])
+            };
+            Some(ExportMap { entries })
+        }
+        _ => None,
+    }
+}
+
+/// Parse one `exports`/`imports` target value.
+fn parse_export_target(value: &serde_json::Value) -> ExportTarget {
+    match value {
+        serde_json::Value::String(s) => ExportTarget::Path(s.clone()),
+        serde_json::Value::Null => ExportTarget::Blocked,
+        serde_json::Value::Array(items) => {
+            ExportTarget::Fallbacks(items.iter().map(parse_export_target).collect())
+        }
+        serde_json::Value::Object(m) => ExportTarget::Conditions(
+            m.iter()
+                .map(|(k, v)| (k.clone(), parse_export_target(v)))
+                .collect(),
+        ),
+        _ => ExportTarget::Blocked,
+    }
 }
 
 /// Resolve workspace glob patterns to directories containing a
@@ -361,7 +457,7 @@ mod tests {
         );
         assert_eq!(model.scripts.get("build").map(String::as_str), Some("tsc"));
         assert_eq!(model.engines.get("node").map(String::as_str), Some(">=18"));
-        assert!(model.has_exports);
+        assert!(model.exports.is_some());
         assert_eq!(model.dependencies.len(), 4);
         assert_eq!(model.dependencies_of(DepKind::Dev).count(), 1);
         assert_eq!(model.dependencies_of(DepKind::Peer).count(), 1);
@@ -432,6 +528,90 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         let nonobj = write_manifest(&sub, "[1,2,3]");
         assert!(parse_package_json(&nonobj).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_string_sugar_and_subpath_map() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-exp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = write_manifest(&dir, r#"{"name": "x", "exports": "./index.js"}"#);
+        let model = parse_package_json(&manifest).unwrap();
+        let exports = model.exports.unwrap();
+        assert_eq!(
+            exports.entries.get("."),
+            Some(&ExportTarget::Path("./index.js".to_string()))
+        );
+
+        let manifest = write_manifest(
+            &dir,
+            r#"{"name": "x", "exports": {
+                ".": {"import": "./esm.js", "require": "./cjs.js", "default": "./index.js"},
+                "./feature": "./feature.js",
+                "./blocked": null,
+                "./fb": ["./missing.js", {"node": "./node.js", "default": "./fb.js"}]
+            }}"#,
+        );
+        let model = parse_package_json(&manifest).unwrap();
+        let exports = model.exports.unwrap();
+        assert_eq!(exports.entries.len(), 4);
+        match exports.entries.get(".").unwrap() {
+            ExportTarget::Conditions(c) => {
+                assert_eq!(
+                    c.get("import"),
+                    Some(&ExportTarget::Path("./esm.js".to_string()))
+                );
+                assert_eq!(
+                    c.get("require"),
+                    Some(&ExportTarget::Path("./cjs.js".to_string()))
+                );
+            }
+            other => panic!("expected conditions, got {other:?}"),
+        }
+        assert_eq!(
+            exports.entries.get("./feature"),
+            Some(&ExportTarget::Path("./feature.js".to_string()))
+        );
+        assert_eq!(
+            exports.entries.get("./blocked"),
+            Some(&ExportTarget::Blocked)
+        );
+        match exports.entries.get("./fb").unwrap() {
+            ExportTarget::Fallbacks(v) => assert_eq!(v.len(), 2),
+            other => panic!("expected fallbacks, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_hash_specifiers() {
+        let dir = std::env::temp_dir().join(format!("strata-pkg-imp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = write_manifest(
+            &dir,
+            r##"{"name": "x", "imports": {
+                "#dep": {"node": "dep-node-native", "default": "dep-polyfill"},
+                "#internal/*": "./src/*.js"
+            }}"##,
+        );
+        let model = parse_package_json(&manifest).unwrap();
+        let imports = model.imports.unwrap();
+        assert_eq!(imports.entries.len(), 2);
+        match imports.entries.get("#dep").unwrap() {
+            ExportTarget::Conditions(c) => {
+                assert_eq!(
+                    c.get("default"),
+                    Some(&ExportTarget::Path("dep-polyfill".to_string()))
+                );
+            }
+            other => panic!("expected conditions, got {other:?}"),
+        }
+        assert_eq!(
+            imports.entries.get("#internal/*"),
+            Some(&ExportTarget::Path("./src/*.js".to_string()))
+        );
+        // Exports untouched.
+        assert!(model.exports.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

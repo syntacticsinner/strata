@@ -16,7 +16,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/build/cargo.rs` (Cargo.toml-subset manifest parser: targets, dependencies with patch application + version-req compatibility and unused-patch reporting, features)
   - `src/build/cmake.rs` (CMakeLists.txt-subset parser: targets, variables incl. `list(APPEND)`, custom commands, include/subdirectory refs with `CMAKE_MODULE_PATH` resolution, `if`/`elseif`/`else` condition evaluation, `option()`, per-directory variable scopes, `return()`)
   - `src/build/meson.rs` (meson.build-subset parser: `project()` metadata, `executable`/`library`/`shared_library`/`static_library`/`both_libraries`/`jar` targets incl. the `target = fn(...)` idiom with sources/includes/dependencies/install/outputs, `custom_target()`/`configure_file()` outputs, `dependency()`/`subdir()` refs with parent-scope variables + once-per-file cycle guard, `meson_options.txt` `option()` declarations resolved via `get_option()`)
-  - `src/build/package_json.rs` (package.json-subset parser: package metadata, `main`/`module`/`types`/`typings` entries, `bin` string/object forms, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag)
+  - `src/build/package_json.rs` (package.json-subset parser: package metadata, `main`/`module`/`types`/`typings` entries, `bin` string/object forms, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports`/`imports` conditional maps (`ExportMap`/`ExportTarget`: subpath/`#` keys -> path/blocked/conditions/fallbacks trees))
   - `src/build/compile_commands.rs` (compile_commands.json database parser: `arguments`/`command` entry forms with a POSIX-ish command splitter, `directory`/`file`/`output` path resolution, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory discovery at `compile_commands.json` or `build/compile_commands.json`)
   - `src/build/cmake_presets.rs` (CMakePresets.json/CMakeUserPresets.json parser: configure/build/test/workflow presets, `cacheVariables` scalar/`{type,value}` normalization, `inherits` recorded-not-expanded, `CMakePresets.json`-then-`CMakeUserPresets.json` discovery)
   - `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser)
@@ -42,7 +42,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `build::cargo::{parse_cargo_toml, CargoModel, CargoTarget, TargetKind, Dependency, DepKind, DepSource}`
   - `build::cmake::{parse_cmake, CMakeModel}`
   - `build::meson::{parse_meson, MesonModel, MesonTarget, MesonTargetKind, MesonOption}`
-  - `build::package_json::{parse_package_json, PackageModel, PackageDependency, DepKind}`
+  - `build::package_json::{parse_package_json, PackageModel, PackageDependency, DepKind, ExportMap, ExportTarget}`
   - `build::compile_commands::{parse_compile_commands, parse_compile_commands_str, find_compile_commands, CompileDatabase, CompileEntry, split_command}`
   - `build::cmake_presets::{parse_cmake_presets, find_cmake_presets, CMakePresets, ConfigurePreset, BuildPreset, TestPreset, WorkflowPreset}`
   - `fact_store::{FactStore, Fact, Provenance, DefSite, ExportedFact}`
