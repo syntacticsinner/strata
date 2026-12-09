@@ -441,6 +441,22 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// A low-confidence target candidate for an unresolved call edge
+    /// (roadmap 2A/A4, 2E/E2): a same-named function entity that might
+    /// be the call's target. Candidates are name-match hints recorded
+    /// by `CallGraph::attach_unresolved_candidates`, never resolutions.
+    CallCandidate {
+        /// Caller entity id (same form as `call_edge.caller`).
+        caller: String,
+        /// Callee as written at the call site.
+        callee_text: String,
+        /// Candidate target entity id.
+        candidate: String,
+        /// Call-site position (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A declared language or toolchain version (roadmap 2.7).
     LanguageVersion {
         /// Language or tool name (e.g., `rust`, `python`, `go`).
@@ -450,6 +466,20 @@ pub enum Fact {
         /// What the version constrains: `language` or `toolchain`.
         kind: String,
         /// File the declaration was found in.
+        source_file: String,
+        provenance: Provenance,
+    },
+    /// A dependency version detected in a lockfile or requirements
+    /// file (roadmap 2B/B3). Records versions and provenance only —
+    /// not a resolved dependency graph.
+    DependencyVersion {
+        /// Package or module name.
+        name: String,
+        /// Version or version spec as written in the file.
+        version: String,
+        /// Ecosystem: `cargo`, `npm`, `python`, or `go`.
+        ecosystem: String,
+        /// Lockfile/requirements file the record came from.
         source_file: String,
         provenance: Provenance,
     },
@@ -1099,6 +1129,24 @@ impl FactStore {
                 .to_string(),
                 provenance,
             ),
+            Fact::CallCandidate {
+                caller,
+                callee_text,
+                candidate,
+                row,
+                col,
+                provenance,
+            } => (
+                "call_candidate",
+                serde_json::json!({
+                    "caller": caller,
+                    "callee_text": callee_text,
+                    "candidate": candidate,
+                    "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
             Fact::LanguageVersion {
                 name,
                 version,
@@ -1111,6 +1159,23 @@ impl FactStore {
                     "name": name,
                     "version": version,
                     "kind": kind,
+                    "source_file": source_file
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::DependencyVersion {
+                name,
+                version,
+                ecosystem,
+                source_file,
+                provenance,
+            } => (
+                "dependency_version",
+                serde_json::json!({
+                    "name": name,
+                    "version": version,
+                    "ecosystem": ecosystem,
                     "source_file": source_file
                 })
                 .to_string(),
@@ -2243,6 +2308,31 @@ impl FactStore {
                     provenance,
                 })
             }
+            "call_candidate" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse call_candidate fact: {}", e))?;
+                Ok(Fact::CallCandidate {
+                    caller: value["caller"]
+                        .as_str()
+                        .ok_or("missing caller")?
+                        .to_string(),
+                    callee_text: value["callee_text"]
+                        .as_str()
+                        .ok_or("missing callee_text")?
+                        .to_string(),
+                    candidate: value["candidate"]
+                        .as_str()
+                        .ok_or("missing candidate")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
             "language_version" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse language_version fact: {}", e))?;
@@ -2253,6 +2343,26 @@ impl FactStore {
                         .ok_or("missing version")?
                         .to_string(),
                     kind: value["kind"].as_str().ok_or("missing kind")?.to_string(),
+                    source_file: value["source_file"]
+                        .as_str()
+                        .ok_or("missing source_file")?
+                        .to_string(),
+                    provenance,
+                })
+            }
+            "dependency_version" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse dependency_version fact: {}", e))?;
+                Ok(Fact::DependencyVersion {
+                    name: value["name"].as_str().ok_or("missing name")?.to_string(),
+                    version: value["version"]
+                        .as_str()
+                        .ok_or("missing version")?
+                        .to_string(),
+                    ecosystem: value["ecosystem"]
+                        .as_str()
+                        .ok_or("missing ecosystem")?
+                        .to_string(),
                     source_file: value["source_file"]
                         .as_str()
                         .ok_or("missing source_file")?
@@ -3049,6 +3159,46 @@ mod tests {
     }
 
     #[test]
+    fn inserts_and_queries_dependency_version_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Cargo.lock".to_string(),
+            producer: "dependency-detection".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::DependencyVersion {
+                name: "serde".to_string(),
+                version: "1.0.0".to_string(),
+                ecosystem: "cargo".to_string(),
+                source_file: "Cargo.lock".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("dependency_version").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::DependencyVersion {
+                name,
+                version,
+                ecosystem,
+                source_file,
+                provenance: p,
+            } => {
+                assert_eq!(name, "serde");
+                assert_eq!(version, "1.0.0");
+                assert_eq!(ecosystem, "cargo");
+                assert_eq!(source_file, "Cargo.lock");
+                assert_eq!(p.producer, "dependency-detection");
+            }
+            _ => panic!("expected dependency_version fact"),
+        }
+    }
+
+    #[test]
     fn export_import_round_trips_all_fact_types() {
         let store = temp_store();
         let provenance = Provenance {
@@ -3077,11 +3227,22 @@ mod tests {
                 provenance: provenance.clone(),
             })
             .unwrap();
+        store
+            .insert(&Fact::CallCandidate {
+                caller: "src/lib.rs::f".to_string(),
+                callee_text: "g".to_string(),
+                candidate: "src/lib.rs::g".to_string(),
+                row: 1,
+                col: 2,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
 
         let exported = store.export_facts().unwrap();
-        assert_eq!(exported.len(), 2);
+        assert_eq!(exported.len(), 3);
         assert_eq!(exported[0].fact_type, "symbol");
         assert_eq!(exported[1].fact_type, "call_edge");
+        assert_eq!(exported[2].fact_type, "call_candidate");
         assert_eq!(
             exported[0].provenance.configuration,
             Some("PROFILE=debug".to_string())
@@ -3090,10 +3251,11 @@ mod tests {
         // Import into a fresh store and verify identical query results.
         let other = temp_store();
         let n = other.import_facts(&exported).unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
         assert_eq!(other.export_facts().unwrap(), exported);
         assert_eq!(other.query_by_type("symbol").unwrap().len(), 1);
         assert_eq!(other.query_by_type("call_edge").unwrap().len(), 1);
+        assert_eq!(other.query_by_type("call_candidate").unwrap().len(), 1);
     }
 
     #[test]

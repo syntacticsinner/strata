@@ -265,10 +265,12 @@ impl PythonProject {
                         row: site.range.start_row,
                         col: site.range.start_col,
                         variant: Variant::agnostic(),
+                        candidates: Vec::new(),
                     });
                 }
             }
         }
+        graph.attach_unresolved_candidates();
         graph
     }
 

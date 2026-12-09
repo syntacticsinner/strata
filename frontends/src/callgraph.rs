@@ -52,6 +52,13 @@ pub struct CallEdge {
     /// Call-site position (zero-based row/col of the call expression).
     pub row: usize,
     pub col: usize,
+    /// For unresolved edges (`callee: None`): entity ids of same-named
+    /// functions in the project — low-confidence target candidates for
+    /// consumers doing name-based disambiguation (roadmap 2A/A4).
+    /// Populated by [`CallGraph::attach_unresolved_candidates`]; empty
+    /// for resolved edges and when no name matches exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
     /// Configuration constraints under which this edge holds, derived
     /// from the caller's and (when resolved) callee's build
     /// constraints: Rust edges merge the endpoint functions' `#[cfg]`
@@ -113,7 +120,45 @@ impl CallGraph {
             })
             .collect()
     }
+
+    /// Populate [`CallEdge::candidates`] on every unresolved edge:
+    /// function entities whose leaf name matches the callee text's last
+    /// `::`/`.` segment, capped at [`MAX_UNRESOLVED_CANDIDATES`] in
+    /// sorted order. This is a name-match heuristic only — candidates
+    /// are hints for consumers, never resolutions.
+    pub fn attach_unresolved_candidates(&mut self) {
+        // Leaf name -> entity ids, from `function:{file}::{qualified}`
+        // ids. Paths cannot contain `::` (see `core::entity`), so the
+        // leaf is the text after the last `::`.
+        let mut by_leaf: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in &self.functions {
+            if let Some(leaf) = id.rsplit("::").next() {
+                if !leaf.is_empty() {
+                    by_leaf
+                        .entry(leaf.to_string())
+                        .or_default()
+                        .push(id.clone());
+                }
+            }
+        }
+        for edge in &mut self.edges {
+            if edge.callee.is_some() {
+                continue;
+            }
+            let leaf = edge.callee_text.rsplit([':', '.']).next().unwrap_or("");
+            if let Some(ids) = by_leaf.get(leaf) {
+                edge.candidates = ids
+                    .iter()
+                    .take(MAX_UNRESOLVED_CANDIDATES)
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
 }
+
+/// Cap on target candidates recorded per unresolved call edge.
+pub const MAX_UNRESOLVED_CANDIDATES: usize = 8;
 
 /// A function (free or method) known within one file.
 struct FuncInfo {
@@ -226,10 +271,12 @@ impl RustProject {
                         row: site.range.start_row,
                         col: site.range.start_col,
                         variant: edge_variant,
+                        candidates: Vec::new(),
                     });
                 }
             }
         }
+        graph.attach_unresolved_candidates();
         graph
     }
 
@@ -575,6 +622,34 @@ fn caller() { make(); }
         // `missing()` stays unresolved.
         let e = edge(&graph, "lib.rs::caller", "missing");
         assert_eq!(e.callee, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unresolved_edges_record_name_candidates() {
+        let dir = std::env::temp_dir().join(format!("strata-cg-cand-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "fn helper() {}\nfn caller() { let _ = recv.helper(); missing(); helper(); }\n",
+        )
+        .unwrap();
+        let project = RustProject::load(&dir.join("lib.rs")).unwrap();
+        let graph = project.call_graph();
+
+        // Unresolved `recv.helper` records `helper` as a name-match
+        // candidate; resolved `helper()` has none.
+        let e = edge(&graph, "lib.rs::caller", "recv.helper");
+        assert_eq!(e.callee, None);
+        assert!(e.candidates.iter().any(|c| c.ends_with("lib.rs::helper")));
+        // `missing` has no same-named function: no candidates.
+        let e = edge(&graph, "lib.rs::caller", "missing");
+        assert!(e.candidates.is_empty());
+        // Resolved edges never carry candidates.
+        let e = edge(&graph, "lib.rs::caller", "helper");
+        assert!(e.callee.is_some());
+        assert!(e.candidates.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -210,6 +210,7 @@ impl GoFile {
             file_doc,
             symbol_docs,
             extensions,
+            diagnostics: self.diagnostics(),
         }
     }
 
@@ -413,6 +414,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     kind,
                     range: range_of(&name),
                     detail: String::new(),
+                    container: None,
                     signature: signature.clone(),
                 });
             }
@@ -431,6 +433,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     kind: SymbolKind::Module,
                     range: range_of(node),
                     detail: String::new(),
+                    container: None,
                     signature: String::new(),
                 });
             };
@@ -455,6 +458,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 kind: SymbolKind::Use,
                 range: range_of(node),
                 detail: text,
+                container: None,
                 signature: String::new(),
             });
         }
@@ -477,12 +481,20 @@ fn func_symbol(node: &Node, source: &str) -> Option<Symbol> {
     } else {
         String::new()
     };
+    // Methods are contained by their receiver base type; Go has no
+    // other named nesting (func literals produce no symbols).
+    let container = if detail.is_empty() {
+        None
+    } else {
+        Some(detail.clone())
+    };
     let signature = go_signature(node, source);
     Some(Symbol {
         name,
         kind: SymbolKind::Function,
         range: range_of(node),
         detail,
+        container,
         signature,
     })
 }
@@ -511,6 +523,7 @@ fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
         kind,
         range: range_of(node),
         detail: detail.clone(),
+        container: None,
         signature: detail,
     })
 }
@@ -696,11 +709,15 @@ mod tests {
             .expect("Format method");
         assert_eq!(method.detail, "Record");
         assert_eq!(method.signature, "() -> string");
+        // Methods are contained by their receiver base type.
+        assert_eq!(method.container.as_deref(), Some("Record"));
+        assert_eq!(method.qualified_name(), "Record::Format");
         let free = symbols
             .iter()
             .find(|s| s.kind == SymbolKind::Function && s.name == "TransformRecord")
             .expect("TransformRecord function");
         assert!(free.detail.is_empty());
+        assert!(free.container.is_none());
         assert_eq!(free.signature, "(s string) -> string");
     }
 

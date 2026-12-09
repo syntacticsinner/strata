@@ -168,7 +168,8 @@ fn entity_facts(
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for sym in &sf.symbols {
         let kind = entity_kind_for(sym.kind);
-        let base = EntityKey::qualified(kind, rel, &sym.name).to_string();
+        let qualified = sym.qualified_name();
+        let base = EntityKey::qualified(kind, rel, &qualified).to_string();
         let count = seen.entry(base.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 {
@@ -176,7 +177,7 @@ fn entity_facts(
         } else {
             // Rebuild with the disambiguator: parse-free approach —
             // strip is unsafe; rebuild the key directly.
-            let mut key = EntityKey::qualified(entity_kind_for(sym.kind), rel, &sym.name);
+            let mut key = EntityKey::qualified(entity_kind_for(sym.kind), rel, &qualified);
             key.disambiguator = Some(sym.range.start_row.to_string());
             key.to_canonical_string()
         };

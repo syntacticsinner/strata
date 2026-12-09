@@ -28,6 +28,11 @@
 //!   each symbol, matching the heuristic the CLI previously applied.
 //!   `file_doc` collects all doc comments in the file; Python additionally
 //!   prepends the module docstring (computed by the frontend).
+//! - `Symbol::container` carries the syntactic enclosing scope qualifier
+//!   (`::`-joined, matching `FunctionCalls::container`) so consumers can
+//!   build qualified entity names (`Container::name`) without re-walking
+//!   the tree. It is populated only where the frontend identifies the
+//!   container syntactically; project-layer resolution may refine it.
 
 use std::collections::BTreeMap;
 
@@ -102,11 +107,33 @@ pub struct Symbol {
     pub range: TextRange,
     /// Kind-specific detail (impl self type, use path, etc.).
     pub detail: String,
+    /// Enclosing scope qualifier as written (`Class` for a method,
+    /// `Class::Inner` for a nested class member, `Type` for an impl
+    /// method, `mod` for an inline-module item), `None`/`Some("")` for
+    /// file-scope symbols. `::`-joined, matching
+    /// [`FunctionCalls::container`]. Populated only where the frontend
+    /// can identify the container syntactically; cross-file resolution
+    /// stays in the project layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
     /// Semantic signature: normalized parameter/return type text for
     /// functions, declared type text for variables/constants/type aliases
     /// when the frontend records it, empty when unknown. Whitespace is
     /// collapsed so it is stable across formatting changes.
     pub signature: String,
+}
+
+impl Symbol {
+    /// The qualified entity name: `Container::name` when `container` is
+    /// set, else `name`. Suitable for [`crate::entity::EntityKey`]
+    /// construction — the same `entity_name` convention the project
+    /// call-graph layers use.
+    pub fn qualified_name(&self) -> String {
+        match &self.container {
+            Some(c) if !c.is_empty() => format!("{c}::{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 /// How a call's callee was written at the call site.
@@ -186,12 +213,41 @@ pub struct Import {
     pub range: TextRange,
 }
 
+/// The role a name occurrence plays relative to declarations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceKind {
+    /// A call target (`name(...)`, `recv.name(...)`, `a::b::name(...)`).
+    Call,
+    /// An import/include target (module path or `from`-style member
+    /// module). Member-level detail stays in [`Import::names`].
+    Import,
+}
+
+/// A non-declaration name occurrence: a use of a name declared
+/// elsewhere. Declarations live in [`SemanticFile::symbols`] and
+/// [`SemanticFile::imports`]; references are derived from `calls` and
+/// `imports` via [`SemanticFile::references`] so the two views cannot
+/// diverge. Resolution to concrete entities is a project-layer concern
+/// (see `CallEdge::candidates` for unresolved call targets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reference {
+    /// What kind of occurrence this is.
+    pub kind: ReferenceKind,
+    /// The referent as written (`io::stdin`, `crate::format`, module
+    /// path, ...).
+    pub text: String,
+    /// Source range of the occurrence (call expression or import
+    /// declaration).
+    pub range: TextRange,
+}
+
 /// Current schema version for serialized [`SemanticFile`] payloads.
 ///
 /// Bump when the serialized shape changes in a way consumers must detect.
 /// Payloads written before versioning existed deserialize with
-/// `schema_version == 0` (unspecified).
-pub const SEMANTIC_SCHEMA_VERSION: u32 = 1;
+/// `schema_version == 0` (unspecified). Version 2 added `diagnostics`.
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 2;
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.
@@ -225,6 +281,12 @@ pub struct SemanticFile {
     /// before this field existed deserialize with an empty map.
     #[serde(default)]
     pub extensions: BTreeMap<String, serde_json::Value>,
+    /// Structured diagnostics produced while lowering this file
+    /// (parse errors, missing tokens, unsupported constructs — see
+    /// [`crate::diagnostics`]). Empty for clean parses. Additive:
+    /// payloads written before this field existed deserialize empty.
+    #[serde(default)]
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
 }
 
 impl Default for SemanticFile {
@@ -239,6 +301,7 @@ impl Default for SemanticFile {
             file_doc: String::new(),
             symbol_docs: Vec::new(),
             extensions: BTreeMap::new(),
+            diagnostics: Vec::new(),
         }
     }
 }
@@ -250,6 +313,47 @@ impl SemanticFile {
             language,
             ..SemanticFile::default()
         }
+    }
+
+    /// All non-declaration name occurrences in the file, in source
+    /// order: call targets from [`SemanticFile::calls`] and module
+    /// targets from [`SemanticFile::imports`]. This is the
+    /// declaration-vs-reference distinction of the semantic contract —
+    /// `symbols`/`imports` declare, `references()` uses.
+    pub fn references(&self) -> Vec<Reference> {
+        let mut out = Vec::new();
+        for fc in &self.calls {
+            for site in &fc.calls {
+                let text = match &site.callee {
+                    Callee::Path(p) => p.clone(),
+                    Callee::Method { receiver, name } => format!("{receiver}.{name}"),
+                };
+                out.push(Reference {
+                    kind: ReferenceKind::Call,
+                    text,
+                    range: site.range,
+                });
+            }
+        }
+        for import in &self.imports {
+            let text = if import.module.is_empty() {
+                import
+                    .names
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                import.module.clone()
+            };
+            out.push(Reference {
+                kind: ReferenceKind::Import,
+                text,
+                range: import.range,
+            });
+        }
+        out.sort_by_key(|r| (r.range.start_row, r.range.start_col));
+        out
     }
 }
 
@@ -358,6 +462,7 @@ mod tests {
                 ..range()
             },
             detail: String::new(),
+            container: None,
             signature: String::new(),
         }
     }
@@ -404,6 +509,53 @@ mod tests {
         ];
         let doc = file_doc_text(&comments, |t| t.starts_with("///") || t.starts_with("//!"));
         assert_eq!(doc, "doc one\ndoc two");
+    }
+
+    #[test]
+    fn references_derives_calls_and_imports_in_source_order() {
+        let mut sf = SemanticFile::empty(Language::Rust);
+        sf.imports.push(Import {
+            module: "crate::format".to_string(),
+            alias: None,
+            names: vec![],
+            level: 0,
+            wildcard: false,
+            range: TextRange {
+                start_row: 0,
+                ..range()
+            },
+        });
+        sf.calls.push(FunctionCalls {
+            name: "main".to_string(),
+            container: None,
+            range: range(),
+            calls: vec![
+                CallSite {
+                    callee: Callee::Path("crate::format::format_name".to_string()),
+                    range: TextRange {
+                        start_row: 3,
+                        ..range()
+                    },
+                },
+                CallSite {
+                    callee: Callee::Method {
+                        receiver: "stdin".to_string(),
+                        name: "lock".to_string(),
+                    },
+                    range: TextRange {
+                        start_row: 1,
+                        ..range()
+                    },
+                },
+            ],
+        });
+        let refs = sf.references();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0].kind, ReferenceKind::Import);
+        assert_eq!(refs[0].text, "crate::format");
+        assert_eq!(refs[1].kind, ReferenceKind::Call);
+        assert_eq!(refs[1].text, "stdin.lock");
+        assert_eq!(refs[2].text, "crate::format::format_name");
     }
 
     #[test]

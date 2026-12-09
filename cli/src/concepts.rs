@@ -845,13 +845,14 @@ fn key_entity_kind(kind: SymbolKind) -> strata_core::entity::EntityKind {
 /// Canonical entity id for an entity-bearing symbol, with `#<row>`
 /// disambiguation on qualified-name collisions within the file.
 fn symbol_entity_id(rel: &str, sym: &Symbol, seen: &mut BTreeMap<String, usize>) -> String {
-    let base = EntityKey::qualified(key_entity_kind(sym.kind), rel, &sym.name).to_string();
+    let qualified = sym.qualified_name();
+    let base = EntityKey::qualified(key_entity_kind(sym.kind), rel, &qualified).to_string();
     let count = seen.entry(base.clone()).or_insert(0);
     *count += 1;
     if *count == 1 {
         return base;
     }
-    let mut key = EntityKey::qualified(key_entity_kind(sym.kind), rel, &sym.name);
+    let mut key = EntityKey::qualified(key_entity_kind(sym.kind), rel, &qualified);
     key.disambiguator = Some(sym.range.start_row.to_string());
     key.to_canonical_string()
 }

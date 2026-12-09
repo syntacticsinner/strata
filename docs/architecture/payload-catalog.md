@@ -69,15 +69,39 @@ Produced by `cli::concepts::export_entities`; consumed by plugins via
 ## `strata-semantic-file/1`
 
 `core::semantic_model::SemanticFile` serializes with
-`SEMANTIC_SCHEMA_VERSION` (= 1): symbols, imports, exports, doc
-comments, CFG/analysis extension points. Language frontends produce
-it; caches and (future) A4 extension payloads key off it.
+`SEMANTIC_SCHEMA_VERSION` (= 2): symbols, imports, exports, doc
+comments, CFG/analysis extension points, structured diagnostics.
+Language frontends produce it; caches and (future) A4 extension
+payloads key off it.
 
 `SemanticFile.extensions` (added 2026-12-08, roadmap 2A/A4) is a
 namespaced map `"<language>.<name>" → JSON` for language-specific
 details; consumers must ignore unrecognized namespaces. All five
 frontends currently populate `"<lang>.parse_error"` (bool) so the
 parse-error signal survives lowering into the semantic model.
+
+`Symbol.container` (added 2026-12-08, roadmap 2A/A4) is an optional
+`::`-joined enclosing scope qualifier (`Class` for methods, impl self
+types, inline `mod` names, enclosing function names) matching
+`FunctionCalls::container`; `Symbol::qualified_name()` renders
+`Container::name` for canonical entity ids. Additive —
+`#[serde(default)]`, did not force a version bump.
+
+`SemanticFile.diagnostics` (added 2026-12-08, roadmap 2A/A4, schema
+version 2) carries the frontend's structured
+`core::diagnostics::Diagnostic`s (parse errors, missing tokens). The
+C frontend is the first to emit `UnsupportedConstruct`: `#include_next`
+directives (which parse as `preproc_call`, outside `imports()`)
+produce an `Unknown`-severity diagnostic since they are neither
+recorded nor resolved.
+`SemanticFile::references()` derives the declaration-vs-reference
+view: `Reference{kind: call|import, text, range}` records for every
+call site and import in source order. Resolution and unresolved-target
+candidates are project-layer concerns — `CallEdge.candidates` (added
+same day) records same-named function entity ids on unresolved call
+edges (name-match heuristic, capped at 8); `strata calls --db`
+persists them as `call_candidate` facts (`caller`, `callee_text`,
+`candidate`, position, provenance) — hints, never resolutions.
 
 ## CLI `--json` outputs (unversioned)
 
@@ -88,11 +112,18 @@ parse-error signal survives lowering into the semantic model.
 `strata plugin list --json`, `strata config --json`,
 `strata confirm --json`, `strata overrides --json`,
 `strata dataflow --json`, `strata search --json`, `strata reach --json`,
+`strata deps --json`, `strata passes --json`,
 and the build-model commands
-(`build`/`cargo`/`cmake`/`meson`/`package`/`generated --json`) emit
+(`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`cmake-presets`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
 
 - `versions`: `[{name, version, kind, source}]`
+- `deps`: `[{name, version, ecosystem, source}]` — dependency
+  versions from lockfiles/requirements files (2B/B3)
+- `passes`: `[AnalysisPass]` — the serialized pass-metadata registry
+  (2D/D1): name/version/inputs/outputs/scope/precision/assumptions/
+  resource_budget/cache_key_inputs/invalidation_deps/determinism/
+  limitations
 - `symbols`: `{file, has_error, symbols: [Symbol]}`
 - `calls`: `{root, callers_of, graph: CallGraph}`
 - `diff`: `{from, to, diff: SemanticDiff}`
@@ -109,8 +140,8 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
   `BlockAvailable`, `BlockAvailableDefs`, `BlockAvailableExprs`,
   `ConstantFact`, `UnusedVariable`, `UnreachableBlock`)
 - build models: the serialized model verbatim (`BuildModel`,
-  `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel` — all derive
-  `serde::Serialize`)
+  `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel`,
+  `CompileDatabase`, `CMakePresets` — all derive `serde::Serialize`)
 - `concepts`: the `strata-entities/1` document (versioned)
 - `query`: `{results: [{classification, location, source}]}`
 - `search`: `{db, query, results: [<strata-facts/1 element>]}` — FTS5

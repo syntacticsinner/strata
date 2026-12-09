@@ -741,6 +741,81 @@ fn package_json_fixture_models_workspace_and_bins() {
 }
 
 #[test]
+fn concept_suites_pass_for_builtin_and_file_defined_concepts() {
+    // 2F/F3: per-concept test suites (positive/negative/ambiguous/
+    // counterexample cases) run against builtins plus file-defined
+    // concepts loaded from the suite dir's concepts/ subdir.
+    let reports =
+        strata_core::concept_suite::run_builtin_suites(&fixture("concept-suites")).unwrap();
+    assert_eq!(reports.len(), 2);
+    for r in &reports {
+        let failed: Vec<_> = r
+            .results
+            .as_ref()
+            .map(|rs| {
+                rs.iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| c.case.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(r.passed(), "suite {} failed cases: {failed:?}", r.concept);
+    }
+}
+
+#[test]
+fn compile_commands_fixture_parses_both_entry_forms() {
+    // `strata compile-commands` parses a compile_commands.json
+    // database (roadmap 2B/B2): `command` and `arguments` entry
+    // forms, flag extraction, and directory discovery.
+    let root = fixture("compile-commands-sample");
+
+    // Directory discovery finds build/compile_commands.json.
+    let found = strata_core::build::compile_commands::find_compile_commands(&root).unwrap();
+    assert!(found.ends_with("build/compile_commands.json"));
+
+    let db = strata_core::build::compile_commands::parse_compile_commands(&found).unwrap();
+    assert_eq!(db.entries.len(), 2);
+    assert_eq!(db.skipped_entries, 1);
+
+    let e0 = &db.entries[0];
+    assert_eq!(e0.compiler(), Some("cc"));
+    assert_eq!(e0.defines, vec!["FEATURE_A".to_string()]);
+    assert_eq!(e0.include_dirs, vec!["../include".to_string()]);
+    assert_eq!(e0.std.as_deref(), Some("c11"));
+    assert_eq!(e0.file, PathBuf::from("../src/main.c"));
+    assert_eq!(
+        e0.resolved_output(),
+        Some(e0.directory.join("CMakeFiles/app.dir/src/main.c.o"))
+    );
+
+    let e1 = &db.entries[1];
+    assert_eq!(e1.compiler(), Some("cc"));
+    assert_eq!(e1.defines, vec!["FEATURE_B=2".to_string()]);
+    assert_eq!(e1.include_dirs, vec!["/opt/sysroot/include".to_string()]);
+    assert_eq!(e1.resolved_file().file_name().unwrap(), "util.c");
+}
+
+#[test]
+fn cmake_presets_fixture_parses_all_sections() {
+    // `strata cmake-presets` parses CMakePresets.json (roadmap 2B/B4):
+    // configure/build/test/workflow presets with directory discovery.
+    let root = fixture("cmake-presets-sample");
+
+    let found = strata_core::build::cmake_presets::find_cmake_presets(&root).unwrap();
+    assert_eq!(found.file_name().unwrap(), "CMakePresets.json");
+
+    let p = strata_core::build::cmake_presets::parse_cmake_presets(&found).unwrap();
+    assert_eq!(p.version, Some(6));
+    assert_eq!(p.configure_presets.len(), 2);
+    assert_eq!(p.build_presets.len(), 1);
+    assert_eq!(p.test_presets.len(), 1);
+    assert_eq!(p.workflow_presets.len(), 1);
+    assert_eq!(p.workflow_presets[0].steps.len(), 3);
+    assert_eq!(p.skipped_entries, 1);
+}
+
+#[test]
 fn entities_command_extracts_semantic_facts() {
     // 2E/E2: `strata entities` lowers each parseable file to the
     // canonical semantic model and stores semantic_entity/symbol/

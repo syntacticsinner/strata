@@ -17,8 +17,11 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/build/cmake.rs` (CMakeLists.txt-subset parser: targets, variables incl. `list(APPEND)`, custom commands, include/subdirectory refs with `CMAKE_MODULE_PATH` resolution, `if`/`elseif`/`else` condition evaluation, `option()`, per-directory variable scopes, `return()`)
   - `src/build/meson.rs` (meson.build-subset parser: `project()` metadata, `executable`/`library`/`shared_library`/`static_library`/`both_libraries`/`jar` targets incl. the `target = fn(...)` idiom with sources/includes/dependencies/install/outputs, `custom_target()`/`configure_file()` outputs, `dependency()`/`subdir()` refs with parent-scope variables + once-per-file cycle guard, `meson_options.txt` `option()` declarations resolved via `get_option()`)
   - `src/build/package_json.rs` (package.json-subset parser: package metadata, `main`/`module`/`types`/`typings` entries, `bin` string/object forms, `scripts`, four dependency sections, `workspaces` glob resolution, `engines`, `exports` presence flag)
+  - `src/build/compile_commands.rs` (compile_commands.json database parser: `arguments`/`command` entry forms with a POSIX-ish command splitter, `directory`/`file`/`output` path resolution, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory discovery at `compile_commands.json` or `build/compile_commands.json`)
+  - `src/build/cmake_presets.rs` (CMakePresets.json/CMakeUserPresets.json parser: configure/build/test/workflow presets, `cacheVariables` scalar/`{type,value}` normalization, `inherits` recorded-not-expanded, `CMakePresets.json`-then-`CMakeUserPresets.json` discovery)
   - `src/cfgexpr.rs` (Rust/Cargo `cfg(...)` predicate parser)
   - `src/versions.rs` (declared language/toolchain version detection)
+  - `src/deps.rs` (lockfile/requirements dependency-version detection: `Cargo.lock`/`poetry.lock`/`uv.lock` `[[package]]` tables, `package-lock.json`, `yarn.lock` classic headers, `Pipfile.lock`, `requirements*.txt` specs, `go.sum`; versions + provenance only, no graph resolution)
   - `src/fact_store.rs` (SQLite fact store with provenance + evidence-envelope fields (certainty/revision/source_kind/producer_version/derived_from), `FACT_SCHEMA_VERSION` on exports, variant tags, call-edge endpoint columns/indexes, a `function` column + index on analysis facts backing `facts_for_function`, producer/configuration/created_at indexes, `callers_of`/`callees_of` queries, a `(producer, source)` composite index backing invalidation, `delete_for_source`/`delete_for_source_and_variant` scoped invalidation, and a `PRAGMA user_version`-tracked `MIGRATIONS` registry replacing ad-hoc `ALTER TABLE` steps)
   - `src/entity.rs` (canonical snapshot-local entity identity: `EntityKey`/`EntityKind` serializing to `file:`/`module:`/`function:`/`class:` ids with `#disambiguator`, used by call edges, concept classifications, and semantic diff)
   - `src/graph.rs` (directed graph + traversal)
@@ -26,10 +29,12 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/dataflow.rs` (per-function CFG IR + reaching-definitions, liveness, dead-store, use-def-chain, available-variables, available-definitions, available-expressions, constant-propagation, unused-variable, and unreachable-block engines; `Definition.value`/`DefValue`/`ConstValue`/`Expr` carry frontend-summarized RHS constants/expressions for the last)
   - `src/concepts.rs` (executable concept definitions, predicates, explainable classification, concept-to-code query)
   - `src/concept_file.rs` (versioned TOML concept definition files: `op`-tagged predicate tables, `parse_text`/`parse_definition`/`load_paths`)
-  - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization)
+  - `src/concept_suite.rs` (per-concept TOML test suites: `[[cases]]` EntityProfile fixtures with expected verdicts, `load_suite`/`load_suites`/`run_suite`/`run_builtin_suites`; roadmap 2F/F3)
+  - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization; `Symbol.container`/`qualified_name()` carry syntactic scope qualifiers for canonical entity ids)
   - `src/variant.rs` (canonical configuration-variant type)
   - `src/config.rs` (per-project `strata.toml` discovery/parsing, `[analysis] enabled` engine gating via `engine_enabled`)
   - `src/diff.rs` (semantic snapshots and entity-level diff)
+  - `src/passes.rs` (analysis-pass metadata contract + in-process registry: `AnalysisPass` name/version/inputs/outputs/scope/precision/assumptions/resource-budget/cache-key/invalidation/determinism/limitations; `PASSES` registers all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, `deps` passes; roadmap 2D/D1)
   - `src/plugin.rs` (plugin runtime: `plugin.toml` manifests with per-command `[commands.<name>]` specs (`CommandSpec`/`JsonSchema` — `type`/`required`/`properties`/`items`/`enum` subset validated host-side on request input and response output), protocol-v1 JSON stdio request/response, `run_plugin` child-process host with timeout/capability enforcement/bounded stderr/schema checks, `discover_plugins`)
 - **Key symbols:** `scan::{scan_repository, scan_repository_filtered, Repository, FileEntry, Language, detect_language}`
   - `config::{ProjectConfig, ConfigError, CONFIG_FILE_NAME}` (`[concepts] paths` project-local concept definition dirs via `concept_definition_paths`)
@@ -38,6 +43,8 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `build::cmake::{parse_cmake, CMakeModel}`
   - `build::meson::{parse_meson, MesonModel, MesonTarget, MesonTargetKind, MesonOption}`
   - `build::package_json::{parse_package_json, PackageModel, PackageDependency, DepKind}`
+  - `build::compile_commands::{parse_compile_commands, parse_compile_commands_str, find_compile_commands, CompileDatabase, CompileEntry, split_command}`
+  - `build::cmake_presets::{parse_cmake_presets, find_cmake_presets, CMakePresets, ConfigurePreset, BuildPreset, TestPreset, WorkflowPreset}`
   - `fact_store::{FactStore, Fact, Provenance, DefSite, ExportedFact}`
   - `fact_store::FactStore::delete_for_source`
   - `cfgexpr::{CfgPredicate, parse_cfg_expr, variant_from_expr}`
@@ -116,7 +123,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python/Go/C/JavaScript call-graph evidence), `export_entities` (`strata-entities/1` JSON for `concepts --export`), per-entity build-variant derivation (`entity_variants`) for fact tagging, and classification reporting for `strata concepts`/`strata query`
   - `src/diff.rs` — `SemanticSnapshot` builder (incl. per-symbol `body_fingerprint` — comment-masked, whitespace-collapsed FNV-1a over each declaration span) and diff reporting for `strata diff`
   - `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`
-  - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids and per-file replace-on-rerun invalidation
+  - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids (qualified `Container::name` paths via `Symbol::container`) and per-file replace-on-rerun invalidation
   - `tests/integration.rs` — end-to-end pipeline tests
 - **Subcommands:**
   - `config <dir>` (show discovered `strata.toml`)
@@ -127,6 +134,8 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `cmake <CMakeLists.txt>` (CMake build model)
   - `meson <meson.build>` (Meson build model)
   - `package <package.json|dir>` (npm package.json build model)
+  - `compile-commands <compile_commands.json|dir>` (compile_commands.json build model; gated on `build-model`)
+  - `cmake-presets <CMakePresets.json|dir>` (CMakePresets.json/CMakeUserPresets.json preset model; gated on `build-model`)
   - `generated <makefile>`
   - `symbols <file.rs|file.py|file.go|file.c|file.h|file.js>`
   - `dataflow <file.rs|file.py|file.go|file.c|file.h|file.js> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--cache <dir>]` (data-flow analyses; `--cache` stores lowered CFGs content-addressed so unchanged files skip parse+CFG lowering while analyses rerun fresh; analyses run over Rust, Python, Go, C, or JavaScript CFGs, optionally persisted to a fact store)
@@ -136,8 +145,10 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `concepts <dir> [--db <path>] [--definitions <path>]... [--export <file.json>]` (concept classification over builtins plus TOML definition files/dirs via `load_definitions`; `--export` writes the `strata-entities/1` profiles+classifications payload; optionally persisted with replace-on-rerun invalidation: `store_classifications` stamps facts with the repo root as provenance `source` and deletes prior `concept-engine` facts for the scope)
   - `query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--definitions <path>]...` (concept-to-code navigation with evidence chain)
   - `versions <dir> [--db <path>]` (declared language/toolchain version detection, optionally persisted as `language_version` facts)
+  - `deps <dir> [--db <path>]` (dependency versions in lockfiles/requirements files, optionally persisted as `dependency_version` facts; gated on `versions` engine)
   - `diff <dir-a> <dir-b>` (semantic diff between revisions)
   - `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores)
+  - `passes [--json]` (registered analysis-pass metadata contract, 2D/D1)
   - `plugin list <dir>`/`plugin run <dir> <command> [--input file.json] [--timeout secs]` (protocol-v1 plugin runtime: manifest discovery and child-process invocation)
   - `version` subcommand
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
@@ -158,6 +169,16 @@ This document provides an atlas of the repository's directories and subsystems. 
 ### `tests/fixtures/package-json-sample/`
 
 - **Purpose:** npm workspace monorepo exercising `core::build::package_json` parsing — root manifest with `workspaces`/`scripts`/`engines`, three member packages covering object-form `bin`, `exports`, string-form `bin`, and `peerDependencies`
+- **Maturity:** Implemented
+
+### `tests/fixtures/compile-commands-sample/`
+
+- **Purpose:** CMake-layout `build/compile_commands.json` exercising `core::build::compile_commands` — `command` and `arguments` entry forms, `-D`/`-I`/`-isystem`/`-std` flag extraction, `output` paths, and a skipped malformed entry
+- **Maturity:** Implemented
+
+### `tests/fixtures/concept-suites/`
+
+- **Purpose:** Per-concept TOML test suites (2F/F3) — `data-transformer.toml` covers the built-in concept with positive/negative/ambiguous/counterexample/unclassified cases across Rust/Python/Go/file entities; `pipeline-entry.toml` exercises a file-defined concept whose definition lives in the sibling `concepts/` subdir
 - **Maturity:** Implemented
 
 ### `tests/fixtures/go-sample/`
@@ -251,6 +272,11 @@ Update this document when:
 
 ## Last updated
 
+2026-12-08 (concept test suites: `core::concept_suite` — TOML `[[cases]]` EntityProfile fixtures with expected match/candidate/rejected/unclassified verdicts, `load_suite`/`load_suites`/`run_suite`/`run_builtin_suites` (builtins + suite-dir `concepts/` definitions); `tests/fixtures/concept-suites/` covers `data-transformer` and file-defined `pipeline-entry`; roadmap 2F/F3)
+2026-12-08 (analysis-pass contract: `core::passes` — `AnalysisPass` metadata (name/version/inputs/outputs/scope/precision/assumptions/resource budget/cache-key inputs/invalidation deps/determinism/limitations) + `PASSES` in-process registry covering all dataflow/callgraph/entities/concepts/diff/versions/deps passes; `strata passes [--json]`; roadmap 2D/D1 first slice)
+2026-12-08 (dependency-version detection: `core::deps` — Cargo/poetry/uv `[[package]]` locks, package-lock `packages`+legacy `dependencies`, yarn.lock classic spec headers with indent-stack nesting, Pipfile.lock, requirements*.txt declared specs, go.sum module versions; `Fact::DependencyVersion`/`dependency_version` fact type; `strata deps <dir> [--db]` gated on `versions` engine; roadmap 2B/B3 first slice)
+2026-12-08 (CMakePresets build model: `core::build::cmake_presets` — configure/build/test/workflow preset parsing, `cacheVariables` normalization, `inherits` recorded-not-expanded, `CMakePresets.json`/`CMakeUserPresets.json` discovery; `strata cmake-presets <file|dir>` gated on `build-model`; `tests/fixtures/cmake-presets-sample/` fixture; roadmap 2B/B4 first slice)
+2026-12-08 (compile_commands.json build model: `core::build::compile_commands` — `arguments`/`command` entry forms, POSIX-ish command splitter, `-D`/`-I`/`-isystem`/`-iquote`/`-std` flag extraction, directory/file/output path resolution, `find_compile_commands` discovery; `strata compile-commands <file|dir>` gated on `build-model`; `tests/fixtures/compile-commands-sample/` fixture; roadmap 2B/B2 first slice)
 2026-12-08 (docs index updated for planning/reports directories; earlier readability pass split run-on status/contents lines into per-item bullets)
 2026-12-08 (Phase 2A/2E/2F: `core::entity` canonical entity keys, fact-store evidence envelope + `FACT_SCHEMA_VERSION` + `MIGRATIONS` registry, `SemanticFile` schema version, `[concepts] paths` config)
 2026-12-08 (Phase 2D/2E: `unused-variables`/`unreachable-blocks` analyses, `strata entities` semantic-entity extraction with `semantic_entity`/`symbol`/`import` facts)

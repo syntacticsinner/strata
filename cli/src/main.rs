@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use strata_core::build::{cargo, cmake, meson, package_json};
+use strata_core::build::{cargo, cmake, cmake_presets, compile_commands, meson, package_json};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, constant_propagation,
@@ -13,7 +13,7 @@ use strata_core::dataflow::{
 };
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::{build, config, plugin, scan, versions};
+use strata_core::{build, config, deps, plugin, scan, versions};
 use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
@@ -49,8 +49,16 @@ fn usage() -> ! {
     );
     eprintln!("  meson <meson.build> [--json]  parse a meson.build and print the build model");
     eprintln!("  package <package.json|dir> [--json]  parse an npm package.json and print the build model");
+    eprintln!("  compile-commands <compile_commands.json|dir> [--json]");
+    eprintln!("                           parse a compile_commands.json database and print the build model");
+    eprintln!("  cmake-presets <CMakePresets.json|dir> [--json]");
+    eprintln!("                           parse CMakePresets.json / CMakeUserPresets.json and print the preset model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!("                           detect declared language/toolchain versions");
+    eprintln!("  deps <dir> [--db <path>] [--variant JSON] [--json]");
+    eprintln!(
+        "                           detect dependency versions in lockfiles/requirements files"
+    );
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js> [--json]  parse a source file and print its symbols");
     eprintln!(
@@ -89,6 +97,7 @@ fn usage() -> ! {
     eprintln!();
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
     eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
+    eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -223,7 +232,7 @@ fn print_symbol(sym: &Symbol) {
     println!(
         "  {:<7} {:<24} {}:{}-{}:{}{}",
         kind,
-        sym.name,
+        sym.qualified_name(),
         sym.range.start_row + 1,
         sym.range.start_col,
         sym.range.end_row + 1,
@@ -835,6 +844,150 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("compile-commands") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            let db_path = match compile_commands::find_compile_commands(Path::new(&path)) {
+                Some(p) => p,
+                None => {
+                    eprintln!("error: no compile_commands.json found at {}", path);
+                    return ExitCode::FAILURE;
+                }
+            };
+            match compile_commands::parse_compile_commands(&db_path) {
+                Ok(db) => {
+                    if json {
+                        return print_model_json(&db);
+                    }
+                    println!("database {}", db.database.display());
+                    println!(
+                        "{} entries, {} skipped",
+                        db.entries.len(),
+                        db.skipped_entries
+                    );
+                    for e in &db.entries {
+                        println!("  file {}", e.resolved_file().display());
+                        println!("    compiler {}", e.compiler().unwrap_or("(none)"));
+                        if let Some(std) = &e.std {
+                            println!("    std {std}");
+                        }
+                        if !e.defines.is_empty() {
+                            println!("    defines {}", e.defines.join(", "));
+                        }
+                        if !e.include_dirs.is_empty() {
+                            println!("    includes {}", e.include_dirs.join(", "));
+                        }
+                        println!("    argv: {}", e.arguments.join(" "));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", db_path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("cmake-presets") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            let presets_path = match cmake_presets::find_cmake_presets(Path::new(&path)) {
+                Some(p) => p,
+                None => {
+                    eprintln!("error: no CMakePresets.json found at {}", path);
+                    return ExitCode::FAILURE;
+                }
+            };
+            match cmake_presets::parse_cmake_presets(&presets_path) {
+                Ok(presets) => {
+                    if json {
+                        return print_model_json(&presets);
+                    }
+                    println!("presets {}", presets.file.display());
+                    if let Some(v) = presets.version {
+                        println!("  schema version {v}");
+                    }
+                    println!(
+                        "{} configure, {} build, {} test, {} workflow presets, {} skipped",
+                        presets.configure_presets.len(),
+                        presets.build_presets.len(),
+                        presets.test_presets.len(),
+                        presets.workflow_presets.len(),
+                        presets.skipped_entries
+                    );
+                    for p in &presets.configure_presets {
+                        println!("  configure {}", p.name);
+                        if let Some(g) = &p.generator {
+                            println!("    generator {g}");
+                        }
+                        if let Some(b) = &p.binary_dir {
+                            println!("    binaryDir {b}");
+                        }
+                        if !p.cache_variables.is_empty() {
+                            let vars: Vec<String> = p
+                                .cache_variables
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect();
+                            println!("    cacheVariables {}", vars.join(", "));
+                        }
+                        if !p.inherits.is_empty() {
+                            println!("    inherits {}", p.inherits.join(", "));
+                        }
+                    }
+                    for p in &presets.build_presets {
+                        println!(
+                            "  build {} (configurePreset: {}, configuration: {})",
+                            p.name,
+                            p.configure_preset.as_deref().unwrap_or("-"),
+                            p.configuration.as_deref().unwrap_or("-")
+                        );
+                    }
+                    for p in &presets.test_presets {
+                        println!(
+                            "  test {} (configurePreset: {}, configuration: {})",
+                            p.name,
+                            p.configure_preset.as_deref().unwrap_or("-"),
+                            p.configuration.as_deref().unwrap_or("-")
+                        );
+                    }
+                    for p in &presets.workflow_presets {
+                        println!("  workflow {}", p.name);
+                        for s in &p.steps {
+                            println!("    {}: {}", s.kind, s.name);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", presets_path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("versions") => {
             let Some(path) = args.next() else {
                 usage();
@@ -926,6 +1079,119 @@ fn main() -> ExitCode {
                                         provenance: Provenance {
                                             source: v.source.display().to_string(),
                                             producer: "version-detection".to_string(),
+                                            configuration: None,
+                                            assumptions,
+                                            certainty: Certainty::Certain,
+                                            ..Default::default()
+                                        },
+                                    };
+                                    if let Err(e) = store.insert_with_variant(&fact, &variant) {
+                                        eprintln!("error storing fact: {e}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                                eprintln!("facts stored in {p}");
+                            }
+                            Err(e) => {
+                                eprintln!("error opening fact store {p}: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error scanning {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("deps") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            let mut json = false;
+            let mut variant = configured_variant(Path::new(&path));
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(),
+                    },
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "versions") {
+                return ExitCode::SUCCESS;
+            }
+            match deps::detect_dependencies(Path::new(&path)) {
+                Ok(found) => {
+                    if json {
+                        let doc: Vec<_> = found
+                            .iter()
+                            .map(|d| {
+                                serde_json::json!({
+                                    "name": d.name,
+                                    "version": d.version,
+                                    "ecosystem": d.ecosystem,
+                                    "source": d.source,
+                                })
+                            })
+                            .collect();
+                        match serde_json::to_string_pretty(&doc) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error serializing dependencies: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("{} dependency versions", found.len());
+                        for d in &found {
+                            println!(
+                                "  {:<8} {:<28} {:<24} {}",
+                                d.ecosystem,
+                                d.name,
+                                d.version,
+                                d.source.display()
+                            );
+                        }
+                    }
+                    if let Some(p) = &db_path {
+                        match FactStore::open(Path::new(p)) {
+                            Ok(store) => {
+                                let root = Path::new(&path);
+                                // Replace-on-rerun, variant-scoped —
+                                // same policy as `strata versions`.
+                                if let Err(e) = store.delete_for_source_and_variant(
+                                    "dependency-detection",
+                                    &path,
+                                    &variant,
+                                ) {
+                                    eprintln!("error invalidating prior facts: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                                for d in &found {
+                                    let mut assumptions =
+                                        vec![format!("detected in repository {}", root.display())];
+                                    if let Some(c) = &cfg {
+                                        assumptions.push(c.provenance_assumption());
+                                    }
+                                    let fact = Fact::DependencyVersion {
+                                        name: d.name.clone(),
+                                        version: d.version.clone(),
+                                        ecosystem: d.ecosystem.to_string(),
+                                        source_file: d.source.display().to_string(),
+                                        provenance: Provenance {
+                                            source: d.source.display().to_string(),
+                                            producer: "dependency-detection".to_string(),
                                             configuration: None,
                                             assumptions,
                                             certainty: Certainty::Certain,
@@ -2920,6 +3186,41 @@ fn main() -> ExitCode {
                 }
                 _ => usage(),
             }
+        }
+        Some("passes") => {
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            if json {
+                match serde_json::to_string_pretty(strata_core::passes::PASSES) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing passes: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("{} analysis passes", strata_core::passes::PASSES.len());
+                for p in strata_core::passes::PASSES {
+                    println!(
+                        "  {:<36} v{}  scope={:?} precision={:?} outputs={}",
+                        p.name,
+                        p.version,
+                        p.scope,
+                        p.precision,
+                        if p.outputs.is_empty() {
+                            "(report)".to_string()
+                        } else {
+                            p.outputs.join(",")
+                        }
+                    );
+                }
+            }
+            ExitCode::SUCCESS
         }
         Some("version") => {
             println!("strata {}", env!("CARGO_PKG_VERSION"));

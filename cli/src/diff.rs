@@ -42,7 +42,7 @@ fn symbol_entity_id(file: &str, sym: &SemanticSymbol) -> String {
         SK::Class => EntityKind::Class,
         other => EntityKind::Other(other.name().to_string()),
     };
-    EntityKey::qualified(kind, file, &sym.name).to_string()
+    EntityKey::qualified(kind, file, &sym.qualified_name()).to_string()
 }
 
 /// Build a semantic snapshot of the repository at `root`.

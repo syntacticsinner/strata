@@ -21,7 +21,7 @@ Thumbs.db
 
 # Build
 dist/
-build/
+/build/
 
 # Documentation
 /docs/node_modules/

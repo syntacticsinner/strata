@@ -1,0 +1,58 @@
+# Per-concept test suite for the file-defined `pipeline-entry`
+# concept (tests/fixtures/concept-suites/concepts/pipeline-entry.toml).
+# Exercises concept_suite::run_builtin_suites loading file-defined
+# definitions from the suite directory's concepts/ subdir.
+concept = "pipeline-entry"
+version = 1
+
+[[cases]]
+name = "main flagged entry point"
+expect = "match"
+entity_kind = "function"
+entity_name = "main"
+source = "fn main() { run(); }"
+symbol_kinds = ["function"]
+entry_point = true
+
+[[cases]]
+name = "bootstrap flagged entry point without main in name"
+expect = "match"
+entity_kind = "function"
+entity_name = "bootstrap"
+source = "fn bootstrap() {}"
+symbol_kinds = ["function"]
+entry_point = true
+
+[[cases]]
+name = "plain helper is a candidate"
+expect = "candidate"
+entity_kind = "function"
+entity_name = "helper"
+source = "fn helper() {}"
+symbol_kinds = ["function"]
+
+[[cases]]
+name = "test-named main is counterevidence"
+expect = "rejected"
+entity_kind = "function"
+entity_name = "main"
+source = "#[test] fn main() {}"
+symbol_kinds = ["function"]
+entry_point = true
+
+[[cases]]
+name = "file entity is unclassified"
+expect = "unclassified"
+entity_kind = "file"
+entity_name = "src/main.rs"
+source = "fn main() {}"
+symbol_kinds = ["function"]
+entry_point = true
+
+[[cases]]
+name = "boundary: domain contains substring main"
+expect = "match"
+entity_kind = "function"
+entity_name = "domain_model"
+source = "fn domain_model() {}"
+symbol_kinds = ["function"]

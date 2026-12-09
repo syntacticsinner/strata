@@ -1,0 +1,26 @@
+[
+    {
+        "directory": "/work/compile-commands-sample/build",
+        "command": "cc -DFEATURE_A -I../include -std=c11 -o CMakeFiles/app.dir/src/main.c.o -c ../src/main.c",
+        "file": "../src/main.c",
+        "output": "CMakeFiles/app.dir/src/main.c.o"
+    },
+    {
+        "directory": "/work/compile-commands-sample/build",
+        "arguments": [
+            "cc",
+            "-D",
+            "FEATURE_B=2",
+            "-isystem",
+            "/opt/sysroot/include",
+            "-O2",
+            "-c",
+            "../src/util.c"
+        ],
+        "file": "../src/util.c"
+    },
+    {
+        "directory": "/work/compile-commands-sample/build",
+        "file": "../src/skipped.c"
+    }
+]

@@ -72,19 +72,14 @@ impl PythonFile {
     }
 
     /// All symbol declarations in the file, in source order (Tier 2).
+    ///
+    /// `Symbol::container` carries the enclosing scope qualifier —
+    /// `Class` for methods, `Class::method` for nested functions —
+    /// `::`-joined, matching [`FunctionCalls::container`].
     pub fn symbols(&self) -> Vec<Symbol> {
         let mut out = Vec::new();
-        let mut stack = vec![self.tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if let Some(sym) = symbol_for_node(&node, &self.source) {
-                out.push(sym);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                stack.push(child);
-            }
-        }
-        out.reverse();
+        let mut scopes = Vec::new();
+        collect_py_symbols(self.tree.root_node(), &self.source, &mut scopes, &mut out);
         out
     }
 
@@ -180,6 +175,7 @@ impl PythonFile {
             file_doc,
             symbol_docs,
             extensions,
+            diagnostics: self.diagnostics(),
         }
     }
 
@@ -521,6 +517,38 @@ fn first_identifier<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
     None
 }
 
+/// Depth-first collection of symbol declarations with their enclosing
+/// scope qualifiers. `class_definition` and `function_definition` nodes
+/// push their name before descending, mirroring the scope rules of
+/// [`collect_py_functions`].
+fn collect_py_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    if let Some(mut sym) = symbol_for_node(&node, source) {
+        sym.container = if scopes.is_empty() {
+            None
+        } else {
+            Some(scopes.join("::"))
+        };
+        out.push(sym);
+    }
+    let scope = match node.kind() {
+        "class_definition" | "function_definition" => node
+            .child_by_field_name("name")
+            .map(|n| node_text(&n, source).to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    if let Some(name) = &scope {
+        scopes.push(name.clone());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_py_symbols(child, source, scopes, out);
+    }
+    if scope.is_some() {
+        scopes.pop();
+    }
+}
+
 fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     let kind = match node.kind() {
         "function_definition" => SymbolKind::Function,
@@ -574,6 +602,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         kind,
         range: range_of(node),
         detail,
+        container: None,
         signature,
     })
 }
@@ -641,6 +670,26 @@ mod tests {
         assert!(names.contains(&"A"));
         assert!(names.contains(&"method"));
         assert!(names.contains(&"top"));
+    }
+
+    #[test]
+    fn symbol_containers_track_classes_and_nested_defs() {
+        let src = "class A:\n    def method(self):\n        def inner():\n            pass\n\ndef outer():\n    class B:\n        pass\n";
+        let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
+        let symbols = f.symbols();
+        let container_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.container.clone())
+        };
+        assert_eq!(container_of("method").as_deref(), Some("A"));
+        assert_eq!(container_of("inner").as_deref(), Some("A::method"));
+        assert_eq!(container_of("B").as_deref(), Some("outer"));
+        assert_eq!(container_of("A"), None);
+        assert_eq!(container_of("outer"), None);
+        let method = symbols.iter().find(|s| s.name == "method").unwrap();
+        assert_eq!(method.qualified_name(), "A::method");
     }
 
     #[test]
