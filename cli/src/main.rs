@@ -101,7 +101,9 @@ fn usage() -> ! {
     eprintln!(
         "  facts <facts.db> [--type T] [--producer P] [--function F] [--name N] [--concept C]"
     );
-    eprintln!("        [--source PREFIX] [--variant JSON] [--limit N] [--json]");
+    eprintln!(
+        "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--json]"
+    );
     eprintln!("                           structured fact query over stored facts (2E)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
@@ -3314,6 +3316,18 @@ fn main() -> ExitCode {
                     },
                     "--concept" => match args.next() {
                         Some(v) => query.concept = Some(v),
+                        None => usage(),
+                    },
+                    "--module" => match args.next() {
+                        Some(v) => query.module = Some(v),
+                        None => usage(),
+                    },
+                    "--ecosystem" => match args.next() {
+                        Some(v) => query.ecosystem = Some(v),
+                        None => usage(),
+                    },
+                    "--diag-kind" => match args.next() {
+                        Some(v) => query.diag_kind = Some(v),
                         None => usage(),
                     },
                     "--source" => match args.next() {
