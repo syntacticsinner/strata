@@ -852,6 +852,25 @@ fn main() -> ExitCode {
                             println!("{}: {} entries", label, map.entries.len());
                             for (key, target) in &map.entries {
                                 println!("  {key} -> {}", target.summary());
+                                if matches!(
+                                    target,
+                                    package_json::ExportTarget::Conditions(_)
+                                        | package_json::ExportTarget::Fallbacks(_)
+                                ) {
+                                    for (ctx_name, ctx) in [
+                                        ("import", package_json::ResolutionContext::node_import()),
+                                        (
+                                            "require",
+                                            package_json::ResolutionContext::node_require(),
+                                        ),
+                                    ] {
+                                        let resolved = map
+                                            .resolve(key, &ctx)
+                                            .map(|r| r.summary())
+                                            .unwrap_or_else(|| "absent".to_string());
+                                        println!("    {ctx_name}: {resolved}");
+                                    }
+                                }
                             }
                         }
                     }
