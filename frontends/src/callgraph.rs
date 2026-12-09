@@ -627,6 +627,25 @@ fn caller() { make(); }
     }
 
     #[test]
+    fn resolves_super_glob_imports() {
+        let dir = std::env::temp_dir().join(format!("strata-cg-super-glob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "pub fn root_fn() {}\nmod child;\n").unwrap();
+        std::fs::write(
+            dir.join("child.rs"),
+            "use super::*;\npub fn caller() { root_fn(); }\n",
+        )
+        .unwrap();
+        let project = RustProject::load(&dir.join("lib.rs")).unwrap();
+        let graph = project.call_graph();
+
+        let e = edge(&graph, "child.rs::caller", "root_fn");
+        assert!(e.callee.as_deref().unwrap().ends_with("lib.rs::root_fn"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn unresolved_edges_record_name_candidates() {
         let dir = std::env::temp_dir().join(format!("strata-cg-cand-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

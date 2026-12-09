@@ -151,6 +151,20 @@ impl RustProject {
             }
         };
 
+        // A bare `crate`/`self`/`super` path — the base `import_glob`
+        // extracts from `use super::*`-style globs — resolves to the
+        // base module itself.
+        if segments.is_empty() {
+            let file = self.modules.get(&base)?.clone();
+            return Some(Resolution {
+                file,
+                module: base,
+                symbol: None,
+                symbol_kind: None,
+                alias: alias.clone(),
+            });
+        }
+
         // Walk module segments; the last segment may be a symbol or `*`.
         while segments.len() > 1 {
             let seg = segments.remove(0);
@@ -382,6 +396,22 @@ mod tests {
         // Non-aliased imports report no alias.
         let r = &project.resolve_use(&lib, "crate::format::format_name")[0];
         assert_eq!(r.alias, None);
+    }
+
+    #[test]
+    fn resolves_bare_module_prefixes() {
+        let project = RustProject::load(&fixture("app/src/lib.rs")).unwrap();
+        let format = fixture("app/src/format.rs");
+        // `use super::*` reaches the resolver as the bare base `super`;
+        // it must resolve to the parent module rather than panic.
+        let r = &project.resolve_use(&format, "super")[0];
+        assert!(r.file.ends_with("lib.rs"));
+        assert_eq!(r.module, "");
+        let r = &project.resolve_use(&format, "self")[0];
+        assert!(r.file.ends_with("format.rs"));
+        assert_eq!(r.module, "format");
+        let r = &project.resolve_use(&format, "crate")[0];
+        assert!(r.file.ends_with("lib.rs"));
     }
 
     #[test]
