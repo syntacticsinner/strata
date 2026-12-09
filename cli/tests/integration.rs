@@ -509,6 +509,49 @@ fn c_call_graph_resolves_fixture_edges() {
 }
 
 #[test]
+fn c_call_graph_applies_compile_command_defines() {
+    use strata_cli::calls;
+
+    // A link-cluster project whose compile_commands.json defines the
+    // macro gating `gated`: edge variants drop the `LINUX` atom.
+    let dir = std::env::temp_dir().join(format!("strata-c-calls-defs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.c"),
+        "#ifdef LINUX\nint gated(void) { return plain(); }\n#else\nint gated(void) { return 0; }\n#endif\nint plain(void) { return 1; }\nint caller(void) { return gated() + plain(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("compile_commands.json"),
+        r#"[{"directory": ".", "file": "lib.c",
+             "arguments": ["cc", "-DLINUX", "-c", "lib.c"]}]"#,
+    )
+    .unwrap();
+
+    let entry = dir.join("lib.c");
+    let graph = calls::build_call_graph(&entry).unwrap();
+    assert!(!graph.edges.is_empty());
+    for e in &graph.edges {
+        assert!(
+            e.variant.is_agnostic(),
+            "edge {} carries {:?} despite -DLINUX",
+            e.callee_text,
+            e.variant.features
+        );
+    }
+
+    // Removing the database restores the syntactic atoms.
+    std::fs::remove_file(dir.join("compile_commands.json")).unwrap();
+    let graph = calls::build_call_graph(&entry).unwrap();
+    assert!(graph
+        .edges
+        .iter()
+        .any(|e| e.variant.features.contains("LINUX")));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn js_call_graph_resolves_fixture_edges() {
     use strata_cli::calls;
 

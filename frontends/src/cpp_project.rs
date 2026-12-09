@@ -130,6 +130,22 @@ impl CppProject {
     /// loaded file against same-file definitions, include-closure
     /// declarations, and link-cluster definitions.
     pub fn call_graph(&self) -> CallGraph {
+        self.call_graph_inner(None)
+    }
+
+    /// [`Self::call_graph`] with compile-command defines applied per
+    /// file: `defines` maps canonical file paths to the macro-name set
+    /// from that file's `compile_commands.json` entry (see
+    /// `strata_core::build::compile_commands::CompileEntry::defined_macros`).
+    /// Files absent from the map use the syntactic variant derivation.
+    pub fn call_graph_with_defines(
+        &self,
+        defines: &BTreeMap<PathBuf, BTreeSet<String>>,
+    ) -> CallGraph {
+        self.call_graph_inner(Some(defines))
+    }
+
+    fn call_graph_inner(&self, defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>) -> CallGraph {
         let mut graph = CallGraph::default();
 
         // Function definitions per file, indexed by qualified name and
@@ -225,10 +241,12 @@ impl CppProject {
                     // unresolved edges depend on the caller alone.
                     let caller_variant = file
                         .function_node(&fc.range)
-                        .map(|n| file.variant_for(&n))
+                        .map(|n| cpp_variant_for(file, path, &n, defines))
                         .unwrap_or_default();
                     let callee_variant = match &resolved {
-                        Some((file, qualified)) => cpp_entity_variant(&self.files, file, qualified),
+                        Some((file, qualified)) => {
+                            cpp_entity_variant(&self.files, file, qualified, defines)
+                        }
                         None => Variant::agnostic(),
                     };
                     let edge_variant = caller_variant
@@ -471,7 +489,12 @@ fn pick_unique(
 /// The preprocessor-conditional [`Variant`] of the function `qualified`
 /// defined in `file`, or the agnostic variant when no definition or
 /// function node is found.
-fn cpp_entity_variant(files: &BTreeMap<PathBuf, CppFile>, file: &Path, qualified: &str) -> Variant {
+fn cpp_entity_variant(
+    files: &BTreeMap<PathBuf, CppFile>,
+    file: &Path,
+    qualified: &str,
+    defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>,
+) -> Variant {
     let Some(cppfile) = files.get(file) else {
         return Variant::agnostic();
     };
@@ -484,8 +507,22 @@ fn cpp_entity_variant(files: &BTreeMap<PathBuf, CppFile>, file: &Path, qualified
                 && qualified_name(&s.name, s.container.as_deref()) == qualified
         })
         .find_map(|s| cppfile.function_node(&s.range))
-        .map(|node| cppfile.variant_for(&node))
+        .map(|node| cpp_variant_for(cppfile, file, &node, defines))
         .unwrap_or_default()
+}
+
+/// [`CppFile::variant_for`] for `node` in `path`, evaluated against the
+/// file's compile-command defines when present.
+fn cpp_variant_for(
+    file: &CppFile,
+    path: &Path,
+    node: &tree_sitter::Node,
+    defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>,
+) -> Variant {
+    match defines.and_then(|d| d.get(path)) {
+        Some(set) => file.variant_for_with_defines(node, set),
+        None => file.variant_for(node),
+    }
 }
 
 /// Whether `text` is a `::`-separated path of C++ identifiers — the
@@ -667,6 +704,35 @@ mod tests {
         assert!(e.variant.features.contains("LINUX"));
         let e = edge(&graph, "lib.cpp::caller", "plain");
         assert!(e.variant.is_agnostic());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edges_with_defines_resolve_preproc_atoms() {
+        let dir = std::env::temp_dir().join(format!("strata-cppdefs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.cpp"),
+            "#ifdef LINUX\nint gated() { return plain(); }\n#else\nint gated() { return 0; }\n#endif\nint plain() { return 1; }\nint caller() { return gated() + plain(); }\n",
+        )
+        .unwrap();
+
+        let entry = dir.join("lib.cpp");
+        let project = CppProject::load(&entry).unwrap();
+        let lib = entry.canonicalize().unwrap();
+        let defines = BTreeMap::from([(lib, BTreeSet::from(["LINUX".to_string()]))]);
+        let graph = project.call_graph_with_defines(&defines);
+
+        // `-DLINUX` satisfies the `#ifdef` branch: `gated` is
+        // unconditional, so every edge touching it is agnostic.
+        for e in &graph.edges {
+            assert!(
+                e.variant.is_agnostic(),
+                "edge {} not agnostic",
+                e.callee_text
+            );
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

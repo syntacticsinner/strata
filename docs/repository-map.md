@@ -104,7 +104,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `cpp::CppFile` (`parse`, `symbols`, `comments`, `imports`, `call_sites`, `function_node`, `variant_for`, `variant_for_with_defines`, `semantic_model`, `has_error`)
   - `cpp::cfg::{function_graphs, function_graphs_with_variants, function_graphs_with_defines, CPP_CFG_ASSUMPTIONS}`
   - `go::cfg::{function_graphs, function_graphs_with_variants, GO_CFG_ASSUMPTIONS}`
-  - `go_project::GoProject` (`load`, `call_graph`), `c_project::CProject` (`load`, `call_graph`), `cpp_project::CppProject` (`load`, `call_graph`), `c::IncludeDirective`
+  - `go_project::GoProject` (`load`, `call_graph`), `c_project::CProject` (`load`, `call_graph`, `call_graph_with_defines`), `cpp_project::CppProject` (`load`, `call_graph`, `call_graph_with_defines`), `c::IncludeDirective`
   - `js::JsFile` (`parse`, `parse_str`, `symbols`, `comments`, `imports`, `exports`, `local_imports`, `requires`, `call_sites`, `semantic_model`, `has_error`), `JsExport {exported, local, source}`
   - `js::cfg::{function_graphs, JS_CFG_ASSUMPTIONS}`
   - `ts::TsFile` (`parse`, `parse_str`, `symbols`, `comments`, `imports`, `exports`, `local_imports`, `requires`, `call_sites`, `semantic_model`, `has_error`)
@@ -405,3 +405,4 @@ Update this document when:
 2026-12-06 (variant satisfiability query: `FactStore::query_by_type_for_configuration`)
 2026-12-06 (Rust cfg-derived data-flow variants: `core::cfgexpr`, `Variant::merge`, `RustFile::cfg_predicates_for`, `rust::cfg::function_graphs_with_variants`)
 2026-12-09 (compile-command-driven C/C++ preprocessor variants: `compile_commands::find_for_file`/`CompileEntry::defined_macros`, `c::preproc::variant_for_source_with_defines`, `variant_for_with_defines`, `function_graphs_with_defines`, `strata dataflow` define-aware variant tagging)
+2026-12-09 (compile-command defines for C/C++ call edges: `CProject`/`CppProject::call_graph_with_defines`, `cli::calls::compile_defines`, call-graph cache fingerprinting of compile_commands.json)

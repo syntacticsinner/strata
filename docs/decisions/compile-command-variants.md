@@ -39,6 +39,11 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   (empty define set).
 - The CFG content cache key incorporates the sorted define set so
   define-driven variant changes cannot serve stale graphs.
+- `strata calls` applies the same defines to C/C++ call-edge variants:
+  `CProject`/`CppProject` gain `call_graph_with_defines` taking a
+  per-file macro-set map, `cli::calls` resolves each loaded file's
+  `compile_commands.json` entry, and the call-graph `--cache` key
+  fingerprints every discoverable database under the project roots.
 - When a database entry applies, fact provenance records an assumption
   naming the database path; the first matching entry wins when several
   translation units share a file.
@@ -49,9 +54,9 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   replacement value (`-DX=0` still satisfies `#if X`) — consistent with
   the existing bare-identifier≈`defined(X)` approximation.
 - `-D` values are not modeled beyond definedness; `-U` removes the name.
-- Only `strata dataflow` consumes defines in this slice; `strata calls`
-  edge variants, `strata entities`, and include-dir-driven `#include`
-  resolution remain future work.
+- Only `strata dataflow` and `strata calls` consume defines; `strata
+  entities`, concept-classification evidence, and include-dir-driven
+  `#include` resolution remain future work.
 - System headers (`<...>`) are still never resolved; compile-command
   `include_dirs` are recorded but unused here.
 
