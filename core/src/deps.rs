@@ -16,12 +16,17 @@
 //! | `uv.lock` | python | `[[package]]` name + version |
 //! | `package-lock.json` | npm | `packages` `node_modules/*` entries + legacy `dependencies` tree |
 //! | `yarn.lock` | npm | classic `name@spec:` blocks' `version` fields |
+//! | `pnpm-lock.yaml` | npm | `packages:`/`snapshots:` section `name@version` keys (minimal YAML scan — no YAML parser) |
+//! | `bun.lock` | npm | `packages` object's `name@version` strings (JSONC-tolerant parse) |
 //! | `Pipfile.lock` | python | `default`/`develop` entries |
 //! | `requirements*.txt`, `requirements/*.txt` | python | `name<spec>` lines (declared specs, not resolved pins) |
 //! | `go.sum` | go | `<module> <version>` lines (non-`/go.mod` entries, deduplicated) |
 //!
-//! Deliberately unsupported in this slice: `pnpm-lock.yaml` and
-//! `bun.lock*` (YAML/binary formats; no YAML parser dependency yet).
+//! Deliberately unsupported in this slice: `bun.lockb` (binary
+//! format). `pnpm-lock.yaml` is parsed with a minimal
+//! indentation-aware scanner rather than a YAML parser, so exotic
+//! YAML (anchors, multiline strings, flow mappings) is not modeled —
+//! only the `packages:`/`snapshots:` key structure is read.
 //! `requirements.txt` records carry *declared* version specs
 //! (`==`, `>=`, ...) rather than resolved versions — callers should
 //! treat lockfile records as pins and requirements records as
@@ -101,6 +106,8 @@ fn detect_file(path: &Path, out: &mut Vec<DependencyVersion>) {
         "package-lock.json" => detect_package_lock(path, out),
         "Pipfile.lock" => detect_pipfile_lock(path, out),
         "yarn.lock" => detect_yarn_lock(path, out),
+        "pnpm-lock.yaml" => detect_pnpm_lock(path, out),
+        "bun.lock" => detect_bun_lock(path, out),
         "go.sum" => detect_go_sum(path, out),
         _ => {
             if is_requirements_file(path, &file_name) {
@@ -277,6 +284,210 @@ fn detect_yarn_lock(path: &Path, out: &mut Vec<DependencyVersion>) {
     }
 }
 
+/// Split a `name@version` package key into `(name, version)`, handling
+/// the key forms used by pnpm/bun lockfiles: surrounding quotes, a
+/// leading `/` (pnpm lockfile v6), `(peer...)`/`(patch...)` suffixes,
+/// and `npm:` alias indirections (`alias@npm:real@1.0.0` resolves to
+/// the real package — the name actually installed). Returns `None`
+/// when the key carries no `@version` part.
+fn split_name_version(key: &str) -> Option<(&str, &str)> {
+    let key = key.trim().trim_matches(|c| c == '"' || c == '\'');
+    // Peer/patch suffixes: `name@1.0.0(peer@2.0.0)`, `name@1.0.0(patch_hash=...)`.
+    let key = key.split('(').next().unwrap_or(key).trim();
+    // pnpm lockfile v6 prefixes package keys with `/`.
+    let key = key.strip_prefix('/').unwrap_or(key);
+    // `alias@npm:real-name@version` — record the real package.
+    let key = match key.split_once("npm:") {
+        Some((_, real)) => real.trim(),
+        None => key,
+    };
+    // The version starts at the last `@`; a leading `@` is a scope
+    // marker, not a separator.
+    let at = key.rfind('@')?;
+    if at == 0 {
+        return None;
+    }
+    let (name, version) = (&key[..at], &key[at + 1..]);
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    Some((name, version))
+}
+
+/// pnpm-lock.yaml: no YAML parser is available, so this scans for the
+/// top-level `packages:`/`snapshots:` sections and reads their direct
+/// child keys (`name@version`, optionally `/`-prefixed in lockfile v6,
+/// quoted, or suffixed with `(peer...)`). Indentation-aware: only
+/// `key:` lines at the section's first child indent are considered;
+/// deeper keys (`resolution:`, `dependencies:`) are ignored. Peer
+/// variants collapse to one record per resolved version via the final
+/// dedup in [`detect_dependencies`].
+fn detect_pnpm_lock(path: &Path, out: &mut Vec<DependencyVersion>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    // Name of the top-level section currently open.
+    let mut section: Option<String> = None;
+    // Indent of the package keys directly under `packages:`/`snapshots:`.
+    let mut key_indent: Option<usize> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if indent == 0 {
+            // Top-level `name:` headers open a section; lines with
+            // inline values (`lockfileVersion: '9.0'`) open none.
+            section = trimmed.strip_suffix(':').map(|s| s.trim().to_string());
+            key_indent = None;
+            continue;
+        }
+        let Some(sec) = section.as_deref() else {
+            continue;
+        };
+        if sec != "packages" && sec != "snapshots" {
+            continue;
+        }
+        if !trimmed.ends_with(':') {
+            continue;
+        }
+        let key_indent = match key_indent {
+            Some(ki) => ki,
+            None => {
+                key_indent = Some(indent);
+                indent
+            }
+        };
+        if indent != key_indent {
+            continue;
+        }
+        let key = &trimmed[..trimmed.len() - 1];
+        if let Some((name, version)) = split_name_version(key) {
+            push(out, "npm", name, version, path);
+        }
+    }
+}
+
+/// Parse JSONC text — `//` and `/* */` comments plus trailing commas
+/// are legal in `bun.lock`. Both are stripped outside string literals
+/// before a normal `serde_json` parse.
+fn parse_jsonc(text: &str) -> Option<serde_json::Value> {
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            stripped.push(c);
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        stripped.push(next);
+                    }
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                stripped.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        stripped.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            _ => stripped.push(c),
+        }
+    }
+    // Drop commas directly followed by `}` or `]` (outside strings).
+    let mut cleaned = String::with_capacity(stripped.len());
+    let mut in_string = false;
+    let mut chars = stripped.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            cleaned.push(c);
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cleaned.push(next);
+                    }
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                cleaned.push(c);
+            }
+            ',' => {
+                let mut lookahead = chars.clone();
+                let mut trailing = false;
+                while let Some(&n) = lookahead.peek() {
+                    if n.is_whitespace() {
+                        lookahead.next();
+                    } else {
+                        trailing = n == '}' || n == ']';
+                        break;
+                    }
+                }
+                if !trailing {
+                    cleaned.push(',');
+                }
+            }
+            _ => cleaned.push(c),
+        }
+    }
+    serde_json::from_str(&cleaned).ok()
+}
+
+/// bun.lock (JSONC): the top-level `packages` object maps each package
+/// name to an array of `name@version` spec strings (a bare string is
+/// tolerated). `bun.lockb` is binary and never reaches this function —
+/// only the `bun.lock` filename is matched.
+fn detect_bun_lock(path: &Path, out: &mut Vec<DependencyVersion>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some(value) = parse_jsonc(&text) else {
+        return;
+    };
+    let Some(packages) = value.get("packages").and_then(|p| p.as_object()) else {
+        return;
+    };
+    for entries in packages.values() {
+        let specs: Vec<&str> = match entries {
+            serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
+            serde_json::Value::String(s) => vec![s.as_str()],
+            _ => Vec::new(),
+        };
+        for spec in specs {
+            if let Some((name, version)) = split_name_version(spec) {
+                push(out, "npm", name, version, path);
+            }
+        }
+    }
+}
+
 /// go.sum: `<module> <version>[/go.mod] <hash>` lines. `/go.mod`
 /// pseudo-versions are skipped (the full version line carries the
 /// same module@version identity).
@@ -376,6 +587,16 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.17.21\n\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-aaa}\n  '@scope/pkg@1.0.9':\n    resolution: {integrity: sha512-bbb}\n  /legacy@2.0.0:\n    resolution: {integrity: sha512-ccc}\n  alias@npm:real-name@3.1.4:\n    resolution: {integrity: sha512-ddd}\n\nsnapshots:\n  lodash@4.17.21:\n    dependencies:\n      dep: 1.0.0\n  '@scope/pkg@1.0.9(peer@2.0.0)':\n    dependencies: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("bun.lock"),
+            "{\n  // bun lockfile\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\"\": {\"name\": \"x\"}},\n  \"packages\": {\n    \"left-pad\": [\"left-pad@1.3.0\"],\n    \"@scope/tool\": [\"@scope/tool@0.2.1\",],\n  },\n}\n",
+        )
+        .unwrap();
+        fs::write(
             root.join("go.sum"),
             "github.com/x/mod v1.2.3 h1:abc=\ngithub.com/x/mod v1.2.3/go.mod h1:def=\ngithub.com/x/other v0.1.0 h1:ghi=\n",
         )
@@ -429,6 +650,17 @@ mod tests {
         assert!(!deps.iter().any(|d| d.version.contains("/go.mod")));
         assert!(has("python", "click", "8.1.0"));
         assert!(has("python", "anyio", "4.0.0"));
+        // pnpm-lock.yaml: packages + snapshots keys, quotes, `/`
+        // prefix, peer suffixes collapsed, npm: alias resolved.
+        assert!(has("npm", "lodash", "4.17.21"));
+        assert!(has("npm", "@scope/pkg", "1.0.9"));
+        assert!(has("npm", "legacy", "2.0.0"));
+        assert!(has("npm", "real-name", "3.1.4"));
+        // The peer-suffixed snapshot must not add a bogus package.
+        assert!(!deps.iter().any(|d| d.name.contains('(')));
+        // bun.lock (JSONC): comments and trailing commas tolerated.
+        assert!(has("npm", "left-pad", "1.3.0"));
+        assert!(has("npm", "@scope/tool", "0.2.1"));
         // Sorted by (ecosystem, name, version, source).
         let mut sorted = deps.clone();
         sorted.sort_by(|a, b| {
@@ -455,6 +687,19 @@ mod tests {
         fs::write(root.join("Cargo.lock"), "not [valid toml").unwrap();
         fs::write(root.join("package-lock.json"), "{oops").unwrap();
         fs::write(root.join("requirements.txt"), "# only comments\n\n").unwrap();
+        assert!(detect_dependencies(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignores_bun_lockb_and_malformed_pnpm() {
+        let root = fixture_dir("bunp");
+        // Binary bun lockfile is never parsed.
+        fs::write(root.join("bun.lockb"), b"\x00\x01binary").unwrap();
+        fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\nnot yaml: [unclosed\n",
+        )
+        .unwrap();
         assert!(detect_dependencies(&root).unwrap().is_empty());
     }
 
