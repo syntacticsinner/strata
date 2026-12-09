@@ -123,6 +123,14 @@ pub struct MesonTarget {
     pub install: bool,
     /// `custom_target()` `output:` files (empty for other kinds).
     pub outputs: Vec<String>,
+    /// `custom_target()` `input:` files (empty for other kinds).
+    /// Generator `.process()` results contribute their declared
+    /// `output:` names.
+    pub inputs: Vec<String>,
+    /// `custom_target()` `command:` entries flattened to strings
+    /// (empty for other kinds). Generator objects themselves are not
+    /// rendered; `@INPUT@`/`@OUTPUT@` placeholders are kept verbatim.
+    pub command: Vec<String>,
     /// `meson.build` file that declared the target.
     pub file: PathBuf,
 }
@@ -919,6 +927,12 @@ pub enum MValue {
     Array(Vec<MValue>),
     /// Dictionary literal.
     Dict(BTreeMap<String, MValue>),
+    /// `run_command()` result bound to a variable: index into
+    /// [`MesonModel::run_commands`] plus the `check:` flag.
+    RunCommand { index: usize, check: bool },
+    /// `generator()` result bound to a variable: the declared
+    /// `output:` names, used by `.process()`.
+    Generator(Vec<String>),
     /// Anything not evaluable in the documented subset.
     Unknown,
 }
@@ -966,7 +980,24 @@ fn eval(e: &Expr, vars: &BTreeMap<String, MValue>, opts: &Options) -> MValue {
             _ => MValue::Unknown,
         },
         Expr::Call(func, args, kwargs) => eval_call(func, args, kwargs, vars, opts),
-        Expr::Method(..) => MValue::Unknown,
+        Expr::Method(recv, method, ..) => eval_method(&eval(recv, vars, opts), method),
+    }
+}
+
+/// Best-effort evaluation of methods on result objects.
+///
+/// `run_command()` results expose `returncode()`, which is `0` when
+/// `check: true` (a non-zero exit would have aborted configuration);
+/// captured output text is never known statically. `generator()`
+/// `.process()` returns the declared `output:` names — per-input
+/// `@INPUT@` expansion is not modeled.
+fn eval_method(recv: &MValue, method: &str) -> MValue {
+    match (recv, method) {
+        (MValue::RunCommand { check: true, .. }, "returncode") => MValue::Int(0),
+        (MValue::Generator(outputs), "process") => {
+            MValue::Array(outputs.iter().map(|o| MValue::Str(o.clone())).collect())
+        }
+        _ => MValue::Unknown,
     }
 }
 
@@ -984,8 +1015,10 @@ fn eval_binop(op: &str, l: MValue, r: MValue) -> MValue {
         ("*", Int(a), Int(b)) => a.checked_mul(*b).map(Int).unwrap_or(Unknown),
         ("/", Int(a), Int(b)) if *b != 0 => a.checked_div(*b).map(Int).unwrap_or(Unknown),
         ("%", Int(a), Int(b)) if *b != 0 => a.checked_rem(*b).map(Int).unwrap_or(Unknown),
-        ("==", a, b) => Bool(a == b),
-        ("!=", a, b) => Bool(a != b),
+        // `==`/`!=` on an unknown operand stays unknown: folding it
+        // to a boolean would wrongly decide `if` arms.
+        ("==", a, b) if !matches!(a, Unknown) && !matches!(b, Unknown) => Bool(a == b),
+        ("!=", a, b) if !matches!(a, Unknown) && !matches!(b, Unknown) => Bool(a != b),
         ("<", Int(a), Int(b)) => Bool(a < b),
         ("<=", Int(a), Int(b)) => Bool(a <= b),
         (">", Int(a), Int(b)) => Bool(a > b),
@@ -1152,7 +1185,9 @@ fn value_to_string(v: &MValue) -> String {
             .map(value_to_string)
             .collect::<Vec<_>>()
             .join(","),
-        MValue::Dict(_) | MValue::Unknown => String::new(),
+        MValue::RunCommand { .. } | MValue::Generator(_) | MValue::Dict(_) | MValue::Unknown => {
+            String::new()
+        }
     }
 }
 
@@ -1306,14 +1341,20 @@ impl<'a> Interp<'a> {
                 // the call still has model side effects, so dispatch it.
                 if let Expr::Call(func, args, kwargs) = expr {
                     if let Expr::Var(fname) = func.as_ref() {
-                        self.exec_call(fname, args, kwargs, file, vars, depth)?;
+                        // `run_command()`/`generator()` results bind a
+                        // value object (`.returncode()`, `.process()`).
+                        if let Some(produced) =
+                            self.exec_call(fname, args, kwargs, file, vars, depth)?
+                        {
+                            vars.insert(name.clone(), produced);
+                        }
                     }
                 }
             }
             Stmt::Expr(expr) => {
                 if let Expr::Call(func, args, kwargs) = expr {
                     if let Expr::Var(fname) = func.as_ref() {
-                        self.exec_call(fname, args, kwargs, file, vars, depth)?;
+                        let _ = self.exec_call(fname, args, kwargs, file, vars, depth)?;
                     }
                 }
             }
@@ -1337,7 +1378,7 @@ impl<'a> Interp<'a> {
         file: &Path,
         vars: &mut BTreeMap<String, MValue>,
         depth: usize,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<MValue>> {
         match name {
             "project" => {
                 if let Some(Expr::Lit(Lit::Str(n))) = args.first() {
@@ -1415,12 +1456,17 @@ impl<'a> Interp<'a> {
                             .map(|e| matches!(eval(e, vars, self.options), MValue::Bool(true)))
                             .unwrap_or(false)
                     };
+                    let check = flag("check");
                     self.model.run_commands.push(MesonRunCommand {
                         program: program.clone(),
                         args: rest.to_vec(),
-                        check: flag("check"),
+                        check,
                         capture: flag("capture"),
                     });
+                    return Ok(Some(MValue::RunCommand {
+                        index: self.model.run_commands.len() - 1,
+                        check,
+                    }));
                 }
             }
             "generator" => {
@@ -1434,16 +1480,18 @@ impl<'a> Interp<'a> {
                             .map(|e| strings_of(&eval(e, vars, self.options)))
                             .unwrap_or_default()
                     };
+                    let outputs = kw_strings("output");
                     self.model.generators.push(MesonGenerator {
                         script,
                         arguments: kw_strings("arguments"),
-                        outputs: kw_strings("output"),
+                        outputs: outputs.clone(),
                     });
+                    return Ok(Some(MValue::Generator(outputs)));
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     fn add_target(
@@ -1488,6 +1536,8 @@ impl<'a> Interp<'a> {
             dependencies,
             install,
             outputs: Vec::new(),
+            inputs: Vec::new(),
+            command: Vec::new(),
             file: file.to_path_buf(),
         });
         Ok(())
@@ -1510,6 +1560,12 @@ impl<'a> Interp<'a> {
         let install = kwarg(kwargs, "install")
             .map(|e| matches!(eval(e, vars, self.options), MValue::Bool(true)))
             .unwrap_or(false);
+        let inputs = kwarg(kwargs, "input")
+            .map(|e| strings_of(&eval(e, vars, self.options)))
+            .unwrap_or_default();
+        let command = kwarg(kwargs, "command")
+            .map(|e| strings_of(&eval(e, vars, self.options)))
+            .unwrap_or_default();
         self.model.targets.push(MesonTarget {
             name,
             kind: MesonTargetKind::CustomTarget,
@@ -1518,6 +1574,8 @@ impl<'a> Interp<'a> {
             dependencies: Vec::new(),
             install,
             outputs,
+            inputs,
+            command,
             file: file.to_path_buf(),
         });
         Ok(())
@@ -1874,6 +1932,72 @@ custom_target('gen', output: 'gen.c', command: [gen, '@INPUT@'])
         assert_eq!(g.script, "gen.py");
         assert_eq!(g.arguments, vec!["--fast"]);
         assert_eq!(g.outputs, vec!["gen.c"]);
+    }
+
+    #[test]
+    fn run_command_result_methods() {
+        let dir = temp_dir("rcres");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            r#"project('p', 'c')
+rc = run_command('git', 'describe', check: true)
+if rc.returncode() == 0
+  executable('a', 'a.c')
+else
+  executable('b', 'b.c')
+endif
+"#,
+        );
+        let model = parse_meson(&path).unwrap();
+        // `check: true` makes `returncode()` statically `0`, so the
+        // `else` arm is dead.
+        assert!(model.targets.iter().any(|t| t.name == "a"));
+        assert!(!model.targets.iter().any(|t| t.name == "b"));
+    }
+
+    #[test]
+    fn run_command_result_unknown_without_check() {
+        let dir = temp_dir("rcunk");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            r#"project('p', 'c')
+rc = run_command('git', 'describe')
+if rc.returncode() == 0
+  executable('a', 'a.c')
+else
+  executable('b', 'b.c')
+endif
+"#,
+        );
+        let model = parse_meson(&path).unwrap();
+        // Without `check:` the return code is unknowable: both arms
+        // are processed.
+        assert!(model.targets.iter().any(|t| t.name == "a"));
+        assert!(model.targets.iter().any(|t| t.name == "b"));
+    }
+
+    #[test]
+    fn generator_process_wires_outputs() {
+        let dir = temp_dir("genproc");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            r#"project('p', 'c')
+gen = generator('gen.py', output: 'gen.c')
+executable('e', 'main.c', gen.process('in.dat'))
+custom_target('ct', input: gen.process('in.dat'), output: 'out.c',
+              command: [gen, '@INPUT@', '@OUTPUT@'])
+"#,
+        );
+        let model = parse_meson(&path).unwrap();
+        let exe = model.targets.iter().find(|t| t.name == "e").unwrap();
+        assert_eq!(exe.sources, vec!["main.c", "gen.c"]);
+        let ct = model.targets.iter().find(|t| t.name == "ct").unwrap();
+        assert_eq!(ct.inputs, vec!["gen.c"]);
+        // The bare generator object is not rendered; placeholders stay.
+        assert_eq!(ct.command, vec!["@INPUT@", "@OUTPUT@"]);
     }
 
     #[test]
