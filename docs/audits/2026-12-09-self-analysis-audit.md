@@ -91,8 +91,8 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Likelihood:** Certain
 - **Confidence:** High — pattern consistent across all sampled cases
 - **Type:** Observed gap
-- **Recommended action:** Record path-head and trait-import uses in the lowering; track as prerequisite for any future unused-import analysis
-- **Status:** Open
+- **Recommended action:** Record path-head and trait-import uses in the lowering; track as prerequisite for any future unused-import analysis. Path-head slice done: `is_variable_use` now counts `a` in `a::b` so `HashMap::new`/`calls::store` mark `HashMap`/`calls` used; trait-method (`.read_to_end()` via `Read`) and type-position (`Box<dyn SerializeMap>`) uses remain open.
+- **Status:** In progress (path heads resolved; trait/type-position uses open)
 
 ### Finding 4 — Pattern bindings, `_`-prefixed names, and `self` not exempted
 
@@ -131,7 +131,7 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 
 ## Summary
 
-**Overall assessment:** The codebase is healthy — zero compiler warnings, zero clippy lints, all tests pass, and Strata parses its own source with no diagnostics. Self-analysis found **one real bug** (the `use super::*` call-graph panic, now fixed with a regression test) and confirmed that the data-flow analyses were too noisy on idiomatic Rust to surface real defects without triage. The noise-reduction passes are now in place: intentional `_`/`self` names, Rust variant/constant patterns, and empty structural unreachable blocks no longer produce findings, and Rust closure/async captures are recorded as uses of the enclosing function; import/path-use recording and the non-Rust closure lowerings remain.
+**Overall assessment:** The codebase is healthy — zero compiler warnings, zero clippy lints, all tests pass, and Strata parses its own source with no diagnostics. Self-analysis found **one real bug** (the `use super::*` call-graph panic, now fixed with a regression test) and confirmed that the data-flow analyses were too noisy on idiomatic Rust to surface real defects without triage. The noise-reduction passes are now in place: intentional `_`/`self` names, Rust variant/constant patterns, and empty structural unreachable blocks no longer produce findings, and Rust closure/async captures and path-head uses are recorded; trait-method/type-position import uses and the non-Rust closure lowerings remain.
 
 **Key themes:**
 
@@ -157,7 +157,7 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 **Short-term actions (medium priority):**
 
 - [ ] Extend closure-capture use recording to the Python/Go/C/JS/TS CFG lowerings (Finding 2; Rust done)
-- [ ] Record import/path-head/trait uses (Finding 3)
+- [ ] Record trait-method and type-position import uses (Finding 3; Rust path heads done)
 - [x] Exempt `_`-prefixed names, `self`, and variant patterns; suppress empty structural unreachable blocks (Findings 4–5)
 - [x] Add `use super::*` call-graph coverage via `callgraph::tests::resolves_super_glob_imports` (temp crate; avoids perturbing the pinned vertical-slice fixture)
 
