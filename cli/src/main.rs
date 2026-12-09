@@ -739,6 +739,32 @@ fn main() -> ExitCode {
                             println!("  {d}");
                         }
                     }
+                    if !model.run_commands.is_empty() {
+                        println!("{} run_command calls", model.run_commands.len());
+                        for c in &model.run_commands {
+                            let mut line = format!("  {} {}", c.program, c.args.join(" "));
+                            line = line.trim_end().to_string();
+                            if c.check {
+                                line.push_str("  [check]");
+                            }
+                            if c.capture {
+                                line.push_str("  [capture]");
+                            }
+                            println!("{line}");
+                        }
+                    }
+                    if !model.generators.is_empty() {
+                        println!("{} generators", model.generators.len());
+                        for g in &model.generators {
+                            println!("  {}", g.script);
+                            if !g.arguments.is_empty() {
+                                println!("      args: {}", g.arguments.join(" "));
+                            }
+                            if !g.outputs.is_empty() {
+                                println!("      outputs: {}", g.outputs.join(", "));
+                            }
+                        }
+                    }
                     if !model.options.is_empty() {
                         let from = model
                             .options_file

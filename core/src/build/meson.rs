@@ -5,8 +5,9 @@
 //! `default_options`), build targets (`executable`, `library`,
 //! `shared_library`, `static_library`, `both_libraries`, `jar`),
 //! `custom_target()` outputs, `configure_file()` generated outputs,
-//! `dependency()` references, `subdir()` recursion, and `meson_options.txt`
-//! option declarations.
+//! `dependency()` references, `run_command()` invocations,
+//! `generator()` definitions, `subdir()` recursion, and options-file
+//! declarations (`meson.options` preferred over `meson_options.txt`).
 //!
 //! # Documented subset and approximations
 //!
@@ -23,9 +24,12 @@
 //!   `dependency()` (as a name string), `configure_file()` (as its
 //!   output name), `+` concatenation, integer arithmetic, comparisons,
 //!   `not`, and ternaries with decidable conditions. Everything else —
-//!   method calls, `run_command()`, `configuration_data()`,
-//!   `custom_target()`/`generator()` objects, `and`/`or`/`in`
-//!   short-circuit logic — evaluates to [`MValue::Unknown`].
+//!   method calls, `run_command()`/`generator()` result objects,
+//!   `configuration_data()`, `and`/`or`/`in` short-circuit logic —
+//!   evaluates to [`MValue::Unknown`]. `run_command()` and
+//!   `generator()` *calls* are still recorded on the model
+//!   ([`MesonModel::run_commands`]/[`MesonModel::generators`]) when
+//!   they appear in statement or assignment position.
 //! - `if`/`elif`/`else`/`endif` conditions that evaluate to a boolean
 //!   (or `"true"`/`"false"` string, e.g. feature options) select a
 //!   single branch; undecidable conditions keep the over-approximation
@@ -123,6 +127,30 @@ pub struct MesonTarget {
     pub file: PathBuf,
 }
 
+/// A `run_command()` invocation recorded from the build files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MesonRunCommand {
+    /// Program (first argument) rendered as a string.
+    pub program: String,
+    /// Remaining arguments flattened to strings.
+    pub args: Vec<String>,
+    /// `check: true` — a non-zero exit aborts configuration.
+    pub check: bool,
+    /// `capture: true` — stdout/stderr are captured on the result.
+    pub capture: bool,
+}
+
+/// A `generator()` definition recorded from the build files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MesonGenerator {
+    /// Generator script (first argument) rendered as a string.
+    pub script: String,
+    /// `arguments:` entries flattened to strings.
+    pub arguments: Vec<String>,
+    /// `output:` names.
+    pub outputs: Vec<String>,
+}
+
 /// The parsed Meson build model.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MesonModel {
@@ -150,6 +178,12 @@ pub struct MesonModel {
     /// Which options file supplied `options` (`"meson.options"` or
     /// `"meson_options.txt"`), relative to the manifest directory.
     pub options_file: Option<String>,
+    /// `run_command()` invocations in execution order (statement and
+    /// assignment positions; calls inside `if`/`foreach` conditions
+    /// are evaluated but not recorded).
+    pub run_commands: Vec<MesonRunCommand>,
+    /// `generator()` definitions in execution order.
+    pub generators: Vec<MesonGenerator>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,6 +1404,43 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            "run_command" => {
+                let mut parts = Vec::new();
+                for a in args {
+                    parts.extend(strings_of(&eval(a, vars, self.options)));
+                }
+                if let Some((program, rest)) = parts.split_first() {
+                    let flag = |name: &str| {
+                        kwarg(kwargs, name)
+                            .map(|e| matches!(eval(e, vars, self.options), MValue::Bool(true)))
+                            .unwrap_or(false)
+                    };
+                    self.model.run_commands.push(MesonRunCommand {
+                        program: program.clone(),
+                        args: rest.to_vec(),
+                        check: flag("check"),
+                        capture: flag("capture"),
+                    });
+                }
+            }
+            "generator" => {
+                let script = args
+                    .first()
+                    .map(|e| value_to_string(&eval(e, vars, self.options)))
+                    .unwrap_or_default();
+                if !script.is_empty() {
+                    let kw_strings = |name: &str| {
+                        kwarg(kwargs, name)
+                            .map(|e| strings_of(&eval(e, vars, self.options)))
+                            .unwrap_or_default()
+                    };
+                    self.model.generators.push(MesonGenerator {
+                        script,
+                        arguments: kw_strings("arguments"),
+                        outputs: kw_strings("output"),
+                    });
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1534,6 +1605,8 @@ pub fn parse_meson(path: &Path) -> io::Result<MesonModel> {
         subdirs: Vec::new(),
         options: declared,
         options_file: options_path.is_file().then(|| options_file.to_string()),
+        run_commands: Vec::new(),
+        generators: Vec::new(),
     };
     let mut visited = HashSet::new();
     let mut vars = BTreeMap::new();
@@ -1775,6 +1848,32 @@ subdir('sub')
         assert_eq!(model.options.len(), 1);
         assert_eq!(model.options[0].name, "new_opt");
         assert_eq!(model.options_file.as_deref(), Some("meson.options"));
+    }
+
+    #[test]
+    fn run_command_and_generator_recorded() {
+        let dir = temp_dir("rcmd");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            r#"project('p', 'c')
+git = run_command('git', 'describe', '--tags', check: true)
+gen = generator('gen.py', arguments: ['--fast'], output: 'gen.c')
+custom_target('gen', output: 'gen.c', command: [gen, '@INPUT@'])
+"#,
+        );
+        let model = parse_meson(&path).unwrap();
+        assert_eq!(model.run_commands.len(), 1);
+        let rc = &model.run_commands[0];
+        assert_eq!(rc.program, "git");
+        assert_eq!(rc.args, vec!["describe", "--tags"]);
+        assert!(rc.check);
+        assert!(!rc.capture);
+        assert_eq!(model.generators.len(), 1);
+        let g = &model.generators[0];
+        assert_eq!(g.script, "gen.py");
+        assert_eq!(g.arguments, vec!["--fast"]);
+        assert_eq!(g.outputs, vec!["gen.c"]);
     }
 
     #[test]
