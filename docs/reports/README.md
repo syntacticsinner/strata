@@ -13,6 +13,7 @@ Reports capture the outcomes of significant work, audits, or milestone reviews. 
 - **Milestone reports:** Reports at project milestones (releases, major architectural changes)
 - **Retrospectives:** Post-mortem or retrospective analyses
 - **Session handoffs:** End-of-task summaries written per [`../development/handoff-template.md`](../development/handoff-template.md), named `handoff-YYYY-MM-DD-<slug>.md`
+- **Exploratory dreaming reports:** Possibility-space exploration reports; historical artifacts, not roadmaps, decision records, or commitments
 
 ## Naming convention
 
@@ -54,6 +55,19 @@ For agent session reports and handoffs, use the handoff template in [`../develop
 
 Adopt the handoff template format for all agent session reports to ensure consistency.
 
+## Project dreaming series (2026-12-09)
+
+The eight exploratory dreaming reports form one deliberate arc: runs 1–6 expand Strata's possible identity and long-horizon directions, while runs 7–8 pull back to measured and latent developer pain. They are historical artifacts; the canonical planning integration is [`../planning/project-dreaming-synthesis.md`](../planning/project-dreaming-synthesis.md).
+
+- [Run 1 — Epistemic infrastructure](project-dreaming-far-future-2026-12-09.md)
+- [Run 2 — Organism, memory, and ecology](project-dreaming-far-future-2026-12-09-run-2.md)
+- [Run 3 — The Forge](project-dreaming-far-future-2026-12-09-run-3.md)
+- [Run 4 — The Tower and the Rosetta](project-dreaming-far-future-2026-12-09-run-4.md)
+- [Run 5 — Earth-systems instrument](project-dreaming-far-future-2026-12-09-run-5.md)
+- [Run 6 — Civilizational scale](project-dreaming-far-future-2026-12-09-run-6.md)
+- [Run 7 — Unfulfillable wishes](project-dreaming-far-future-2026-12-09-run-7.md)
+- [Run 8 — Latent developer pain](project-dreaming-far-future-2026-12-09-run-8.md)
+
 ## Maintenance
 
 - Reports are historical records; they should not be modified after creation
@@ -67,4 +81,4 @@ Adopt the handoff template format for all agent session reports to ensure consis
 
 ## Last updated
 
-2026-12-08
+2026-12-09

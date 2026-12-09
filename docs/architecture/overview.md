@@ -146,6 +146,7 @@ The following questions remain open and should be resolved during implementation
 - [`analysis-engines.md`](analysis-engines.md) — Analysis engine portfolio
 - [`concepts.md`](concepts.md) — Higher-level concept system
 - [`cross-language.md`](cross-language.md) — Cross-language workflow modeling
+- [`../planning/project-dreaming-synthesis.md`](../planning/project-dreaming-synthesis.md) — Exploratory far-future directions synthesized from dreaming reports
 
 ## Evidence basis
 
@@ -153,4 +154,4 @@ This architecture document is based on the accompanying technical blueprint. Par
 
 ## Last updated
 
-2026-12-08
+2026-12-09

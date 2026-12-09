@@ -144,6 +144,70 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 
 ---
 
+### False assurance from evidence-typed claims
+
+**Description:** Dreaming-derived directions such as semantic referees, change plans, compliance evidence, estimation inputs, and coverage reports could be misread as proofs or complete answers if certainty/coverage labels are weak.
+
+**Likelihood:** Medium
+**Impact:** High
+**Mitigation:**
+- Require coverage, precision/recall, assumptions, and known-unknown fields on any promoted direction.
+- Prefer bounded probes that report uncertainty before schema or product work.
+- Keep equivalence, compliance, and estimation claims explicitly inferential.
+
+**Status:** Open
+**Related:** [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md), [`decisions/evidence-first.md`](decisions/evidence-first.md)
+
+---
+
+### Privacy and surveillance creep
+
+**Description:** Behavioral surface, cognitive-state inference, runtime telemetry, hosted agent memory, contributor metrics, business-rule extraction, and latent-need research could become surveillance or over-inference if boundaries are weak.
+
+**Likelihood:** Medium
+**Impact:** High
+**Mitigation:**
+- Treat behavioral/cognitive/production data as a separate trust class requiring consent, minimization, and redaction.
+- Keep latent-need directions behind user research and explicit non-surveillance policy.
+- Do not add hosted memory or telemetry without a decision record.
+
+**Status:** Open
+**Related:** [`planning/long-term-vision.md`](planning/long-term-vision.md), [`research/plugin-and-build-sandboxing.md`](research/plugin-and-build-sandboxing.md)
+
+---
+
+### Scope creep into write-capable, translation, or compliance domains
+
+**Description:** The dreaming reports expand Strata from read-only understanding toward change generation, translation, preservation, and regulated evidence. Each is strategically plausible but can dilute the semantic substrate if promoted too early.
+
+**Likelihood:** High
+**Impact:** High
+**Mitigation:**
+- Keep all dreaming directions Proposed/Speculative until a bounded probe and decision record exist.
+- Gate write-capable change behind trust tiers, sandboxing, and human approval.
+- Gate compliance/translation work behind provenance, loss-accounting, and legal review.
+
+**Status:** Open
+**Related:** [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md), [`planning/master-plan.md`](planning/master-plan.md)
+
+---
+
+### Metaphor-driven design
+
+**Description:** Organism, sediment, fire, Rosetta, ark, and sandpile framings are useful search heuristics but can become requirements without measurable mechanism.
+
+**Likelihood:** Medium
+**Impact:** Medium
+**Mitigation:**
+- Require each promoted direction to name the developer pain, mechanism, and falsifying evidence.
+- Prefer probes over narratives; archive directions that cannot produce measurable outputs.
+- Keep metaphors in reports/synthesis, not in contracts or schemas.
+
+**Status:** Open
+**Related:** [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md)
+
+---
+
 ## Unknowns
 
 ### Storage technology choices
@@ -275,6 +339,81 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 
 ---
 
+### Product wedge and audience
+
+**Question:** Should Strata's first wedge be developer understanding, agent-facing evidence, decision support, change planning, or organizational memory?
+
+**Impact:** High
+**How to resolve:**
+- Use the dreaming synthesis and user research to compare wedges.
+- Require a decision record before promoting agent-facing or change-planning surfaces.
+- Keep CLI/query contracts product-neutral until the wedge is chosen.
+
+**Status:** Resolved — [`decisions/product-direction.md`](decisions/product-direction.md): all wedges pursued in priority order understanding → agent-facing → memory → change.
+**Related:** [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md), [`planning/long-term-vision.md`](planning/long-term-vision.md)
+
+---
+
+### Read-only vs. change-capable boundary
+
+**Question:** Should Strata remain a read-only evidence platform, or should it eventually plan, verify, or perform code changes?
+
+**Impact:** High
+**How to resolve:**
+- Define trust tiers, sandbox requirements, and human-approval boundaries before any write-capable probe.
+- Start with evidence-typed change plans, not direct modification.
+- Create a decision record if change execution enters scope.
+
+**Status:** Resolved — [`decisions/product-direction.md`](decisions/product-direction.md): read-only now; write-capable later via evidence-typed change plans behind trust tiers and human approval.
+**Related:** [`decisions/`](decisions/), [`research/automated-refactoring-and-change-planning.md`](research/automated-refactoring-and-change-planning.md)
+
+---
+
+### Temporal identity foundation posture
+
+**Question:** Should LT6 entity matching/history be treated as a later feature, or as a foundation that shapes storage and schema now?
+
+**Impact:** High
+**How to resolve:**
+- Keep entity keys snapshot-local until the identity contract is stable.
+- Design fact envelopes so durable links can be added without migration debt.
+- Run the LT6 spike before longitudinal/ecological directions depend on it.
+
+**Status:** Resolved — [`decisions/product-direction.md`](decisions/product-direction.md): foundation now (additive-schema discipline, stable ids, snapshot/revision fields), matcher as a later feature after the entity-key contract stabilizes.
+**Related:** [`research/historical-entity-identity.md`](research/historical-entity-identity.md), [`research/temporal-knowledge-graphs-and-longitudinal-software-intelligence.md`](research/temporal-knowledge-graphs-and-longitudinal-software-intelligence.md)
+
+---
+
+### Analysis boundary beyond the repository
+
+**Question:** How far should Strata look beyond source: dependencies, runtime behavior, issue trackers, production telemetry, or non-code domains?
+
+**Impact:** High
+**How to resolve:**
+- Require privacy, provenance, and trust models before runtime/behavioral/hosted evidence.
+- Pilot non-code domains only after the code substrate proves generalizable.
+- Treat boundary expansion as a decision record, not an incremental assumption.
+
+**Status:** Unknown
+**Related:** [`planning/long-term-vision.md`](planning/long-term-vision.md), [`architecture/cross-language.md`](architecture/cross-language.md)
+
+---
+
+### Latent needs validation method
+
+**Question:** How can Strata test unarticulated developer needs without surveilling users or building speculative features?
+
+**Impact:** Medium
+**How to resolve:**
+- Use interviews, diary studies, and opt-in telemetry research before product commitments.
+- Prefer probes that measure misunderstanding/workaround signals from existing artifacts over cognitive inference.
+- Keep behavioral/cognitive directions behind explicit consent and non-surveillance policy.
+
+**Status:** Unknown
+**Related:** [`planning/project-dreaming-synthesis.md`](planning/project-dreaming-synthesis.md), [`planning/research-backlog.md`](planning/research-backlog.md)
+
+---
+
 ## Risk management process
 
 1. **Identify risks:** Add risks to this document as they are discovered
@@ -303,4 +442,4 @@ This document is based on the technical blueprint and general risk assessment fo
 
 ## Last updated
 
-2026-12-06
+2026-12-09

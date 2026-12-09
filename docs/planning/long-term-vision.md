@@ -880,6 +880,20 @@ These are speculative directions that could differentiate Strata if validated:
 
 Each idea needs a small spike, a user need, and a clear evidence model before becoming a roadmap item.
 
+## Exploratory directions from project dreaming
+
+The eight 2026-12-09 dreaming reports are synthesized in [`project-dreaming-synthesis.md`](project-dreaming-synthesis.md). They do not add committed workstreams; they identify candidate clusters that map onto the LT tracks above:
+
+- **Epistemic honesty:** coverage maps, calibration, freshness/decay, producer disagreement, self-health, and unknown-unknown reports (D2, E1, E4, E6, P2, P6, S2).
+- **Agent-facing evidence and decision support:** evidence brokers, estimation inputs, semantic merge preview, AI-code triage, and budgeted context (D1, P1, P3, P4, S6).
+- **Change safety and verification:** semantic diff/referee, evidence-typed change plans, folds, spec drift, and loss accounting (D5, G1–G4, I2, I6, P2).
+- **Longitudinal and ecological memory:** paleontology, intent, epidemiology, sediment/fire/sandpile framings, shearing layers, and knowledge ark (D4/D6, E2/E5, L1/L2/L6, N2/N3).
+- **Boundary, ecosystem, and compliance:** holobiont/hidden coupling, general substrate, CRA/SSDF mapping, dark matter, and business rules (G5, L3/L5, N4–N6, S3/S5).
+- **Translation and heritage:** subtitles, transcreation, back-translation, false friends, language nests, loss ledger, distillate, and post-source authorship (I1–I6, G6, N1/N2).
+- **Latent and behavioral needs:** behavioral surface, proprioception, runtime-informed semantics, comprehension illusion, zombie tests, workarounds, and ready-to-resume context (L3/L4, P5, S1–S6).
+
+Promotion rule: a direction leaves this section only through a decision record after a bounded probe; the synthesis catalogs probes and dependencies.
+
 ## Product strategy questions
 
 Long-term ambition needs a focused wedge. Candidate minimum useful products:
@@ -890,6 +904,8 @@ Long-term ambition needs a focused wedge. Candidate minimum useful products:
 - **Documentation generation:** produce navigable, evidence-linked documentation.
 - **Developer knowledge graph:** symbol/reference/concept exploration across languages.
 - **Agent semantic API:** machine-readable project understanding for coding agents.
+
+The dreaming reports sharpen two product forks: whether the first wedge is understanding/explanation or decision support/change planning, and whether Strata remains read-only evidence or eventually plans/verifies changes. These should be decided before promoting P1–P4, G1–G2, or D1 beyond research.
 
 These are not mutually exclusive, but trying to make all of them first-class too early will dilute the semantic substrate.
 
@@ -967,6 +983,9 @@ These are not mutually exclusive, but trying to make all of them first-class too
 - Which external code-intelligence format has a concrete consumer first: SCIP export/import, Glean-inspired predicates, or Kythe-style vocabulary?
 - At what corpus size or query latency does SQLite/FTS5/recursive-CTE stop being sufficient?
 - Which trust tier should the first non-local plugin or build workload require?
+- Should LT6 temporal identity be treated as a foundation for storage/schema decisions now rather than a later feature?
+- How far should the analysis boundary extend beyond the repository: dependencies, runtime behavior, issue trackers, production telemetry, or non-code domains?
+- Should write-capable change planning remain evidence-only, or is execution a strategic direction?
 
 ## Non-goals
 
@@ -976,7 +995,9 @@ Unless explicitly revisited, long-term planning should not assume:
 - mandatory compiler/toolchain dependencies for baseline analysis
 - replacement of mature language servers or compilers
 - unsandboxed plugin or build execution
+- write-capable code modification without explicit trust/sandbox decision records
 - runtime tracing as a default requirement
+- cognitive/behavioral surveillance or hosted agent memory without a privacy/consent model
 - formal proofs for arbitrary source code
 - hosted multi-tenant analysis before privacy/security are solved
 - natural-language answers without inspectable evidence
@@ -988,6 +1009,7 @@ Unless explicitly revisited, long-term planning should not assume:
 - [`mid-term-phase-3-4.md`](mid-term-phase-3-4.md) — editor/UI, corpus, scale, reliability, security, release
 - [`integration-contracts.md`](integration-contracts.md) — contracts required across horizons
 - [`research-backlog.md`](research-backlog.md) — open research questions
+- [`project-dreaming-synthesis.md`](project-dreaming-synthesis.md) — exploratory far-future directions and probes
 - [`../development/implementation-roadmap.md`](../development/implementation-roadmap.md) — canonical task queue
 - [`../architecture/overview.md`](../architecture/overview.md) — intended architecture
 - [`../architecture/analysis-engines.md`](../architecture/analysis-engines.md) — analysis portfolio
@@ -1006,4 +1028,4 @@ Created 2026-12-08 from the existing planning documents, architecture docs, impl
 
 ## Last updated
 
-2026-12-08
+2026-12-09

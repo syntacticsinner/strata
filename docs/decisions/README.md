@@ -54,6 +54,17 @@ Each decision record should contain:
 | [`nested-strata-config.md`](nested-strata-config.md) | Accepted | 2026-12-07 | Per-directory nested `strata.toml` configs |
 | [`concept-definition-files.md`](concept-definition-files.md) | Accepted | 2026-12-08 | Versioned TOML concept definition files |
 | [`entity-identity.md`](entity-identity.md) | Accepted | 2026-12-06 | Snapshot-local entity keys now, durable UIDs later |
+| [`provenance-evidence-envelope.md`](provenance-evidence-envelope.md) | Proposed | 2026-12-09 | Adopt the implemented provenance/evidence envelope as the fact contract |
+| [`references-and-external-symbols.md`](references-and-external-symbols.md) | Proposed | 2026-12-09 | Reference fact family and `external:` symbol identity |
+| [`canonical-build-model.md`](canonical-build-model.md) | Proposed | 2026-12-09 | Canonical `BuildProject` layer above the per-system parsers |
+| [`next-frontend-depth.md`](next-frontend-depth.md) | Proposed | 2026-12-09 | C/C++ depth next; JS/TS ecosystem work folds into build-model/config |
+| [`corpus-manifest.md`](corpus-manifest.md) | Proposed | 2026-12-09 | Corpus manifest format (`corpus/manifest.toml`) and six-project pilot selection |
+| [`plugin-payload-catalog.md`](plugin-payload-catalog.md) | Proposed | 2026-12-09 | Plugin payload catalog, trust taxonomy, and plugin-fact provenance |
+| [`structured-query-results.md`](structured-query-results.md) | Proposed | 2026-12-09 | `strata-result/1` envelope, `--format` CLI surface, error model |
+| [`analysis-orchestration.md`](analysis-orchestration.md) | Proposed | 2026-12-09 | In-process pass scheduler contract; first interprocedural value summaries |
+| [`diagnostics-model.md`](diagnostics-model.md) | Proposed | 2026-12-09 | Diagnostic payload v2: rule IDs, evidence refs, coverage/known-unknowns |
+| [`product-direction.md`](product-direction.md) | Accepted | 2026-12-09 | Wedge sequence, read-only-now/write-later boundary, temporal-identity posture, surface order |
+| [`storage-normalization.md`](storage-normalization.md) | Proposed | 2026-12-09 | JSON facts canonical; normalized columns per measured query pattern |
 
 ## Creating a decision record
 
@@ -96,4 +107,4 @@ Decision records are based on the technical blueprint and subsequent implementat
 
 ## Last updated
 
-2026-12-08
+2026-12-09

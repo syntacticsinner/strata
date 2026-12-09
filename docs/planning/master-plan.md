@@ -54,6 +54,18 @@ Primary areas:
 
 Long-term success means Strata can model not only what code says, but how systems behave, evolve, and fail.
 
+## Exploratory synthesis input: project dreaming
+
+The eight 2026-12-09 `project-dreaming` reports expanded the possibility space beyond the current roadmap. Their canonical integration is [`project-dreaming-synthesis.md`](project-dreaming-synthesis.md); the reports themselves remain exploratory artifacts.
+
+The synthesis does not change this plan. It identifies strategic questions that should be answered before any dreaming-derived direction is promoted:
+
+- Whether Strata's wedge is understanding/explanation, agent-facing decision support, or change planning/verification.
+- Whether the product boundary remains read-only evidence or eventually includes planning and write-capable change.
+- Whether temporal identity (LT6) should shape storage/schema decisions now rather than later.
+
+It also reinforces existing gates: coverage/diagnostics contracts, provenance/certainty labels, corpus baselines, plugin trust tiers, and privacy models must mature before ambitious directions can be evaluated.
+
 ## Cross-horizon principles
 
 1. **Evidence before cleverness.** Every new representation or inference must preserve provenance, assumptions, certainty, and known unknowns.
@@ -148,17 +160,20 @@ Before implementation enters each horizon, these decisions should be resolved or
 
 ## Open questions
 
-- Should Strata become primarily a CLI, a service, an editor platform, or all three?
-- Should the canonical fact store remain SQLite until a measured bottleneck appears?
-- Should external index formats be an import/export boundary rather than a core dependency?
-- Should long-term ambition prioritize breadth of languages or depth of reasoning?
-- What is the minimum useful product: documentation generation, bug finding, refactoring support, architecture review, or change planning?
+- ~~Should Strata become primarily a CLI, a service, an editor platform, or all three?~~ Resolved by [`decisions/product-direction.md`](../decisions/product-direction.md): all surfaces, CLI first, LSP most long-term useful, library later, service on demand.
+- Should the canonical fact store remain SQLite until a measured bottleneck appears? *(still open — corpus benchmarks will answer)*
+- Should external index formats be an import/export boundary rather than a core dependency? *(leaning yes per interchange research; adapter selection still open)*
+- Should long-term ambition prioritize breadth of languages or depth of reasoning? *(leaning depth per master-plan principle; [`decisions/next-frontend-depth.md`](../decisions/next-frontend-depth.md) applies it near-term)*
+- ~~What is the minimum useful product?~~ Direction set by [`decisions/product-direction.md`](../decisions/product-direction.md): understanding/explanation first, then agent-facing, memory, change.
+- ~~Should the product wedge remain read-only understanding/evidence, or shift toward agent-facing decision support and change planning?~~ Resolved: wedge sequence understanding → agent-facing → memory → change; read-only now, write-capable later.
+- ~~Should Strata ever move beyond read-only analysis into evidence-typed change planning or write-capable modification?~~ Resolved: yes, later, gated behind trust tiers/sandboxing/human approval.
 
 ## Related documents
 
 - [`near-term-phase-2.md`](near-term-phase-2.md)
 - [`mid-term-phase-3-4.md`](mid-term-phase-3-4.md)
 - [`long-term-vision.md`](long-term-vision.md)
+- [`project-dreaming-synthesis.md`](project-dreaming-synthesis.md)
 - [`research-backlog.md`](research-backlog.md)
 - [`integration-contracts.md`](integration-contracts.md)
 
@@ -168,4 +183,4 @@ Based on repository documentation and source inspection on 2026-12-08. Planned a
 
 ## Last updated
 
-2026-12-08
+2026-12-09
