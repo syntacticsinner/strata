@@ -18,6 +18,7 @@ use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
 use strata_frontends::c::CFile;
+use strata_frontends::cpp::CppFile;
 use strata_frontends::go::cfg::{
     function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
 };
@@ -1436,6 +1437,9 @@ fn main() -> ExitCode {
                 }
                 Some("c") | Some("h") => {
                     CFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+                    CppFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
                 }
                 Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                     JsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))

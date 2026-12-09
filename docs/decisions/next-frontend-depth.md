@@ -151,7 +151,10 @@ step, retained as a later tier.
 
 Based on the substrate research note, project-status inventory of shipped
 frontends/build parsers, and near-term planning doc as of 2026-12-09. This
-record proposes sequencing; no C++ frontend exists yet.
+record proposes sequencing; the first increment — a `frontends::cpp`
+Tier 1–2 slice (symbols, imports, call sites, semantic model, shared
+`c::preproc` variant tagging; no CFG/call graph yet) — landed the same
+day.
 
 ## Last updated
 
