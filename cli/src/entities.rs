@@ -15,16 +15,18 @@
 //! rerunning replaces that file's prior entity facts rather than
 //! accumulating them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
+use strata_core::build::compile_commands::CompileCommandResolver;
 use strata_core::config::ProjectConfig;
 use strata_core::entity::{EntityKey, EntityKind};
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
-use strata_core::scan;
-use strata_core::semantic_model::{SemanticFile, SymbolKind, SEMANTIC_SCHEMA_VERSION};
+use strata_core::scan::{self, Language};
+use strata_core::semantic_model::{SemanticFile, SymbolKind, TextRange, SEMANTIC_SCHEMA_VERSION};
 use strata_core::variant::Variant;
+use strata_frontends::{c::CFile, cpp::CppFile};
 
 use crate::concepts::semantic_file_and_diagnostics_cached;
 
@@ -75,6 +77,7 @@ pub fn extract_entities(
 ) -> io::Result<EntitiesSummary> {
     let opts = cfg.map(|c| c.scan_options()).unwrap_or_default();
     let repo = scan::scan_repository_opts(root, &opts)?;
+    let mut compile_commands = CompileCommandResolver::new();
 
     let mut summary = EntitiesSummary::default();
     for file in &repo.files {
@@ -99,7 +102,29 @@ pub fn extract_entities(
             store
                 .delete_for_source(DIAG_PRODUCER, &rel)
                 .map_err(io::Error::other)?;
-            let provenance = file_provenance(&rel, cfg);
+
+            // C/C++ declarations carry preprocessor-conditional variants;
+            // compile_commands.json -D/-U defines resolve #ifdef/defined()
+            // atoms for the file's translation unit (decision:
+            // docs/decisions/compile-command-variants.md).
+            let compile_entry = if matches!(file.language, Language::C | Language::Cpp) {
+                compile_commands.find_for_file(&file.absolute_path)
+            } else {
+                None
+            };
+            let (compile_db, compile_defines) = match compile_entry {
+                Some((db, entry)) => (Some(db), Some(entry.defined_macros())),
+                None => (None, None),
+            };
+            let cfamily = CFamilyFile::parse(&file.absolute_path, file.language);
+            let extra_variant = |range: &TextRange| -> Variant {
+                cfamily
+                    .as_ref()
+                    .map(|f| f.variant_for_range(range, compile_defines.as_ref()))
+                    .unwrap_or_else(Variant::agnostic)
+            };
+
+            let provenance = file_provenance(&rel, cfg, compile_db.as_deref());
             for d in &diags {
                 let fact = Fact::Diagnostic {
                     diagnostic: d.clone(),
@@ -113,10 +138,10 @@ pub fn extract_entities(
                     .insert_with_variant(&fact, variant)
                     .map_err(io::Error::other)?;
             }
-            let facts = entity_facts(&rel, &sf, call_count, &provenance);
-            for fact in &facts {
+            let facts = entity_facts(&rel, &sf, call_count, &provenance, variant, &extra_variant);
+            for (fact, fact_variant) in &facts {
                 store
-                    .insert_with_variant(fact, variant)
+                    .insert_with_variant(fact, fact_variant)
                     .map_err(io::Error::other)?;
             }
             summary.entities += 1;
@@ -131,7 +156,11 @@ pub fn extract_entities(
     Ok(summary)
 }
 
-fn file_provenance(rel: &str, cfg: Option<&ProjectConfig>) -> Provenance {
+fn file_provenance(
+    rel: &str,
+    cfg: Option<&ProjectConfig>,
+    compile_db: Option<&Path>,
+) -> Provenance {
     let mut provenance = Provenance {
         source: rel.to_string(),
         producer: PRODUCER.to_string(),
@@ -145,28 +174,81 @@ fn file_provenance(rel: &str, cfg: Option<&ProjectConfig>) -> Provenance {
     if let Some(c) = cfg {
         provenance.assumptions.push(c.provenance_assumption());
     }
+    if let Some(db) = compile_db {
+        provenance.assumptions.push(format!(
+            "compile-command defines applied from {} (first matching entry)",
+            db.display()
+        ));
+    }
     provenance
 }
 
-/// Build the fact list for one lowered file.
+/// A parsed C/C++ file used to derive per-declaration preprocessor
+/// variants for entity facts.
+enum CFamilyFile {
+    C(CFile),
+    Cpp(CppFile),
+}
+
+impl CFamilyFile {
+    fn parse(path: &Path, language: Language) -> Option<Self> {
+        match language {
+            Language::C => CFile::parse(path).ok().map(Self::C),
+            Language::Cpp => CppFile::parse(path).ok().map(Self::Cpp),
+            _ => None,
+        }
+    }
+
+    fn variant_for_range(&self, range: &TextRange, defines: Option<&BTreeSet<String>>) -> Variant {
+        match self {
+            Self::C(file) => match file.node_for_range(range) {
+                Some(node) => match defines {
+                    Some(set) => file.variant_for_with_defines(&node, set),
+                    None => file.variant_for(&node),
+                },
+                None => Variant::agnostic(),
+            },
+            Self::Cpp(file) => match file.node_for_range(range) {
+                Some(node) => match defines {
+                    Some(set) => file.variant_for_with_defines(&node, set),
+                    None => file.variant_for(&node),
+                },
+                None => Variant::agnostic(),
+            },
+        }
+    }
+}
+
+/// Build the fact list for one lowered file, pairing each fact with
+/// the variant under which it holds. `extra_variant` contributes
+/// declaration-level constraints (C/C++ preprocessor conditionals);
+/// the CLI `--variant` selection is merged on top.
 fn entity_facts(
     rel: &str,
     sf: &SemanticFile,
     call_count: usize,
     provenance: &Provenance,
-) -> Vec<Fact> {
+    variant: &Variant,
+    extra_variant: &dyn Fn(&TextRange) -> Variant,
+) -> Vec<(Fact, Variant)> {
     let mut facts = Vec::with_capacity(sf.symbols.len() + sf.imports.len() + 1);
-    facts.push(Fact::SemanticEntity {
-        entity_id: EntityKey::file(rel).to_string(),
-        language: sf.language.name().to_string(),
-        symbol_count: sf.symbols.len(),
-        import_count: sf.imports.len(),
-        call_count,
-        provenance: provenance.clone(),
-    });
+    facts.push((
+        Fact::SemanticEntity {
+            entity_id: EntityKey::file(rel).to_string(),
+            language: sf.language.name().to_string(),
+            symbol_count: sf.symbols.len(),
+            import_count: sf.imports.len(),
+            call_count,
+            provenance: provenance.clone(),
+        },
+        variant.clone(),
+    ));
 
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for sym in &sf.symbols {
+        let Some(fact_variant) = variant.merge(&extra_variant(&sym.range)) else {
+            continue;
+        };
         let kind = entity_kind_for(sym.kind);
         let qualified = sym.qualified_name();
         let base = EntityKey::qualified(kind, rel, &qualified).to_string();
@@ -181,16 +263,22 @@ fn entity_facts(
             key.disambiguator = Some(sym.range.start_row.to_string());
             key.to_canonical_string()
         };
-        facts.push(Fact::Symbol {
-            id,
-            name: sym.name.clone(),
-            kind: sym.kind.name().to_string(),
-            file_path: rel.to_string(),
-            provenance: provenance.clone(),
-        });
+        facts.push((
+            Fact::Symbol {
+                id,
+                name: sym.name.clone(),
+                kind: sym.kind.name().to_string(),
+                file_path: rel.to_string(),
+                provenance: provenance.clone(),
+            },
+            fact_variant,
+        ));
     }
 
     for import in &sf.imports {
+        let Some(fact_variant) = variant.merge(&extra_variant(&import.range)) else {
+            continue;
+        };
         let names = import
             .names
             .iter()
@@ -199,17 +287,20 @@ fn entity_facts(
                 None => n.name.clone(),
             })
             .collect();
-        facts.push(Fact::Import {
-            file_path: rel.to_string(),
-            module: import.module.clone(),
-            alias: import.alias.clone(),
-            names,
-            level: import.level,
-            wildcard: import.wildcard,
-            row: import.range.start_row,
-            col: import.range.start_col,
-            provenance: provenance.clone(),
-        });
+        facts.push((
+            Fact::Import {
+                file_path: rel.to_string(),
+                module: import.module.clone(),
+                alias: import.alias.clone(),
+                names,
+                level: import.level,
+                wildcard: import.wildcard,
+                row: import.range.start_row,
+                col: import.range.start_col,
+                provenance: provenance.clone(),
+            },
+            fact_variant,
+        ));
     }
 
     facts

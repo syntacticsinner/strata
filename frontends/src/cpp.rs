@@ -362,6 +362,15 @@ impl CppFile {
         }
         None
     }
+
+    /// The tree node spanning `range`, or `None` when the range does
+    /// not identify a single node. Used by analyses that store
+    /// declaration-level [`Symbol`] ranges rather than function nodes.
+    pub fn node_for_range(&self, range: &TextRange) -> Option<Node<'_>> {
+        self.tree
+            .root_node()
+            .descendant_for_byte_range(range.start_byte, range.end_byte)
+    }
 }
 
 /// Declaration-specifier node kinds that make up a C++ declaration's

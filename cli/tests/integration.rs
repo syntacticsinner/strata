@@ -1114,3 +1114,86 @@ fn entities_command_extracts_semantic_facts() {
         );
     }
 }
+
+#[test]
+fn entities_command_applies_compile_command_variants() {
+    // 2E follow-up: C/C++ entity facts carry preprocessor variants, and
+    // compile_commands.json -D/-U defines resolve #ifdef atoms for the
+    // file's translation unit (docs/decisions/compile-command-variants.md).
+    let dir = std::env::temp_dir().join(format!(
+        "strata-entities-cc-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("gated.c"),
+        "#ifdef LINUX\nint gated(void) { return 0; }\n#endif\n#ifdef OTHER\n#include \"other.h\"\n#endif\nint plain(void) { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("compile_commands.json"),
+        r#"[{"directory": ".", "file": "gated.c",
+             "arguments": ["cc", "-DLINUX", "-c", "gated.c"]}]"#,
+    )
+    .unwrap();
+
+    let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+    strata_cli::entities::extract_entities(&dir, Some(&store), &Variant::agnostic(), None, None)
+        .unwrap();
+
+    let agnostic = Variant::agnostic();
+    let linux = agnostic.clone().with_feature("LINUX");
+    let other = agnostic.clone().with_feature("OTHER");
+
+    // `-DLINUX` resolves the gated function's #ifdef: it is stored
+    // agnostically rather than under a LINUX feature constraint.
+    let agnostic_symbols = store
+        .query_by_type_for_variant("symbol", &agnostic)
+        .unwrap();
+    assert!(agnostic_symbols.iter().any(|f| matches!(
+        f,
+        Fact::Symbol { name, file_path, .. } if name == "gated" && file_path == "gated.c"
+    )));
+    assert!(!store
+        .query_by_type_for_variant("symbol", &linux)
+        .unwrap()
+        .iter()
+        .any(|f| matches!(f, Fact::Symbol { name, .. } if name == "gated")));
+
+    // `OTHER` is not defined, so the gated include keeps its feature.
+    assert!(store
+        .query_by_type_for_variant("import", &other)
+        .unwrap()
+        .iter()
+        .any(|f| matches!(f, Fact::Import { module, .. } if module == "other.h")));
+    assert!(!store
+        .query_by_type_for_variant("import", &agnostic)
+        .unwrap()
+        .iter()
+        .any(|f| matches!(f, Fact::Import { module, .. } if module == "other.h")));
+
+    // Defining OTHER on rerun makes the same import agnostic.
+    std::fs::write(
+        dir.join("compile_commands.json"),
+        r#"[{"directory": ".", "file": "gated.c",
+             "arguments": ["cc", "-DLINUX", "-DOTHER", "-c", "gated.c"]}]"#,
+    )
+    .unwrap();
+    strata_cli::entities::extract_entities(&dir, Some(&store), &Variant::agnostic(), None, None)
+        .unwrap();
+    assert!(store
+        .query_by_type_for_variant("import", &agnostic)
+        .unwrap()
+        .iter()
+        .any(|f| matches!(f, Fact::Import { module, .. } if module == "other.h")));
+    assert!(store
+        .query_by_type_for_variant("import", &other)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
