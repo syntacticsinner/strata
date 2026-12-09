@@ -92,6 +92,7 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
     "format-string captures in std format macros are uses; non-format string arguments of those macros over-approximate",
     "control-flow expressions in value position lower to branches for if/match/for/while/loop/block nodes (block bindings ignore scoping); nested inside other expressions or under ? they stay straight-line uses",
+    "uppercase-starting pattern identifiers are treated as enum-variant/constant patterns, not bindings",
     "variable identity is by name only",
 ];
 
@@ -1754,11 +1755,16 @@ fn is_variable_use(node: &Node, source: &str) -> bool {
 /// `identifier` and `shorthand_field_identifier` nodes are bindings,
 /// except constructor positions: the first named child of
 /// `tuple_struct_pattern`/`struct_pattern` (e.g. `Some` in
-/// `Some(x)`) and path/type subtrees are skipped.
+/// `Some(x)`), path/type subtrees, and uppercase-starting names that
+/// are enum-variant/constant patterns rather than bindings (`None`,
+/// `Foo::Bar`'s bare `Bar` form) are skipped.
 fn collect_pattern_bindings(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
     match node.kind() {
         "identifier" | "shorthand_field_identifier" => {
-            out.push((node_text(&node, source).to_string(), pos_of(&node)));
+            let text = node_text(&node, source);
+            if !text.chars().next().is_some_and(char::is_uppercase) {
+                out.push((text.to_string(), pos_of(&node)));
+            }
             return;
         }
         "tuple_struct_pattern" | "struct_pattern" => {
@@ -2512,6 +2518,25 @@ fn f() -> i32 {
             .filter(|d| d.variable == "json")
             .collect();
         assert_eq!(json_defs.len(), 1);
+    }
+
+    #[test]
+    fn enum_variant_patterns_do_not_bind_names() {
+        let src = r#"
+fn f(x: Option<i32>) {
+    if let None = x {}
+    match x {
+        Some(v) => { let _ = v; }
+        None => {}
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let defs = all_defs(&g);
+        assert!(defs.contains(&"v"), "missing def v: {defs:?}");
+        assert!(!defs.contains(&"None"), "None must not bind: {defs:?}");
+        assert!(!defs.contains(&"Some"), "Some must not bind: {defs:?}");
     }
 
     #[test]

@@ -66,7 +66,7 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Confidence:** High — reproduced, root-caused, fixed, regression-tested
 - **Type:** Observed defect
 - **Recommended action:** Done — `resolve_single` now returns a `Resolution` to the base module when the path is a bare `crate`/`self`/`super` prefix; regression test `project::tests::resolves_bare_module_prefixes` added. All three crate roots now produce call graphs.
-- **Status:** Resolved (fix uncommitted in working tree at audit time)
+- **Status:** Resolved (fixed in #187)
 
 ### Finding 2 — Closure captures are invisible to Rust data-flow analyses
 
@@ -104,8 +104,8 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Likelihood:** Certain
 - **Confidence:** High
 - **Type:** Observed gap
-- **Recommended action:** Exempt `_`-prefixed names and `self` in the analyses; stop recording enum-variant patterns (`None`, `Some`, unit variants) as bindings in the lowering
-- **Status:** Open
+- **Recommended action:** Done — `unused_variables`/`dead_stores` now skip `_`/`_name`/`self` bindings, and Rust pattern lowering treats uppercase-starting pattern identifiers as enum-variant/constant patterns rather than bindings (`None`/`Some`/unit variants no longer produce defs).
+- **Status:** Resolved
 
 ### Finding 5 — `unreachable-blocks` false positives on `loop` constructs
 
@@ -117,8 +117,8 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Likelihood:** Certain on loop-heavy code
 - **Confidence:** Medium-High — consistent shape across all findings; not exhaustively proven for every block
 - **Type:** Observed gap
-- **Recommended action:** Fix the `loop` lowering so the post-loop/exit join block is only emitted when a `break`/fallthrough path exists
-- **Status:** Open
+- **Recommended action:** Done — `unreachable_blocks` now reports only non-empty unreachable blocks, suppressing the phantom empty join blocks emitted after diverging `loop` bodies while preserving reports for blocks that contain real statements.
+- **Status:** Resolved
 
 ### Finding 6 — Positive: clean baseline
 
@@ -131,7 +131,7 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 
 ## Summary
 
-**Overall assessment:** The codebase is healthy — zero compiler warnings, zero clippy lints, all tests pass, and Strata parses its own source with no diagnostics. Self-analysis found **one real bug** (the `use super::*` call-graph panic, now fixed with a regression test) and confirmed that the data-flow analyses are currently too noisy on idiomatic Rust to surface real defects without triage — dominated by closure-capture, import-use, pattern-binding, and loop-join false positives.
+**Overall assessment:** The codebase is healthy — zero compiler warnings, zero clippy lints, all tests pass, and Strata parses its own source with no diagnostics. Self-analysis found **one real bug** (the `use super::*` call-graph panic, now fixed with a regression test) and confirmed that the data-flow analyses were too noisy on idiomatic Rust to surface real defects without triage. The first noise-reduction pass is now in place: intentional `_`/`self` names, Rust variant/constant patterns, and empty structural unreachable blocks no longer produce findings; closure-capture and import/path-use gaps remain.
 
 **Key themes:**
 
@@ -152,13 +152,13 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 
 **Immediate actions (high priority):**
 
-- [x] Fix `resolve_single` empty-segments panic + add regression test (done this session; commit pending)
+- [x] Fix `resolve_single` empty-segments panic + add regression test (done; merged in #187)
 
 **Short-term actions (medium priority):**
 
 - [ ] Fix closure-capture use recording in CFG lowerings (Finding 2)
 - [ ] Record import/path-head/trait uses (Finding 3)
-- [ ] Exempt `_`-prefixed names, `self`, and variant patterns; fix `loop` join blocks (Findings 4–5)
+- [x] Exempt `_`-prefixed names, `self`, and variant patterns; suppress empty structural unreachable blocks (Findings 4–5)
 - [x] Add `use super::*` call-graph coverage via `callgraph::tests::resolves_super_glob_imports` (temp crate; avoids perturbing the pinned vertical-slice fixture)
 
 **Long-term actions (low priority):**
