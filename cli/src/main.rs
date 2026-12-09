@@ -18,6 +18,9 @@ use strata_frontends::c::cfg::{
     function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
 };
 use strata_frontends::c::CFile;
+use strata_frontends::cpp::cfg::{
+    function_graphs_with_variants as cpp_graphs_with_variants, CPP_CFG_ASSUMPTIONS,
+};
 use strata_frontends::cpp::CppFile;
 use strata_frontends::go::cfg::{
     function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
@@ -66,7 +69,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>] [--json]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -1543,6 +1546,9 @@ fn main() -> ExitCode {
                     .collect(),
                 Some("go") => GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                 Some("c") | Some("h") => C_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+                Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+                    CPP_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
+                }
                 Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                     JS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
                 }
@@ -1551,7 +1557,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "error: dataflow supports .rs, .py, .go, .c, .h, .js, and .ts files only"
+                        "error: dataflow supports .rs, .py, .go, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, .js, and .ts files only"
                     );
                     return ExitCode::FAILURE;
                 }
@@ -1656,6 +1662,19 @@ fn main() -> ExitCode {
                             let he = file.has_error();
                             let diags = file.diagnostics();
                             (c_graphs_with_variants(&file), he, diags)
+                        }
+                        Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh")
+                        | Some("hxx") => {
+                            let file = match CppFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            let diags = file.diagnostics();
+                            (cpp_graphs_with_variants(&file), he, diags)
                         }
                         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
                             let file = match JsFile::parse(path) {

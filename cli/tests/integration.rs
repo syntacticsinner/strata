@@ -322,6 +322,48 @@ fn c_frontend_fixture_end_to_end() {
 }
 
 #[test]
+fn cpp_frontend_fixture_end_to_end() {
+    use strata_frontends::cpp::cfg::function_graphs_with_variants;
+    use strata_frontends::cpp::CppFile;
+
+    let root = fixture("cpp-sample");
+
+    // Scan: .cpp files are inventoried as C++ (`.h` stays C).
+    let repo = scan::scan_repository(&root).unwrap();
+    assert_eq!(repo.files_with_language(Language::Cpp).count(), 1);
+    assert!(repo
+        .files_with_language(Language::C)
+        .any(|f| f.path == "include/util.h"));
+
+    // Symbols: namespace function, out-of-line method, template, main.
+    let main = CppFile::parse(&root.join("src/main.cpp")).unwrap();
+    let symbols = main.symbols();
+    let names: Vec<_> = symbols.iter().map(|s| s.name.as_str()).collect();
+    for expected in ["clamp", "Widget", "compute", "identity", "main"] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+
+    // Dataflow: CFGs lower for every function definition, including
+    // out-of-line qualified names (`Widget::compute` → `compute`).
+    let graphs = function_graphs_with_variants(&main);
+    let graph_names: Vec<_> = graphs.iter().map(|(g, _)| g.name.as_str()).collect();
+    for expected in ["clamp", "Widget", "~Widget", "compute", "identity", "main"] {
+        assert!(
+            graph_names.contains(&expected),
+            "missing graph {expected}: {graph_names:?}"
+        );
+    }
+
+    // Concepts consume the canonical semantic model for C++ files.
+    let (classifications, _) =
+        concepts::classify_repository(&root, &strata_core::concepts::builtin_definitions())
+            .unwrap();
+    assert!(classifications
+        .iter()
+        .any(|c| c.entity.id == "function:src/main.cpp::main"));
+}
+
+#[test]
 fn go_call_graph_resolves_fixture_edges() {
     use strata_cli::calls;
 
