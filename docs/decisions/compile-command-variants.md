@@ -73,8 +73,11 @@ and evaluate preprocessor conditions against its `-D`/`-U` defines:
   resolution searches them as one list after the including-file
   directory. `#include <...>` system headers are still never resolved.
 - `strata entities` applies the same defines to C/C++ declaration and
-  import facts only; Go/Rust/JavaScript/TypeScript/Python entity facts
-  keep their existing (largely agnostic) tagging.
+  import facts; Go entity facts carry the file's `//go:build`/filename
+  variant and Rust entity facts carry `#[cfg]`/`#![cfg]` variants
+  (including the `semantic_entity` file anchor for file-level gates).
+  JavaScript/TypeScript/Python entity facts keep their existing
+  (largely agnostic) tagging.
 
 ## Consequences
 

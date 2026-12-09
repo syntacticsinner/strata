@@ -1197,3 +1197,124 @@ fn entities_command_applies_compile_command_variants() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entities_command_applies_go_and_rust_variants() {
+    // 2E follow-up: Go entity facts carry the file's //go:build
+    // variant and Rust entity facts carry #[cfg]/#![cfg] variants,
+    // conjoined with the invocation --variant
+    // (docs/decisions/compile-command-variants.md).
+    let dir = std::env::temp_dir().join(format!(
+        "strata-entities-go-rust-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("gated.go"),
+        "//go:build linux\n\npackage main\n\nfunc Gated() int { return 1 }\nfunc Plain() int { return 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cfg.rs"),
+        "#![cfg(feature = \"alloc\")]\n\n#[cfg(feature = \"serde\")]\nuse std::fmt::Debug;\n\n#[cfg(feature = \"serde\")]\nfn gated() {}\n\nfn plain() {}\n",
+    )
+    .unwrap();
+
+    let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+    strata_cli::entities::extract_entities(&dir, Some(&store), &Variant::agnostic(), None, None)
+        .unwrap();
+
+    let agnostic = Variant::agnostic();
+    let linux = Variant::platform("linux");
+    let alloc = agnostic.clone().with_feature("alloc");
+    let alloc_serde = alloc.clone().with_feature("serde");
+
+    // Go: every fact in the file is tagged with the build variant.
+    for fact_type in ["semantic_entity", "symbol"] {
+        let tagged = store.query_by_type_for_variant(fact_type, &linux).unwrap();
+        assert!(
+            tagged.iter().any(|f| match f {
+                Fact::SemanticEntity { entity_id, .. } => entity_id == "file:gated.go",
+                Fact::Symbol { file_path, .. } => file_path == "gated.go",
+                _ => false,
+            }),
+            "expected gated.go {fact_type} under linux variant"
+        );
+        assert!(
+            store
+                .query_by_type_for_variant(fact_type, &agnostic)
+                .unwrap()
+                .iter()
+                .all(|f| match f {
+                    Fact::SemanticEntity { entity_id, .. } => entity_id != "file:gated.go",
+                    Fact::Symbol { file_path, .. } => file_path != "gated.go",
+                    _ => true,
+                }),
+            "gated.go {fact_type} leaked into the agnostic variant"
+        );
+    }
+
+    // Rust: the file anchor and ungated items carry only the inner
+    // #![cfg]; #[cfg]-gated items and imports conjoin their own gates.
+    let alloc_entities = store
+        .query_by_type_for_variant("semantic_entity", &alloc)
+        .unwrap();
+    assert!(alloc_entities.iter().any(|f| matches!(
+        f,
+        Fact::SemanticEntity { entity_id, .. } if entity_id == "file:cfg.rs"
+    )));
+
+    let alloc_symbols = store.query_by_type_for_variant("symbol", &alloc).unwrap();
+    assert!(alloc_symbols.iter().any(|f| matches!(
+        f,
+        Fact::Symbol { name, file_path, .. } if name == "plain" && file_path == "cfg.rs"
+    )));
+    assert!(!alloc_symbols.iter().any(|f| matches!(
+        f,
+        Fact::Symbol { name, .. } if name == "gated"
+    )));
+
+    let alloc_serde_symbols = store
+        .query_by_type_for_variant("symbol", &alloc_serde)
+        .unwrap();
+    assert!(alloc_serde_symbols.iter().any(|f| matches!(
+        f,
+        Fact::Symbol { name, file_path, .. } if name == "gated" && file_path == "cfg.rs"
+    )));
+
+    // The cfg-gated `use` import carries the same conjoined variant.
+    let alloc_serde_imports = store
+        .query_by_type_for_variant("import", &alloc_serde)
+        .unwrap();
+    assert!(alloc_serde_imports.iter().any(|f| matches!(
+        f,
+        Fact::Import { module, file_path, .. } if module == "std::fmt" && file_path == "cfg.rs"
+    )));
+    assert!(store
+        .query_by_type_for_variant("import", &alloc)
+        .unwrap()
+        .iter()
+        .all(|f| !matches!(f, Fact::Import { module, .. } if module == "std::fmt")));
+
+    // A conflicting invocation variant drops the file's facts: a
+    // linux-only Go file holds under no windows configuration.
+    let windows = Variant::platform("windows");
+    strata_cli::entities::extract_entities(&dir, Some(&store), &windows, None, None).unwrap();
+    assert!(store.query_by_type("semantic_entity").unwrap().iter().all(
+        |f| !matches!(f, Fact::SemanticEntity { entity_id, .. } if entity_id == "file:gated.go")
+    ));
+    // The Rust file's variant has no platform constraint, so its facts
+    // merge with the windows invocation variant and remain stored.
+    let windows_alloc = windows.clone().with_feature("alloc");
+    assert!(store
+        .query_by_type_for_variant("symbol", &windows_alloc)
+        .unwrap()
+        .iter()
+        .any(|f| matches!(f, Fact::Symbol { name, file_path, .. } if name == "plain" && file_path == "cfg.rs")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
