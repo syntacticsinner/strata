@@ -74,8 +74,8 @@ use std::collections::HashMap;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, FunctionGraph, SourcePos,
-    Statement, UnOp, VariableUse,
+    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -267,7 +267,8 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             b.gen_seq(body);
         } else {
             let uses = b.uses_of(body);
-            b.emit_with_try(uses, vec![], contains_try(body));
+            let expr_uses = b.expr_uses_of(body);
+            b.emit_with_try(uses, expr_uses, vec![], contains_try(body));
         }
     }
 
@@ -401,21 +402,28 @@ impl<'a> CfgBuilder<'a> {
     /// Without `?` this is a plain `emit`; with `?` the uses land in
     /// the current block, which splits to the exit block and a
     /// continuation receiving the defs — definitions are only visible
-    /// on the success path.
-    fn emit_with_try(&mut self, uses: Vec<VariableUse>, defs: Vec<Definition>, has_try: bool) {
+    /// on the success path. Recorded expression uses observe the same
+    /// program point as `uses`, so they travel with them.
+    fn emit_with_try(
+        &mut self,
+        uses: Vec<VariableUse>,
+        expr_uses: Vec<ExprUse>,
+        defs: Vec<Definition>,
+        has_try: bool,
+    ) {
         if !has_try {
             self.emit(Statement {
                 uses,
+                expr_uses,
                 defs,
-                ..Default::default()
             });
             return;
         }
-        if !uses.is_empty() {
+        if !uses.is_empty() || !expr_uses.is_empty() {
             self.emit(Statement {
                 uses,
+                expr_uses,
                 defs: vec![],
-                ..Default::default()
             });
         }
         if self.current.is_none() {
@@ -482,7 +490,8 @@ impl<'a> CfgBuilder<'a> {
             _ => {
                 // Tail expression or other statement-level expression.
                 let uses = self.uses_of(node);
-                self.emit_with_try(uses, vec![], contains_try(node));
+                let expr_uses = self.expr_uses_of(node);
+                self.emit_with_try(uses, expr_uses, vec![], contains_try(node));
             }
         }
     }
@@ -568,12 +577,12 @@ impl<'a> CfgBuilder<'a> {
             "macro_invocation" => {
                 // Uses come from the argument token tree only; the macro
                 // name itself is not a variable use.
-                let uses = expr
+                let tt = expr
                     .children(&mut expr.walk())
-                    .find(|c| c.kind() == "token_tree")
-                    .map(|tt| self.uses_of(tt))
-                    .unwrap_or_default();
-                self.emit_with_try(uses, vec![], contains_try(expr));
+                    .find(|c| c.kind() == "token_tree");
+                let uses = tt.map(|t| self.uses_of(t)).unwrap_or_default();
+                let expr_uses = tt.map(|t| self.expr_uses_of(t)).unwrap_or_default();
+                self.emit_with_try(uses, expr_uses, vec![], contains_try(expr));
             }
             "closure_expression" | "async_block" => {
                 // Deferred execution contexts: not analyzed as part of
@@ -583,7 +592,8 @@ impl<'a> CfgBuilder<'a> {
             k if is_item_or_comment(k) => {}
             _ => {
                 let uses = self.uses_of(expr);
-                self.emit_with_try(uses, vec![], contains_try(expr));
+                let expr_uses = self.expr_uses_of(expr);
+                self.emit_with_try(uses, expr_uses, vec![], contains_try(expr));
             }
         }
     }
@@ -625,10 +635,11 @@ impl<'a> CfgBuilder<'a> {
         }
 
         let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
+        let expr_uses = value.map(|v| self.expr_uses_of(v)).unwrap_or_default();
         let has_try = value.is_some_and(contains_try);
 
         let Some(alt) = node.child_by_field_name("alternative") else {
-            self.emit_with_try(uses, defs, has_try);
+            self.emit_with_try(uses, expr_uses, defs, has_try);
             return;
         };
 
@@ -636,7 +647,7 @@ impl<'a> CfgBuilder<'a> {
         // pattern does not match and must diverge. Split the statement
         // so pattern defs land on a continuation block: the else branch
         // (a dead end) then sees pre-let state.
-        self.emit_with_try(uses, vec![], has_try);
+        self.emit_with_try(uses, expr_uses, vec![], has_try);
         let Some(c) = self.current else { return };
         self.let_else_tail(c, alt, defs);
     }
@@ -687,8 +698,10 @@ impl<'a> CfgBuilder<'a> {
         // destructure place expressions); `read_uses` is the compound
         // target read (`x += e` reads `x`); `defs` bind the targets.
         // Place evaluation precedes the RHS; the target read/write
-        // happens after it.
+        // happens after it. `place_expr_uses` records compound
+        // expressions inside place evaluations (`a[i + 1] = e`).
         let mut place_uses = Vec::new();
+        let mut place_expr_uses = Vec::new();
         let mut read_uses = Vec::new();
         let mut defs = Vec::new();
 
@@ -705,11 +718,12 @@ impl<'a> CfgBuilder<'a> {
             } else if !compound && matches!(l.kind(), "tuple_expression" | "array_expression") {
                 // Destructuring assignment (`(a, b) = t`): leaf
                 // identifiers bind; place expressions are uses.
-                self.destructure_lhs(l, &mut place_uses, &mut defs);
+                self.destructure_lhs(l, &mut place_uses, &mut place_expr_uses, &mut defs);
             } else {
                 // Complex place expression (`x.f`, `x[i]`, `*p`): the
                 // place is evaluated (uses) but defines no local var.
                 place_uses.extend(self.uses_of(l));
+                place_expr_uses.extend(self.expr_uses_of(l));
             }
         }
 
@@ -717,8 +731,8 @@ impl<'a> CfgBuilder<'a> {
         // real branches; the target binds on the post-value join.
         if let Some(v) = right.and_then(value_expr) {
             let left_try = left.is_some_and(contains_try);
-            if !place_uses.is_empty() || left_try {
-                self.emit_with_try(place_uses, vec![], left_try);
+            if !place_uses.is_empty() || !place_expr_uses.is_empty() || left_try {
+                self.emit_with_try(place_uses, place_expr_uses, vec![], left_try);
             }
             self.gen_expr(v);
             if !read_uses.is_empty() || !defs.is_empty() {
@@ -734,8 +748,10 @@ impl<'a> CfgBuilder<'a> {
 
         let mut uses = place_uses;
         uses.extend(read_uses);
+        let mut expr_uses = place_expr_uses;
         if let Some(r) = right {
             uses.extend(self.uses_of(r));
+            expr_uses.extend(self.expr_uses_of(r));
         }
         // `x = <literal|ident>`: record the summarized RHS for
         // constant propagation (plain identifier targets only).
@@ -746,7 +762,7 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
-        self.emit_with_try(uses, defs, contains_try(node));
+        self.emit_with_try(uses, expr_uses, defs, contains_try(node));
     }
 
     /// Collect definitions and uses from a destructuring-assignment
@@ -757,6 +773,7 @@ impl<'a> CfgBuilder<'a> {
         &mut self,
         node: Node,
         uses: &mut Vec<VariableUse>,
+        expr_uses: &mut Vec<ExprUse>,
         defs: &mut Vec<Definition>,
     ) {
         let mut cursor = node.walk();
@@ -769,9 +786,12 @@ impl<'a> CfgBuilder<'a> {
                     }
                 }
                 "tuple_expression" | "array_expression" | "parenthesized_expression" => {
-                    self.destructure_lhs(child, uses, defs);
+                    self.destructure_lhs(child, uses, expr_uses, defs);
                 }
-                _ => uses.extend(self.uses_of(child)),
+                _ => {
+                    uses.extend(self.uses_of(child));
+                    expr_uses.extend(self.expr_uses_of(child));
+                }
             }
         }
     }
@@ -780,7 +800,7 @@ impl<'a> CfgBuilder<'a> {
     fn gen_if(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
-        let (cond_uses, pat_defs, cond_try) = self.condition_parts(node);
+        let (cond_uses, cond_expr_uses, pat_defs, cond_try) = self.condition_parts(node);
 
         // A control-flow condition (`if if ..`, `if match ..`) lowers
         // to real branches; the then/else edges leave its join. `?`
@@ -794,9 +814,8 @@ impl<'a> CfgBuilder<'a> {
         } else {
             self.emit(Statement {
                 uses: cond_uses,
+                expr_uses: cond_expr_uses,
                 defs: vec![],
-
-                expr_uses: Vec::new(),
             });
             // A `?` in the condition early-returns: the then/else
             // edges leave the success continuation.
@@ -845,10 +864,11 @@ impl<'a> CfgBuilder<'a> {
                     "if_expression" => self.gen_if(inner),
                     _ => {
                         let uses = self.uses_of(inner);
+                        let expr_uses = self.expr_uses_of(inner);
                         self.emit(Statement {
                             uses,
+                            expr_uses,
                             defs: vec![],
-                            ..Default::default()
                         });
                     }
                 }
@@ -872,7 +892,7 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cond_b);
         self.current = Some(cond_b);
 
-        let (cond_uses, pat_defs, cond_try) = self.condition_parts(node);
+        let (cond_uses, cond_expr_uses, pat_defs, cond_try) = self.condition_parts(node);
 
         // A control-flow condition lowers to real branches; the
         // body/exit edges leave its join.
@@ -885,9 +905,8 @@ impl<'a> CfgBuilder<'a> {
         } else {
             self.emit(Statement {
                 uses: cond_uses,
+                expr_uses: cond_expr_uses,
                 defs: vec![],
-
-                expr_uses: Vec::new(),
             });
             // A `?` in the condition early-returns: body/exit edges
             // leave the success continuation. `continue` still
@@ -986,11 +1005,11 @@ impl<'a> CfgBuilder<'a> {
             }
         } else {
             let iter_uses = iter.map(|v| self.uses_of(v)).unwrap_or_default();
+            let iter_expr_uses = iter.map(|v| self.expr_uses_of(v)).unwrap_or_default();
             self.emit(Statement {
                 uses: iter_uses,
+                expr_uses: iter_expr_uses,
                 defs: vec![],
-
-                expr_uses: Vec::new(),
             });
             if iter.is_some_and(contains_try) {
                 self.try_split()
@@ -1049,11 +1068,11 @@ impl<'a> CfgBuilder<'a> {
             }
         } else {
             let scrut_uses = scrut.map(|v| self.uses_of(v)).unwrap_or_default();
+            let scrut_expr_uses = scrut.map(|v| self.expr_uses_of(v)).unwrap_or_default();
             self.emit(Statement {
                 uses: scrut_uses,
+                expr_uses: scrut_expr_uses,
                 defs: vec![],
-
-                expr_uses: Vec::new(),
             });
             // A `?` in the scrutinee early-returns: arm edges leave
             // the success continuation.
@@ -1130,7 +1149,8 @@ impl<'a> CfgBuilder<'a> {
                                 self.gen_expr(g);
                             } else {
                                 let uses = self.uses_of(c);
-                                self.emit_with_try(uses, vec![], contains_try(c));
+                                let expr_uses = self.expr_uses_of(c);
+                                self.emit_with_try(uses, expr_uses, vec![], contains_try(c));
                             }
                         }
                     }
@@ -1141,7 +1161,8 @@ impl<'a> CfgBuilder<'a> {
                     self.gen_expr(g);
                 } else {
                     let uses = self.uses_of(guard);
-                    self.emit_with_try(uses, vec![], contains_try(guard));
+                    let expr_uses = self.expr_uses_of(guard);
+                    self.emit_with_try(uses, expr_uses, vec![], contains_try(guard));
                 }
             }
         }
@@ -1166,7 +1187,8 @@ impl<'a> CfgBuilder<'a> {
                 self.gen_expr(g);
             } else {
                 let uses = self.uses_of(val);
-                self.emit_with_try(uses, vec![], contains_try(val));
+                let expr_uses = self.expr_uses_of(val);
+                self.emit_with_try(uses, expr_uses, vec![], contains_try(val));
             }
         }
     }
@@ -1182,7 +1204,8 @@ impl<'a> CfgBuilder<'a> {
             self.gen_expr(op);
         } else {
             let uses = self.uses_of(node);
-            self.emit_with_try(uses, vec![], contains_try(node));
+            let expr_uses = self.expr_uses_of(node);
+            self.emit_with_try(uses, expr_uses, vec![], contains_try(node));
         }
         self.current = None;
     }
@@ -1213,7 +1236,8 @@ impl<'a> CfgBuilder<'a> {
                 // exit block, and only the success continuation edges
                 // to the break/continue target.
                 let uses = self.uses_of(node);
-                self.emit_with_try(uses, vec![], contains_try(node));
+                let expr_uses = self.expr_uses_of(node);
+                self.emit_with_try(uses, expr_uses, vec![], contains_try(node));
             }
         }
         if let Some(c) = self.current {
@@ -1243,45 +1267,51 @@ impl<'a> CfgBuilder<'a> {
         self.current = None;
     }
 
-    /// Uses, pattern definitions, and `?`-presence of an `if`/`while`
-    /// condition, handling `let_condition` (`if let`/`while let`).
-    fn condition_parts(&mut self, node: Node) -> (Vec<VariableUse>, Vec<Definition>, bool) {
+    /// Uses, pattern definitions, expression uses, and `?`-presence
+    /// of an `if`/`while` condition, handling `let_condition`
+    /// (`if let`/`while let`).
+    fn condition_parts(
+        &mut self,
+        node: Node,
+    ) -> (Vec<VariableUse>, Vec<ExprUse>, Vec<Definition>, bool) {
         let Some(cond) = node.child_by_field_name("condition") else {
-            return (vec![], vec![], false);
+            return (vec![], vec![], vec![], false);
         };
         let has_try = contains_try(cond);
         if cond.kind() == "let_condition" {
-            let uses = cond
-                .child_by_field_name("value")
-                .map(|v| self.uses_of(v))
-                .unwrap_or_default();
+            let value = cond.child_by_field_name("value");
+            let uses = value.map(|v| self.uses_of(v)).unwrap_or_default();
+            let expr_uses = value.map(|v| self.expr_uses_of(v)).unwrap_or_default();
             let defs = cond
                 .child_by_field_name("pattern")
                 .map(|p| self.pattern_defs(p))
                 .unwrap_or_default();
-            (uses, defs, has_try)
+            (uses, expr_uses, defs, has_try)
         } else if cond.kind() == "let_chain" {
             // `if let A = x && let B = y` (let-chains): each
             // `let_condition` contributes pattern defs and value
             // uses; plain expressions contribute uses.
             let mut uses = Vec::new();
+            let mut expr_uses = Vec::new();
             let mut defs = Vec::new();
             let mut cursor = cond.walk();
             for c in cond.named_children(&mut cursor) {
                 if c.kind() == "let_condition" {
                     if let Some(v) = c.child_by_field_name("value") {
                         uses.extend(self.uses_of(v));
+                        expr_uses.extend(self.expr_uses_of(v));
                     }
                     if let Some(p) = c.child_by_field_name("pattern") {
                         defs.extend(self.pattern_defs(p));
                     }
                 } else {
                     uses.extend(self.uses_of(c));
+                    expr_uses.extend(self.expr_uses_of(c));
                 }
             }
-            (uses, defs, has_try)
+            (uses, expr_uses, defs, has_try)
         } else {
-            (self.uses_of(cond), vec![], has_try)
+            (self.uses_of(cond), self.expr_uses_of(cond), vec![], has_try)
         }
     }
 
@@ -1298,6 +1328,14 @@ impl<'a> CfgBuilder<'a> {
     fn uses_of(&self, node: Node) -> Vec<VariableUse> {
         let mut out = Vec::new();
         collect_uses(node, self.source, &mut out);
+        out
+    }
+
+    /// Compound expressions read inside an expression subtree — the
+    /// [`ExprUse`] counterpart of [`Self::uses_of`].
+    fn expr_uses_of(&self, node: Node) -> Vec<ExprUse> {
+        let mut out = Vec::new();
+        collect_expr_uses(node, self.source, &mut out);
         out
     }
 }
@@ -1512,6 +1550,40 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_uses(child, source, out);
+    }
+}
+
+/// Collect compound-expression uses from an expression subtree.
+/// Every `binary_expression`/`unary_expression` node that
+/// [`rhs_value`] summarizes to a [`DefValue::Expr`] tree is recorded
+/// at its own position; children are still visited so nested
+/// subexpressions (`a + (b * c)`) each get their own use. Traversal
+/// scope rules mirror [`collect_uses`]: deferred-execution contexts
+/// (closures, async blocks, nested items) and labels are skipped.
+fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    match node.kind() {
+        "binary_expression" | "unary_expression" => {
+            if let Some(DefValue::Expr(e @ (Expr::Unary { .. } | Expr::Binary { .. }))) =
+                rhs_value(node, source)
+            {
+                out.push(ExprUse {
+                    expr: e,
+                    pos: pos_of(&node),
+                });
+            }
+        }
+        "closure_expression" | "async_block" | "label" | "function_item" | "struct_item"
+        | "enum_item" | "union_item" | "trait_item" | "impl_item" | "mod_item"
+        | "use_declaration" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
+            return
+        }
+        k if k.contains("comment") => return,
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_expr_uses(child, source, out);
     }
 }
 
@@ -1970,6 +2042,53 @@ mod tests {
             .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
             .collect();
         assert_eq!(uses, vec!["a", "b"]);
+    }
+
+    /// Compound expressions in read positions (let RHS, conditions,
+    /// call arguments, tail expressions) are recorded as `ExprUse`s,
+    /// and `available_expressions` reports per-site availability.
+    #[test]
+    fn records_compound_expression_uses() {
+        use strata_core::dataflow::available_expressions;
+
+        let src = "fn f(a: i32, b: i32) -> i32 {\n\
+                   let s = a + b;\n\
+                   if a + b > 0 { g(a + b); }\n\
+                   a * b\n\
+                   }";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        let add = || Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+        let mul = || Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+
+        let recorded: Vec<&Expr> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.expr_uses.iter().map(|u| &u.expr))
+            .collect();
+        assert_eq!(recorded.iter().filter(|e| ***e == add()).count(), 3);
+        assert!(recorded.iter().any(|e| **e == mul()));
+
+        let results = available_expressions(&g);
+        let uses: Vec<_> = results.iter().flat_map(|b| b.expr_uses.iter()).collect();
+        let add_uses: Vec<_> = uses.iter().filter(|u| u.expr == add()).collect();
+        assert_eq!(add_uses.len(), 3);
+        assert_eq!(
+            add_uses.iter().filter(|u| u.available).count(),
+            2,
+            "condition and call-arg reads should see a + b as available"
+        );
+        assert!(uses.iter().any(|u| u.expr == mul() && !u.available));
     }
 
     #[test]

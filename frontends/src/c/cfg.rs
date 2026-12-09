@@ -70,8 +70,8 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, FunctionGraph, SourcePos,
-    Statement, UnOp, VariableUse,
+    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -380,6 +380,7 @@ impl<'a> CfgBuilder<'a> {
 
         let mut uses = Vec::new();
         let mut defs = Vec::new();
+        let mut expr_uses = Vec::new();
         if let Some(right) = node.child_by_field_name("right") {
             if structured_value(right) {
                 // Structured RHS (`x = a && b`, `x = c ? p : q`,
@@ -390,6 +391,13 @@ impl<'a> CfgBuilder<'a> {
                 let ident_target = node
                     .child_by_field_name("left")
                     .is_some_and(|l| l.kind() == "identifier");
+                let left_place_exprs = if ident_target {
+                    Vec::new()
+                } else {
+                    node.child_by_field_name("left")
+                        .map(|l| self.expr_uses_of(l))
+                        .unwrap_or_default()
+                };
                 let (t_uses, t_defs) = node
                     .child_by_field_name("left")
                     .map(|l| self.assign_target_parts(l, reads_target))
@@ -399,12 +407,11 @@ impl<'a> CfgBuilder<'a> {
                 } else {
                     (t_uses, Vec::new())
                 };
-                if !pre.is_empty() {
+                if !pre.is_empty() || !left_place_exprs.is_empty() {
                     self.emit(Statement {
                         uses: pre,
                         defs: Vec::new(),
-
-                        expr_uses: Vec::new(),
+                        expr_uses: left_place_exprs,
                     });
                 }
                 self.gen_value(right);
@@ -421,11 +428,13 @@ impl<'a> CfgBuilder<'a> {
             let (u, d) = self.expr_parts(right);
             uses.extend(u);
             defs.extend(d);
+            expr_uses.extend(self.expr_uses_of(right));
         }
         if let Some(left) = node.child_by_field_name("left") {
             let (u, d) = self.assign_target_parts(left, reads_target);
             uses.extend(u);
             defs.extend(d);
+            expr_uses.extend(self.expr_uses_of(left));
         }
         // `x = <literal|ident>`: record the summarized RHS for
         // constant propagation (plain identifier targets only).
@@ -442,7 +451,7 @@ impl<'a> CfgBuilder<'a> {
         self.emit(Statement {
             uses,
             defs,
-            ..Default::default()
+            expr_uses,
         });
     }
 
@@ -453,11 +462,12 @@ impl<'a> CfgBuilder<'a> {
             return;
         };
         let (uses, defs) = self.assign_target_parts(arg, true);
-        if !uses.is_empty() || !defs.is_empty() {
+        let expr_uses = self.expr_uses_of(arg);
+        if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
             self.emit(Statement {
                 uses,
                 defs,
-                ..Default::default()
+                expr_uses,
             });
         }
     }
@@ -504,17 +514,26 @@ impl<'a> CfgBuilder<'a> {
         (uses, defs)
     }
 
+    /// Compound expressions read inside an expression subtree — the
+    /// [`ExprUse`] counterpart of [`Self::expr_parts`].
+    fn expr_uses_of(&self, node: Node) -> Vec<ExprUse> {
+        let mut out = Vec::new();
+        collect_expr_uses(node, self.source, &mut out);
+        out
+    }
+
     /// Emit uses and definitions of an expression-ish node into the
     /// current block.
     fn emit_expr_stmt(&mut self, node: Node) {
         let (uses, defs) = self.expr_parts(node);
-        if uses.is_empty() && defs.is_empty() {
+        let expr_uses = self.expr_uses_of(node);
+        if uses.is_empty() && expr_uses.is_empty() && defs.is_empty() {
             return;
         }
         self.emit(Statement {
             uses,
+            expr_uses,
             defs,
-            ..Default::default()
         });
     }
 
@@ -988,17 +1007,19 @@ impl<'a> CfgBuilder<'a> {
         let mut sizes = Vec::new();
         collect_array_sizes(declarator, &mut sizes);
         let size_uses: Vec<VariableUse> = sizes.iter().flat_map(|s| self.node_uses(*s)).collect();
-        if !size_uses.is_empty() {
+        let size_expr_uses: Vec<ExprUse> =
+            sizes.iter().flat_map(|s| self.expr_uses_of(*s)).collect();
+        if !size_uses.is_empty() || !size_expr_uses.is_empty() {
             self.emit(Statement {
                 uses: size_uses,
                 defs: vec![],
-
-                expr_uses: Vec::new(),
+                expr_uses: size_expr_uses,
             });
         }
 
         let mut uses = Vec::new();
         let mut defs = Vec::new();
+        let mut expr_uses = Vec::new();
         if declarator.kind() == "init_declarator" {
             if let Some(value) = declarator.child_by_field_name("value") {
                 if structured_value(value) {
@@ -1019,6 +1040,7 @@ impl<'a> CfgBuilder<'a> {
                 let (u, d) = self.expr_parts(value);
                 uses = u;
                 defs = d;
+                expr_uses = self.expr_uses_of(value);
             }
         }
         let pos = pos_of(&name_node);
@@ -1036,7 +1058,7 @@ impl<'a> CfgBuilder<'a> {
         self.emit(Statement {
             uses,
             defs,
-            ..Default::default()
+            expr_uses,
         });
     }
 
@@ -1334,6 +1356,34 @@ fn collect_target_parts(
         bindings.push((name, pos));
     } else {
         collect_expr_parts(node, source, uses, bindings);
+    }
+}
+
+/// Collect compound subexpressions (`binary_expression`,
+/// `unary_expression`) that summarize to [`Expr`]s — the
+/// [`ExprUse`] counterpart of [`collect_expr_parts`]. Expressions
+/// inside nested function definitions and comments are skipped;
+/// short-circuit operators lower through `gen_cond` to their
+/// operands instead.
+fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    match node.kind() {
+        "binary_expression" | "unary_expression" => {
+            if let Some(DefValue::Expr(e @ (Expr::Unary { .. } | Expr::Binary { .. }))) =
+                rhs_value(node, source)
+            {
+                out.push(ExprUse {
+                    expr: e,
+                    pos: pos_of(&node),
+                });
+            }
+        }
+        "function_definition" => return,
+        k if k.contains("comment") => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_expr_uses(child, source, out);
     }
 }
 
@@ -2205,5 +2255,53 @@ int f(int n) {
         assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
         assert_eq!(by_var.get("c"), Some(&&ConstValue::Int(8)));
         assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
+    }
+
+    #[test]
+    fn records_compound_expression_uses() {
+        use strata_core::dataflow::available_expressions;
+
+        let f = parse_str(
+            "int f(int a, int b) {\n\
+            \tint x = a + b;\n\
+            \tif (a + b > 0) {\n\
+            \t\tg(a + b);\n\
+            \t}\n\
+            \treturn a * b;\n\
+            }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let add = || Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+        let mul = || Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+
+        let recorded: Vec<&Expr> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.expr_uses.iter().map(|u| &u.expr))
+            .collect();
+        assert_eq!(recorded.iter().filter(|e| ***e == add()).count(), 3);
+        assert!(recorded.iter().any(|e| **e == mul()));
+
+        let results = available_expressions(g);
+        let uses: Vec<_> = results.iter().flat_map(|b| b.expr_uses.iter()).collect();
+        let add_uses: Vec<_> = uses.iter().filter(|u| u.expr == add()).collect();
+        assert_eq!(add_uses.len(), 3);
+        assert_eq!(
+            add_uses.iter().filter(|u| u.available).count(),
+            2,
+            "condition and call-arg reads should see a + b as available"
+        );
+        assert!(uses.iter().any(|u| u.expr == mul() && !u.available));
     }
 }

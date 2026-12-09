@@ -54,8 +54,8 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, FunctionGraph, SourcePos,
-    Statement, UnOp, VariableUse,
+    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -289,10 +289,11 @@ impl<'a> CfgBuilder<'a> {
             "inc_statement" | "dec_statement" => self.gen_inc_dec(node),
             "send_statement" => {
                 let uses = self.node_uses(node);
+                let expr_uses = self.expr_uses_of(node);
                 self.emit(Statement {
                     uses,
+                    expr_uses,
                     defs: vec![],
-                    ..Default::default()
                 });
             }
             "expression_statement" => self.emit_expr_stmt(node),
@@ -321,13 +322,14 @@ impl<'a> CfgBuilder<'a> {
     /// an expression-ish node into the current block.
     fn emit_expr_stmt(&mut self, node: Node) {
         let uses = self.node_uses(node);
-        if uses.is_empty() {
+        let expr_uses = self.expr_uses_of(node);
+        if uses.is_empty() && expr_uses.is_empty() {
             return;
         }
         self.emit(Statement {
             uses,
+            expr_uses,
             defs: vec![],
-            ..Default::default()
         });
     }
 
@@ -370,8 +372,8 @@ impl<'a> CfgBuilder<'a> {
         }
         self.emit(Statement {
             uses,
+            expr_uses: self.expr_uses_of(node),
             defs,
-            ..Default::default()
         });
     }
 
@@ -420,8 +422,8 @@ impl<'a> CfgBuilder<'a> {
         }
         self.emit(Statement {
             uses,
+            expr_uses: self.expr_uses_of(node),
             defs,
-            ..Default::default()
         });
     }
 
@@ -446,8 +448,8 @@ impl<'a> CfgBuilder<'a> {
         }
         self.emit(Statement {
             uses,
+            expr_uses: self.expr_uses_of(node),
             defs,
-            ..Default::default()
         });
     }
 
@@ -466,11 +468,12 @@ impl<'a> CfgBuilder<'a> {
         // Condition uses are evaluated in the same block as the init.
         if let Some(cond) = node.child_by_field_name("condition") {
             let uses = self.node_uses(cond);
-            if !uses.is_empty() {
+            let expr_uses = self.expr_uses_of(cond);
+            if !uses.is_empty() || !expr_uses.is_empty() {
                 self.emit(Statement {
                     uses,
+                    expr_uses,
                     defs: vec![],
-                    ..Default::default()
                 });
             }
         }
@@ -575,11 +578,12 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(cond_b);
         if let Some(cond) = cond {
             let uses = self.node_uses(cond);
-            if !uses.is_empty() {
+            let expr_uses = self.expr_uses_of(cond);
+            if !uses.is_empty() || !expr_uses.is_empty() {
                 self.emit(Statement {
                     uses,
+                    expr_uses,
                     defs: vec![],
-                    ..Default::default()
                 });
             }
             self.edge(cond_b, body_b);
@@ -626,11 +630,12 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(eval_b);
         if let Some(right) = right {
             let uses = self.node_uses(right);
-            if !uses.is_empty() {
+            let expr_uses = self.expr_uses_of(right);
+            if !uses.is_empty() || !expr_uses.is_empty() {
                 self.emit(Statement {
                     uses,
+                    expr_uses,
                     defs: vec![],
-                    ..Default::default()
                 });
             }
         }
@@ -648,10 +653,11 @@ impl<'a> CfgBuilder<'a> {
                 uses.extend(u);
                 defs.extend(d);
             }
+            let expr_uses = self.expr_uses_of(left);
             self.emit(Statement {
                 uses,
+                expr_uses,
                 defs,
-                ..Default::default()
             });
         }
         self.register_label_targets(done, Some(loop_b));
@@ -692,11 +698,12 @@ impl<'a> CfgBuilder<'a> {
 
         if let Some(value) = node.child_by_field_name("value") {
             let uses = self.node_uses(value);
-            if !uses.is_empty() {
+            let expr_uses = self.expr_uses_of(value);
+            if !uses.is_empty() || !expr_uses.is_empty() {
                 self.emit(Statement {
                     uses,
+                    expr_uses,
                     defs: vec![],
-                    ..Default::default()
                 });
             }
         }
@@ -710,11 +717,12 @@ impl<'a> CfgBuilder<'a> {
                 "expression_case" => {
                     if let Some(value) = child.child_by_field_name("value") {
                         let uses = self.node_uses(value);
-                        if !uses.is_empty() {
+                        let expr_uses = self.expr_uses_of(value);
+                        if !uses.is_empty() || !expr_uses.is_empty() {
                             self.emit(Statement {
                                 uses,
+                                expr_uses,
                                 defs: vec![],
-                                ..Default::default()
                             });
                         }
                     }
@@ -797,11 +805,12 @@ impl<'a> CfgBuilder<'a> {
                         if comm.kind() == "receive_statement" {
                             if let Some(right) = comm.child_by_field_name("right") {
                                 let uses = self.node_uses(right);
-                                if !uses.is_empty() {
+                                let expr_uses = self.expr_uses_of(right);
+                                if !uses.is_empty() || !expr_uses.is_empty() {
                                     self.emit(Statement {
                                         uses,
+                                        expr_uses,
                                         defs: vec![],
-                                        ..Default::default()
                                     });
                                 }
                             }
@@ -814,11 +823,12 @@ impl<'a> CfgBuilder<'a> {
                         } else {
                             // send_statement: channel and value uses.
                             let uses = self.node_uses(comm);
-                            if !uses.is_empty() {
+                            let expr_uses = self.expr_uses_of(comm);
+                            if !uses.is_empty() || !expr_uses.is_empty() {
                                 self.emit(Statement {
                                     uses,
+                                    expr_uses,
                                     defs: vec![],
-                                    ..Default::default()
                                 });
                             }
                         }
@@ -837,17 +847,19 @@ impl<'a> CfgBuilder<'a> {
             self.edge(head, cb);
             self.current = Some(cb);
             let mut uses = Vec::new();
+            let mut expr_uses = Vec::new();
             let mut defs = Vec::new();
             for target in left_targets {
                 let (u, d) = self.assign_target_parts(target, false);
                 uses.extend(u);
+                expr_uses.extend(self.expr_uses_of(target));
                 defs.extend(d);
             }
-            if !uses.is_empty() || !defs.is_empty() {
+            if !uses.is_empty() || !expr_uses.is_empty() || !defs.is_empty() {
                 self.emit(Statement {
                     uses,
+                    expr_uses,
                     defs,
-                    ..Default::default()
                 });
             }
             self.gen_case_body(case);
@@ -990,13 +1002,14 @@ impl<'a> CfgBuilder<'a> {
     /// expressions are not modeled.
     fn gen_var_const(&mut self, node: Node) {
         let mut uses = Vec::new();
+        let mut expr_uses = Vec::new();
         let mut defs = Vec::new();
-        self.collect_specs(node, &mut uses, &mut defs);
-        if !uses.is_empty() || !defs.is_empty() {
+        self.collect_specs(node, &mut uses, &mut expr_uses, &mut defs);
+        if !uses.is_empty() || !expr_uses.is_empty() || !defs.is_empty() {
             self.emit(Statement {
                 uses,
+                expr_uses,
                 defs,
-                ..Default::default()
             });
         }
     }
@@ -1007,6 +1020,7 @@ impl<'a> CfgBuilder<'a> {
         &mut self,
         node: Node,
         uses: &mut Vec<VariableUse>,
+        expr_uses: &mut Vec<ExprUse>,
         defs: &mut Vec<Definition>,
     ) {
         match node.kind() {
@@ -1019,6 +1033,7 @@ impl<'a> CfgBuilder<'a> {
                 }
                 if let Some(value) = node.child_by_field_name("value") {
                     uses.extend(self.node_uses(value));
+                    expr_uses.extend(self.expr_uses_of(value));
                     // `var x = <literal|ident>` / `const x = ...`:
                     // record the summarized RHS for constant
                     // propagation (single-name specs only).
@@ -1032,7 +1047,7 @@ impl<'a> CfgBuilder<'a> {
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_specs(child, uses, defs);
+                    self.collect_specs(child, uses, expr_uses, defs);
                 }
             }
         }
@@ -1072,6 +1087,14 @@ impl<'a> CfgBuilder<'a> {
     fn node_uses(&self, node: Node) -> Vec<VariableUse> {
         let mut out = Vec::new();
         collect_uses(node, self.source, &mut out);
+        out
+    }
+
+    /// Compound expressions read inside an expression subtree — the
+    /// [`ExprUse`] counterpart of [`Self::node_uses`].
+    fn expr_uses_of(&self, node: Node) -> Vec<ExprUse> {
+        let mut out = Vec::new();
+        collect_expr_uses(node, self.source, &mut out);
         out
     }
 }
@@ -1140,6 +1163,34 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_uses(child, source, out);
+    }
+}
+
+/// Collect compound-expression uses from an expression subtree.
+/// Every `binary_expression`/`unary_expression` node that
+/// [`rhs_value`] summarizes to a [`DefValue::Expr`] tree is recorded
+/// at its own position; children are still visited so nested
+/// subexpressions each get their own use. Traversal scope rules
+/// mirror [`collect_uses`]: `func_literal` interiors are a separate
+/// scope.
+fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    match node.kind() {
+        "binary_expression" | "unary_expression" => {
+            if let Some(DefValue::Expr(e @ (Expr::Unary { .. } | Expr::Binary { .. }))) =
+                rhs_value(node, source)
+            {
+                out.push(ExprUse {
+                    expr: e,
+                    pos: pos_of(&node),
+                });
+            }
+        }
+        "func_literal" | "comment" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_expr_uses(child, source, out);
     }
 }
 
@@ -1781,5 +1832,57 @@ mod tests {
         assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
         assert_eq!(by_var.get("c"), Some(&&ConstValue::Int(16)));
         assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
+    }
+
+    /// Compound expressions in read positions (assignment RHS,
+    /// conditions, call arguments, return values) are recorded as
+    /// `ExprUse`s, and `available_expressions` reports per-site
+    /// availability.
+    #[test]
+    fn records_compound_expression_uses() {
+        use strata_core::dataflow::available_expressions;
+
+        let f = parse_str(
+            "package p\n\
+            func f(a, b int) int {\n\
+            \ts := a + b\n\
+            \tif a+b > 0 {\n\
+            \t\tg(a + b)\n\
+            \t}\n\
+            \treturn a * b\n\
+            }\n",
+        );
+        let g = function_graphs(&f).remove(0);
+
+        let add = || Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+        let mul = || Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+
+        let recorded: Vec<&Expr> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.expr_uses.iter().map(|u| &u.expr))
+            .collect();
+        assert_eq!(recorded.iter().filter(|e| ***e == add()).count(), 3);
+        assert!(recorded.iter().any(|e| **e == mul()));
+
+        let results = available_expressions(&g);
+        let uses: Vec<_> = results.iter().flat_map(|b| b.expr_uses.iter()).collect();
+        let add_uses: Vec<_> = uses.iter().filter(|u| u.expr == add()).collect();
+        assert_eq!(add_uses.len(), 3);
+        assert_eq!(
+            add_uses.iter().filter(|u| u.available).count(),
+            2,
+            "condition and call-arg reads should see a + b as available"
+        );
+        assert!(uses.iter().any(|u| u.expr == mul() && !u.available));
     }
 }
