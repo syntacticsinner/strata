@@ -295,6 +295,23 @@ pub struct VariableUse {
     pub pos: SourcePos,
 }
 
+/// A compound expression read at a program point — the use-side
+/// counterpart of the [`Expr`] trees recorded in
+/// [`Definition::value`]. Frontends record these for expression
+/// positions other than definition right-hand sides (conditions,
+/// call arguments, member targets, ...) so `available_expressions`
+/// can report per-use-site availability (roadmap 2.2
+/// expression-use recording).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ExprUse {
+    /// The expression read. Always a `Unary`/`Binary` tree — trivial
+    /// constants and bare variable references are already covered by
+    /// [`VariableUse`].
+    pub expr: Expr,
+    /// Where the use occurs.
+    pub pos: SourcePos,
+}
+
 /// One statement inside a basic block.
 ///
 /// Uses are observed before the statement's definitions take effect,
@@ -303,6 +320,10 @@ pub struct VariableUse {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Statement {
     pub uses: Vec<VariableUse>,
+    /// Compound expressions read by this statement, observed before
+    /// its definitions take effect (same ordering as `uses`).
+    #[serde(default)]
+    pub expr_uses: Vec<ExprUse>,
     pub defs: Vec<Definition>,
 }
 
@@ -993,11 +1014,29 @@ pub struct ExprRecompute {
     pub col: usize,
 }
 
+/// An expression use observed during available-expressions transfer:
+/// whether the expression was already available at that program
+/// point. `available = true` marks a common-subexpression reuse
+/// opportunity; `false` means the expression had to be (re)computed
+/// at the use site on some path.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ExprUseResult {
+    /// The expression read.
+    pub expr: Expr,
+    /// Row of the use (zero-based).
+    pub row: usize,
+    /// Column of the use (zero-based).
+    pub col: usize,
+    /// Whether the expression was available on every path at the use
+    /// point.
+    pub available: bool,
+}
+
 /// Available-expressions results for one basic block: compound
 /// expressions computed on *every* path to block entry/exit (a
 /// must-analysis, the expression-granularity counterpart of
 /// [`available_variables`]).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockAvailableExprs {
     /// Index into `FunctionGraph::blocks`.
     pub block: usize,
@@ -1008,6 +1047,10 @@ pub struct BlockAvailableExprs {
     /// Definitions in this block that recompute an expression already
     /// available at that point, in statement order.
     pub recomputed: Vec<ExprRecompute>,
+    /// Recorded expression uses in this block with their
+    /// availability at each program point, in statement order.
+    #[serde(default)]
+    pub expr_uses: Vec<ExprUseResult>,
 }
 
 /// The compound expression a definition computes, when the frontend
@@ -1042,9 +1085,12 @@ fn expr_reads_var(expr: &Expr, var: &str) -> bool {
     vars.contains(var)
 }
 
-/// Statement-ordered transfer for one block: starting from `in_set`,
-/// each definition kills tracked expressions that read the defined
-/// variable, then contributes its own compound right-hand-side
+/// Statement-ordered transfer for one block: each recorded
+/// [`ExprUse`] is checked against the available set *before* the
+/// statement's definitions apply (uses never modify availability —
+/// reading an expression does not make it available downstream).
+/// Each definition then kills tracked expressions that read the
+/// defined variable and contributes its own compound right-hand-side
 /// expression — unless the expression reads the variable being
 /// defined, in which case the fresh operands make it unavailable
 /// (e.g. `x = x + 1` does not make `x + 1` available). Definitions
@@ -1053,10 +1099,19 @@ fn expr_reads_var(expr: &Expr, var: &str) -> bool {
 fn block_expr_transfer(
     block: &BasicBlock,
     in_set: &BTreeSet<Expr>,
-) -> (BTreeSet<Expr>, Vec<ExprRecompute>) {
+) -> (BTreeSet<Expr>, Vec<ExprRecompute>, Vec<ExprUseResult>) {
     let mut avail = in_set.clone();
     let mut recomputed = Vec::new();
+    let mut uses = Vec::new();
     for stmt in &block.statements {
+        for u in &stmt.expr_uses {
+            uses.push(ExprUseResult {
+                expr: u.expr.clone(),
+                row: u.pos.row,
+                col: u.pos.col,
+                available: avail.contains(&u.expr),
+            });
+        }
         for def in &stmt.defs {
             avail.retain(|e| !expr_reads_var(e, &def.variable));
             if let Some(e) = compound_expr(&def.value) {
@@ -1073,7 +1128,7 @@ fn block_expr_transfer(
             }
         }
     }
-    (avail, recomputed)
+    (avail, recomputed, uses)
 }
 
 /// Run available-expressions analysis over a function CFG.
@@ -1131,7 +1186,7 @@ pub fn available_expressions(func: &FunctionGraph) -> Vec<BlockAvailableExprs> {
                 }
                 inter
             };
-            let (new_out, _) = block_expr_transfer(block, &new_in);
+            let (new_out, _, _) = block_expr_transfer(block, &new_in);
             if new_in != ins[block.id] || new_out != outs[block.id] {
                 ins[block.id] = new_in;
                 outs[block.id] = new_out;
@@ -1140,17 +1195,19 @@ pub fn available_expressions(func: &FunctionGraph) -> Vec<BlockAvailableExprs> {
         }
     }
 
-    // Final pass with converged inputs to collect recomputations.
+    // Final pass with converged inputs to collect recomputations and
+    // per-use-site availability.
     func.blocks
         .iter()
         .map(|b| {
-            let (out, recomputed) = block_expr_transfer(b, &ins[b.id]);
+            let (out, recomputed, expr_uses) = block_expr_transfer(b, &ins[b.id]);
             debug_assert_eq!(out, outs[b.id]);
             BlockAvailableExprs {
                 block: b.id,
                 available_in: ins[b.id].iter().cloned().collect(),
                 available_out: outs[b.id].iter().cloned().collect(),
                 recomputed,
+                expr_uses,
             }
         })
         .collect()
@@ -1342,7 +1399,11 @@ mod tests {
     }
 
     fn stmt(uses: Vec<VariableUse>, defs: Vec<Definition>) -> Statement {
-        Statement { uses, defs }
+        Statement {
+            uses,
+            defs,
+            ..Default::default()
+        }
     }
 
     /// Linear chain: entry defines x, uses x, redefines x, uses x.
@@ -2607,6 +2668,56 @@ mod tests {
         // Second and third defs recompute the already-available expr.
         let rows: Vec<usize> = results[0].recomputed.iter().map(|r| r.row).collect();
         assert_eq!(rows, vec![1, 2]);
+    }
+
+    /// A read-only statement carrying one recorded expression use.
+    fn expr_use_stmt(e: Expr, row: usize) -> Statement {
+        Statement {
+            uses: vec![],
+            defs: vec![],
+            expr_uses: vec![ExprUse {
+                expr: e,
+                pos: pos(row),
+            }],
+        }
+    }
+
+    /// Recorded expression uses report per-site availability: a use
+    /// after the expression became available (and before its operands
+    /// were redefined) is a reuse; a use after a kill is a
+    /// recomputation site.
+    #[test]
+    fn avail_exprs_reports_use_site_availability() {
+        // 0: a = x + y ; use(x + y) ; x = 1 ; use(x + y)
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![expr_def(1, "a", 0, x_plus_y())]),
+                    expr_use_stmt(x_plus_y(), 1),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            2,
+                            Some(DefValue::Const(ConstValue::Int(1))),
+                        )],
+                    ),
+                    expr_use_stmt(x_plus_y(), 3),
+                ],
+                successors: vec![],
+            }],
+        };
+        let results = available_expressions(&func);
+        let uses = &results[0].expr_uses;
+        assert_eq!(uses.len(), 2);
+        assert!(uses[0].available);
+        assert_eq!(uses[0].row, 1);
+        assert!(!uses[1].available);
+        assert_eq!(uses[1].row, 3);
     }
 
     /// Constants, bare variables, and unsummarized defs are ignored.

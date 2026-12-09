@@ -194,7 +194,11 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                     if let Some(pattern) = param.child_by_field_name("pattern") {
                         let defs = b.pattern_defs(pattern);
                         if !defs.is_empty() {
-                            b.emit(Statement { uses: vec![], defs });
+                            b.emit(Statement {
+                                uses: vec![],
+                                defs,
+                                ..Default::default()
+                            });
                         }
                     }
                 }
@@ -203,6 +207,8 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                     b.emit(Statement {
                         uses: vec![],
                         defs: vec![def],
+
+                        expr_uses: Vec::new(),
                     });
                 }
                 _ => {}
@@ -246,7 +252,11 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             if let Some(pattern) = pattern {
                 let defs = b.pattern_defs(pattern);
                 if !defs.is_empty() {
-                    b.emit(Statement { uses: vec![], defs });
+                    b.emit(Statement {
+                        uses: vec![],
+                        defs,
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -394,18 +404,30 @@ impl<'a> CfgBuilder<'a> {
     /// on the success path.
     fn emit_with_try(&mut self, uses: Vec<VariableUse>, defs: Vec<Definition>, has_try: bool) {
         if !has_try {
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
             return;
         }
         if !uses.is_empty() {
-            self.emit(Statement { uses, defs: vec![] });
+            self.emit(Statement {
+                uses,
+                defs: vec![],
+                ..Default::default()
+            });
         }
         if self.current.is_none() {
             return;
         }
         self.try_split();
         if !defs.is_empty() {
-            self.emit(Statement { uses: vec![], defs });
+            self.emit(Statement {
+                uses: vec![],
+                defs,
+                ..Default::default()
+            });
         }
     }
 
@@ -482,7 +504,11 @@ impl<'a> CfgBuilder<'a> {
                 .map(|(name, pos)| self.def(name, *pos))
                 .collect();
             if !defs.is_empty() {
-                self.emit(Statement { uses: vec![], defs });
+                self.emit(Statement {
+                    uses: vec![],
+                    defs,
+                    ..Default::default()
+                });
             }
             return;
         }
@@ -496,6 +522,8 @@ impl<'a> CfgBuilder<'a> {
                 self.emit(Statement {
                     uses: vec![],
                     defs: vec![d],
+
+                    expr_uses: Vec::new(),
                 });
             }
             return;
@@ -520,6 +548,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: vec![],
                 defs: vec![d],
+
+                expr_uses: Vec::new(),
             });
         }
     }
@@ -582,7 +612,11 @@ impl<'a> CfgBuilder<'a> {
             let Some(c) = self.current else { return };
             let Some(alt) = node.child_by_field_name("alternative") else {
                 if !defs.is_empty() {
-                    self.emit(Statement { uses: vec![], defs });
+                    self.emit(Statement {
+                        uses: vec![],
+                        defs,
+                        ..Default::default()
+                    });
                 }
                 return;
             };
@@ -615,7 +649,11 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cont);
         self.current = Some(cont);
         if !defs.is_empty() {
-            self.emit(Statement { uses: vec![], defs });
+            self.emit(Statement {
+                uses: vec![],
+                defs,
+                ..Default::default()
+            });
         }
 
         let else_b = self.new_block();
@@ -687,6 +725,8 @@ impl<'a> CfgBuilder<'a> {
                 self.emit(Statement {
                     uses: read_uses,
                     defs,
+
+                    expr_uses: Vec::new(),
                 });
             }
             return;
@@ -755,6 +795,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: cond_uses,
                 defs: vec![],
+
+                expr_uses: Vec::new(),
             });
             // A `?` in the condition early-returns: the then/else
             // edges leave the success continuation.
@@ -782,6 +824,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: vec![],
                 defs: pat_defs,
+
+                expr_uses: Vec::new(),
             });
         }
         if let Some(cons) = node.child_by_field_name("consequence") {
@@ -801,7 +845,11 @@ impl<'a> CfgBuilder<'a> {
                     "if_expression" => self.gen_if(inner),
                     _ => {
                         let uses = self.uses_of(inner);
-                        self.emit(Statement { uses, defs: vec![] });
+                        self.emit(Statement {
+                            uses,
+                            defs: vec![],
+                            ..Default::default()
+                        });
                     }
                 }
             }
@@ -838,6 +886,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: cond_uses,
                 defs: vec![],
+
+                expr_uses: Vec::new(),
             });
             // A `?` in the condition early-returns: body/exit edges
             // leave the success continuation. `continue` still
@@ -860,6 +910,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: vec![],
                 defs: pat_defs,
+
+                expr_uses: Vec::new(),
             });
         }
         let ctx = LoopCtx {
@@ -937,6 +989,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: iter_uses,
                 defs: vec![],
+
+                expr_uses: Vec::new(),
             });
             if iter.is_some_and(contains_try) {
                 self.try_split()
@@ -957,6 +1011,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: vec![],
                 defs: pat_defs,
+
+                expr_uses: Vec::new(),
             });
         }
         let ctx = LoopCtx {
@@ -996,6 +1052,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: scrut_uses,
                 defs: vec![],
+
+                expr_uses: Vec::new(),
             });
             // A `?` in the scrutinee early-returns: arm edges leave
             // the success continuation.
@@ -1029,7 +1087,11 @@ impl<'a> CfgBuilder<'a> {
                     if let Some(p) = pat_node {
                         let defs = self.pattern_defs(p);
                         if !defs.is_empty() {
-                            self.emit(Statement { uses: vec![], defs });
+                            self.emit(Statement {
+                                uses: vec![],
+                                defs,
+                                ..Default::default()
+                            });
                         }
                     }
                     if let Some(guard) = guard {
@@ -1092,7 +1154,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(pat) = node.child_by_field_name("pattern") {
             let defs = self.pattern_defs(pat);
             if !defs.is_empty() {
-                self.emit(Statement { uses: vec![], defs });
+                self.emit(Statement {
+                    uses: vec![],
+                    defs,
+                    ..Default::default()
+                });
             }
         }
         if let Some(val) = node.child_by_field_name("value") {

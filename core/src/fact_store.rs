@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dataflow::{Expr, ExprRecompute};
+use crate::dataflow::{Expr, ExprRecompute, ExprUseResult};
 use crate::variant::Variant;
 
 /// Certainty category for a derived fact, per the evidence-first
@@ -424,6 +424,9 @@ pub enum Fact {
         /// Definitions in the block that recompute an already-available
         /// expression (common-subexpression candidates).
         recomputed: Vec<ExprRecompute>,
+        /// Recorded expression uses in the block with per-use-site
+        /// availability (roadmap 2.2 expression-use recording).
+        expr_uses: Vec<ExprUseResult>,
         provenance: Provenance,
     },
     /// A call-graph edge: one call site and its resolution.
@@ -1192,6 +1195,7 @@ impl FactStore {
                 available_in,
                 available_out,
                 recomputed,
+                expr_uses,
                 provenance,
             } => (
                 "available_expressions",
@@ -1201,7 +1205,8 @@ impl FactStore {
                     "block": block,
                     "available_in": available_in,
                     "available_out": available_out,
-                    "recomputed": recomputed
+                    "recomputed": recomputed,
+                    "expr_uses": expr_uses
                 })
                 .to_string(),
                 provenance,
@@ -2458,6 +2463,20 @@ impl FactStore {
                             .map_err(|e| format!("recomputed entry is invalid: {e}"))
                     })
                     .collect::<Result<Vec<ExprRecompute>, String>>()?;
+                // `expr_uses` is optional so facts stored before
+                // expression-use recording still parse.
+                let expr_uses = match value.get("expr_uses") {
+                    Some(v) => v
+                        .as_array()
+                        .ok_or("expr_uses is not an array")?
+                        .iter()
+                        .map(|e| {
+                            serde_json::from_value(e.clone())
+                                .map_err(|e| format!("expr_uses entry is invalid: {e}"))
+                        })
+                        .collect::<Result<Vec<ExprUseResult>, String>>()?,
+                    None => Vec::new(),
+                };
                 Ok(Fact::AvailableExpressions {
                     analysis: value["analysis"]
                         .as_str()
@@ -2471,6 +2490,7 @@ impl FactStore {
                     available_in: exprs("available_in")?,
                     available_out: exprs("available_out")?,
                     recomputed,
+                    expr_uses,
                     provenance,
                 })
             }
@@ -3256,9 +3276,15 @@ mod tests {
                 available_in: vec![expr.clone()],
                 available_out: vec![expr.clone()],
                 recomputed: vec![crate::dataflow::ExprRecompute {
-                    expr,
+                    expr: expr.clone(),
                     row: 7,
                     col: 4,
+                }],
+                expr_uses: vec![crate::dataflow::ExprUseResult {
+                    expr,
+                    row: 3,
+                    col: 1,
+                    available: true,
                 }],
                 provenance: provenance.clone(),
             })
@@ -3274,6 +3300,7 @@ mod tests {
                 available_in,
                 available_out,
                 recomputed,
+                expr_uses,
                 provenance: p,
             } => {
                 assert_eq!(analysis, "available-expressions");
@@ -3283,6 +3310,8 @@ mod tests {
                 assert_eq!(available_out.len(), 1);
                 assert_eq!(recomputed.len(), 1);
                 assert_eq!(recomputed[0].row, 7);
+                assert_eq!(expr_uses.len(), 1);
+                assert!(expr_uses[0].available);
                 assert_eq!(p.producer, "available-expressions");
             }
             _ => panic!("expected available_expressions fact"),

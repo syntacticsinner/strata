@@ -136,7 +136,11 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
         for param in params.named_children(&mut cursor) {
             let (uses, defs) = b.param_parts(param);
             if !uses.is_empty() || !defs.is_empty() {
-                b.emit(Statement { uses, defs });
+                b.emit(Statement {
+                    uses,
+                    defs,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -145,7 +149,11 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
     if let Some(ret) = func.child_by_field_name("return_type") {
         let uses = b.uses_of(ret);
         if !uses.is_empty() {
-            b.emit(Statement { uses, defs: vec![] });
+            b.emit(Statement {
+                uses,
+                defs: vec![],
+                ..Default::default()
+            });
         }
     }
 
@@ -176,7 +184,11 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         for param in params.named_children(&mut cursor) {
             let (uses, defs) = b.param_parts(param);
             if !uses.is_empty() || !defs.is_empty() {
-                b.emit(Statement { uses, defs });
+                b.emit(Statement {
+                    uses,
+                    defs,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -189,7 +201,11 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         let uses = b.uses_of(body);
         let defs = b.walrus_defs_of(body);
         if !uses.is_empty() || !defs.is_empty() {
-            b.emit(Statement { uses, defs });
+            b.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
     }
 
@@ -306,7 +322,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             "import_statement" | "import_from_statement" => {
                 let defs = self.import_defs(node);
                 if !defs.is_empty() {
-                    self.emit(Statement { uses: vec![], defs });
+                    self.emit(Statement {
+                        uses: vec![],
+                        defs,
+                        ..Default::default()
+                    });
                 }
             }
             "assert_statement" | "delete_statement" | "exec_statement" | "print_statement" => {
@@ -318,7 +338,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 // an undecorated statement (bodies stay unanalyzed).
                 let uses = self.decorator_uses(node);
                 if !uses.is_empty() {
-                    self.emit(Statement { uses, defs: vec![] });
+                    self.emit(Statement {
+                        uses,
+                        defs: vec![],
+                        ..Default::default()
+                    });
                 }
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -368,13 +392,21 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         if uses.is_empty() && defs.is_empty() {
             return;
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// `x = e`, `x: T = e`, `x += e`, and chained `a = b = e`.
     fn gen_assign(&mut self, node: Node) {
         let (uses, defs) = self.assign_parts(node);
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// Collect uses and definitions for an assignment subtree,
@@ -554,13 +586,19 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         self.emit(Statement {
             uses: iter_uses,
             defs: iter_defs,
+
+            expr_uses: Vec::new(),
         });
 
         self.current = Some(body_b);
         if let Some(left) = node.child_by_field_name("left") {
             let (uses, defs) = self.lhs_parts(left);
             if !uses.is_empty() || !defs.is_empty() {
-                self.emit(Statement { uses, defs });
+                self.emit(Statement {
+                    uses,
+                    defs,
+                    ..Default::default()
+                });
             }
         }
         if let Some(body) = node.child_by_field_name("body") {
@@ -786,7 +824,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         }
 
         if !uses.is_empty() || !defs.is_empty() {
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
         if let Some(body) = node
             .children(&mut node.walk())
@@ -828,7 +870,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             }
         }
         if !uses.is_empty() || !defs.is_empty() {
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
         if let Some(body) = node.child_by_field_name("body") {
             self.gen_seq(body);
@@ -864,7 +910,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 defs.push(self.def(node_text(&name, self.source), pos_of(&name)));
             }
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// Decorator expressions on a `decorated_definition` evaluate at
@@ -901,14 +951,22 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses.extend(self.uses_of(args));
         }
         if !uses.is_empty() || !defs.is_empty() {
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
             for stmt in body.named_children(&mut cursor) {
                 let uses = self.class_stmt_uses(stmt);
                 if !uses.is_empty() {
-                    self.emit(Statement { uses, defs: vec![] });
+                    self.emit(Statement {
+                        uses,
+                        defs: vec![],
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -978,7 +1036,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         if let Some(subject) = node.child_by_field_name("subject") {
             let uses = self.uses_of(subject);
             let defs = self.walrus_defs_of(subject);
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
 
         let join = self.new_block();
@@ -1009,6 +1071,8 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                     self.emit(Statement {
                         uses: p_uses,
                         defs: p_defs,
+
+                        expr_uses: Vec::new(),
                     });
                 }
                 if let Some(guard) = case.child_by_field_name("guard") {
@@ -1174,7 +1238,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         if uses.is_empty() && defs.is_empty() {
             return;
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// Uses and definitions for one function parameter.
