@@ -313,7 +313,8 @@ After the vertical slice works for one project:
 - Content-addressed caching is implemented for `strata dataflow`: `core::cache::ContentCache` stores serialized `(FunctionGraph, Variant)` pairs under an FNV-1a key covering language tag, file name, and source bytes (`--cache <dir>`, atomic temp+rename JSON writes); cached entries skip parse + CFG lowering while analyses still run fresh each invocation so fact provenance is never stale (the file's `has_error` flag is cached and re-warned).
 - Graph indexes now also cover analysis facts: a normalized `function` column (auto-migrated with backfill) is populated for all eight analysis fact types with an `idx_function` index backing `FactStore::facts_for_function`.
 - Content-addressed caching now also covers `strata calls` project graphs: `--cache <dir>` stores the built `CallGraph` under an FNV-1a key over the entry path plus every loader-relevant source file (`ContentCache::tree_key` with per-language project roots and extension filters — crate/module roots for Rust/Go, entry dir for Python/JS, entry dir plus ancestors for C include resolution), so unchanged projects skip parsing entirely while `--db` fact storage still runs fresh each invocation.
-- Finer-grained invalidation and indexes for remaining fact families (symbol names, concept classifications) remain.
+- Normalized `name` (symbol facts) and `concept` (concept_classification/concept_override facts) columns with `idx_name`/`idx_concept` indexes, auto-migrated with backfill and populated on insert/import, backing `FactQuery::name`/`FactQuery::concept` filters exposed via `strata facts --name`/`--concept` (roadmap 2.3).
+- Remaining finer-grained invalidation and indexes for other fact families remain.
 
 ### 2.4 More build systems
 - Add frontends for additional build systems (CMake, Make, etc.)
