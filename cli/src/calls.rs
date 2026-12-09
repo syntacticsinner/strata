@@ -15,8 +15,10 @@
 //! optionally stores them as `call_edge` facts, and supports
 //! `--callers-of` traversal queries.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use strata_core::build::compile_commands;
 use strata_core::cache::ContentCache;
 use strata_core::config::ProjectConfig;
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
@@ -68,6 +70,7 @@ pub const C_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "angle-bracket system includes, #include_next, and preprocessor conditionals are not modeled",
     "receiver/field calls (s.f(), p->f()) and function pointers are unresolved",
     "linkage is not modeled: static functions may resolve across translation units; ambiguous names stay unresolved",
+    "compile-command -D/-U defines are applied per file where a compile_commands.json entry exists",
 ];
 
 /// Assumptions attached to stored C++ call-edge facts.
@@ -79,6 +82,7 @@ pub const CPP_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "angle-bracket system includes, #include_next, and preprocessor conditionals are not modeled",
     "receiver/field calls (s.f(), p->f()), using-directives, ADL, and function pointers are unresolved",
     "linkage is not modeled: static functions may resolve across translation units; ambiguous names stay unresolved",
+    "compile-command -D/-U defines are applied per file where a compile_commands.json entry exists",
 ];
 
 /// Assumptions attached to stored TypeScript call-edge facts.
@@ -147,7 +151,35 @@ pub fn call_graph_cache_key(path: &Path) -> String {
             (vec![root], &["rs"])
         }
     };
-    ContentCache::tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts)
+    let mut key = ContentCache::tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts);
+    // Compile-command defines feed C/C++ edge variants; fingerprint the
+    // databases `find_for_file` could consult so `--cache` entries
+    // invalidate when build flags change.
+    if matches!(ext, "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") {
+        key.push_str(&compile_commands_fingerprint(&roots));
+    }
+    key
+}
+
+/// Fingerprint of every `compile_commands.json` a C/C++ project could
+/// consult: `<dir>/compile_commands.json` and
+/// `<dir>/build/compile_commands.json` under each project root
+/// (mirroring `compile_commands::find_for_file`'s probe locations).
+fn compile_commands_fingerprint(roots: &[PathBuf]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for root in roots {
+        for candidate in [
+            root.join("compile_commands.json"),
+            root.join("build").join("compile_commands.json"),
+        ] {
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                candidate.to_string_lossy().hash(&mut h);
+                bytes.hash(&mut h);
+            }
+        }
+    }
+    format!("|cc={:016x}", h.finish())
 }
 
 /// Roots fingerprinted for a C/C++-style project: the entry directory
@@ -193,9 +225,23 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
     match root.extension().and_then(|e| e.to_str()) {
         Some("py") => PythonProject::load(root).map(|p| p.call_graph()),
         Some("go") => GoProject::load(root).map(|p| p.call_graph()),
-        Some("c") | Some("h") => CProject::load(root).map(|p| p.call_graph()),
+        Some("c") | Some("h") => {
+            let project = CProject::load(root)?;
+            let defines = compile_defines(project.files.keys());
+            Ok(if defines.is_empty() {
+                project.call_graph()
+            } else {
+                project.call_graph_with_defines(&defines)
+            })
+        }
         Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
-            CppProject::load(root).map(|p| p.call_graph())
+            let project = CppProject::load(root)?;
+            let defines = compile_defines(project.files.keys());
+            Ok(if defines.is_empty() {
+                project.call_graph()
+            } else {
+                project.call_graph_with_defines(&defines)
+            })
         }
         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
             JsProject::load(root).map(|p| p.call_graph())
@@ -205,6 +251,21 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
         }
         _ => RustProject::load(root).map(|p| p.call_graph()),
     }
+}
+
+/// Per-file compile-command macro sets for C/C++ call graphs: each
+/// loaded file's `compile_commands.json` entry contributes its
+/// `defined_macros()`; files without an entry (or with an empty define
+/// set, which is variant-equivalent) are absent from the map.
+fn compile_defines<'a>(
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    files
+        .filter_map(|p| {
+            compile_commands::find_for_file(p).map(|(_, e)| (p.clone(), e.defined_macros()))
+        })
+        .filter(|(_, set)| !set.is_empty())
+        .collect()
 }
 
 /// Store every call edge as a `call_edge` fact. Each edge's derived
