@@ -34,6 +34,7 @@ use strata_core::variant::Variant;
 use strata_frontends::c::CFile;
 use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
+use strata_frontends::cpp::CppFile;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
 use strata_frontends::js::JsFile;
@@ -603,6 +604,9 @@ pub(crate) fn semantic_file_and_diagnostics_for(
         Language::C => CFile::parse(abs)
             .ok()
             .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::Cpp => CppFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
         Language::JavaScript => JsFile::parse(abs)
             .ok()
             .map(|f| (f.semantic_model(), f.diagnostics())),
@@ -674,7 +678,7 @@ fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool 
                     .iter()
                     .any(|s| s.kind == SymbolKind::Function && s.name == "main")
         }
-        Language::C => symbols
+        Language::C | Language::Cpp => symbols
             .iter()
             .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         // CommonJS entry-point marker.
@@ -750,8 +754,8 @@ pub fn export_entities(
 ///
 /// Go entities carry the file's `//go:build`/filename variant; Rust
 /// function entities carry their `#[cfg]` variant and file entities the
-/// file-level `#![cfg]` variant; C function entities carry their
-/// preprocessor-conditional variant. File entities in Rust/C and all
+/// file-level `#![cfg]` variant; C and C++ function entities carry their
+/// preprocessor-conditional variant. File entities in Rust/C/C++ and all
 /// Python entities are agnostic (conditional compilation is
 /// per-function there). Only non-agnostic variants are recorded;
 /// absent keys are treated as agnostic at storage time.
@@ -797,6 +801,20 @@ pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
             }
             Language::C => {
                 let Ok(f) = CFile::parse(abs) else {
+                    continue;
+                };
+                let symbols = f.symbols();
+                for_each_function_entity(rel, &symbols, |id, sym| {
+                    if let Some(node) = f.function_node(&sym.range) {
+                        let v = f.variant_for(&node);
+                        if !v.is_agnostic() {
+                            out.insert(id, v);
+                        }
+                    }
+                });
+            }
+            Language::Cpp => {
+                let Ok(f) = CppFile::parse(abs) else {
                     continue;
                 };
                 let symbols = f.symbols();

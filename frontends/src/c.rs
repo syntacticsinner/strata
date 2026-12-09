@@ -321,13 +321,13 @@ impl CFile {
 }
 
 /// Whether a comment is a C doc-style comment (`//` or `/* ... */`).
-fn is_doc_comment(text: &str) -> bool {
+pub(crate) fn is_doc_comment(text: &str) -> bool {
     text.starts_with("//") || text.starts_with("/*")
 }
 
 /// Extract an [`Import`] from a `preproc_include` node: `module` is the
 /// unquoted header path.
-fn c_import(node: &Node, source: &str) -> Import {
+pub(crate) fn c_import(node: &Node, source: &str) -> Import {
     let path = node
         .child_by_field_name("path")
         .map(|n| unquote(node_text(&n, source)))
@@ -352,7 +352,7 @@ pub struct IncludeDirective {
 }
 
 /// Extract an [`IncludeDirective`] from a `preproc_include` node.
-fn c_include_directive(node: &Node, source: &str) -> IncludeDirective {
+pub(crate) fn c_include_directive(node: &Node, source: &str) -> IncludeDirective {
     let raw = node
         .child_by_field_name("path")
         .map(|n| node_text(&n, source))
@@ -366,7 +366,7 @@ fn c_include_directive(node: &Node, source: &str) -> IncludeDirective {
 }
 
 /// Strip surrounding quotes or angle brackets from an include path.
-fn unquote(text: &str) -> String {
+pub(crate) fn unquote(text: &str) -> String {
     text.trim()
         .trim_matches(|c| c == '"' || c == '<' || c == '>')
         .to_string()
@@ -437,7 +437,7 @@ fn c_callee_for(call: &Node, source: &str) -> Option<Callee> {
     }
 }
 
-fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
+pub(crate) fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
@@ -719,7 +719,19 @@ const SPECIFIER_KINDS: &[&str] = &[
 /// children before `declarator`); `func` is the name's own
 /// `function_declarator`, which supplies the `parameters` text.
 fn c_signature(decl: &Node, declarator: &Node, func: &Node, source: &str) -> String {
-    let ret = specifier_prefix(decl, declarator, source);
+    signature_for(decl, declarator, func, source, SPECIFIER_KINDS)
+}
+
+/// [`c_signature`] with an explicit specifier-kind set (see
+/// [`specifier_prefix_with`]).
+pub(crate) fn signature_for(
+    decl: &Node,
+    declarator: &Node,
+    func: &Node,
+    source: &str,
+    kinds: &[&str],
+) -> String {
+    let ret = specifier_prefix_with(decl, declarator, source, kinds);
     let params = func
         .child_by_field_name("parameters")
         .map(|n| normalize_ws(node_text(&n, source)))
@@ -737,7 +749,19 @@ fn c_signature(decl: &Node, declarator: &Node, func: &Node, source: &str) -> Str
 /// variable, whitespace-normalized, e.g. `int`, `static const int`,
 /// `char *`, `int [4]`, or `int (*)(int)` for a function pointer.
 fn c_variable_signature(decl: &Node, declarator: &Node, name: &Node, source: &str) -> String {
-    let spec = specifier_prefix(decl, declarator, source);
+    variable_signature_for(decl, declarator, name, source, SPECIFIER_KINDS)
+}
+
+/// [`c_variable_signature`] with an explicit specifier-kind set (see
+/// [`specifier_prefix_with`]).
+pub(crate) fn variable_signature_for(
+    decl: &Node,
+    declarator: &Node,
+    name: &Node,
+    source: &str,
+    kinds: &[&str],
+) -> String {
+    let spec = specifier_prefix_with(decl, declarator, source, kinds);
     let skeleton = declarator_skeleton(declarator, name, source);
     match (spec.is_empty(), skeleton.is_empty()) {
         (true, true) => String::new(),
@@ -748,16 +772,23 @@ fn c_variable_signature(decl: &Node, declarator: &Node, name: &Node, source: &st
 }
 
 /// Declaration-specifier text preceding `declarator`, joined with
-/// single spaces. Struct/union/enum specifiers contribute only their
-/// tag (`struct Point`), not an inline body.
-fn specifier_prefix(decl: &Node, declarator: &Node, source: &str) -> String {
+/// single spaces. Struct/union/enum/class specifiers contribute only
+/// their tag (`struct Point`), not an inline body. `kinds` selects the
+/// specifier vocabulary — the C frontend passes [`SPECIFIER_KINDS`],
+/// C++ passes its wider set.
+pub(crate) fn specifier_prefix_with(
+    decl: &Node,
+    declarator: &Node,
+    source: &str,
+    kinds: &[&str],
+) -> String {
     let mut parts = Vec::new();
     let mut cursor = decl.walk();
     for child in decl.children(&mut cursor) {
         if child.id() == declarator.id() {
             break;
         }
-        if SPECIFIER_KINDS.contains(&child.kind()) {
+        if kinds.contains(&child.kind()) {
             parts.push(specifier_text(&child, source));
         }
     }
@@ -767,11 +798,12 @@ fn specifier_prefix(decl: &Node, declarator: &Node, source: &str) -> String {
 /// Text for one declaration specifier. Tag specifiers collapse to
 /// `struct|union|enum Name` (or the bare keyword for anonymous tags) so
 /// inline bodies do not leak into signatures.
-fn specifier_text(node: &Node, source: &str) -> String {
+pub(crate) fn specifier_text(node: &Node, source: &str) -> String {
     let keyword = match node.kind() {
         "struct_specifier" => Some("struct"),
         "union_specifier" => Some("union"),
         "enum_specifier" => Some("enum"),
+        "class_specifier" => Some("class"),
         _ => None,
     };
     let Some(keyword) = keyword else {
@@ -787,7 +819,7 @@ fn specifier_text(node: &Node, source: &str) -> String {
 
 /// The declarator node that carries the declared type, skipping
 /// initializers (`int x = 1`) and attributed wrappers.
-fn type_declarator<'a>(node: &Node<'a>) -> Node<'a> {
+pub(crate) fn type_declarator<'a>(node: &Node<'a>) -> Node<'a> {
     match node.kind() {
         "init_declarator" | "attributed_declarator" => node
             .child_by_field_name("declarator")
@@ -799,7 +831,7 @@ fn type_declarator<'a>(node: &Node<'a>) -> Node<'a> {
 
 /// Declarator text with the declared name removed: `*p` -> `*`,
 /// `scores[4]` -> `[4]`, `(*fp)(int)` -> `(*)(int)`.
-fn declarator_skeleton(declarator: &Node, name: &Node, source: &str) -> String {
+pub(crate) fn declarator_skeleton(declarator: &Node, name: &Node, source: &str) -> String {
     let ty = type_declarator(declarator);
     let text = node_text(&ty, source);
     let start = name.start_byte().saturating_sub(ty.start_byte());
@@ -814,7 +846,7 @@ fn declarator_skeleton(declarator: &Node, name: &Node, source: &str) -> String {
 }
 
 /// Collapse all whitespace runs to single spaces for stable comparison.
-fn normalize_ws(text: &str) -> String {
+pub(crate) fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

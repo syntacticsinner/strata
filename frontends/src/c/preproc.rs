@@ -145,6 +145,13 @@ fn atoms(cond: &Cond) -> BTreeSet<String> {
 /// from the preprocessor conditionals enclosing it. Nodes outside any
 /// conditional get the agnostic variant.
 pub fn variant_for(file: &CFile, node: &Node) -> Variant {
+    variant_for_source(&file.source, node)
+}
+
+/// [`variant_for`] over bare source text, shared with the C++
+/// frontend (the preprocessor conditional node kinds are identical in
+/// the tree-sitter-cpp grammar).
+pub fn variant_for_source(source: &str, node: &Node) -> Variant {
     let mut features = BTreeSet::new();
     let mut child = *node;
     let mut current = node.parent();
@@ -154,7 +161,7 @@ pub fn variant_for(file: &CFile, node: &Node) -> Variant {
                 let in_alternative = parent
                     .child_by_field_name("alternative")
                     .is_some_and(|alt| alt.id() == child.id());
-                if let Some(cond) = branch_condition(&parent, in_alternative, &file.source) {
+                if let Some(cond) = branch_condition(&parent, in_alternative, source) {
                     features.extend(atoms(&cond));
                 }
             }
@@ -163,7 +170,7 @@ pub fn variant_for(file: &CFile, node: &Node) -> Variant {
                     .child_by_field_name("alternative")
                     .is_some_and(|alt| alt.id() == child.id());
                 if let Some(cond_node) = parent.child_by_field_name("condition") {
-                    let cond = parse_cond(&cond_node, &file.source);
+                    let cond = parse_cond(&cond_node, source);
                     features.extend(atoms(&if in_alternative { cond.negated() } else { cond }));
                 }
             }
