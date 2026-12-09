@@ -285,6 +285,8 @@ mod tests {
                         pos: SourcePos { row: 0, col: 0 },
                         value: None,
                     }],
+
+                    expr_uses: Vec::new(),
                 }],
                 successors: vec![],
             }],

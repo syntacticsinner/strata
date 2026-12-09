@@ -54,8 +54,8 @@
 use std::collections::HashMap;
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, FunctionGraph, SourcePos,
-    Statement, UnOp, VariableUse,
+    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -134,7 +134,11 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     if let Some(param) = func.child_by_field_name("parameter") {
         let (uses, defs) = b.pattern_parts(param);
         if !uses.is_empty() || !defs.is_empty() {
-            b.emit(Statement { uses, defs });
+            b.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
     }
 
@@ -310,10 +314,7 @@ impl<'a> CfgBuilder<'a> {
             "with_statement" => {
                 // `with (obj) stmt`: object uses, body statements.
                 if let Some(obj) = node.child_by_field_name("object") {
-                    let uses = self.node_uses(obj);
-                    if !uses.is_empty() {
-                        self.emit(Statement { uses, defs: vec![] });
-                    }
+                    self.emit_reads(obj);
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     self.gen_node(body);
@@ -350,11 +351,30 @@ impl<'a> CfgBuilder<'a> {
 
     /// Emit uses of an expression-ish node into the current block.
     fn emit_expr_stmt(&mut self, node: Node) {
+        self.emit_reads(node);
+    }
+
+    /// Emit a read-only statement covering both variable uses and
+    /// compound-expression uses of `node`.
+    fn emit_reads(&mut self, node: Node) {
         let uses = self.node_uses(node);
-        if uses.is_empty() {
+        let expr_uses = self.expr_uses_in(node);
+        if uses.is_empty() && expr_uses.is_empty() {
             return;
         }
-        self.emit(Statement { uses, defs: vec![] });
+        self.emit(Statement {
+            uses,
+            expr_uses,
+            defs: vec![],
+        });
+    }
+
+    /// Compound expressions read inside an expression subtree —
+    /// the [`ExprUse`] counterpart of [`Self::node_uses`].
+    fn expr_uses_in(&self, node: Node) -> Vec<ExprUse> {
+        let mut out = Vec::new();
+        collect_expr_uses(node, self.source, &mut out);
+        out
     }
 
     /// `const`/`let`/`var`/`using` declarations: `variable_declarator`
@@ -367,6 +387,7 @@ impl<'a> CfgBuilder<'a> {
             }
             let mut uses = Vec::new();
             let mut defs = Vec::new();
+            let mut expr_uses = Vec::new();
             if let Some(name) = decl.child_by_field_name("name") {
                 let (u, d) = self.pattern_parts(name);
                 uses.extend(u);
@@ -374,6 +395,7 @@ impl<'a> CfgBuilder<'a> {
             }
             if let Some(value) = decl.child_by_field_name("value") {
                 uses.extend(self.node_uses(value));
+                expr_uses.extend(self.expr_uses_in(value));
                 // `let x = <literal|ident>`: record the summarized RHS
                 // for constant propagation (simple bindings only).
                 if defs.len() == 1
@@ -384,8 +406,12 @@ impl<'a> CfgBuilder<'a> {
                     defs[0].value = rhs_value(value, self.source);
                 }
             }
-            if !uses.is_empty() || !defs.is_empty() {
-                self.emit(Statement { uses, defs });
+            if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+                self.emit(Statement {
+                    uses,
+                    expr_uses,
+                    defs,
+                });
             }
         }
     }
@@ -395,14 +421,17 @@ impl<'a> CfgBuilder<'a> {
         let is_augmented = node.kind() == "augmented_assignment_expression";
         let mut uses = Vec::new();
         let mut defs = Vec::new();
+        let mut expr_uses = Vec::new();
 
         if let Some(right) = node.child_by_field_name("right") {
             uses.extend(self.node_uses(right));
+            expr_uses.extend(self.expr_uses_in(right));
         }
         if let Some(left) = node.child_by_field_name("left") {
             let (u, d) = self.assign_target_parts(left, is_augmented);
             uses.extend(u);
             defs.extend(d);
+            expr_uses.extend(self.expr_uses_in(left));
         }
         // `x = <literal|ident>`: record the summarized RHS for
         // constant propagation (plain identifier targets only).
@@ -416,7 +445,11 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            expr_uses,
+            defs,
+        });
     }
 
     /// `++x` / `x--`: the argument is read and written when it is a
@@ -424,12 +457,18 @@ impl<'a> CfgBuilder<'a> {
     fn gen_update(&mut self, node: Node) {
         let mut uses = Vec::new();
         let mut defs = Vec::new();
+        let mut expr_uses = Vec::new();
         if let Some(arg) = node.child_by_field_name("argument") {
             let (u, d) = self.assign_target_parts(arg, true);
             uses.extend(u);
             defs.extend(d);
+            expr_uses.extend(self.expr_uses_in(arg));
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            expr_uses,
+            defs,
+        });
     }
 
     /// Uses and definitions for an assignment target. Identifiers are
@@ -583,7 +622,11 @@ impl<'a> CfgBuilder<'a> {
         for param in params.named_children(&mut cursor) {
             let (uses, defs) = self.pattern_parts(param);
             if !uses.is_empty() || !defs.is_empty() {
-                self.emit(Statement { uses, defs });
+                self.emit(Statement {
+                    uses,
+                    defs,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -594,10 +637,7 @@ impl<'a> CfgBuilder<'a> {
             return;
         }
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_reads(cond);
         }
         let Some(c) = self.current else { return };
 
@@ -668,10 +708,7 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cond_b);
         self.current = Some(cond_b);
         if let Some(cond) = cond_node {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_reads(cond);
             self.edge(cond_b, body_b);
             self.edge(cond_b, done);
         } else {
@@ -714,10 +751,7 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, eval_b);
         self.current = Some(eval_b);
         if let Some(right) = node.child_by_field_name("right") {
-            let uses = self.node_uses(right);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_reads(right);
         }
         self.edge(eval_b, loop_b);
         self.edge(loop_b, body_b);
@@ -729,7 +763,11 @@ impl<'a> CfgBuilder<'a> {
             // the left side binds each iteration.
             let (uses, defs) = self.for_left_parts(left);
             if !uses.is_empty() || !defs.is_empty() {
-                self.emit(Statement { uses, defs });
+                self.emit(Statement {
+                    uses,
+                    defs,
+                    ..Default::default()
+                });
             }
         }
         self.register_label_targets(done, Some(loop_b));
@@ -783,10 +821,7 @@ impl<'a> CfgBuilder<'a> {
         self.edge(c, cond_b);
         self.current = Some(cond_b);
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_reads(cond);
         }
         self.edge(cond_b, body_b);
         self.edge(cond_b, done);
@@ -833,10 +868,7 @@ impl<'a> CfgBuilder<'a> {
 
         self.current = Some(cond_b);
         if let Some(cond) = node.child_by_field_name("condition") {
-            let uses = self.node_uses(cond);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_reads(cond);
         }
         self.register_label_targets(done, Some(cond_b));
         self.edge(cond_b, body_b);
@@ -857,10 +889,7 @@ impl<'a> CfgBuilder<'a> {
         self.current = Some(head);
 
         if let Some(value) = node.child_by_field_name("value") {
-            let uses = self.node_uses(value);
-            if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
-            }
+            self.emit_reads(value);
         }
 
         // Case value expressions are evaluated in the head block.
@@ -871,10 +900,7 @@ impl<'a> CfgBuilder<'a> {
                 match child.kind() {
                     "switch_case" => {
                         if let Some(value) = child.child_by_field_name("value") {
-                            let uses = self.node_uses(value);
-                            if !uses.is_empty() {
-                                self.emit(Statement { uses, defs: vec![] });
-                            }
+                            self.emit_reads(value);
                         }
                         cases.push(child);
                     }
@@ -943,7 +969,11 @@ impl<'a> CfgBuilder<'a> {
             if let Some(param) = h.child_by_field_name("parameter") {
                 let (uses, defs) = self.pattern_parts(param);
                 if !uses.is_empty() || !defs.is_empty() {
-                    self.emit(Statement { uses, defs });
+                    self.emit(Statement {
+                        uses,
+                        defs,
+                        ..Default::default()
+                    });
                 }
             }
             if let Some(hbody) = h.child_by_field_name("body") {
@@ -1050,6 +1080,7 @@ impl<'a> CfgBuilder<'a> {
     fn gen_class_decl(&mut self, node: Node) {
         let mut uses = Vec::new();
         let mut defs = Vec::new();
+        let mut expr_uses = Vec::new();
         if let Some(name) = node.child_by_field_name("name") {
             defs.push(self.def(node_text(&name, self.source), pos_of(&name)));
         }
@@ -1060,10 +1091,15 @@ impl<'a> CfgBuilder<'a> {
         for child in node.named_children(&mut cursor) {
             if child.kind() == "class_heritage" {
                 uses.extend(self.node_uses(child));
+                expr_uses.extend(self.expr_uses_in(child));
             }
         }
-        if !uses.is_empty() || !defs.is_empty() {
-            self.emit(Statement { uses, defs });
+        if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+            self.emit(Statement {
+                uses,
+                expr_uses,
+                defs,
+            });
         }
     }
 
@@ -1077,6 +1113,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: vec![],
                 defs: vec![def],
+
+                expr_uses: Vec::new(),
             });
         }
     }
@@ -1135,6 +1173,63 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_uses(child, source, out);
+    }
+}
+
+/// Collect compound-expression uses from an expression subtree.
+/// Every `binary_expression`/`unary_expression` node that
+/// [`rhs_value`] summarizes to a [`DefValue::Expr`] tree is recorded
+/// at its own position; children are still visited so nested
+/// subexpressions (`a + (b * c)`) each get their own use. Traversal
+/// scope rules mirror [`collect_uses`]: TypeScript wrappers are
+/// transparent, nested function/class bodies and type positions are
+/// skipped.
+fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    match node.kind() {
+        "binary_expression" | "unary_expression" => {
+            if let Some(DefValue::Expr(
+                e @ (Expr::Unary { .. } | Expr::Binary { .. }),
+            )) = rhs_value(node, source)
+            {
+                out.push(ExprUse {
+                    expr: e,
+                    pos: pos_of(&node),
+                });
+            }
+        }
+        // TypeScript wrappers contribute the uses of their value
+        // expression only; the type side is erased.
+        "non_null_expression" | "as_expression" | "satisfies_expression"
+        | "type_assertion" | "instantiation_expression" => {
+            if let Some(inner) = ts_value_child(node) {
+                collect_expr_uses(inner, source, out);
+            }
+            return;
+        }
+        // Nested scopes: function bodies and class bodies are analyzed
+        // as separate graphs; heritage is handled by gen_class_decl.
+        k if is_function_like(k) => return,
+        "class_body"
+        | "class_static_block"
+        | "method_definition"
+        | "field_definition"
+        | "public_field_definition"
+        // TypeScript type positions never produce value uses.
+        | "type_annotation"
+        | "type_arguments"
+        | "type_parameters"
+        | "implements_clause"
+        | "extends_type_clause"
+        | "type_predicate_annotation"
+        | "asserts_annotation"
+        | "interface_body"
+        | "enum_body"
+        | "comment" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_expr_uses(child, source, out);
     }
 }
 
@@ -1692,5 +1787,62 @@ mod tests {
         assert_eq!(by_var["y"], &ConstValue::Int(5));
         assert_eq!(by_var["n"], &ConstValue::Int(-3));
         assert_eq!(by_var["z"], &ConstValue::Int(6));
+    }
+
+    /// Compound expressions in read positions (declaration RHS,
+    /// conditions, call arguments, return values) are recorded as
+    /// `ExprUse`s, and `available_expressions` reports per-site
+    /// availability: the first computation of `a + b` is not
+    /// available, later reads are.
+    #[test]
+    fn records_compound_expression_uses() {
+        use strata_core::dataflow::{available_expressions, BinOp, Expr};
+
+        let f = parse_str(
+            "function f(a, b) {\n\
+            \tlet s = a + b;\n\
+            \tif (a + b > 0) { g(a + b); }\n\
+            \treturn h(a * b);\n\
+            }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let add = || Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+        let mul = || Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var("a".into())),
+            rhs: Box::new(Expr::Var("b".into())),
+        };
+
+        // Raw CFG: `a + b` is recorded at the declaration RHS, inside
+        // the `>` condition, and as the `g(...)` argument; `a * b`
+        // at the `h(...)` argument.
+        let recorded: Vec<&Expr> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.expr_uses.iter().map(|u| &u.expr))
+            .collect();
+        assert_eq!(recorded.iter().filter(|e| ***e == add()).count(), 3);
+        assert!(recorded.iter().any(|e| **e == mul()));
+
+        // Analysis: the declaration RHS computes `a + b` (not yet
+        // available there); the condition and call-argument reads
+        // reuse it; `a * b` is never available.
+        let results = available_expressions(g);
+        let uses: Vec<_> = results.iter().flat_map(|b| b.expr_uses.iter()).collect();
+        let add_uses: Vec<_> = uses.iter().filter(|u| u.expr == add()).collect();
+        assert_eq!(add_uses.len(), 3);
+        assert_eq!(
+            add_uses.iter().filter(|u| u.available).count(),
+            2,
+            "condition and call-arg reads should see a + b as available"
+        );
+        assert!(uses.iter().any(|u| u.expr == mul() && !u.available));
     }
 }

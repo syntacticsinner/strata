@@ -1915,6 +1915,7 @@ fn main() -> ExitCode {
                             !b.available_in.is_empty()
                                 || !b.available_out.is_empty()
                                 || !b.recomputed.is_empty()
+                                || !b.expr_uses.is_empty()
                         })
                         .collect();
                     if avail_blocks.is_empty() {
@@ -1948,6 +1949,19 @@ fn main() -> ExitCode {
                             for r in &b.recomputed {
                                 println!("    recomputed '{}' at {}:{}", r.expr, r.row + 1, r.col);
                             }
+                            for u in &b.expr_uses {
+                                println!(
+                                    "    expr-use '{}' at {}:{} {}",
+                                    u.expr,
+                                    u.row + 1,
+                                    u.col,
+                                    if u.available {
+                                        "(available)"
+                                    } else {
+                                        "(not available)"
+                                    }
+                                );
+                            }
                         }
                         if let Some(s) = &store {
                             let fact = Fact::AvailableExpressions {
@@ -1957,6 +1971,7 @@ fn main() -> ExitCode {
                                 available_in: b.available_in.clone(),
                                 available_out: b.available_out.clone(),
                                 recomputed: b.recomputed.clone(),
+                                expr_uses: b.expr_uses.clone(),
                                 provenance: provenance.clone(),
                             };
                             if let Some(fact_variant) = &stored_variant {

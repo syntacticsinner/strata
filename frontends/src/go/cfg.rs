@@ -289,7 +289,11 @@ impl<'a> CfgBuilder<'a> {
             "inc_statement" | "dec_statement" => self.gen_inc_dec(node),
             "send_statement" => {
                 let uses = self.node_uses(node);
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit(Statement {
+                    uses,
+                    defs: vec![],
+                    ..Default::default()
+                });
             }
             "expression_statement" => self.emit_expr_stmt(node),
             "receive_statement" => self.gen_receive(node),
@@ -320,7 +324,11 @@ impl<'a> CfgBuilder<'a> {
         if uses.is_empty() {
             return;
         }
-        self.emit(Statement { uses, defs: vec![] });
+        self.emit(Statement {
+            uses,
+            defs: vec![],
+            ..Default::default()
+        });
     }
 
     /// `x := e`, `x = e`, `x op= e` over `expression_list` sides.
@@ -360,7 +368,11 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// Uses and definitions for one assignment target. Identifiers are
@@ -406,7 +418,11 @@ impl<'a> CfgBuilder<'a> {
                 defs.extend(d);
             }
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// `i++` / `i--`: the operand is read and written when it is a
@@ -428,7 +444,11 @@ impl<'a> CfgBuilder<'a> {
                 uses.extend(self.node_uses(child));
             }
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// `if [init]; cond { } [else { } | else if ...]`.
@@ -447,7 +467,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(cond) = node.child_by_field_name("condition") {
             let uses = self.node_uses(cond);
             if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit(Statement {
+                    uses,
+                    defs: vec![],
+                    ..Default::default()
+                });
             }
         }
         let Some(c) = self.current else { return };
@@ -552,7 +576,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(cond) = cond {
             let uses = self.node_uses(cond);
             if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit(Statement {
+                    uses,
+                    defs: vec![],
+                    ..Default::default()
+                });
             }
             self.edge(cond_b, body_b);
             self.edge(cond_b, done);
@@ -599,7 +627,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(right) = right {
             let uses = self.node_uses(right);
             if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit(Statement {
+                    uses,
+                    defs: vec![],
+                    ..Default::default()
+                });
             }
         }
         self.edge(eval_b, loop_b);
@@ -616,7 +648,11 @@ impl<'a> CfgBuilder<'a> {
                 uses.extend(u);
                 defs.extend(d);
             }
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
         self.register_label_targets(done, Some(loop_b));
         self.break_stack.push(BreakCtx { target: done });
@@ -657,7 +693,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(value) = node.child_by_field_name("value") {
             let uses = self.node_uses(value);
             if !uses.is_empty() {
-                self.emit(Statement { uses, defs: vec![] });
+                self.emit(Statement {
+                    uses,
+                    defs: vec![],
+                    ..Default::default()
+                });
             }
         }
 
@@ -671,7 +711,11 @@ impl<'a> CfgBuilder<'a> {
                     if let Some(value) = child.child_by_field_name("value") {
                         let uses = self.node_uses(value);
                         if !uses.is_empty() {
-                            self.emit(Statement { uses, defs: vec![] });
+                            self.emit(Statement {
+                                uses,
+                                defs: vec![],
+                                ..Default::default()
+                            });
                         }
                     }
                     cases.push(child);
@@ -704,7 +748,11 @@ impl<'a> CfgBuilder<'a> {
                     for target in alias.named_children(&mut ac) {
                         let (u, d) = self.assign_target_parts(target, false);
                         if !u.is_empty() || !d.is_empty() {
-                            self.emit(Statement { uses: u, defs: d });
+                            self.emit(Statement {
+                                uses: u,
+                                defs: d,
+                                ..Default::default()
+                            });
                         }
                     }
                 }
@@ -750,7 +798,11 @@ impl<'a> CfgBuilder<'a> {
                             if let Some(right) = comm.child_by_field_name("right") {
                                 let uses = self.node_uses(right);
                                 if !uses.is_empty() {
-                                    self.emit(Statement { uses, defs: vec![] });
+                                    self.emit(Statement {
+                                        uses,
+                                        defs: vec![],
+                                        ..Default::default()
+                                    });
                                 }
                             }
                             if let Some(left) = comm.child_by_field_name("left") {
@@ -763,7 +815,11 @@ impl<'a> CfgBuilder<'a> {
                             // send_statement: channel and value uses.
                             let uses = self.node_uses(comm);
                             if !uses.is_empty() {
-                                self.emit(Statement { uses, defs: vec![] });
+                                self.emit(Statement {
+                                    uses,
+                                    defs: vec![],
+                                    ..Default::default()
+                                });
                             }
                         }
                     }
@@ -788,7 +844,11 @@ impl<'a> CfgBuilder<'a> {
                 defs.extend(d);
             }
             if !uses.is_empty() || !defs.is_empty() {
-                self.emit(Statement { uses, defs });
+                self.emit(Statement {
+                    uses,
+                    defs,
+                    ..Default::default()
+                });
             }
             self.gen_case_body(case);
             if let Some(t) = self.current.take() {
@@ -933,7 +993,11 @@ impl<'a> CfgBuilder<'a> {
         let mut defs = Vec::new();
         self.collect_specs(node, &mut uses, &mut defs);
         if !uses.is_empty() || !defs.is_empty() {
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
     }
 
@@ -992,7 +1056,11 @@ impl<'a> CfgBuilder<'a> {
                 defs.push(self.def(node_text(&name, self.source), pos_of(&name)));
             }
             if !defs.is_empty() {
-                self.emit(Statement { uses: vec![], defs });
+                self.emit(Statement {
+                    uses: vec![],
+                    defs,
+                    ..Default::default()
+                });
             }
         }
     }

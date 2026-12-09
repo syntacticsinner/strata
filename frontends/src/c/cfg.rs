@@ -403,6 +403,8 @@ impl<'a> CfgBuilder<'a> {
                     self.emit(Statement {
                         uses: pre,
                         defs: Vec::new(),
+
+                        expr_uses: Vec::new(),
                     });
                 }
                 self.gen_value(right);
@@ -410,6 +412,8 @@ impl<'a> CfgBuilder<'a> {
                     self.emit(Statement {
                         uses: post,
                         defs: t_defs,
+
+                        expr_uses: Vec::new(),
                     });
                 }
                 return;
@@ -435,7 +439,11 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// `++x` / `x--`: the argument is read and written when it is a
@@ -446,7 +454,11 @@ impl<'a> CfgBuilder<'a> {
         };
         let (uses, defs) = self.assign_target_parts(arg, true);
         if !uses.is_empty() || !defs.is_empty() {
-            self.emit(Statement { uses, defs });
+            self.emit(Statement {
+                uses,
+                defs,
+                ..Default::default()
+            });
         }
     }
 
@@ -499,7 +511,11 @@ impl<'a> CfgBuilder<'a> {
         if uses.is_empty() && defs.is_empty() {
             return;
         }
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// Generate a condition expression as real control flow: `&&`,
@@ -976,6 +992,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: size_uses,
                 defs: vec![],
+
+                expr_uses: Vec::new(),
             });
         }
 
@@ -993,6 +1011,8 @@ impl<'a> CfgBuilder<'a> {
                     self.emit(Statement {
                         uses: Vec::new(),
                         defs: vec![def],
+
+                        expr_uses: Vec::new(),
                     });
                     return;
                 }
@@ -1013,7 +1033,11 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         defs.push(def);
-        self.emit(Statement { uses, defs });
+        self.emit(Statement {
+            uses,
+            defs,
+            ..Default::default()
+        });
     }
 
     /// Definitions for one `parameter_list`: every declarator's name is
@@ -1041,6 +1065,8 @@ impl<'a> CfgBuilder<'a> {
             self.emit(Statement {
                 uses: vec![],
                 defs: vec![def],
+
+                expr_uses: Vec::new(),
             });
         }
     }
