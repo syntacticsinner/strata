@@ -641,6 +641,12 @@ fn main() -> ExitCode {
                     for (name, value) in &model.variables {
                         println!("  var {name} = {value}");
                     }
+                    if !model.cache_variables.is_empty() {
+                        println!("{} cache variables", model.cache_variables.len());
+                        for (name, value) in &model.cache_variables {
+                            println!("  cache {name} = {value}");
+                        }
+                    }
                     if !model.includes.is_empty() {
                         println!("{} includes", model.includes.len());
                         for i in &model.includes {
