@@ -78,8 +78,8 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Likelihood:** Certain — closures are pervasive
 - **Confidence:** High — every sampled finding confirmed as capture-related
 - **Type:** Observed gap (analyzer limitation, not a code defect)
-- **Recommended action:** Record closure-capture uses in the CFG lowering (treat captured outer defs as used at closure creation, or thread closure bodies into the parent's use set); alternatively document as a known limitation and filter `_`-prefixed/`self`/import names in reporting
-- **Status:** Open
+- **Recommended action:** Record closure-capture uses in the CFG lowering (treat captured outer defs as used at closure creation, or thread closure bodies into the parent's use set). Rust slice done: `rust::cfg::collect_uses` emits a deferred context's free variables as uses of the enclosing function; extend to Python/Go/C/JS/TS lowerings.
+- **Status:** In progress (Rust resolved; other CFG lowerings open)
 
 ### Finding 3 — Import bindings reported as unused/dead
 
@@ -131,7 +131,7 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 
 ## Summary
 
-**Overall assessment:** The codebase is healthy — zero compiler warnings, zero clippy lints, all tests pass, and Strata parses its own source with no diagnostics. Self-analysis found **one real bug** (the `use super::*` call-graph panic, now fixed with a regression test) and confirmed that the data-flow analyses were too noisy on idiomatic Rust to surface real defects without triage. The first noise-reduction pass is now in place: intentional `_`/`self` names, Rust variant/constant patterns, and empty structural unreachable blocks no longer produce findings; closure-capture and import/path-use gaps remain.
+**Overall assessment:** The codebase is healthy — zero compiler warnings, zero clippy lints, all tests pass, and Strata parses its own source with no diagnostics. Self-analysis found **one real bug** (the `use super::*` call-graph panic, now fixed with a regression test) and confirmed that the data-flow analyses were too noisy on idiomatic Rust to surface real defects without triage. The noise-reduction passes are now in place: intentional `_`/`self` names, Rust variant/constant patterns, and empty structural unreachable blocks no longer produce findings, and Rust closure/async captures are recorded as uses of the enclosing function; import/path-use recording and the non-Rust closure lowerings remain.
 
 **Key themes:**
 
@@ -156,7 +156,7 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 
 **Short-term actions (medium priority):**
 
-- [ ] Fix closure-capture use recording in CFG lowerings (Finding 2)
+- [ ] Extend closure-capture use recording to the Python/Go/C/JS/TS CFG lowerings (Finding 2; Rust done)
 - [ ] Record import/path-head/trait uses (Finding 3)
 - [x] Exempt `_`-prefixed names, `self`, and variant patterns; suppress empty structural unreachable blocks (Findings 4–5)
 - [x] Add `use super::*` call-graph coverage via `callgraph::tests::resolves_super_glob_imports` (temp crate; avoids perturbing the pinned vertical-slice fixture)
