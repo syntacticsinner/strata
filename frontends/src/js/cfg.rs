@@ -30,17 +30,20 @@
 //!   patterns) and arrow single-parameter shorthand are entry-block
 //!   definitions
 //! - Nested function-likes lower to their own `FunctionGraph`s; a
-//!   nested declaration binds only its name in the enclosing scope
+//!   nested declaration binds only its name in the enclosing scope,
+//!   and the nested body's free variables are capture uses of the
+//!   enclosing function
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
 //! - Nested function-likes are analyzed as separate graphs; captured
-//!   (free) variables are uses without definitions in those graphs,
+//!   (free) variables are recorded as uses of the enclosing function,
 //!   and closures' value flow back to the enclosing scope is not
 //!   modeled
 //! - `class` declarations/expressions bind the class name and model
-//!   `extends` heritage uses; method bodies are separate graphs and
-//!   field initializers/`static` blocks are not modeled
+//!   `extends` heritage uses; method bodies are separate graphs whose
+//!   free variables are capture uses, field initializers contribute
+//!   value uses, and `static` blocks are not modeled
 //! - `try`/`catch` is approximated at block granularity: the catch
 //!   body is reachable from the try body's exit (and finalizer), not
 //!   from every statement that might throw
@@ -60,11 +63,11 @@
 //! - Variable identity is by name only (see `core::dataflow`);
 //!   `var` hoisting and TDZ are not modeled
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition, Expr, ExprUse,
-    FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition,
+    Expr, ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -74,8 +77,8 @@ use super::{function_name, is_function_like, node_text, JsFile};
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const JS_CFG_ASSUMPTIONS: &[&str] = &[
-    "nested function-likes are analyzed as separate graphs; captured variables are uses without definitions",
-    "class field initializers and static blocks are not modeled; extends heritage is a use",
+    "nested function-likes are analyzed as separate graphs; their free variables are recorded as capture uses of the enclosing function, and closures' value flow back to the enclosing scope is not modeled",
+    "class field initializers contribute value uses (bindings are not modeled) and static blocks are not modeled; extends heritage is a use",
     "try/catch is approximated: the catch body is reachable from the try body's exit, not every throwing statement",
     "switch case values are evaluated in the head block; every case body is reachable and clauses fall through in source order",
     "logical operators and ternaries are not short-circuit modeled except identifier-target ternary bindings (x = c ? a : b), which lower to branches with per-arm DefValues; all other operand uses are straight-line",
@@ -1262,13 +1265,32 @@ impl<'a> CfgBuilder<'a> {
             defs.push(self.def(node_text(&name, self.source), pos_of(&name)));
         }
         // `class_heritage` (`extends expr`) is a direct child of the
-        // class node; `class_body` (methods — separate graphs) and
-        // field initializers are skipped.
+        // class node; `class_body` holds methods (separate graphs —
+        // their free variables are capture uses of the enclosing
+        // function) and field initializers (their value expressions
+        // are uses; bindings are not modeled). Static blocks stay
+        // unmodeled.
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "class_heritage" {
                 uses.extend(self.node_uses(child));
                 expr_uses.extend(self.expr_uses_in(child));
+            } else if child.kind() == "class_body" {
+                let mut body_cursor = child.walk();
+                for member in child.named_children(&mut body_cursor) {
+                    match member.kind() {
+                        k if is_function_like(k) => {
+                            uses.extend(fn_capture_uses(member, self.source));
+                        }
+                        "field_definition" | "public_field_definition" => {
+                            if let Some(value) = member.child_by_field_name("value") {
+                                uses.extend(self.node_uses(value));
+                                expr_uses.extend(self.expr_uses_in(value));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
@@ -1283,18 +1305,30 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Nested `function`/`function*` declaration inside a body: binds
-    /// only its name; the body is analyzed as its own graph.
+    /// only its name; the body is analyzed as its own graph. Free
+    /// variables of the body are capture uses of the enclosing
+    /// function.
     fn gen_nested_function_decl(&mut self, node: Node) {
+        let mut uses = if is_function_like(node.kind()) {
+            fn_capture_uses(node, self.source)
+        } else {
+            Vec::new()
+        };
         if let Some(name) = node.child_by_field_name("name") {
             let name = node_text(&name, self.source).to_string();
             let pos = pos_of(&node);
             let def = self.def(&name, pos);
             self.emit(Statement {
-                uses: vec![],
+                uses: std::mem::take(&mut uses),
                 defs: vec![def],
 
                 expr_uses: Vec::new(),
 
+                ..Default::default()
+            });
+        } else if !uses.is_empty() {
+            self.emit(Statement {
+                uses,
                 ..Default::default()
             });
         }
@@ -1309,6 +1343,24 @@ impl<'a> CfgBuilder<'a> {
         collect_uses(node, self.source, &mut out);
         out
     }
+}
+
+/// Variables a nested function-like reads from enclosing scopes:
+/// uses in its own graph with no reaching definition inside it
+/// (parameters and locals are local to the nested function). Mirrors
+/// the Rust closure-capture rule in `rust::cfg`.
+fn fn_capture_uses(func: Node, source: &str) -> Vec<VariableUse> {
+    let graph = build_function(source, func);
+    let mut seen = HashSet::new();
+    reaching_definitions(&graph)
+        .into_iter()
+        .filter(|r| r.reaching.is_empty())
+        .filter(|r| seen.insert(r.variable.clone()))
+        .map(|r| VariableUse {
+            variable: r.variable,
+            pos: r.use_pos,
+        })
+        .collect()
 }
 
 /// Collect variable-use positions from an expression subtree.
@@ -1332,7 +1384,12 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
         }
         // Nested scopes: function bodies and class bodies are analyzed
         // as separate graphs; heritage is handled by gen_class_decl.
-        k if is_function_like(k) => return,
+        // A nested function-like's free variables are capture uses of
+        // the enclosing function.
+        k if is_function_like(k) => {
+            out.extend(fn_capture_uses(node, source));
+            return;
+        }
         "class_body"
         | "class_static_block"
         | "method_definition"
@@ -1909,12 +1966,52 @@ mod tests {
         assert!(graphs.iter().any(|g| g.name == "arrow"));
         let outer = graph_for(&graphs, "outer");
         let uses = all_uses(outer);
-        // `h`/`i` inside nested functions are not uses of outer.
-        assert!(!uses.contains(&"h"));
-        assert!(!uses.contains(&"i"));
+        // `h`/`i` are free variables of the nested functions: capture
+        // uses of outer.
+        assert!(uses.contains(&"h"));
+        assert!(uses.contains(&"i"));
         assert!(uses.contains(&"inner"));
         // `inner` declaration binds a def in outer.
         assert!(all_defs(outer).contains(&"inner"));
+    }
+
+    #[test]
+    fn nested_function_captures_mark_outer_vars_used() {
+        let f = parse_str(
+            "function outer() {\n\
+             \tconst x = 1;\n\
+             \tconst g = () => x + y;\n\
+             \treturn g;\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let outer = graph_for(&graphs, "outer");
+        let uses = all_uses(outer);
+        // `x`/`y` are free variables of the arrow: capture uses of
+        // outer, so `x`'s definition is not dead.
+        assert!(uses.contains(&"x"), "uses: {uses:?}");
+        assert!(uses.contains(&"y"), "uses: {uses:?}");
+        assert!(dead_stores(outer).is_empty());
+    }
+
+    #[test]
+    fn class_method_and_field_captures() {
+        let f = parse_str(
+            "function outer() {\n\
+             \tconst x = 1;\n\
+             \tconst z = 2;\n\
+             \tclass C {\n\
+             \t\tm() { return x; }\n\
+             \t\tfield = z;\n\
+             \t}\n\
+             \treturn C;\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let outer = graph_for(&graphs, "outer");
+        let uses = all_uses(outer);
+        assert!(uses.contains(&"x"), "method capture missing: {uses:?}");
+        assert!(uses.contains(&"z"), "field init use missing: {uses:?}");
     }
 
     #[test]

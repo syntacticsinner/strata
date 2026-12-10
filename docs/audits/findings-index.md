@@ -26,8 +26,8 @@ This index provides a centralized view of all audit findings, their status, and 
 | DOC-007 | Documentation alignment with codebase is good (accurate implementation status) | docs/ | Positive observation | N/A | Certain | N/A | Maintain accuracy as development continues |
 | DOC-008 | Decision records follow consistent format (professional structure) | docs/decisions/ | Positive observation | N/A | Certain | N/A | Continue using this format |
 | AUDIT-SELF-001 | `strata calls` panicked on `use super::*`/`crate::*`/`self::*` glob imports — `resolve_single` indexed empty `segments` | frontends/src/project.rs, frontends/src/callgraph.rs | Observed defect | High | Very high | Resolved | Fixed in working tree; add `use super::*` fixture coverage for `call_graph` |
-| AUDIT-SELF-002 | Closure captures invisible to data-flow analyses — captured vars flagged unused/dead-store across all six CFG lowerings | frontends/*/cfg.rs, core::dataflow | Observed gap | Medium | Certain | In progress | Rust closure/async captures now recorded as enclosing uses; extend to Python/Go/C/JS/TS lowerings |
-| AUDIT-SELF-003 | Import bindings reported unused — path-head and trait-method uses not recorded | frontends/src/rust/cfg.rs | Observed gap | Medium | Certain | In progress | Rust path heads (`a` in `a::b`) now count as uses; trait-method/type-position uses remain |
+| AUDIT-SELF-002 | Closure captures invisible to data-flow analyses — captured vars flagged unused/dead-store across all six CFG lowerings | frontends/*/cfg.rs, core::dataflow | Observed gap | Medium | Certain | Resolved | All six CFG lowerings emit nested function-likes' free vars as capture uses (Python/JS/TS/C added; Rust/Go pre-existing) |
+| AUDIT-SELF-003 | Import bindings reported unused — path-head, trait-method, and type-position uses not recorded | frontends/src/rust/cfg.rs | Observed gap | Medium | Certain | Resolved | Path heads, type ascriptions/signatures, and TRAIT_ITEMS heuristic for `recv.m()`/`Path::m()` (incl. macro token trees) now count as uses; self-analysis reports 0 unused vars on previously flagged files |
 | AUDIT-SELF-004 | `_`-prefixed names, `self` receivers, and `None`/`Some` pattern bindings flagged as unused | core::dataflow, CFG lowerings | Observed gap | Medium | Certain | Resolved | Done: intentional `_`/`self` names exempted; Rust uppercase pattern identifiers treated as variant/constant patterns |
 | AUDIT-SELF-005 | `unreachable-blocks` false positives on `loop { ... return }` constructs — phantom join blocks | CFG lowerings, core parsers | Observed gap | Low | Certain | Resolved | Done: `unreachable_blocks` reports only non-empty unreachable blocks |
 | AUDIT-SELF-006 | Clean baseline: build/clippy/test green, zero parse diagnostics self-scan, call graphs build on all crate roots | workspace | Positive observation | N/A | Certain | N/A | Re-run after use-recording fixes |
@@ -122,4 +122,4 @@ Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 i
 
 ## Last updated
 
-2026-12-09
+2026-12-10
