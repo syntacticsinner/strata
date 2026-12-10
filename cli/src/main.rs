@@ -547,6 +547,9 @@ fn main() -> ExitCode {
                         if let Some(p) = &d.package {
                             suffix.push_str(&format!(" (package {p})"));
                         }
+                        if let Some(r) = &d.registry {
+                            suffix.push_str(&format!(" (registry {r})"));
+                        }
                         if let Some(p) = &d.patch {
                             suffix.push_str(&format!(" (patch -> {})", source_desc(&p.source)));
                             match d.patch_version_compatible {
