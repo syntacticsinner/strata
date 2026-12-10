@@ -110,7 +110,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         .map(|(n, _)| node_text(n, source).to_string())
         .unwrap_or_else(|| "<anonymous>".to_string());
     let func_declarator = named.and_then(|(n, _)| function_declarator_for(&n));
-    build_function_inner(source, func, name, func_declarator)
+    build_function_inner(source, func, name, func_declarator, false)
 }
 
 #[cfg(test)]

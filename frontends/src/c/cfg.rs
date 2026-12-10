@@ -84,8 +84,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition, Expr, ExprUse,
-    FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition,
+    Expr, ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -176,6 +176,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         func,
         name,
         name_node.and_then(|n| function_declarator_for(&n)),
+        true,
     )
 }
 
@@ -192,8 +193,12 @@ pub(crate) fn build_function_inner(
     func: Node,
     name: String,
     func_declarator: Option<Node>,
+    nested_captures: bool,
 ) -> FunctionGraph {
-    let mut b = CfgBuilder::new(source);
+    let mut b = CfgBuilder {
+        nested_captures,
+        ..CfgBuilder::new(source)
+    };
     let entry = b.new_block();
     b.current = Some(entry);
 
@@ -280,6 +285,11 @@ struct CfgBuilder<'a> {
     /// definition once any path emitted. `None` outside value
     /// positions that bind a single identifier.
     pending_result: Option<(Definition, Rc<Cell<u32>>)>,
+    /// Whether nested `function_definition`s (GNU C nested functions)
+    /// record their free variables as capture uses of the enclosing
+    /// function. `true` for C, `false` for C++ (member functions of
+    /// local classes cannot capture enclosing locals).
+    nested_captures: bool,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -296,6 +306,7 @@ impl<'a> CfgBuilder<'a> {
             goto_targets: HashSet::new(),
             branches: Vec::new(),
             pending_result: None,
+            nested_captures: false,
         }
     }
 
@@ -381,7 +392,7 @@ impl<'a> CfgBuilder<'a> {
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
-            if !is_statement_kind(child.kind()) {
+            if !is_statement_kind(child.kind()) && child.kind() != "function_definition" {
                 continue;
             }
             self.gen_node(child);
@@ -442,12 +453,29 @@ impl<'a> CfgBuilder<'a> {
             "attributed_statement" => self.gen_seq(node),
             "else_clause" => self.gen_seq(node),
             "goto_statement" => self.gen_goto(node),
-            // `goto_statement` labels, empty `;`, local
-            // `typedef`s, nested `function_definition`s (separate
-            // scope), preprocessor directives/defs, and attribute
-            // specifiers have no data-flow effect in this subset.
+            // Nested `function_definition`s (GNU C extension) get
+            // their own graphs; their free variables are capture uses
+            // of the enclosing function (nested functions can read
+            // enclosing locals). `goto_statement` labels, empty `;`,
+            // local `typedef`s, preprocessor directives/defs, and
+            // attribute specifiers have no data-flow effect here.
+            "function_definition" if self.nested_captures => {
+                let uses = nested_def_capture_uses(node, self.source);
+                if !uses.is_empty() {
+                    self.emit(Statement {
+                        uses,
+                        defs: vec![],
+
+                        expr_uses: Vec::new(),
+
+                        ..Default::default()
+                    });
+                }
+            }
+            // C++ (and C input without the flag): nested definitions
+            // stay unanalyzed.
+            "function_definition" => {}
             "type_definition"
-            | "function_definition"
             | "preproc_call"
             | "preproc_def"
             | "preproc_function_def"
@@ -1765,6 +1793,24 @@ fn binding_names(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
     }
 }
 
+/// Variables a nested `function_definition` (GNU C nested function)
+/// reads from enclosing scopes: uses in its own graph with no
+/// reaching definition inside it (parameters and locals are local to
+/// the nested function). Mirrors the Rust closure-capture rule.
+fn nested_def_capture_uses(func: Node, source: &str) -> Vec<VariableUse> {
+    let graph = build_function(source, func);
+    let mut seen = HashSet::new();
+    reaching_definitions(&graph)
+        .into_iter()
+        .filter(|r| r.reaching.is_empty())
+        .filter(|r| seen.insert(r.variable.clone()))
+        .map(|r| VariableUse {
+            variable: r.variable,
+            pos: r.use_pos,
+        })
+        .collect()
+}
+
 /// Collect variable-use positions from an expression subtree.
 fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     if node.kind() == "identifier" {
@@ -2473,6 +2519,20 @@ int f(int x) {
         let uses = all_uses(outer);
         assert!(uses.contains(&"inner"));
         assert!(uses.contains(&"x"));
+    }
+
+    #[test]
+    fn nested_function_free_vars_are_capture_uses() {
+        // GNU C nested functions can read enclosing locals: `y` is a
+        // capture use of `outer`, so `x`'s definition is not dead.
+        let src = "int outer(void) {\n    int x = 1;\n    int inner(void) { return x + y; }\n    return inner();\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let outer = graph_for(&graphs, "outer");
+        let uses = all_uses(outer);
+        assert!(uses.contains(&"x"), "uses: {uses:?}");
+        assert!(uses.contains(&"y"), "uses: {uses:?}");
+        assert!(dead_stores(outer).is_empty());
     }
 
     /// First block whose statements use `var`.

@@ -103,6 +103,7 @@ pub const CFG_ASSUMPTIONS: &[&str] = &[
     "let-else else-branches are modeled as diverging dead ends; non-diverging fallthrough is dropped",
     "format-string captures in std format macros are uses; non-format string arguments of those macros over-approximate",
     "control-flow expressions in value position lower to branches for if/match/for/while/loop/block nodes (block bindings ignore scoping); nested inside other expressions or under ? they stay straight-line uses",
+    "type positions are uses: let/param/closure-param type ascriptions, nested item signatures (fn params/return types, field/variant/const/static/type-alias types and const values), and type arguments in expressions count their type identifiers as uses; method/assoc-fn calls record uses for matching well-known trait names (TRAIT_ITEMS heuristic — over-approximates: inherent methods and unused imports with colliding item names are masked; renamed/glob imports unmatched); signatures inside nested items' bodies stay unrecorded",
     "uppercase-starting pattern identifiers are treated as enum-variant/constant patterns, not bindings",
     "path heads (`HashMap` in `HashMap::new`) count as uses so import/module/type heads are not reported unused; non-head segments stay excluded",
     "variable identity is by name only",
@@ -217,7 +218,12 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                 "parameter" => {
                     if let Some(pattern) = param.child_by_field_name("pattern") {
                         let mut defs = b.pattern_defs(pattern);
-                        let uses = b.pattern_uses_of(pattern);
+                        let mut uses = b.pattern_uses_of(pattern);
+                        // Type ascriptions (`x: SerializeMap`) name
+                        // types in the enclosing scope.
+                        if let Some(ty) = param.child_by_field_name("type") {
+                            uses.extend(b.uses_of(ty));
+                        }
                         params.push(if defs.len() == 1 {
                             let name = defs[0].variable.clone();
                             // `x = x` keeps the incoming environment
@@ -296,7 +302,10 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             };
             if let Some(pattern) = pattern {
                 let mut defs = b.pattern_defs(pattern);
-                let uses = b.pattern_uses_of(pattern);
+                let mut uses = b.pattern_uses_of(pattern);
+                if let Some(ty) = param.child_by_field_name("type") {
+                    uses.extend(b.uses_of(ty));
+                }
                 params.push(if defs.len() == 1 {
                     let name = defs[0].variable.clone();
                     defs[0].value = Some(DefValue::Var(name.clone()));
@@ -727,14 +736,49 @@ impl<'a> CfgBuilder<'a> {
         if !binds {
             return;
         }
+        // Signature/type positions of the item evaluate in the
+        // enclosing scope at definition time: parameter and return
+        // types, field/variant types, const/static type ascriptions
+        // and values, and type-alias right-hand sides are uses. The
+        // item's own name is skipped (it is the bound definition), as
+        // are function bodies (separate graphs — signatures inside
+        // them stay unrecorded).
+        let mut uses = Vec::new();
+        if node.kind() == "function_item" {
+            for child in node.named_children(&mut node.walk()) {
+                match child.kind() {
+                    "identifier" | "block" => {}
+                    "parameters" => {
+                        for p in child.named_children(&mut child.walk()) {
+                            if let Some(t) = p.child_by_field_name("type") {
+                                uses.extend(self.uses_of(t));
+                            }
+                        }
+                    }
+                    _ => uses.extend(self.uses_of(child)),
+                }
+            }
+        } else {
+            let name = node.child_by_field_name("name");
+            for child in node.named_children(&mut node.walk()) {
+                if Some(child) != name {
+                    uses.extend(self.uses_of(child));
+                }
+            }
+        }
         if let Some(name) = node.child_by_field_name("name") {
             let d = self.def(node_text(&name, self.source), pos_of(&name));
             self.emit(Statement {
-                uses: vec![],
+                uses,
                 defs: vec![d],
 
                 expr_uses: Vec::new(),
 
+                ..Default::default()
+            });
+        } else if !uses.is_empty() {
+            self.emit(Statement {
+                uses,
                 ..Default::default()
             });
         }
@@ -780,7 +824,12 @@ impl<'a> CfgBuilder<'a> {
         let value = node.child_by_field_name("value");
         let pattern = node.child_by_field_name("pattern");
         let mut defs = pattern.map(|p| self.pattern_defs(p)).unwrap_or_default();
-        let pat_uses = pattern.map(|p| self.pattern_uses_of(p)).unwrap_or_default();
+        let mut pat_uses = pattern.map(|p| self.pattern_uses_of(p)).unwrap_or_default();
+        // Type ascriptions (`let x: Option<T> = ..`) name types in
+        // the enclosing scope; they evaluate at the declaration.
+        if let Some(ty) = node.child_by_field_name("type") {
+            pat_uses.extend(self.uses_of(ty));
+        }
         // `let x = <literal|ident>` (incl. `mut`/`ref` wrappers):
         // record the summarized RHS for constant propagation.
         if defs.len() == 1 {
@@ -1858,6 +1907,20 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             out.extend(closure_capture_uses(node, source));
             return;
         }
+        "call_expression" => {
+            // `recv.m(..)` / `Type::m(..)` may resolve to a trait
+            // method/assoc-fn provided by an in-scope `use` import;
+            // record uses for matching well-known trait names (see
+            // [`TRAIT_ITEMS`]).
+            push_trait_uses(node, source, out);
+        }
+        "token_tree" => {
+            // Inside macro token trees calls are flat token sequences
+            // (`ident . ident ( .. )`), not `call_expression` nodes;
+            // scan for the same `recv.m(..)` shape so trait uses are
+            // still recorded (`format!("{:x}", h.finish())`).
+            push_trait_uses_in_token_tree(node, source, out);
+        }
         "label" | "function_item" | "struct_item" | "enum_item" | "union_item" | "trait_item"
         | "impl_item" | "mod_item" | "use_declaration" | "const_item" | "static_item"
         | "type_item" | "macro_definition" => return,
@@ -1886,6 +1949,147 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_uses(child, source, out);
+    }
+}
+
+/// Well-known trait names (as bound by a bare `use` leaf) mapped to
+/// method/associated-function names they provide. Rust method calls
+/// (`recv.m()`, `Type::m()`) resolve through any in-scope trait, so
+/// the lowering cannot tell which import supplied `m` without type
+/// information; this table records a use of each matching trait name
+/// as a documented over-approximation (a genuinely unused import of a
+/// trait with a colliding item name is masked). Inherent methods with
+/// the same names also produce these uses. Covers common `std`/`core`
+/// traits plus frequently used extension traits; renamed (`as`)
+/// imports and glob imports are not matched.
+const TRAIT_ITEMS: &[(&str, &[&str])] = &[
+    (
+        "Read",
+        &[
+            "read",
+            "read_to_end",
+            "read_to_string",
+            "read_exact",
+            "bytes",
+            "chain",
+            "take",
+        ],
+    ),
+    ("Write", &["write", "write_all", "write_fmt", "flush"]),
+    ("Seek", &["seek", "rewind", "stream_position"]),
+    (
+        "BufRead",
+        &[
+            "fill_buf",
+            "consume",
+            "lines",
+            "read_line",
+            "read_until",
+            "split",
+        ],
+    ),
+    ("Hash", &["hash"]),
+    ("Hasher", &["finish", "write"]),
+    (
+        "Iterator",
+        &[
+            "next",
+            "map",
+            "filter",
+            "fold",
+            "collect",
+            "enumerate",
+            "zip",
+            "any",
+            "all",
+            "find",
+            "position",
+        ],
+    ),
+    ("IntoIterator", &["into_iter"]),
+    ("Extend", &["extend"]),
+    ("FromIterator", &["from_iter"]),
+    ("Future", &["poll"]),
+    ("IsTerminal", &["is_terminal"]),
+    ("PermissionsExt", &["from_mode", "mode", "uid", "gid"]),
+    (
+        "MetadataExt",
+        &[
+            "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "blksize", "blocks", "atime",
+            "mtime", "ctime", "atim", "mtim", "ctim",
+        ],
+    ),
+    (
+        "CommandExt",
+        &[
+            "arg",
+            "args",
+            "env",
+            "envs",
+            "env_clear",
+            "env_remove",
+            "current_dir",
+            "stdin",
+            "stdout",
+            "stderr",
+        ],
+    ),
+    ("Error", &["source"]),
+    ("ToString", &["to_string"]),
+    ("AsRef", &["as_ref"]),
+];
+
+/// Record uses for well-known traits that may provide the called
+/// method/associated function (`recv.m(..)` field callees and
+/// `Path::m(..)` scoped callees). See [`TRAIT_ITEMS`].
+fn push_trait_uses(call: Node, source: &str, out: &mut Vec<VariableUse>) {
+    let Some(func) = call.child_by_field_name("function") else {
+        return;
+    };
+    let name_node = match func.kind() {
+        "field_expression" => func.child_by_field_name("field"),
+        "scoped_identifier" => func
+            .named_children(&mut func.walk())
+            .filter(|c| c.kind() == "identifier")
+            .last(),
+        _ => None,
+    };
+    let Some(name_node) = name_node else { return };
+    let method = node_text(&name_node, source);
+    for (trait_name, items) in TRAIT_ITEMS {
+        if items.contains(&method) {
+            out.push(VariableUse {
+                variable: (*trait_name).to_string(),
+                pos: pos_of(&name_node),
+            });
+        }
+    }
+}
+
+/// Scan a macro `token_tree` for `recv.method(..)` shapes. Token-tree
+/// contents are flat tokens — `h.finish()` appears as
+/// `identifier . identifier token_tree` — so [`push_trait_uses`]'s
+/// `call_expression` matching cannot see them. Records trait uses
+/// for `IDENT . IDENT` immediately followed by a `(...)` group.
+fn push_trait_uses_in_token_tree(tt: Node, source: &str, out: &mut Vec<VariableUse>) {
+    let children: Vec<Node> = tt.children(&mut tt.walk()).collect();
+    for w in children.windows(4) {
+        if w[0].kind() == "identifier"
+            && w[1].kind() == "."
+            && w[2].kind() == "identifier"
+            && w[3].kind() == "token_tree"
+            && node_text(&w[3], source).starts_with('(')
+        {
+            let method = node_text(&w[2], source);
+            for (trait_name, items) in TRAIT_ITEMS {
+                if items.contains(&method) {
+                    out.push(VariableUse {
+                        variable: (*trait_name).to_string(),
+                        pos: pos_of(&w[2]),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -4002,5 +4206,34 @@ fn f() -> i64 {
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
         assert!(g.branches.is_empty());
+    }
+
+    /// Type-position identifiers (param/`let` ascriptions, item
+    /// signatures) count as uses, and `recv.m()`/`Path::m()` calls
+    /// record uses for matching well-known trait names.
+    #[test]
+    fn trait_method_and_type_position_uses() {
+        let src = "use std::io::{Read, Write};\n\
+                   use std::os::unix::fs::PermissionsExt;\n\
+                   fn f(mut b: Vec<u8>, p: std::fs::Permissions) {\n\
+                     let _n: usize = b.read_to_end(&mut Vec::new()).unwrap_or(0);\n\
+                     let _ = p.mode();\n\
+                     let _s: String = String::new();\n\
+                   }";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let uses: Vec<&str> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter().map(|u| u.variable.as_str()))
+            .collect();
+        // `read_to_end` -> Read; `mode` -> PermissionsExt (and
+        // MetadataExt, which also provides `mode` — the documented
+        // over-approximation). `String` comes from the `let`
+        // ascription.
+        assert!(uses.contains(&"Read"), "uses: {uses:?}");
+        assert!(uses.contains(&"PermissionsExt"), "uses: {uses:?}");
+        assert!(uses.contains(&"String"), "uses: {uses:?}");
     }
 }

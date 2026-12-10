@@ -41,8 +41,8 @@ use crate::js::cfg::graphs_for;
 /// Assumptions under which TypeScript CFGs (and therefore data-flow
 /// results) are produced. Attach these to fact-store provenance.
 pub const TS_CFG_ASSUMPTIONS: &[&str] = &[
-    "nested function-likes are analyzed as separate graphs; captured variables are uses without definitions",
-    "class field initializers and static blocks are not modeled; extends heritage is a use",
+    "nested function-likes are analyzed as separate graphs; their free variables are recorded as capture uses of the enclosing function, and closures' value flow back to the enclosing scope is not modeled",
+    "class field initializers contribute value uses (bindings are not modeled) and static blocks are not modeled; extends heritage is a use",
     "try/catch is approximated: the catch body is reachable from the try body's exit, not every throwing statement",
     "switch case values are evaluated in the head block; every case body is reachable and clauses fall through in source order",
     "logical operators and ternaries are not short-circuit modeled; all operand uses are straight-line",

@@ -1081,6 +1081,12 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         if let Some(ret) = func.child_by_field_name("return_type") {
             uses.extend(self.uses_of(ret));
         }
+        // Free variables of the body are uses of the enclosing scope
+        // (closure captures); default/annotation uses above may
+        // coincide with capture positions, so dedup by position.
+        uses.extend(def_capture_uses(func, self.source, self.tree));
+        let mut seen = std::collections::HashSet::new();
+        uses.retain(|u| seen.insert((u.variable.clone(), u.pos.row, u.pos.col)));
         uses
     }
 
@@ -1766,7 +1772,14 @@ fn collect_uses(node: Node, source: &str, tree: &Tree, out: &mut Vec<VariableUse
             out.extend(lambda_capture_uses(node, source, tree));
             return;
         }
-        "function_definition" | "class_definition" | "decorated_definition" | "comment" => return,
+        "function_definition" => {
+            out.extend(def_capture_uses(node, source, tree));
+            return;
+        }
+        "class_definition" | "comment" => return,
+        // `decorated_definition` recurses: decorator expressions are
+        // definition-time uses and the inner `def` contributes its
+        // capture uses.
         _ => {}
     }
 
@@ -1782,8 +1795,24 @@ fn collect_uses(node: Node, source: &str, tree: &Tree, out: &mut Vec<VariableUse
 /// the Rust closure-capture rule in `rust::cfg`.
 fn lambda_capture_uses(lambda: Node, source: &str, tree: &Tree) -> Vec<VariableUse> {
     let graph = build_lambda(source, lambda, tree);
+    graph_capture_uses(&graph)
+}
+
+/// Variables a nested `def` reads from enclosing scopes: uses in the
+/// def's own graph with no reaching definition inside it (parameters,
+/// locals, and walrus targets are local to the def). Mirrors
+/// [`lambda_capture_uses`]; nested defs/lambdas propagate their own
+/// captures upward through the same path.
+fn def_capture_uses(func: Node, source: &str, tree: &Tree) -> Vec<VariableUse> {
+    let graph = build_function(source, func, tree);
+    graph_capture_uses(&graph)
+}
+
+/// Uses in `graph` that no definition inside it reaches — the free
+/// variables a deferred context captures from its enclosing scope.
+fn graph_capture_uses(graph: &FunctionGraph) -> Vec<VariableUse> {
     let mut seen = std::collections::HashSet::new();
-    reaching_definitions(&graph)
+    reaching_definitions(graph)
         .into_iter()
         .filter(|r| r.reaching.is_empty())
         .filter(|r| seen.insert(r.variable.clone()))
@@ -2444,6 +2473,30 @@ def f(x):
         // (called) but `return 1` produces no defs in outer.
         let outer = graph_for(&graphs, "outer");
         assert!(all_uses(outer).contains(&"inner"));
+    }
+
+    #[test]
+    fn nested_def_free_vars_are_capture_uses() {
+        let f = parse_str(
+            "def f():\n    x = 1\n    def g():\n        z = 2\n        return x + y + z\n    return g\n",
+        );
+        let graphs = function_graphs(&f);
+        let f_uses = all_uses(graph_for(&graphs, "f"));
+        // `x`/`y` are free variables of `g`: capture uses of `f`.
+        assert!(f_uses.contains(&"x"), "uses: {f_uses:?}");
+        assert!(f_uses.contains(&"y"), "uses: {f_uses:?}");
+        // `g`'s own local `z` is not a capture of `f`.
+        assert!(!f_uses.contains(&"z"), "uses: {f_uses:?}");
+    }
+
+    #[test]
+    fn class_method_free_vars_are_capture_uses() {
+        let f = parse_str(
+            "def f():\n    x = 1\n    class C:\n        def m(self):\n            return x\n    return C\n",
+        );
+        let graphs = function_graphs(&f);
+        let f_uses = all_uses(graph_for(&graphs, "f"));
+        assert!(f_uses.contains(&"x"), "uses: {f_uses:?}");
     }
 
     #[test]

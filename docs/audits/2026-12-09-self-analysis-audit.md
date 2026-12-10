@@ -78,8 +78,8 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Likelihood:** Certain — closures are pervasive
 - **Confidence:** High — every sampled finding confirmed as capture-related
 - **Type:** Observed gap (analyzer limitation, not a code defect)
-- **Recommended action:** Record closure-capture uses in the CFG lowering (treat captured outer defs as used at closure creation, or thread closure bodies into the parent's use set). Rust slice done: `rust::cfg::collect_uses` emits a deferred context's free variables as uses of the enclosing function; extend to Python/Go/C/JS/TS lowerings.
-- **Status:** In progress (Rust resolved; other CFG lowerings open)
+- **Recommended action:** Record closure-capture uses in the CFG lowering (treat captured outer defs as used at closure creation, or thread closure bodies into the parent's use set). Done — all six CFG lowerings now emit free variables of nested function-likes as capture uses of the enclosing function: Rust (`closure_capture_uses`, pre-existing), Python (`lambda_capture_uses`/`def_capture_uses`), JS/TS (nested function/arrow lowering), Go (`func_literal_capture_uses`, pre-existing), C/C++ (GNU nested `function_definition`s via `nested_def_capture_uses`; C++ local-class methods cannot capture so emission is C-gated). Go was verified already covered.
+- **Status:** Resolved
 
 ### Finding 3 — Import bindings reported as unused/dead
 
@@ -91,8 +91,8 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 - **Likelihood:** Certain
 - **Confidence:** High — pattern consistent across all sampled cases
 - **Type:** Observed gap
-- **Recommended action:** Record path-head and trait-import uses in the lowering; track as prerequisite for any future unused-import analysis. Path-head slice done: `is_variable_use` now counts `a` in `a::b` so `HashMap::new`/`calls::store` mark `HashMap`/`calls` used; trait-method (`.read_to_end()` via `Read`) and type-position (`Box<dyn SerializeMap>`) uses remain open.
-- **Status:** In progress (path heads resolved; trait/type-position uses open)
+- **Recommended action:** Record path-head and trait-import uses in the lowering; track as prerequisite for any future unused-import analysis. Done — path heads (`a` in `a::b`) count as uses; type positions now count (`let`/param/closure-param ascriptions, nested item signatures, type arguments); and `recv.m()`/`Path::m()` calls plus `ident.ident(` shapes inside macro token trees record uses for matching well-known trait names via the documented `TRAIT_ITEMS` heuristic table (over-approximates: inherent methods and colliding unused imports are masked; renamed/glob imports unmatched). Verified: `unused-variables` on `cli/src/calls.rs`, `core/src/plugin.rs`, `core/src/scan.rs` now reports 0 findings (previously `Hash`/`Hasher`/`PermissionsExt`/`Read`/`SerializeMap`).
+- **Status:** Resolved
 
 ### Finding 4 — Pattern bindings, `_`-prefixed names, and `self` not exempted
 
@@ -187,4 +187,4 @@ Strata analyzing its own repository: build health, lint/test status, and the too
 
 ## Last updated
 
-2026-12-09
+2026-12-10
