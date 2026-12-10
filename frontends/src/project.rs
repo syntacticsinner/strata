@@ -282,6 +282,12 @@ pub(crate) fn split_use_paths(path: &str) -> Vec<String> {
     let path = path.trim();
     if let Some(open) = path.find('{') {
         let close = path.rfind('}').unwrap_or(path.len());
+        // A `}` before the `{` means the braces are unbalanced (e.g.
+        // `a}b{c` from a malformed or macro-adjacent use path): treat
+        // the path literally rather than slicing an inverted range.
+        if close <= open {
+            return vec![path.to_string()];
+        }
         let prefix = &path[..open];
         let inner = &path[open + 1..close];
         let suffix = &path[close + 1..];

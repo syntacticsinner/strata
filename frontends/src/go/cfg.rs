@@ -21,6 +21,9 @@
 //!   enclosing labeled `for`/`switch`/`select`), `goto`/labels
 //!   (labeled statements get entry blocks; forward gotos resolve
 //!   after the body), labeled statements (descended)
+//! - Branch guards: `if`/`for cond` conditions that [`rhs_value`]
+//!   summarizes record [`BranchGuard`]s on their outgoing edges
+//!   (negated on the false edge) for the `branch-pruning` analysis
 //! - Function and method receivers/parameters (incl. variadic) are
 //!   entry-block definitions
 //! - `func_literal` bodies lower to their own `FunctionGraph`s
@@ -56,8 +59,8 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr,
-    ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition,
+    Expr, ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -158,7 +161,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
-
+        branches: b.branches,
         ..Default::default()
     }
 }
@@ -208,6 +211,9 @@ struct CfgBuilder<'a> {
     /// its inner statement is a breakable construct; consumed by the
     /// inner generator to register [`Self::label_targets`].
     pending_label: Option<String>,
+    /// Conditional edges annotated with their guard expressions
+    /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
+    branches: Vec<BranchGuard>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -224,6 +230,7 @@ impl<'a> CfgBuilder<'a> {
             goto_targets: HashSet::new(),
             label_targets: HashMap::new(),
             pending_label: None,
+            branches: Vec::new(),
         }
     }
 
@@ -257,6 +264,45 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// Record a conditional edge guarded by `guard`: taking `from ->
+    /// to` requires the guard to hold. The sibling edge gets the
+    /// negated guard so a statically-known condition prunes exactly
+    /// one side.
+    fn edge_guarded(&mut self, from: usize, to: usize, guard: &Expr) {
+        self.edge(from, to);
+        self.branches.push(BranchGuard {
+            from,
+            to,
+            guard: guard.clone(),
+        });
+    }
+
+    /// Summarize a condition expression into a guard [`Expr`] for
+    /// branch pruning; `None` when [`rhs_value`] cannot express it.
+    fn guard_expr(&self, cond: Node) -> Option<Expr> {
+        rhs_value(cond, self.source).map(def_to_expr)
+    }
+
+    /// Emit the two guarded edges of a condition decision: `from ->
+    /// tt` guarded by `cond`, `from -> ft` by its negation. Falls
+    /// back to plain edges when the condition cannot be summarized.
+    fn cond_edges(&mut self, from: usize, cond: Option<Node>, tt: usize, ft: usize) {
+        match cond.and_then(|n| self.guard_expr(n)) {
+            Some(g) => {
+                self.edge_guarded(from, tt, &g);
+                let neg = Expr::Unary {
+                    op: UnOp::Not,
+                    expr: Box::new(g),
+                };
+                self.edge_guarded(from, ft, &neg);
+            }
+            None => {
+                self.edge(from, tt);
+                self.edge(from, ft);
+            }
+        }
     }
 
     /// Record the exit/continue targets of a labeled breakable
@@ -480,7 +526,8 @@ impl<'a> CfgBuilder<'a> {
             }
         }
         // Condition uses are evaluated in the same block as the init.
-        if let Some(cond) = node.child_by_field_name("condition") {
+        let cond_node = node.child_by_field_name("condition");
+        if let Some(cond) = cond_node {
             let uses = self.node_uses(cond);
             let expr_uses = self.expr_uses_of(cond);
             if !uses.is_empty() || !expr_uses.is_empty() {
@@ -497,12 +544,11 @@ impl<'a> CfgBuilder<'a> {
 
         let join = self.new_block();
         let then_b = self.new_block();
-        self.edge(c, then_b);
 
         let alternative = node.child_by_field_name("alternative");
         let else_b = alternative.map(|_| self.new_block());
         let false_target = else_b.unwrap_or(join);
-        self.edge(c, false_target);
+        self.cond_edges(c, cond_node, then_b, false_target);
 
         self.current = Some(then_b);
         if let Some(cons) = node.child_by_field_name("consequence") {
@@ -604,8 +650,7 @@ impl<'a> CfgBuilder<'a> {
                     ..Default::default()
                 });
             }
-            self.edge(cond_b, body_b);
-            self.edge(cond_b, done);
+            self.cond_edges(cond_b, Some(cond), body_b, done);
         } else {
             // Infinite loop: only `break` reaches `done`.
             self.edge(cond_b, body_b);
@@ -1945,5 +1990,63 @@ mod tests {
             "condition and call-arg reads should see a + b as available"
         );
         assert!(uses.iter().any(|u| u.expr == mul() && !u.available));
+    }
+
+    /// `if`/`for cond` conditions record [`BranchGuard`]s; `&&`
+    /// conditions stay a single guard expression (Go lowers no
+    /// short-circuit blocks), and `branch_pruning` reports the
+    /// statically-false edges.
+    #[test]
+    fn records_branch_guards_and_prunes_dead_edges() {
+        use strata_core::dataflow::branch_pruning;
+
+        let f = parse_str(
+            "package p\n\
+             func f(x int) int {\n\
+             \x20flag := false\n\
+             \x20n := 0\n\
+             \x20if flag {\n\
+             \x20\x20n = 1\n\
+             \x20}\n\
+             \x20for flag {\n\
+             \x20\x20n = 2\n\
+             \x20}\n\
+             \x20if !flag {\n\
+             \x20\x20n = 3\n\
+             \x20}\n\
+             \x20if x == 5 && flag {\n\
+             \x20\x20n = 4\n\
+             \x20}\n\
+             \x20return n\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let guards: Vec<Expr> = g.branches.iter().map(|b| b.guard.clone()).collect();
+        let is_flag = |e: &Expr| matches!(e, Expr::Var(v) if v == "flag");
+        assert!(guards.iter().any(&is_flag));
+        assert!(guards
+            .iter()
+            .any(|e| { matches!(e, Expr::Unary { op: UnOp::Not, .. }) }));
+        // `x == 5 && flag` summarizes to a Binary And guard.
+        assert!(guards
+            .iter()
+            .any(|e| { matches!(e, Expr::Binary { op: BinOp::And, .. }) }));
+
+        let dead = branch_pruning(g);
+        assert!(!dead.is_empty());
+        // Every dead guard mentions `flag` — including the
+        // `x == 5 && flag` conjunction, which interval analysis now
+        // proves false because `flag` is the constant `false`.
+        fn mentions_flag(e: &Expr) -> bool {
+            match e {
+                Expr::Var(v) => v == "flag",
+                Expr::Unary { expr, .. } => mentions_flag(expr),
+                Expr::Binary { lhs, rhs, .. } => mentions_flag(lhs) || mentions_flag(rhs),
+                _ => false,
+            }
+        }
+        assert!(dead.iter().all(|d| mentions_flag(&d.guard)));
     }
 }

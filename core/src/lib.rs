@@ -11,6 +11,7 @@ pub mod concept_file;
 pub mod concept_suite;
 pub mod concepts;
 pub mod config;
+pub mod corpus;
 pub mod dataflow;
 pub mod deps;
 pub mod diagnostics;

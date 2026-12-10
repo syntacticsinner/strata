@@ -7,9 +7,9 @@ repository.workspace = true
 description = "Core platform for Strata: file/project models, durable identifiers, graph and query services"
 
 [dependencies]
-chrono = "0.4"
+jiff = "1"
 ignore = "0.4"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.9"

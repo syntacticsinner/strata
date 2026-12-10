@@ -6,11 +6,13 @@
 //! auto-discovery rules), dependencies (normal/dev/build, target-specific,
 //! optional, path/git/workspace sources), features, target
 //! `required-features` gating, `[patch.<registry>]` overrides (applied
-//! to matching registry dependencies by package name, with
+//! to matching registry dependencies by package name and registry —
+//! deps' `registry = "..."` keys select the patched registry, with
 //! version-requirement compatibility approximated via the patch
 //! requirement's minimum version and unused patches reported in
 //! [`CargoModel::unused_patches`]), and `[profile.<name>]` scalar
-//! settings.
+//! settings. Alternate-registry *names* (from `.cargo/config`) are kept
+//! verbatim and never resolved to URLs.
 //!
 //! Workspace inheritance is resolved one level deep: `dep.workspace =
 //! true` specs inherit source/features/optional from the nearest
@@ -127,6 +129,11 @@ pub struct Dependency {
     pub optional: bool,
     pub features: Vec<String>,
     pub source: DepSource,
+    /// `registry = "..."` alternate registry (name or index URL) for
+    /// registry-sourced deps; `None` means crates.io. Registry *names*
+    /// require `.cargo/config` resolution and are kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
     /// `workspace = true` resolved against `[workspace.dependencies]`.
     pub workspace_inherited: bool,
     /// `[patch.<registry>]` entry overriding this dependency's source,
@@ -223,27 +230,44 @@ pub fn parse_cargo_toml(path: &Path) -> io::Result<CargoModel> {
     Ok(model)
 }
 
+/// The registry a dependency resolves from, normalized for patch
+/// matching: deps without `registry` (and deps naming the crates.io
+/// index URL directly) resolve from `crates-io`; other values are kept
+/// verbatim (registry names are not resolved to URLs — `.cargo/config`
+/// registries are unmodeled).
+fn dep_registry_key(dep: &Dependency) -> &str {
+    match dep.registry.as_deref() {
+        None => "crates-io",
+        Some(
+            "https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/",
+        ) => "crates-io",
+        Some(other) => other,
+    }
+}
+
 /// Apply `[patch.<registry>]` entries to registry-sourced dependencies.
 ///
 /// Cargo matches patches by package name against deps resolved from the
-/// patched registry; only `DepSource::Registry` deps (crates.io —
-/// alternate dep registries are not modeled) are eligible, and matches
-/// require `patch.registry == "crates-io"`. For each applied patch,
-/// [`Dependency::patch_version_compatible`] records whether the
-/// patch's version requirement can satisfy the dependency's
-/// requirement (approximated by the patch requirement's minimum
-/// version — see [`version_req`]). Patches matching no dependency are
-/// collected into [`CargoModel::unused_patches`].
+/// patched registry; only `DepSource::Registry` deps are eligible, and a
+/// patch applies when its registry key equals the dep's
+/// [`dep_registry_key`] (`crates-io` for unqualified deps, otherwise the
+/// dep's verbatim `registry` value). For each applied patch,
+/// [`Dependency::patch_version_compatible`] records whether the patch's
+/// version requirement can satisfy the dependency's requirement
+/// (approximated by the patch requirement's minimum version — see
+/// [`version_req`]). Patches matching no dependency are collected into
+/// [`CargoModel::unused_patches`].
 fn apply_patches(model: &mut CargoModel) {
     for dep in &mut model.dependencies {
         if !matches!(dep.source, DepSource::Registry(_)) {
             continue;
         }
         let package = dep.package.as_deref().unwrap_or(&dep.name);
+        let registry = dep_registry_key(dep);
         if let Some(patch) = model
             .patches
             .iter()
-            .find(|p| p.registry == "crates-io" && p.name == package)
+            .find(|p| p.registry == registry && p.name == package)
             .cloned()
         {
             dep.patch_version_compatible = patch_version_compatible(dep, &patch);
@@ -666,6 +690,7 @@ fn resolve_workspace_inheritance(model: &mut CargoModel, member: &toml::Value) {
         // true` deps and looks the entry up by table key only; the
         // effective rename comes from the workspace entry.
         dep.package = ws_dep.package.clone();
+        dep.registry = ws_dep.registry.clone();
     }
 
     // `package.<field> = { workspace = true }` inherits
@@ -815,8 +840,14 @@ fn collect_deps(
     out: &mut Vec<Dependency>,
 ) {
     for (name, spec) in deps {
-        let (optional, package, features, source) = match spec {
-            toml::Value::String(req) => (false, None, Vec::new(), DepSource::Registry(req.clone())),
+        let (optional, package, features, registry, source) = match spec {
+            toml::Value::String(req) => (
+                false,
+                None,
+                Vec::new(),
+                None,
+                DepSource::Registry(req.clone()),
+            ),
             toml::Value::Table(t) => {
                 let optional = t.get("optional").and_then(|v| v.as_bool()).unwrap_or(false);
                 let package = t
@@ -832,6 +863,10 @@ fn collect_deps(
                             .collect()
                     })
                     .unwrap_or_default();
+                let registry = t
+                    .get("registry")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 let source = if let Some(p) = t.get("path").and_then(|v| v.as_str()) {
                     DepSource::Path(p.to_string())
                 } else if let Some(g) = t.get("git").and_then(|v| v.as_str()) {
@@ -858,7 +893,7 @@ fn collect_deps(
                             .to_string(),
                     )
                 };
-                (optional, package, features, source)
+                (optional, package, features, registry, source)
             }
             _ => continue,
         };
@@ -870,6 +905,7 @@ fn collect_deps(
             optional,
             features,
             source,
+            registry,
             workspace_inherited: false,
             patch: None,
             patch_version_compatible: None,
@@ -1902,6 +1938,111 @@ uuid = { path = "../uuid" }
             .find(|d| d.name == "local")
             .unwrap();
         assert!(local.patch.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn registry_key_selects_matching_patch_registry() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+foo = { version = "2", registry = "https://example.com/my-registry-index" }
+bar = { version = "1", registry = "my-registry" }
+baz = { version = "3", registry = "https://github.com/rust-lang/crates.io-index" }
+
+[patch.crates-io]
+serde = { path = "../serde" }
+foo = { path = "../foo-should-not-apply" }
+baz = { path = "../baz" }
+
+[patch."https://example.com/my-registry-index"]
+foo = { path = "../foo" }
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+
+        let dep = |name: &str| {
+            model
+                .dependencies
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("{name} dep"))
+        };
+        assert_eq!(dep("serde").registry, None);
+        assert_eq!(
+            dep("foo").registry.as_deref(),
+            Some("https://example.com/my-registry-index")
+        );
+        // crates-io patch applies to plain deps and to deps naming the
+        // crates.io index URL; the alternate-registry patch wins for
+        // `foo` (its registry key matches), so the crates-io `foo`
+        // patch is unused.
+        assert_eq!(
+            dep("serde").patch.as_ref().map(|p| p.registry.as_str()),
+            Some("crates-io")
+        );
+        assert_eq!(
+            dep("foo").patch.as_ref().map(|p| p.registry.as_str()),
+            Some("https://example.com/my-registry-index")
+        );
+        assert_eq!(
+            dep("baz").patch.as_ref().map(|p| p.registry.as_str()),
+            Some("crates-io")
+        );
+        // `bar`'s registry name matches no patch table.
+        assert!(dep("bar").patch.is_none());
+        // crates-io `foo` patch matched nothing.
+        assert!(model
+            .unused_patches
+            .iter()
+            .any(|p| p.registry == "crates-io" && p.name == "foo"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_inherited_registry_propagates() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-wsreg-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("member")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["member"]
+
+[workspace.dependencies]
+foo = { version = "2", registry = "https://example.com/reg" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("member").join("Cargo.toml"),
+            r#"
+[package]
+name = "member"
+version = "0.1.0"
+
+[dependencies]
+foo.workspace = true
+"#,
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("member").join("Cargo.toml")).unwrap();
+        let foo = model
+            .dependencies
+            .iter()
+            .find(|d| d.name == "foo")
+            .expect("foo dep");
+        assert!(foo.workspace_inherited);
+        assert_eq!(foo.registry.as_deref(), Some("https://example.com/reg"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

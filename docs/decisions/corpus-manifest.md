@@ -1,6 +1,8 @@
 # Decision: Corpus manifest format and pilot corpus selection
 
-**Status:** Proposed
+**Status:** Accepted — format implemented in `core::corpus` + `strata corpus`,
+runner implemented in `cli::corpus` (`strata corpus run`, 2026-12-10);
+first pilot baselines recorded under `corpus/baselines/`
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -26,51 +28,63 @@ Constraints:
 ### 1. Manifest format
 
 A single versioned TOML manifest at `corpus/manifest.toml` (repo-relative),
-consistent with `strata.toml`/concept-file conventions:
+consistent with `strata.toml`/concept-file conventions. Implemented as
+`core::corpus` (`CorpusManifest`/`CorpusEntry`/`CorpusBaseline`,
+`MANIFEST_VERSION = 1`) and exercised by `corpus/manifest.toml`:
 
 ```toml
-corpus_schema = 1
+version = 1
 
-[[projects]]
-name        = "ripgrep"
-repo        = "https://github.com/BurntSushi/ripgrep"
-revision    = "<pinned commit sha>"        # required; never a branch
-license     = "Unlicense OR MIT"
+[[entries]]
+project     = "ripgrep"
+repo        = "https://github.com/BurntSushi/ripgrep"   # or path = "../local/checkout"
+revision    = "<pinned commit sha>"                     # required for enabled repo entries
+license     = "MIT OR Unlicense"
 languages   = ["rust"]
 build_systems = ["cargo"]
+subdir      = "src/vs"                # optional subset scope (monorepos)
+exclusions  = ["vendor/", "tests/"]
+expected_capabilities = ["entities", "callgraph.rust", "dataflow.*"]
+known_limitations = ["macro-heavy crates under-resolved"]
+enabled     = true                   # false marks a screening candidate
 
-[projects.scope]
-# optional path scoping for subset pilots
-include = ["crates/"]
-exclude = ["vendor/", "tests/"]
-
-[projects.expectations]
-# what Strata should and should not handle; reviewed per run
-frontends    = ["rust"]
-analyses     = ["dataflow", "callgraph"]
-known_gaps   = ["macro expansion", "proc-macro generated code"]
-
-[projects.baseline]
-# filled in by corpus runs; committed after first measurement
-scan_seconds   = 0.0
-peak_memory_mb = 0
-fact_counts    = {}
-index_size_mb  = 0.0
+[entries.baseline]                    # optional; written by corpus runs
+files = 0
+symbols = 0
+call_edges = 0
+resolved_call_edges = 0
+facts = 0
+runtime_ms = 0
+memory_bytes = 0
+recorded_at = "2026-12-10"
 ```
 
-Field rules:
+Field rules (as implemented — `CorpusManifest::validate` reports problems
+without failing the load):
 
-- `corpus_schema` is bumped on incompatible manifest changes; old manifests
-  must keep parsing or fail loudly.
-- `revision` is mandatory — reproducibility is the point.
+- `version` is bumped on incompatible manifest changes; old manifests must
+  keep parsing or fail loudly (`CorpusError::Version`).
+- `repo` and `path` are mutually exclusive; one is required. `path` entries
+  resolve relative to the manifest file's directory.
+- `revision` is mandatory for *enabled* entries with `repo` — reproducibility
+  is the point; disabled candidates may be declared before pinning.
 - `license` is recorded for every entry; proprietary/redistribution-
-  restricted projects are excluded from the corpus.
-- `expectations.known_gaps` is required (may be empty list) so coverage
-  reports have an explicit denominator.
-- `baseline` fields are written by the corpus runner, not by hand.
-- A `strata corpus` command (future) validates the manifest, fetches pinned
-  revisions to a cache dir outside the repo, runs the standard pass set,
-  and updates/compares baselines.
+  restricted projects are excluded from the corpus (e.g. Redis pinned at
+  7.2.x, the last BSD-licensed line).
+- `expected_capabilities` names `strata passes` entries or families
+  (`callgraph.rust`, `dataflow.*`, `entities`, `deps`, ...); an empty list
+  on a disabled candidate is tolerated.
+- `known_limitations` is per-entry free text feeding honest coverage
+  denominators.
+- `baseline` fields are written by the corpus runner, not by hand;
+  `runtime_ms`/`memory_bytes` are observations, not correctness signals.
+- `strata corpus <manifest> [--json] [--strict]` validates the manifest,
+  lists entries, and exits non-zero under `--strict` when problems exist.
+- `strata corpus run` validates the manifest, fetches pinned
+  revisions to a checkout dir (default `<repo>/target/corpus-checkouts`,
+  outside the scanned tree), runs scan/semantic metrics plus optional
+  call-graph and data-flow coverage, and writes per-project baseline
+  JSON via `--baselines`.
 
 ### 2. Pilot corpus (first slice: 6 projects, one per language family)
 
@@ -184,10 +198,11 @@ flagships without baselines produce unactionable numbers and long runtimes.
 ## Evidence basis
 
 Based on `docs/research/real-world-corpus-projects.md`, near-term/mid-term
-planning docs, and the integration contracts as of 2026-12-09. No corpus
-manifest or runner exists yet; this record proposes the format and first
-entries.
+planning docs, and the integration contracts as of 2026-12-09. The manifest
+format (`core::corpus`, `strata corpus`, `corpus/manifest.toml` pilot
+entries pinned 2026-12-10) and the runner (`strata corpus run`,
+`corpus/baselines/` first measurements) are implemented as of 2026-12-10.
 
 ## Last updated
 
-2026-12-09
+2026-12-10

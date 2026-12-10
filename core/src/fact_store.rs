@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dataflow::{Expr, ExprRecompute, ExprUseResult};
+use crate::dataflow::{Expr, ExprRecompute, ExprUseResult, TaintSource};
 use crate::variant::Variant;
 
 /// Certainty category for a derived fact, per the evidence-first
@@ -407,6 +407,22 @@ pub enum Fact {
         block: usize,
         provenance: Provenance,
     },
+    /// A branch-pruning result: a conditional CFG edge whose guard
+    /// evaluates to `false` under constant propagation, so the edge
+    /// is statically dead (roadmap 2.2).
+    DeadBranch {
+        /// Analysis that produced this fact (e.g., "branch-pruning").
+        analysis: String,
+        /// Function containing the edge.
+        function: String,
+        /// Source block of the pruned edge.
+        from: usize,
+        /// Destination block unreachable via this edge.
+        to: usize,
+        /// The guard expression that evaluated to `false`.
+        guard: Expr,
+        provenance: Provenance,
+    },
     /// A constant-propagation result: a variable use whose value is a
     /// single known constant on every path reaching it.
     ConstantPropagation {
@@ -421,6 +437,48 @@ pub enum Fact {
         use_col: usize,
         /// Rendered constant value (`42`, `true`, `"abc"`).
         value: String,
+        provenance: Provenance,
+    },
+    /// An interval-analysis result: a variable use whose integer
+    /// range is bounded on at least one side on every path reaching
+    /// it (roadmap 2.2 abstract interpretation). Point intervals are
+    /// omitted — `constant_propagation` covers exact values.
+    IntervalBound {
+        /// Analysis that produced this fact (e.g., "interval-analysis").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Lower bound of the interval (`None` = unbounded below).
+        lo: Option<i64>,
+        /// Upper bound of the interval (`None` = unbounded above).
+        hi: Option<i64>,
+        provenance: Provenance,
+    },
+    /// A taint-analysis result: a variable use that may depend on
+    /// unmodeled definitions — call results, parameter bindings, and
+    /// any other right-hand side the frontend could not summarize
+    /// (roadmap 2D/D6 taint-style source-to-sink tracking; see
+    /// `dataflow::taint_analysis` for the documented subset).
+    TaintedUse {
+        /// Analysis that produced this fact (e.g., "taint-analysis").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Source definitions that may taint this use, bounded and
+        /// ordered by position then id.
+        sources: Vec<TaintSource>,
+        /// Whether `sources` was truncated at the analysis cap.
+        truncated: bool,
         provenance: Provenance,
     },
     /// An available-expressions analysis result for one basic block:
@@ -1276,6 +1334,25 @@ impl FactStore {
                 .to_string(),
                 provenance,
             ),
+            Fact::DeadBranch {
+                analysis,
+                function,
+                from,
+                to,
+                guard,
+                provenance,
+            } => (
+                "dead_branch",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "from": from,
+                    "to": to,
+                    "guard": guard
+                })
+                .to_string(),
+                provenance,
+            ),
             Fact::ConstantPropagation {
                 analysis,
                 function,
@@ -1292,6 +1369,50 @@ impl FactStore {
                     "variable": variable,
                     "use": { "row": use_row, "col": use_col },
                     "value": value
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::IntervalBound {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                lo,
+                hi,
+                provenance,
+            } => (
+                "interval_bound",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "lo": lo,
+                    "hi": hi
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::TaintedUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                sources,
+                truncated,
+                provenance,
+            } => (
+                "tainted_use",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "sources": sources,
+                    "truncated": truncated
                 })
                 .to_string(),
                 provenance,
@@ -1443,7 +1564,7 @@ impl FactStore {
 
         let assumptions_json = serde_json::to_string(&provenance.assumptions).unwrap_or_default();
         let variant = variant.to_canonical_string();
-        let created_at = chrono::Utc::now().timestamp();
+        let created_at = jiff::Timestamp::now().as_second();
         let (caller, callee) = if fact_type == "call_edge" {
             call_edge_columns(&data)
         } else {
@@ -1740,7 +1861,7 @@ impl FactStore {
     /// Import exported facts, preserving payloads verbatim. Returns the
     /// number of facts inserted. `created_at` is set to import time.
     pub fn import_facts(&self, facts: &[ExportedFact]) -> SqliteResult<usize> {
-        let created_at = chrono::Utc::now().timestamp();
+        let created_at = jiff::Timestamp::now().as_second();
         let mut count = 0;
         for fact in facts {
             let assumptions_json =
@@ -2569,6 +2690,26 @@ impl FactStore {
                     provenance,
                 })
             }
+            "dead_branch" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse dead_branch fact: {}", e))?;
+                let guard: Expr = serde_json::from_value(value["guard"].clone())
+                    .map_err(|e| format!("dead_branch guard is not an expression: {}", e))?;
+                Ok(Fact::DeadBranch {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    from: value["from"].as_u64().ok_or("missing from")? as usize,
+                    to: value["to"].as_u64().ok_or("missing to")? as usize,
+                    guard,
+                    provenance,
+                })
+            }
             "constant_propagation" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse constant_propagation fact: {}", e))?;
@@ -2588,6 +2729,61 @@ impl FactStore {
                     use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     value: value["value"].as_str().ok_or("missing value")?.to_string(),
+                    provenance,
+                })
+            }
+            "interval_bound" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse interval_bound fact: {}", e))?;
+                Ok(Fact::IntervalBound {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    lo: value["lo"].as_i64(),
+                    hi: value["hi"].as_i64(),
+                    provenance,
+                })
+            }
+            "tainted_use" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse tainted_use fact: {}", e))?;
+                let sources = value["sources"]
+                    .as_array()
+                    .ok_or("missing sources")?
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| format!("sources entry is invalid: {e}"))
+                    })
+                    .collect::<Result<Vec<TaintSource>, String>>()?;
+                Ok(Fact::TaintedUse {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    sources,
+                    truncated: value["truncated"].as_bool().unwrap_or(false),
                     provenance,
                 })
             }
@@ -2837,6 +3033,7 @@ fn source_scope_params(source: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataflow::SourcePos;
 
     fn temp_store() -> FactStore {
         let path = Path::new(":memory:");
@@ -3818,7 +4015,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "strata-facts-migrate-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();
@@ -4044,7 +4241,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "strata-facts-nameconcept-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();
@@ -4984,7 +5181,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "strata-facts-fn-migrate-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();
@@ -5116,5 +5313,56 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].provenance.source, "src/a.rs");
         assert_eq!(rows[1].provenance.source, "src/b.py");
+    }
+
+    #[test]
+    fn tainted_use_fact_roundtrips() {
+        let store = temp_store();
+        let fact = Fact::TaintedUse {
+            analysis: "taint-analysis".to_string(),
+            function: "f".to_string(),
+            variable: "y".to_string(),
+            use_row: 3,
+            use_col: 7,
+            sources: vec![TaintSource {
+                def_id: 4,
+                variable: "x".to_string(),
+                pos: SourcePos { row: 1, col: 2 },
+            }],
+            truncated: true,
+            provenance: Provenance {
+                source: "src/lib.rs".to_string(),
+                producer: "rust-dataflow".to_string(),
+                configuration: None,
+                assumptions: vec![],
+                ..Default::default()
+            },
+        };
+        store.insert(&fact).unwrap();
+
+        let rows = store.query_by_type("tainted_use").unwrap();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Fact::TaintedUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                sources,
+                truncated,
+                ..
+            } => {
+                assert_eq!(analysis, "taint-analysis");
+                assert_eq!(function, "f");
+                assert_eq!(variable, "y");
+                assert_eq!((*use_row, *use_col), (3, 7));
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0].variable, "x");
+                assert_eq!(sources[0].pos, SourcePos { row: 1, col: 2 });
+                assert!(*truncated);
+            }
+            other => panic!("unexpected fact variant: {other:?}"),
+        }
     }
 }

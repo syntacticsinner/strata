@@ -6,7 +6,8 @@
 //!   frontends produce from function bodies
 //! - Data-flow analyses: `reaching_definitions`, `liveness`,
 //!   `dead_stores`, `use_def_chains`, `available_variables`,
-//!   `available_definitions`, and `constant_propagation`
+//!   `available_definitions`, `constant_propagation`,
+//!   `interval_analysis`, and `branch_pruning`
 //!
 //! The CFG is a standard basic-block graph: each block holds an ordered
 //! list of statements, each statement records variable uses (observed
@@ -24,7 +25,7 @@
 //! type names, and other non-local bindings are the frontend's
 //! responsibility to exclude when emitting uses.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,9 @@ pub const ANALYSES: &[&str] = &[
     "available-expressions",
     "unused-variables",
     "unreachable-blocks",
+    "branch-pruning",
+    "interval-analysis",
+    "taint-analysis",
 ];
 
 /// A source position: zero-based row and column.
@@ -188,6 +192,10 @@ impl Expr {
                 match (op, v) {
                     (UnOp::Neg, ConstValue::Int(i)) => i.checked_neg().map(ConstValue::Int),
                     (UnOp::Not, ConstValue::Bool(b)) => Some(ConstValue::Bool(!b)),
+                    // C/JS-style truthiness: `!` on an integer yields a
+                    // boolean (`!0` is true). Rust `!` only reaches
+                    // here on bools, so this cannot mis-fold Rust code.
+                    (UnOp::Not, ConstValue::Int(i)) => Some(ConstValue::Bool(i == 0)),
                     _ => None,
                 }
             }
@@ -386,6 +394,21 @@ pub struct BasicBlock {
     pub successors: Vec<usize>,
 }
 
+/// A conditional CFG edge annotated by the frontend: taking the edge
+/// from block `from` to block `to` requires `guard` to evaluate true
+/// (roadmap 2.2 branch guards). The complementary edge carries the
+/// negated guard, so a statically-known condition makes exactly one of
+/// the pair prunable.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BranchGuard {
+    /// Source block of the conditional edge.
+    pub from: usize,
+    /// Destination block of the conditional edge.
+    pub to: usize,
+    /// Guard expression that must hold to take this edge.
+    pub guard: Expr,
+}
+
 /// A function lowered to a control-flow graph.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionGraph {
@@ -407,6 +430,11 @@ pub struct FunctionGraph {
     /// contexts and ambiguous cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
+    /// Conditional edges with their guard expressions. Empty for
+    /// graphs whose frontend does not annotate branches yet;
+    /// `#[serde(default)]` keeps pre-guard payloads deserializable.
+    #[serde(default)]
+    pub branches: Vec<BranchGuard>,
 }
 
 /// One reaching-definitions result: which definitions of `variable`
@@ -1405,20 +1433,17 @@ pub(crate) fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) 
 /// [`Definition::value`]. It does not evaluate arithmetic, Boolean
 /// operators, or comparisons, does not fold branches, and treats any
 /// non-summarizable assignment as `Overdefined`.
-pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
-    // predecessors
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
-    for block in &func.blocks {
-        for &succ in &block.successors {
-            if succ < preds.len() {
-                preds[succ].push(block.id);
-            }
-        }
-    }
+/// Per-block constant environments for a function CFG: the
+/// fixpoint `in`/`out` environments plus the reachable-block mask.
+/// Shared by [`constant_propagation`] and [`branch_pruning`].
+struct ConstEnvs {
+    ins: Vec<HashMap<String, ConstLat>>,
+    outs: Vec<HashMap<String, ConstLat>>,
+    reachable: Vec<bool>,
+}
 
-    // Blocks unreachable from the entry never execute: exclude them
-    // from the fixpoint and the result pass so their environments
-    // cannot pollute reachable joins.
+/// Blocks reachable from the entry block of `func`.
+fn reachable_blocks(func: &FunctionGraph) -> Vec<bool> {
     let mut reachable = vec![false; func.blocks.len()];
     let mut worklist = vec![func.entry];
     reachable[func.entry] = true;
@@ -1430,6 +1455,31 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
             }
         }
     }
+    reachable
+}
+
+/// Predecessor lists for every block of `func`.
+fn predecessors(func: &FunctionGraph) -> Vec<Vec<usize>> {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+    preds
+}
+
+/// Compute per-block constant-propagation environments (the fixpoint
+/// half of [`constant_propagation`]).
+fn const_envs(func: &FunctionGraph) -> ConstEnvs {
+    let preds = predecessors(func);
+
+    // Blocks unreachable from the entry never execute: exclude them
+    // from the fixpoint and the result pass so their environments
+    // cannot pollute reachable joins.
+    let reachable = reachable_blocks(func);
 
     // in[b] / out[b]: variable -> lattice value
     let mut ins: Vec<HashMap<String, ConstLat>> = vec![HashMap::new(); func.blocks.len()];
@@ -1465,6 +1515,16 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
         }
     }
 
+    ConstEnvs {
+        ins,
+        outs,
+        reachable,
+    }
+}
+
+pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
+    let ConstEnvs { ins, reachable, .. } = const_envs(func);
+
     // Result pass: replay each reachable block, recording uses whose
     // variable is a known constant.
     let mut results = Vec::new();
@@ -1487,6 +1547,1202 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
             for def in &stmt.defs {
                 env.insert(def.variable.clone(), const_transfer(def, &env));
             }
+        }
+    }
+
+    results
+}
+
+/// A statically-dead conditional edge: the frontend recorded a
+/// [`BranchGuard`] on `from -> to` whose guard evaluates to `false`
+/// under constant propagation at the end of `from` (roadmap 2.2
+/// branch pruning).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DeadBranch {
+    /// Function containing the edge.
+    pub function: String,
+    /// Source block of the pruned edge.
+    pub from: usize,
+    /// Destination block unreachable via this edge.
+    pub to: usize,
+    /// The guard expression that evaluated to a falsy constant.
+    pub guard: Expr,
+}
+
+/// The falsy constants a guard may evaluate to: `Bool(false)` for
+/// boolean conditions, and `Int(0)` for C-style truthiness tests
+/// (and integer-zero conditions in other languages). Other constants
+/// (`Int(n != 0)`, non-empty `Str`) are truthy; non-constant results
+/// stay unknown.
+fn guard_is_false(v: &ConstValue) -> bool {
+    matches!(v, ConstValue::Bool(false) | ConstValue::Int(0))
+}
+
+/// Run branch pruning over a function CFG.
+///
+/// Evaluates every [`BranchGuard`] against the constant-propagation
+/// environment at the end of its source block. Guards that evaluate
+/// to a falsy constant ([`guard_is_false`]) mark the edge as
+/// statically dead; guards constant propagation cannot decide are
+/// retried under interval analysis ([`interval_envs`]) — a guard
+/// whose interval is exactly `{0}` is dead as well. Unknown or
+/// truthy results are conservatively kept. Only frontend-annotated
+/// guards participate — unannotated conditional edges are never
+/// reported.
+pub fn branch_pruning(func: &FunctionGraph) -> Vec<DeadBranch> {
+    if func.branches.is_empty() {
+        return Vec::new();
+    }
+    let ConstEnvs {
+        outs, reachable, ..
+    } = const_envs(func);
+    let mut results = Vec::new();
+    let mut undecided = Vec::new();
+    for g in &func.branches {
+        if g.from >= outs.len() || g.to >= func.blocks.len() || !reachable[g.from] {
+            continue;
+        }
+        match g.guard.eval(&outs[g.from]) {
+            Some(v) if guard_is_false(&v) => results.push(DeadBranch {
+                function: func.name.clone(),
+                from: g.from,
+                to: g.to,
+                guard: g.guard.clone(),
+            }),
+            Some(_) => {}
+            None => undecided.push(g),
+        }
+    }
+    if !undecided.is_empty() {
+        let IntervalEnvs {
+            outs: iouts,
+            reachable: ireach,
+            ..
+        } = interval_envs(func);
+        for g in undecided {
+            if g.from >= iouts.len() || !ireach[g.from] {
+                continue;
+            }
+            if interval_is_zero(&g.guard.eval_interval(&iouts[g.from])) {
+                results.push(DeadBranch {
+                    function: func.name.clone(),
+                    from: g.from,
+                    to: g.to,
+                    guard: g.guard.clone(),
+                });
+            }
+        }
+    }
+    results
+}
+
+// ---------------------------------------------------------------------
+// Interval analysis — abstract interpretation over integer ranges
+// ---------------------------------------------------------------------
+
+/// Per-variable lattice element for interval analysis. `Interval` is
+/// an inclusive integer range (`None` on `lo` means unbounded below,
+/// on `hi` unbounded above); `Top` means "any value" — non-integer,
+/// unknown, or too wide to bound. Variables absent from an
+/// environment are `Top`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntervalLat {
+    /// Inclusive integer bounds.
+    Interval { lo: Option<i64>, hi: Option<i64> },
+    /// Any value.
+    Top,
+}
+
+/// Evaluation-time interval: `i128` bounds with `i128::MIN`/`MAX` as
+/// negative/positive infinity sentinels. Finite operand bounds always
+/// originate from `i64` values, so `i128` arithmetic on them cannot
+/// overflow; sentinel arithmetic uses saturating ops.
+#[derive(Clone, Copy)]
+struct IVal {
+    lo: i128,
+    hi: i128,
+}
+
+const NEG_INF: i128 = i128::MIN;
+const POS_INF: i128 = i128::MAX;
+
+fn iv_lo(b: Option<i64>) -> i128 {
+    b.map_or(NEG_INF, |v| v as i128)
+}
+
+fn iv_hi(b: Option<i64>) -> i128 {
+    b.map_or(POS_INF, |v| v as i128)
+}
+
+/// Convert a computed lower bound back: anything below `i64::MIN`
+/// (including the `-∞` sentinel) is unbounded below.
+fn iv_from_lo(v: i128) -> Option<i64> {
+    if v < i64::MIN as i128 {
+        None
+    } else {
+        Some(v as i64)
+    }
+}
+
+/// Convert a computed upper bound back: anything above `i64::MAX`
+/// (including the `+∞` sentinel) is unbounded above.
+fn iv_from_hi(v: i128) -> Option<i64> {
+    if v > i64::MAX as i128 {
+        None
+    } else {
+        Some(v as i64)
+    }
+}
+
+/// Wrap a computed interval, collapsing results that fall entirely
+/// outside the `i64` domain to `Top` (they cannot be represented).
+fn iv_lat(v: IVal) -> IntervalLat {
+    if v.lo > v.hi || v.lo > i64::MAX as i128 || v.hi < i64::MIN as i128 {
+        return IntervalLat::Top;
+    }
+    IntervalLat::Interval {
+        lo: iv_from_lo(v.lo),
+        hi: iv_from_hi(v.hi),
+    }
+}
+
+fn iv_of(lat: &IntervalLat) -> Option<IVal> {
+    match lat {
+        IntervalLat::Interval { lo, hi } => Some(IVal {
+            lo: iv_lo(*lo),
+            hi: iv_hi(*hi),
+        }),
+        IntervalLat::Top => None,
+    }
+}
+
+/// The `{0}`/`{1}`/`{0,1}` truth-value interval used for comparisons
+/// and logical operators.
+fn iv_bool01(lo: i128, hi: i128) -> IVal {
+    IVal { lo, hi }
+}
+
+/// Truthiness of an interval: `{0}` when the interval is exactly
+/// `[0,0]`, `{1}` when it excludes zero, `{0,1}` otherwise.
+fn iv_truth(v: IVal) -> IVal {
+    if v.lo == 0 && v.hi == 0 {
+        iv_bool01(0, 0)
+    } else if v.lo <= 0 && v.hi >= 0 {
+        iv_bool01(0, 1)
+    } else {
+        iv_bool01(1, 1)
+    }
+}
+
+/// Logical not of a lattice element: `Top` maps to `{0,1}` (some
+/// value could be falsy, some truthy).
+fn iv_not(lat: &IntervalLat) -> IntervalLat {
+    match iv_of(lat) {
+        None => iv_lat(iv_bool01(0, 1)),
+        Some(v) => {
+            let t = iv_truth(v);
+            iv_lat(iv_bool01(1 - t.hi, 1 - t.lo))
+        }
+    }
+}
+
+/// Multiply two bounds, handling infinity sentinels. `0 * ±∞` is `0`
+/// — the only case where an infinite operand does not make the
+/// product unbounded, and it keeps endpoint hulls exact for intervals
+/// like `[-1, 0] * [0, ∞)`.
+fn iv_mul_b(x: i128, y: i128) -> i128 {
+    if x == 0 || y == 0 {
+        return 0;
+    }
+    let inf = |v: i128| v == NEG_INF || v == POS_INF;
+    if inf(x) || inf(y) {
+        let sign = |v: i128| {
+            if v == NEG_INF || v < 0 {
+                -1i128
+            } else {
+                1i128
+            }
+        };
+        return if sign(x) * sign(y) > 0 {
+            POS_INF
+        } else {
+            NEG_INF
+        };
+    }
+    x.saturating_mul(y)
+}
+
+/// Divide a (possibly infinite) numerator by a finite nonzero
+/// denominator bound.
+fn iv_div_b(n: i128, d: i128) -> i128 {
+    if n == NEG_INF {
+        return if d > 0 { NEG_INF } else { POS_INF };
+    }
+    if n == POS_INF {
+        return if d > 0 { POS_INF } else { NEG_INF };
+    }
+    n / d
+}
+
+/// Interval arithmetic for `+`/`-`/`*`/`/`/`%` over two operand
+/// intervals; `None` operand intervals (`Top`) collapse arithmetic
+/// to `Top`.
+fn iv_arith(op: BinOp, a: Option<IVal>, b: Option<IVal>) -> IntervalLat {
+    let (Some(a), Some(b)) = (a, b) else {
+        return IntervalLat::Top;
+    };
+    match op {
+        BinOp::Add => iv_lat(IVal {
+            lo: a.lo.saturating_add(b.lo),
+            hi: a.hi.saturating_add(b.hi),
+        }),
+        BinOp::Sub => iv_lat(IVal {
+            lo: a.lo.saturating_sub(b.hi),
+            hi: a.hi.saturating_sub(b.lo),
+        }),
+        BinOp::Mul => {
+            let xs = [a.lo, a.hi];
+            let ys = [b.lo, b.hi];
+            let mut vals = [NEG_INF; 4];
+            let mut i = 0;
+            for &x in &xs {
+                for &y in &ys {
+                    vals[i] = iv_mul_b(x, y);
+                    i += 1;
+                }
+            }
+            iv_lat(IVal {
+                lo: *vals.iter().min().unwrap(),
+                hi: *vals.iter().max().unwrap(),
+            })
+        }
+        BinOp::Div => {
+            // Divisor must be finite and exclude zero; an infinite or
+            // zero-containing divisor makes the result unbounded.
+            if b.lo == NEG_INF || b.hi == POS_INF || (b.lo <= 0 && b.hi >= 0) {
+                return IntervalLat::Top;
+            }
+            let ds = [b.lo, b.hi];
+            let ns = [a.lo, a.hi];
+            let mut vals = [NEG_INF; 4];
+            let mut i = 0;
+            for &n in &ns {
+                for &d in &ds {
+                    vals[i] = iv_div_b(n, d);
+                    i += 1;
+                }
+            }
+            iv_lat(IVal {
+                lo: *vals.iter().min().unwrap(),
+                hi: *vals.iter().max().unwrap(),
+            })
+        }
+        BinOp::Rem => {
+            // |a % b| < |b|; requires a finite nonzero divisor.
+            if b.lo == NEG_INF || b.hi == POS_INF || (b.lo <= 0 && b.hi >= 0) {
+                return IntervalLat::Top;
+            }
+            let m =
+                b.lo.abs()
+                    .max(b.hi.abs())
+                    .saturating_sub(1)
+                    .min(i64::MAX as i128);
+            iv_lat(IVal { lo: -m, hi: m })
+        }
+        _ => unreachable!("iv_arith called with non-arithmetic operator"),
+    }
+}
+
+/// Interval result of a comparison or logical operator: always a
+/// `{0}`/`{1}`/`{0,1}` sublattice of the booleans.
+fn iv_compare(op: BinOp, a: Option<IVal>, b: Option<IVal>) -> IntervalLat {
+    let result = |lo: i128, hi: i128| iv_lat(iv_bool01(lo, hi));
+    let (Some(a), Some(b)) = (a, b) else {
+        return result(0, 1);
+    };
+    match op {
+        BinOp::Eq => {
+            if a.lo == b.lo && a.hi == b.hi {
+                result(1, 1)
+            } else if a.hi < b.lo || b.hi < a.lo {
+                result(0, 0)
+            } else {
+                result(0, 1)
+            }
+        }
+        BinOp::Ne => {
+            if a.lo == b.lo && a.hi == b.hi {
+                result(0, 0)
+            } else if a.hi < b.lo || b.hi < a.lo {
+                result(1, 1)
+            } else {
+                result(0, 1)
+            }
+        }
+        BinOp::Lt => {
+            if a.hi < b.lo {
+                result(1, 1)
+            } else if a.lo >= b.hi {
+                result(0, 0)
+            } else {
+                result(0, 1)
+            }
+        }
+        BinOp::Le => {
+            if a.hi <= b.lo {
+                result(1, 1)
+            } else if a.lo > b.hi {
+                result(0, 0)
+            } else {
+                result(0, 1)
+            }
+        }
+        BinOp::Gt => {
+            if a.lo > b.hi {
+                result(1, 1)
+            } else if a.hi <= b.lo {
+                result(0, 0)
+            } else {
+                result(0, 1)
+            }
+        }
+        BinOp::Ge => {
+            if a.lo >= b.hi {
+                result(1, 1)
+            } else if a.hi < b.lo {
+                result(0, 0)
+            } else {
+                result(0, 1)
+            }
+        }
+        _ => unreachable!("iv_compare called with non-comparison operator"),
+    }
+}
+
+/// Evaluate an [`Expr`] under an interval environment. Mirrors
+/// [`Expr::eval`]: returns `Top` when any leaf is unknown or an
+/// operator cannot be bounded (non-integer operand, division by a
+/// possibly-zero or infinite divisor, result outside the `i64`
+/// domain).
+impl Expr {
+    pub(crate) fn eval_interval(&self, env: &HashMap<String, IntervalLat>) -> IntervalLat {
+        match self {
+            Expr::Const(c) => match c {
+                ConstValue::Int(i) => IntervalLat::Interval {
+                    lo: Some(*i),
+                    hi: Some(*i),
+                },
+                ConstValue::Bool(b) => IntervalLat::Interval {
+                    lo: Some(*b as i64),
+                    hi: Some(*b as i64),
+                },
+                ConstValue::Str(_) => IntervalLat::Top,
+            },
+            Expr::Var(u) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
+            Expr::Unary { op, expr } => {
+                let v = expr.eval_interval(env);
+                match op {
+                    UnOp::Neg => match iv_of(&v) {
+                        None => IntervalLat::Top,
+                        Some(iv) => iv_lat(IVal {
+                            lo: iv.hi.checked_neg().unwrap_or(NEG_INF),
+                            hi: iv.lo.checked_neg().unwrap_or(POS_INF),
+                        }),
+                    },
+                    UnOp::Not => iv_not(&v),
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let l = lhs.eval_interval(env);
+                let r = rhs.eval_interval(env);
+                let lo = iv_of(&l);
+                let ro = iv_of(&r);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                        iv_arith(*op, lo, ro)
+                    }
+                    BinOp::And | BinOp::Or => {
+                        let ta = lo.map(iv_truth).unwrap_or_else(|| iv_bool01(0, 1));
+                        let tb = ro.map(iv_truth).unwrap_or_else(|| iv_bool01(0, 1));
+                        let is_zero = |v: IVal| v.lo == 0 && v.hi == 0;
+                        let is_one = |v: IVal| v.lo == 1 && v.hi == 1;
+                        let res = match op {
+                            BinOp::And => {
+                                if is_zero(ta) || is_zero(tb) {
+                                    iv_bool01(0, 0)
+                                } else if is_one(ta) && is_one(tb) {
+                                    iv_bool01(1, 1)
+                                } else {
+                                    iv_bool01(0, 1)
+                                }
+                            }
+                            _ => {
+                                if is_one(ta) || is_one(tb) {
+                                    iv_bool01(1, 1)
+                                } else if is_zero(ta) && is_zero(tb) {
+                                    iv_bool01(0, 0)
+                                } else {
+                                    iv_bool01(0, 1)
+                                }
+                            }
+                        };
+                        iv_lat(res)
+                    }
+                    _ => iv_compare(*op, lo, ro),
+                }
+            }
+        }
+    }
+}
+
+/// Whether an interval-evaluated guard is definitely falsy: exactly
+/// the `{0}` interval.
+fn interval_is_zero(v: &IntervalLat) -> bool {
+    matches!(
+        v,
+        IntervalLat::Interval {
+            lo: Some(0),
+            hi: Some(0)
+        }
+    )
+}
+
+/// Per-block interval environments for a function CFG: the widened
+/// fixpoint `in`/`out` environments plus the reachable-block mask.
+struct IntervalEnvs {
+    ins: Vec<HashMap<String, IntervalLat>>,
+    outs: Vec<HashMap<String, IntervalLat>>,
+    reachable: Vec<bool>,
+}
+
+/// Lattice join (may-analysis union, as the interval hull) of two
+/// per-variable environments. A variable absent from either side is
+/// `Top`, so it joins to `Top`.
+fn interval_env_join(
+    a: &HashMap<String, IntervalLat>,
+    b: &HashMap<String, IntervalLat>,
+) -> HashMap<String, IntervalLat> {
+    let mut out = a.clone();
+    for (var, vb) in b {
+        out.entry(var.clone())
+            .and_modify(|va| *va = interval_lat_join(va, vb))
+            .or_insert_with(|| IntervalLat::Top);
+    }
+    // Variables present in `a` but absent from `b` join with `Top`.
+    for var in a.keys() {
+        if !b.contains_key(var) {
+            out.insert(var.clone(), IntervalLat::Top);
+        }
+    }
+    out
+}
+
+/// Hull join of two lattice elements.
+fn interval_lat_join(a: &IntervalLat, b: &IntervalLat) -> IntervalLat {
+    match (a, b) {
+        (IntervalLat::Top, _) | (_, IntervalLat::Top) => IntervalLat::Top,
+        (
+            IntervalLat::Interval { lo: alo, hi: ahi },
+            IntervalLat::Interval { lo: blo, hi: bhi },
+        ) => IntervalLat::Interval {
+            // `None` is the unbounded side and always wins the hull.
+            lo: match (alo, blo) {
+                (None, _) | (_, None) => None,
+                (Some(x), Some(y)) => Some((*x).min(*y)),
+            },
+            hi: match (ahi, bhi) {
+                (None, _) | (_, None) => None,
+                (Some(x), Some(y)) => Some((*x).max(*y)),
+            },
+        },
+    }
+}
+
+/// Widening step for the fixpoint: bounds that grow past the
+/// previous iteration's bounds jump straight to infinity, which keeps
+/// the iteration finite (each variable's bounds can only move
+/// outward, and only once). The result always covers the old
+/// environment.
+fn interval_env_widen(
+    old: &HashMap<String, IntervalLat>,
+    new: &HashMap<String, IntervalLat>,
+) -> HashMap<String, IntervalLat> {
+    let mut out = old.clone();
+    for (var, lat) in new {
+        let widened = match (old.get(var), lat) {
+            // `Top` is absorbing: once a variable is `Top` it stays
+            // `Top`, and a `Top` join result stays `Top`.
+            (Some(IntervalLat::Top), _) | (_, IntervalLat::Top) => IntervalLat::Top,
+            (
+                Some(IntervalLat::Interval { lo: olo, hi: ohi }),
+                IntervalLat::Interval { lo: nlo, hi: nhi },
+            ) => IntervalLat::Interval {
+                lo: if iv_lo(*nlo) < iv_lo(*olo) {
+                    None
+                } else {
+                    *olo
+                },
+                hi: if iv_hi(*nhi) > iv_hi(*ohi) {
+                    None
+                } else {
+                    *ohi
+                },
+            },
+            (_, lat) => lat.clone(),
+        };
+        out.insert(var.clone(), widened);
+    }
+    out
+}
+
+/// Tighten `var`'s lower bound to at least `bound` (an `i128` so
+/// `i64::MIN - 1`-style edges stay representable). Returns `false`
+/// when the bound lies entirely above the `i64` domain — the refined
+/// environment is empty and the edge is infeasible.
+fn refine_lo(env: &mut HashMap<String, IntervalLat>, var: &str, bound: i128) -> bool {
+    if bound > i64::MAX as i128 {
+        return false;
+    }
+    let candidate = if bound < i64::MIN as i128 {
+        None
+    } else {
+        Some(bound as i64)
+    };
+    tighten(env, var, candidate, true)
+}
+
+/// Tighten `var`'s upper bound to at most `bound`. Mirrors
+/// [`refine_lo`].
+fn refine_hi(env: &mut HashMap<String, IntervalLat>, var: &str, bound: i128) -> bool {
+    if bound < i64::MIN as i128 {
+        return false;
+    }
+    let candidate = if bound > i64::MAX as i128 {
+        None
+    } else {
+        Some(bound as i64)
+    };
+    tighten(env, var, candidate, false)
+}
+
+/// Set `var` to the point interval `[k, k]`.
+fn refine_eq(env: &mut HashMap<String, IntervalLat>, var: &str, k: i64) {
+    env.insert(
+        var.to_string(),
+        IntervalLat::Interval {
+            lo: Some(k),
+            hi: Some(k),
+        },
+    );
+}
+
+/// Apply one bound to `var`'s interval (`is_lo` selects the side).
+/// `None` bounds are the unbounded side. Returns `false` when the
+/// resulting interval is empty.
+fn tighten(
+    env: &mut HashMap<String, IntervalLat>,
+    var: &str,
+    bound: Option<i64>,
+    is_lo: bool,
+) -> bool {
+    let cur = env.get(var).cloned().unwrap_or(IntervalLat::Top);
+    let (mut lo, mut hi) = match cur {
+        IntervalLat::Interval { lo, hi } => (iv_lo(lo), iv_hi(hi)),
+        // `Top` refines to the all-integers interval — the guard
+        // holding implies the operand is comparable.
+        IntervalLat::Top => (NEG_INF, POS_INF),
+    };
+    let b = bound.map_or(if is_lo { NEG_INF } else { POS_INF }, |v| v as i128);
+    if is_lo {
+        lo = lo.max(b);
+    } else {
+        hi = hi.min(b);
+    }
+    if lo > hi {
+        return false;
+    }
+    env.insert(
+        var.to_string(),
+        IntervalLat::Interval {
+            lo: iv_from_lo(lo),
+            hi: iv_from_hi(hi),
+        },
+    );
+    true
+}
+
+/// Comparison operator with operands swapped (`a < b` becomes `b > a`).
+fn swap_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
+}
+
+/// Comparison operator negated (`!(a < b)` is `a >= b`).
+fn negate_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Ge,
+        BinOp::Le => BinOp::Gt,
+        BinOp::Gt => BinOp::Le,
+        BinOp::Ge => BinOp::Lt,
+        BinOp::Eq => BinOp::Ne,
+        BinOp::Ne => BinOp::Eq,
+        other => other,
+    }
+}
+
+/// Refine `env` assuming comparison `op` between `lhs`/`rhs` holds
+/// (`positive`) or fails (`!positive`). Only `var <cmp> const`
+/// constraints tighten bounds; anything else is ignored.
+fn refine_cmp(
+    env: &mut HashMap<String, IntervalLat>,
+    op: BinOp,
+    positive: bool,
+    lhs: &Expr,
+    rhs: &Expr,
+) -> bool {
+    let const_int = |e: &Expr| match e {
+        Expr::Const(ConstValue::Int(i)) => Some(*i as i128),
+        Expr::Const(ConstValue::Bool(b)) => Some(*b as i128),
+        _ => None,
+    };
+    let (var, op, k) = match (lhs, rhs) {
+        (Expr::Var(v), e) if const_int(e).is_some() => (v.clone(), op, const_int(e).unwrap()),
+        (e, Expr::Var(v)) if const_int(e).is_some() => {
+            (v.clone(), swap_cmp(op), const_int(e).unwrap())
+        }
+        _ => return true,
+    };
+    let op = if positive { op } else { negate_cmp(op) };
+    match op {
+        BinOp::Lt => refine_hi(env, &var, k - 1),
+        BinOp::Le => refine_hi(env, &var, k),
+        BinOp::Gt => refine_lo(env, &var, k + 1),
+        BinOp::Ge => refine_lo(env, &var, k),
+        BinOp::Eq => {
+            refine_eq(env, &var, k as i64);
+            true
+        }
+        // `!=` cannot be expressed in the interval domain.
+        _ => true,
+    }
+}
+
+/// Join two alternative refined environments (the two sides of a
+/// disjunction). `None` marks an infeasible side; if both sides are
+/// infeasible the disjunction itself is infeasible.
+fn join_refinements(
+    a: Option<HashMap<String, IntervalLat>>,
+    b: Option<HashMap<String, IntervalLat>>,
+) -> Option<HashMap<String, IntervalLat>> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(x), Some(y)) => Some(interval_env_join(&x, &y)),
+    }
+}
+
+/// Refine `env` assuming `guard` holds, returning the refined
+/// environment or `None` when the guard contradicts it (the edge is
+/// infeasible). Conjunctions refine sequentially; a disjunction's
+/// true edge joins the refinements of its two sides — the interval
+/// hull keeps only bounds both sides agree on, but an infeasible
+/// side drops out entirely, so `x < 0 || x > 10` under `x ∈ [0,10]`
+/// proves the edge dead while `x > 5 || x > 3` still tightens `x`'s
+/// lower bound.
+fn refine_true(
+    env: &HashMap<String, IntervalLat>,
+    guard: &Expr,
+) -> Option<HashMap<String, IntervalLat>> {
+    match guard {
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+        } => refine_false(env, expr),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => refine_true(env, lhs).and_then(|e| refine_true(&e, rhs)),
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => join_refinements(refine_true(env, lhs), refine_true(env, rhs)),
+        Expr::Binary { op, lhs, rhs } => {
+            let mut out = env.clone();
+            refine_cmp(&mut out, *op, true, lhs, rhs).then_some(out)
+        }
+        _ => Some(env.clone()),
+    }
+}
+
+/// Refine `env` assuming `guard` does *not* hold — the mirror of
+/// [`refine_true`]: `a || b` false refines both sides sequentially,
+/// `a && b` false joins the single-side failures.
+fn refine_false(
+    env: &HashMap<String, IntervalLat>,
+    guard: &Expr,
+) -> Option<HashMap<String, IntervalLat>> {
+    match guard {
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+        } => refine_true(env, expr),
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => refine_false(env, lhs).and_then(|e| refine_false(&e, rhs)),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => join_refinements(refine_false(env, lhs), refine_false(env, rhs)),
+        Expr::Binary { op, lhs, rhs } => {
+            let mut out = env.clone();
+            refine_cmp(&mut out, *op, false, lhs, rhs).then_some(out)
+        }
+        _ => Some(env.clone()),
+    }
+}
+
+/// Refine an interval environment along a guarded edge: assumes
+/// `guard` holds and tightens the variable bounds it constrains.
+/// Returns `None` when the guard contradicts the environment — the
+/// edge is infeasible and contributes bottom to the join.
+fn refine_interval_env(
+    env: &HashMap<String, IntervalLat>,
+    guard: &Expr,
+) -> Option<HashMap<String, IntervalLat>> {
+    refine_true(env, guard)
+}
+
+/// Evaluate a definition's summarized value under an interval
+/// environment. Non-summarizable definitions (`value: None`) are
+/// `Top`: calls and other opaque right-hand sides may produce any
+/// value.
+fn interval_transfer(def: &Definition, env: &HashMap<String, IntervalLat>) -> IntervalLat {
+    match &def.value {
+        Some(DefValue::Const(c)) => match c {
+            ConstValue::Int(i) => IntervalLat::Interval {
+                lo: Some(*i),
+                hi: Some(*i),
+            },
+            ConstValue::Bool(b) => IntervalLat::Interval {
+                lo: Some(*b as i64),
+                hi: Some(*b as i64),
+            },
+            ConstValue::Str(_) => IntervalLat::Top,
+        },
+        Some(DefValue::Var(u)) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
+        Some(DefValue::Expr(e)) => e.eval_interval(env),
+        None => IntervalLat::Top,
+    }
+}
+
+/// Blocks that lie on a cycle (can reach themselves through
+/// successors). Only these need widening: an acyclic join's inputs
+/// are all final once its predecessors settle, so widening there
+/// would misread a late-arriving predecessor's bound as unbounded
+/// growth — e.g. `let x = if c { 0 } else { 10 }` joins `[0,0]` and
+/// `[10,10]` into `[0, +inf)` when the else block happens to be
+/// numbered after the join.
+fn blocks_on_cycle(func: &FunctionGraph) -> Vec<bool> {
+    let mut on_cycle = vec![false; func.blocks.len()];
+    for b in &func.blocks {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<usize> = b.successors.clone();
+        while let Some(s) = stack.pop() {
+            if s == b.id {
+                on_cycle[b.id] = true;
+                break;
+            }
+            if seen.insert(s) {
+                if let Some(sb) = func.blocks.get(s) {
+                    stack.extend(sb.successors.iter().copied());
+                }
+            }
+        }
+    }
+    on_cycle
+}
+
+/// Compute per-block interval environments (the widened fixpoint
+/// half of [`interval_analysis`]).
+fn interval_envs(func: &FunctionGraph) -> IntervalEnvs {
+    let preds = predecessors(func);
+    let reachable = reachable_blocks(func);
+    let on_cycle = blocks_on_cycle(func);
+
+    // Guarded edges refine the environment flowing along them:
+    // `x > 5` on `p -> b` tightens `x`'s lower bound for `b`'s
+    // contribution only. Multiple guards on one edge conjunct.
+    let mut edge_guards: HashMap<(usize, usize), Vec<&Expr>> = HashMap::new();
+    for b in &func.branches {
+        edge_guards
+            .entry((b.from, b.to))
+            .or_default()
+            .push(&b.guard);
+    }
+
+    let mut ins: Vec<HashMap<String, IntervalLat>> = vec![HashMap::new(); func.blocks.len()];
+    let mut outs: Vec<HashMap<String, IntervalLat>> = vec![HashMap::new(); func.blocks.len()];
+    // An empty environment reads as "every variable is `Top`", which
+    // is the *top* element — the wrong identity for a may-analysis
+    // join (it would poison every join with `Top` before the
+    // predecessor has run once). Track which blocks have produced an
+    // environment and skip the rest: they contribute bottom (no
+    // paths) until their first transfer.
+    let mut computed = vec![false; func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            if !reachable[block.id] {
+                continue;
+            }
+            // Join predecessor exits; a block with no computed
+            // predecessors keeps an empty (all-`Top`) environment.
+            let mut raw_in: Option<HashMap<String, IntervalLat>> = None;
+            for &p in &preds[block.id] {
+                if !reachable[p] || !computed[p] {
+                    continue;
+                }
+                let mut edge_env = outs[p].clone();
+                if let Some(gs) = edge_guards.get(&(p, block.id)) {
+                    let mut feasible = true;
+                    for g in gs {
+                        match refine_interval_env(&edge_env, g) {
+                            Some(e) => edge_env = e,
+                            None => {
+                                feasible = false;
+                                break;
+                            }
+                        }
+                    }
+                    // An infeasible edge contributes bottom: it is
+                    // skipped entirely rather than joined as `Top`.
+                    if !feasible {
+                        continue;
+                    }
+                }
+                raw_in = Some(match raw_in {
+                    None => edge_env,
+                    Some(acc) => interval_env_join(&acc, &edge_env),
+                });
+            }
+            let new_in = match raw_in {
+                None => HashMap::new(),
+                // Widen only at cycle blocks: elsewhere the join is
+                // already the least fixpoint once predecessors
+                // settle, and widening would turn a late-arriving
+                // bound into infinity (see `blocks_on_cycle`).
+                Some(raw) if on_cycle[block.id] => interval_env_widen(&ins[block.id], &raw),
+                Some(raw) => raw,
+            };
+            let mut new_out = new_in.clone();
+            for stmt in &block.statements {
+                for def in &stmt.defs {
+                    new_out.insert(def.variable.clone(), interval_transfer(def, &new_out));
+                }
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+            computed[block.id] = true;
+        }
+    }
+
+    IntervalEnvs {
+        ins,
+        outs,
+        reachable,
+    }
+}
+
+/// A variable use whose integer interval is bounded on at least one
+/// side on every path reaching it (roadmap 2.2 interval analysis).
+/// Point intervals (`lo == hi`) are omitted — `constant_propagation`
+/// already reports those as constants.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct IntervalFact {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// Lower bound of the interval (`None` = unbounded below).
+    pub lo: Option<i64>,
+    /// Upper bound of the interval (`None` = unbounded above).
+    pub hi: Option<i64>,
+}
+
+/// Run interval analysis over a function CFG.
+///
+/// Forward may-analysis over the per-variable interval lattice
+/// {range, top} with widening at joins (bounds that keep growing jump
+/// to infinity, guaranteeing termination). Transfers reuse the
+/// frontend-summarized [`Definition::value`] trees via
+/// [`Expr::eval_interval`]; non-summarizable definitions are `Top`.
+/// Reports each use whose variable has a non-degenerate interval —
+/// at least one finite bound or an all-integers range.
+pub fn interval_analysis(func: &FunctionGraph) -> Vec<IntervalFact> {
+    let IntervalEnvs { ins, reachable, .. } = interval_envs(func);
+
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut env = ins[block.id].clone();
+        for stmt in &block.statements {
+            for u in &stmt.uses {
+                if let Some(IntervalLat::Interval { lo, hi }) = env.get(&u.variable) {
+                    // Skip point intervals — constant propagation
+                    // already covers exact values.
+                    if lo.is_some() && lo == hi {
+                        continue;
+                    }
+                    results.push(IntervalFact {
+                        function: func.name.clone(),
+                        variable: u.variable.clone(),
+                        use_pos: u.pos,
+                        lo: *lo,
+                        hi: *hi,
+                    });
+                }
+            }
+            for def in &stmt.defs {
+                env.insert(def.variable.clone(), interval_transfer(def, &env));
+            }
+        }
+    }
+
+    results
+}
+
+/// Maximum number of source definitions reported per tainted use;
+/// larger sets are truncated and flagged via [`TaintedUse::truncated`].
+const MAX_TAINT_SOURCES: usize = 16;
+
+/// Per-variable taint environment: variable name → set of source
+/// [`DefId`]s that may flow into it. Invariant: only non-empty sets
+/// are stored (a killed/clean variable is absent).
+type TaintEnv = BTreeMap<String, BTreeSet<DefId>>;
+
+/// One unmodeled definition that may flow to a tainted use.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaintSource {
+    /// CFG-local id of the source definition.
+    pub def_id: usize,
+    /// Variable the source definition binds.
+    pub variable: String,
+    /// Position of the source definition.
+    pub pos: SourcePos,
+}
+
+/// A variable use that may depend on unmodeled definitions — the
+/// documented-subset taint analysis (roadmap 2D/D6 item 3).
+///
+/// **Sources** are [`Definition`]s with `value: None`: right-hand
+/// sides the frontend could not summarize (call results, parameter
+/// bindings, destructuring, field/index reads). Each is treated as
+/// an independent external input. **Propagation** follows the
+/// frontend-summarized [`DefValue`] trees: `Const` kills taint,
+/// `Var`/`Expr` defs inherit the union of their operand variables'
+/// sources, and `None` defs start a fresh source. **Sinks** are
+/// every recorded [`VariableUse`] and every [`Expr::Var`] leaf inside
+/// [`ExprUse`]s.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaintedUse {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// Source definitions that may taint this use, ordered by
+    /// position then id and bounded by [`MAX_TAINT_SOURCES`].
+    pub sources: Vec<TaintSource>,
+    /// Whether `sources` was truncated at the cap.
+    pub truncated: bool,
+}
+
+/// Source set contributed by one definition, given the taint
+/// environment at its program point.
+fn taint_def_sources(def: &Definition, env: &TaintEnv) -> BTreeSet<DefId> {
+    match &def.value {
+        // Unmodeled RHS: the definition is itself a source.
+        None => BTreeSet::from([def.id]),
+        Some(DefValue::Const(_)) => BTreeSet::new(),
+        // `x = x` marks an incoming-value binding (e.g. a function
+        // parameter recorded for interprocedural seeding): the value
+        // originates outside the modeled definitions, so it is a
+        // source when the environment carries no prior taint for it.
+        Some(DefValue::Var(v)) if v == &def.variable => env
+            .get(v)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([def.id])),
+        Some(DefValue::Var(v)) => env.get(v).cloned().unwrap_or_default(),
+        Some(DefValue::Expr(e)) => {
+            let mut vars = BTreeSet::new();
+            expr_vars(e, &mut vars);
+            vars.iter()
+                .filter_map(|v| env.get(*v))
+                .flatten()
+                .copied()
+                .collect()
+        }
+    }
+}
+
+/// Fold one statement's definitions into `env` (uses are observed
+/// before defs, matching reaching-definitions ordering).
+fn taint_apply_defs(env: &mut TaintEnv, stmt: &Statement) {
+    for def in &stmt.defs {
+        let sources = taint_def_sources(def, env);
+        if sources.is_empty() {
+            env.remove(&def.variable);
+        } else {
+            env.insert(def.variable.clone(), sources);
+        }
+    }
+}
+
+/// Block exit environment: `in` folded through the block's
+/// statements.
+fn taint_block_out(ins: &TaintEnv, block: &BasicBlock) -> TaintEnv {
+    let mut env = ins.clone();
+    for stmt in &block.statements {
+        taint_apply_defs(&mut env, stmt);
+    }
+    env
+}
+
+/// Merge `other`'s per-variable source sets into `env` (union join).
+fn taint_env_merge(env: &mut TaintEnv, other: &TaintEnv) {
+    for (var, sources) in other {
+        env.entry(var.clone())
+            .or_default()
+            .extend(sources.iter().copied());
+    }
+}
+
+/// Run the documented-subset taint analysis over a function CFG.
+///
+/// Forward may-analysis: each block's input environment is the union
+/// of its predecessors' outputs; a definition kills its variable's
+/// previous sources and contributes the sources of the variables its
+/// summarized value reads (or itself, when unsummarized). Iterates to
+/// a fixpoint — source sets only grow and are bounded by the number
+/// of definitions, so termination is guaranteed. Reports every use
+/// whose variable may carry at least one source, with the bounded
+/// source list.
+pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
+    // def_id -> Definition lookup for source reconstruction.
+    let mut defs_by_id: HashMap<DefId, &Definition> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                defs_by_id.insert(def.id, def);
+            }
+        }
+    }
+
+    // predecessors
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    // in[b] / out[b]: per-variable source sets
+    let mut ins: Vec<TaintEnv> = vec![TaintEnv::new(); func.blocks.len()];
+    let mut outs: Vec<TaintEnv> = vec![TaintEnv::new(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let mut new_in = TaintEnv::new();
+            for &p in &preds[block.id] {
+                taint_env_merge(&mut new_in, &outs[p]);
+            }
+            let new_out = taint_block_out(&new_in, block);
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    // Result pass: walk statements in order, reporting uses whose
+    // variable carries sources.
+    let mut results = Vec::new();
+    let report_use =
+        |env: &TaintEnv, variable: &str, use_pos: SourcePos, results: &mut Vec<TaintedUse>| {
+            let Some(source_ids) = env.get(variable) else {
+                return;
+            };
+            if source_ids.is_empty() {
+                return;
+            }
+            let mut sources: Vec<TaintSource> = source_ids
+                .iter()
+                .filter_map(|id| defs_by_id.get(id))
+                .map(|d| TaintSource {
+                    def_id: d.id.0,
+                    variable: d.variable.clone(),
+                    pos: d.pos,
+                })
+                .collect();
+            sources.sort_by_key(|s| (s.pos.row, s.pos.col, s.def_id));
+            let truncated = sources.len() > MAX_TAINT_SOURCES;
+            sources.truncate(MAX_TAINT_SOURCES);
+            results.push(TaintedUse {
+                function: func.name.clone(),
+                variable: variable.to_string(),
+                use_pos,
+                sources,
+                truncated,
+            });
+        };
+
+    for block in &func.blocks {
+        let mut env = ins[block.id].clone();
+        for stmt in &block.statements {
+            // Frontends may record the same variable read both as a
+            // `VariableUse` and as a leaf of an `ExprUse`; report each
+            // (variable, position) once per statement.
+            let mut seen: BTreeSet<(&str, SourcePos)> = BTreeSet::new();
+            for u in &stmt.uses {
+                if seen.insert((u.variable.as_str(), u.pos)) {
+                    report_use(&env, &u.variable, u.pos, &mut results);
+                }
+            }
+            for eu in &stmt.expr_uses {
+                let mut vars = BTreeSet::new();
+                expr_vars(&eu.expr, &mut vars);
+                for v in vars {
+                    if seen.insert((v, eu.pos)) {
+                        report_use(&env, v, eu.pos, &mut results);
+                    }
+                }
+            }
+            taint_apply_defs(&mut env, stmt);
         }
     }
 
@@ -1541,6 +2797,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1579,6 +2836,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1620,6 +2878,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1651,6 +2910,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1670,6 +2930,7 @@ mod tests {
                 statements: vec![stmt(vec![use_("y", 0)], vec![])],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1699,6 +2960,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1736,6 +2998,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1765,6 +3028,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1804,6 +3068,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1843,6 +3108,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1874,6 +3140,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1907,6 +3174,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1932,6 +3200,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1959,6 +3228,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -1980,6 +3250,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2018,6 +3289,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2054,6 +3326,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2078,6 +3351,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2122,6 +3396,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2148,6 +3423,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2187,6 +3463,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2224,6 +3501,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2270,6 +3548,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2300,6 +3579,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2345,6 +3625,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2384,6 +3665,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2430,6 +3712,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2479,6 +3762,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2562,6 +3846,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2622,6 +3907,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2672,6 +3958,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2694,6 +3981,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2734,6 +4022,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2781,6 +4070,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2818,6 +4108,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2849,6 +4140,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2872,6 +4164,7 @@ mod tests {
                 statements: vec![stmt(vec![], vec![expr_def(1, "x", 0, inc())])],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2895,6 +4188,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2947,6 +4241,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -2985,6 +4280,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3021,6 +4317,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3046,6 +4343,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3062,6 +4360,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3074,6 +4373,7 @@ mod tests {
                 statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3110,6 +4410,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3138,6 +4439,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3163,6 +4465,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
@@ -3206,9 +4509,851 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
 
             ..Default::default()
         };
         assert!(unreachable_blocks(&func).is_empty());
+    }
+
+    /// A guard that evaluates to `false` under constant propagation
+    /// marks its edge dead; the sibling edge (negated guard) and
+    /// unknown guards stay live.
+    #[test]
+    fn branch_pruning_reports_only_statically_false_guards() {
+        use crate::dataflow::{BinOp, BranchGuard, Expr};
+        // 0 defines flag = false and n = 1, then branches to 1/2 on
+        // `flag`; 2 -> 3 on `n == 2` (unknown -> wait, n is const 1,
+        // so `n == 2` is false too). 1 -> 3 unguarded.
+        let eq = |l: Expr, r: Expr| Expr::Binary {
+            op: BinOp::Eq,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+        };
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![
+                            def_val(1, "flag", 0, Some(DefValue::Const(ConstValue::Bool(false)))),
+                            def_val(2, "n", 0, Some(DefValue::Const(ConstValue::Int(1)))),
+                        ],
+                    )],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                // flag == false -> dead
+                BranchGuard {
+                    from: 0,
+                    to: 1,
+                    guard: Expr::Var("flag".into()),
+                },
+                // !flag == true -> live
+                BranchGuard {
+                    from: 0,
+                    to: 2,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(Expr::Var("flag".into())),
+                    },
+                },
+                // n == 2 -> false (n is 1) -> dead
+                BranchGuard {
+                    from: 2,
+                    to: 3,
+                    guard: eq(Expr::Var("n".into()), Expr::Const(ConstValue::Int(2))),
+                },
+            ],
+            ..Default::default()
+        };
+        let dead = branch_pruning(&func);
+        assert_eq!(dead.len(), 2);
+        assert!(dead.iter().any(|d| d.from == 0 && d.to == 1));
+        assert!(dead.iter().any(|d| d.from == 2 && d.to == 3));
+    }
+
+    /// Guards on unreachable source blocks are ignored, and graphs
+    /// without recorded branches produce no results.
+    #[test]
+    fn branch_pruning_ignores_unreachable_and_unannotated() {
+        use crate::dataflow::{BranchGuard, Expr};
+        // Block 1 is unreachable; its false guard must not be
+        // reported.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Bool(false))),
+                        )],
+                    )],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![BranchGuard {
+                from: 1,
+                to: 0,
+                guard: Expr::Var("x".into()),
+            }],
+            ..Default::default()
+        };
+        assert!(branch_pruning(&func).is_empty());
+        // No branches recorded at all.
+        let bare = FunctionGraph {
+            branches: Vec::new(),
+            ..func
+        };
+        assert!(branch_pruning(&bare).is_empty());
+    }
+
+    // ----- interval analysis (abstract interpretation) -----
+
+    /// `if (c) { x = 0 } else { x = 10 }; use x` — the join gives
+    /// `x ∈ [0, 10]`.
+    #[test]
+    fn interval_analysis_reports_join_ranges() {
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].variable, "x");
+        assert_eq!(facts[0].lo, Some(0));
+        assert_eq!(facts[0].hi, Some(10));
+    }
+
+    /// `i = 0; while (i < n) { use i; i = i + 1 }` — widening gives
+    /// `i ∈ [0, ∞)` at the loop header.
+    #[test]
+    fn interval_analysis_widens_loop_bounds() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "i",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(0))),
+                        )],
+                    )],
+                    successors: vec![1],
+                },
+                // Header: use i, exit to 3.
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("i", 1)], vec![])],
+                    successors: vec![2, 3],
+                },
+                // Body: i = i + 1, back to header.
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![expr_def(
+                            2,
+                            "i",
+                            1,
+                            Expr::Binary {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var("i".to_string())),
+                                rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+                            },
+                        )],
+                    )],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        // Header use and body-entry use both see `i ∈ [0, ∞)`.
+        let header = facts
+            .iter()
+            .find(|f| f.use_pos.row == 1 && f.variable == "i")
+            .expect("expected interval fact for i");
+        assert_eq!(header.lo, Some(0));
+        assert_eq!(header.hi, None);
+    }
+
+    /// `x ∈ [0, 3]` (join of two constants) makes the guard `x > 5`
+    /// statically false even though constant propagation cannot
+    /// decide it — the interval fallback prunes the edge.
+    #[test]
+    fn branch_pruning_uses_intervals_when_constants_fail() {
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(3))])],
+                    successors: vec![3],
+                },
+                // Decision block: `if (x > 5)` — always false.
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: Expr::Binary {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var("x".to_string())),
+                        rhs: Box::new(Expr::Const(ConstValue::Int(5))),
+                    },
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(Expr::Binary {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var("x".to_string())),
+                            rhs: Box::new(Expr::Const(ConstValue::Int(5))),
+                        }),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        // Constant propagation cannot decide `x > 5` (x is not a
+        // single constant); the interval fallback must prune 3 -> 4.
+        let dead = branch_pruning(&func);
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].from, 3);
+        assert_eq!(dead[0].to, 4);
+    }
+
+    /// Guarded edges refine the interval environment flowing along
+    /// them: `x ∈ [0, 10]` becomes `x ∈ [6, 10]` on the `x > 5` true
+    /// edge and `x ∈ [0, 5]` on the false edge.
+    #[test]
+    fn interval_analysis_refines_guarded_edges() {
+        let gt5 = || Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(5))),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![stmt(vec![use_("x", 5)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: gt5(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(gt5()),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        assert_eq!(facts.len(), 2);
+        let true_edge = facts.iter().find(|f| f.use_pos.row == 4).unwrap();
+        assert_eq!((true_edge.lo, true_edge.hi), (Some(6), Some(10)));
+        let false_edge = facts.iter().find(|f| f.use_pos.row == 5).unwrap();
+        assert_eq!((false_edge.lo, false_edge.hi), (Some(0), Some(5)));
+    }
+
+    /// Inside the `x > 5` true branch `x ∈ [6, 10]`, so a repeated
+    /// `x > 5` guard is statically true and its false edge prunes.
+    #[test]
+    fn branch_pruning_uses_refined_intervals() {
+        let gt5 = || Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(5))),
+        };
+        let not_gt5 = || Expr::Unary {
+            op: UnOp::Not,
+            expr: Box::new(gt5()),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                // Outer decision: `if (x > 5)`.
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                // Inner decision inside the true branch: `x > 5` again.
+                BasicBlock {
+                    id: 4,
+                    statements: vec![],
+                    successors: vec![6, 7],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 6,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 7,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: gt5(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: not_gt5(),
+                },
+                BranchGuard {
+                    from: 4,
+                    to: 6,
+                    guard: gt5(),
+                },
+                BranchGuard {
+                    from: 4,
+                    to: 7,
+                    guard: not_gt5(),
+                },
+            ],
+            ..Default::default()
+        };
+        let dead = branch_pruning(&func);
+        // Only the inner false edge (4 -> 7) is dead: `x ∈ [6, 10]`
+        // there makes `!(x > 5)` evaluate to `{0}`.
+        assert_eq!(dead.len(), 1);
+        assert_eq!((dead[0].from, dead[0].to), (4, 7));
+    }
+
+    /// A disjunction's true edge joins the refinements of its sides:
+    /// `x > 5 || x > 3` under `x ∈ [0, 10]` keeps the hull
+    /// `[4, 10]`, and the false edge `!(a || b)` refines both sides
+    /// to `x ∈ [0, 3]`.
+    #[test]
+    fn interval_analysis_refines_disjunctive_guards() {
+        let gt = |k: i64| Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(k))),
+        };
+        let or = Expr::Binary {
+            op: BinOp::Or,
+            lhs: Box::new(gt(5)),
+            rhs: Box::new(gt(3)),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![stmt(vec![use_("x", 5)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: or.clone(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(or),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        let true_edge = facts.iter().find(|f| f.use_pos.row == 4).unwrap();
+        assert_eq!((true_edge.lo, true_edge.hi), (Some(4), Some(10)));
+        let false_edge = facts.iter().find(|f| f.use_pos.row == 5).unwrap();
+        assert_eq!((false_edge.lo, false_edge.hi), (Some(0), Some(3)));
+    }
+
+    /// Inside the `x > 5 || x > 3` true branch the disjunctive
+    /// refinement leaves `x ∈ [4, 10]`, so a nested `x < 4` guard is
+    /// statically false — constant propagation alone cannot decide
+    /// either guard.
+    #[test]
+    fn branch_pruning_uses_disjunctive_refinement() {
+        let gt = |k: i64| Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(k))),
+        };
+        let lt = |k: i64| Expr::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(k))),
+        };
+        let not = |e: Expr| Expr::Unary {
+            op: UnOp::Not,
+            expr: Box::new(e),
+        };
+        let or = Expr::Binary {
+            op: BinOp::Or,
+            lhs: Box::new(gt(5)),
+            rhs: Box::new(gt(3)),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                // Outer decision: `if (x > 5 || x > 3)`.
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                // Inner decision inside the true branch: `if (x < 4)`.
+                BasicBlock {
+                    id: 4,
+                    statements: vec![],
+                    successors: vec![6, 7],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 6,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 7,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: or.clone(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: not(or.clone()),
+                },
+                BranchGuard {
+                    from: 4,
+                    to: 6,
+                    guard: lt(4),
+                },
+                BranchGuard {
+                    from: 4,
+                    to: 7,
+                    guard: not(lt(4)),
+                },
+            ],
+            ..Default::default()
+        };
+        let dead = branch_pruning(&func);
+        // Only the inner true edge (4 -> 6) is dead: the disjunctive
+        // refinement leaves `x ∈ [4, 10]` there, so `x < 4` is `{0}`.
+        assert_eq!(dead.len(), 1);
+        assert_eq!((dead[0].from, dead[0].to), (4, 6));
+    }
+
+    /// Acyclic joins must not widen: the join block (id 2) is
+    /// numbered *before* one of its predecessors (id 3), so the
+    /// first fixpoint sweep sees only `[0, 0]`; when `[10, 10]`
+    /// arrives the bound "grows" — but this is not a loop, so the
+    /// result is the exact `[0, 10]`, not `[0, +inf)`.
+    #[test]
+    fn interval_analysis_acyclic_join_does_not_widen() {
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 3],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![2],
+                },
+                // Join numbered before predecessor 3.
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 2)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![], vec![def_val(3, "x", 0, int(10))])],
+                    successors: vec![2],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!((facts[0].lo, facts[0].hi), (Some(0), Some(10)));
+    }
+
+    // ----- taint analysis (documented-subset source-to-sink) -----
+
+    /// `x = <unmodeled>; y = x + 1; use y` — both the `x` read in the
+    /// RHS and the `y` read are tainted by `x`'s definition.
+    #[test]
+    fn taint_analysis_reports_unmodeled_sources() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(
+                        vec![use_("x", 1)],
+                        vec![def_val(
+                            2,
+                            "y",
+                            1,
+                            Some(DefValue::Expr(Expr::Binary {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var("x".into())),
+                                rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+                            })),
+                        )],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 2);
+        // x's use inside `x + 1` is tainted by x's own definition.
+        assert_eq!(tainted[0].variable, "x");
+        assert_eq!(tainted[0].sources.len(), 1);
+        assert_eq!(tainted[0].sources[0].def_id, 1);
+        assert_eq!(tainted[0].sources[0].variable, "x");
+        // y's use inherits x's source through the Expr def.
+        assert_eq!(tainted[1].variable, "y");
+        assert_eq!(tainted[1].sources.len(), 1);
+        assert_eq!(tainted[1].sources[0].def_id, 1);
+        assert!(!tainted[1].truncated);
+    }
+
+    /// `x = <unmodeled>; x = 5; use x` — the constant definition
+    /// kills the taint, so nothing is reported.
+    #[test]
+    fn taint_analysis_constant_kills_sources() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    ),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(taint_analysis(&func).is_empty());
+    }
+
+    /// `if (c) { x = <unmodeled> } else { x = 5 }; use x` — the join
+    /// keeps the tainted path's source.
+    #[test]
+    fn taint_analysis_joins_branch_sources() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, None)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 1);
+        assert_eq!(tainted[0].variable, "x");
+        assert_eq!(tainted[0].sources.len(), 1);
+        assert_eq!(tainted[0].sources[0].def_id, 1);
+    }
+
+    /// `x = <unmodeled>; y = x; use y` — a `Var` copy propagates the
+    /// source without adding a new one.
+    #[test]
+    fn taint_analysis_var_copy_propagates() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "y", 1, Some(DefValue::Var("x".into())))],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 1);
+        assert_eq!(tainted[0].variable, "y");
+        assert_eq!(tainted[0].sources.len(), 1);
+        assert_eq!(tainted[0].sources[0].def_id, 1);
     }
 }

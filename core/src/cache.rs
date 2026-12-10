@@ -292,6 +292,7 @@ mod tests {
                 }],
                 successors: vec![],
             }],
+            branches: Vec::new(),
 
             ..Default::default()
         }
@@ -344,7 +345,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "strata-cache-tree-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         let src = dir.join("src");
         fs::create_dir_all(src.join("sub")).unwrap();

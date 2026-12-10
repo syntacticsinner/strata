@@ -1,0 +1,43 @@
+# cargo-deny configuration — https://embarkstudios.github.io/cargo-deny/
+#
+# Checks run in CI via the `cargo deny` job in .github/workflows/ci.yml.
+# Covers: known vulnerabilities (advisories), license compliance,
+# duplicate/banned crates, and crate sources.
+
+[graph]
+# Check all features so optional deps are covered too.
+all-features = true
+
+[advisories]
+# Default crates.io advisory database; unmaintained/unsound/yanked
+# crates are denied by default.
+ignore = []
+
+[bans]
+# Multiple semver-incompatible versions of the same crate are common
+# in transitive deps — warn rather than fail until the tree is clean.
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+version = 2
+# Permissive licenses found in the current dependency tree. Add entries
+# here only after checking compatibility with the project's Apache-2.0
+# license (cargo-deny warns about allowances no crate uses).
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8

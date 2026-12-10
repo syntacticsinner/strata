@@ -1,0 +1,31 @@
+name: Release-plz
+
+# Runs on every push to main: opens/updates the release PR when
+# releasable conventional commits landed, and cuts the git tag +
+# GitHub release when the release PR is merged. See
+# docs/decisions/release-process.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # git tags and GitHub releases
+  pull-requests: write # the automated release PR
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-plz:
+    name: release-plz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history is required for changelog generation and
+          # conventional-commit version analysis.
+          fetch-depth: 0
+
+      - uses: release-plz/action@v0.5

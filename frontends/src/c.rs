@@ -313,20 +313,23 @@ impl CFile {
     /// by [`FunctionCalls::range`] or a function [`Symbol::range`] —
     /// or `None` when no such node exists.
     pub fn function_node(&self, range: &TextRange) -> Option<Node<'_>> {
-        let mut stack = vec![self.tree.root_node()];
-        while let Some(node) = stack.pop() {
+        // O(depth) lookup: the smallest node spanning the range must
+        // be the function definition (or inside it); walk ancestors
+        // for the exact byte-range match instead of scanning the
+        // whole tree — call-graph construction calls this per edge.
+        let mut node = self
+            .tree
+            .root_node()
+            .descendant_for_byte_range(range.start_byte, range.end_byte)?;
+        loop {
             if node.kind() == "function_definition"
                 && node.start_byte() == range.start_byte
                 && node.end_byte() == range.end_byte
             {
                 return Some(node);
             }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                stack.push(child);
-            }
+            node = node.parent()?;
         }
-        None
     }
 
     /// The tree node spanning `range`, or `None` when the range does

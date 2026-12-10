@@ -163,6 +163,6 @@ This research will inform:
 
 ## Related decisions
 
-- [ ] Create decision record: Branching strategy and CI/CD approach
-- [ ] Create decision record: Release automation tool selection
-- [ ] Create decision record: Conventional commits adoption
+- [x] Create decision record: Branching strategy and CI/CD approach — covered by existing AGENTS.md workflow + `decisions/release-process.md`
+- [x] Create decision record: Release automation tool selection — [`../decisions/release-process.md`](../decisions/release-process.md) (release-plz, `git_only` mode)
+- [x] Create decision record: Conventional commits adoption — enforced via `amannn/action-semantic-pull-request` in `ci.yml`; see `decisions/release-process.md`

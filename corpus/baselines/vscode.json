@@ -1,0 +1,40 @@
+{
+  "project": "vscode",
+  "revision": "c1c08d4bc39acf595a956a93846b9cd257d466af",
+  "recorded_at": "2026-12-10T10:51:13.793450738+00:00",
+  "metrics": {
+    "root": "src/vs",
+    "files_total": 9485,
+    "files_by_language": {
+      "CSS": 558,
+      "HTML": 10,
+      "JSON": 7,
+      "JavaScript": 4,
+      "Markdown": 114,
+      "Shell": 8,
+      "TypeScript": 8539,
+      "Unknown": 245
+    },
+    "generated_files": 1023,
+    "files_parsed": 8543,
+    "parse_errors": 14,
+    "files_with_parse_errors": 7,
+    "scan_warnings": 0,
+    "symbols": 613478,
+    "imports": 102093,
+    "call_sites": 617308,
+    "stages_ms": {
+      "entities": 199888,
+      "scan": 5465
+    },
+    "runtime_ms": 205357,
+    "memory_bytes": 58290176
+  },
+  "baseline": {
+    "files": 9485,
+    "symbols": 613478,
+    "runtime_ms": 205357,
+    "memory_bytes": 58290176,
+    "recorded_at": "2026-12-10T10:51:13.793450738+00:00"
+  }
+}

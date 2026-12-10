@@ -1,0 +1,883 @@
+//! `strata corpus`: inspect, validate, and run corpus manifests
+//! (roadmap 2H/H1–H4).
+//!
+//! `strata corpus <manifest>` parses the file, runs structural
+//! validation, and reports per-entry status. `strata corpus run
+//! <manifest>` checks out each enabled entry (local `path` entries
+//! directly; `repo` entries via `git clone`/`checkout` at the pinned
+//! `revision` under a checkout directory), scans the entry root, and
+//! collects baseline metrics — scan coverage, semantic extraction,
+//! parse diagnostics, optional call-graph and data-flow coverage,
+//! stage timings, and peak memory. `--baselines <dir>` persists one
+//! JSON baseline per project for regression comparison.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use serde::Serialize;
+use strata_core::cache::ContentCache;
+use strata_core::corpus::{CorpusBaseline, CorpusEntry, CorpusManifest};
+use strata_core::dataflow::{self, FunctionGraph};
+use strata_core::scan::{self, Language, ScanOptions};
+
+use crate::concepts::semantic_file_and_diagnostics_cached;
+
+/// Load and validate a manifest, returning the manifest plus the
+/// structural problems `CorpusManifest::validate` reports.
+pub fn load_manifest(path: &Path) -> Result<(CorpusManifest, Vec<String>), String> {
+    let manifest = CorpusManifest::load(path).map_err(|e| e.to_string())?;
+    // Local `path` entries resolve relative to the manifest file's
+    // directory; missing checkouts are reported without failing the load.
+    let base = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut problems = manifest.validate();
+    for (i, e) in manifest.entries.iter().enumerate() {
+        if let Some(p) = &e.path {
+            if !base.join(p).exists() {
+                problems.push(format!(
+                    "entry {} ({}): local path '{p}' does not exist",
+                    i + 1,
+                    e.project
+                ));
+            }
+        }
+    }
+    Ok((manifest, problems))
+}
+
+/// One-line human description of where an entry's sources come from.
+pub fn entry_source(e: &CorpusEntry) -> String {
+    match (&e.repo, &e.path) {
+        (Some(repo), _) => match e.revision.as_deref().map(str::trim) {
+            Some(rev) if !rev.is_empty() => format!("{repo} @ {rev}"),
+            _ => repo.clone(),
+        },
+        (None, Some(path)) => path.clone(),
+        (None, None) => "(unresolved)".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `strata corpus run` — checkout, scan, and baseline metrics (2H/H2–H4)
+// ---------------------------------------------------------------------------
+
+/// Options for [`run`].
+#[derive(Debug, Default)]
+pub struct RunOptions {
+    /// Directory holding `repo` checkouts. `None` derives
+    /// `<repo-root>/target/corpus-checkouts` (or the manifest's own
+    /// directory when no repo root is found).
+    pub checkout_dir: Option<PathBuf>,
+    /// Restrict the run to these project names (empty = all enabled).
+    pub only: Vec<String>,
+    /// Measure call-graph resolution per entry (seeds project loaders
+    /// from a bounded set of entry-point files per language).
+    pub with_callgraph: bool,
+    /// Lower every scanned source file to CFGs and run all data-flow
+    /// analyses, recording per-analysis fact counts. Significantly
+    /// slower; intended for baseline runs.
+    pub with_dataflow: bool,
+    /// Directory receiving per-project baseline JSON files.
+    pub baselines_dir: Option<PathBuf>,
+}
+
+/// Serializable report for one corpus entry.
+#[derive(Debug, Serialize)]
+pub struct EntryRun {
+    pub project: String,
+    /// Revision requested by the manifest.
+    pub revision: Option<String>,
+    /// `HEAD` commit actually checked out, when known.
+    pub resolved_revision: Option<String>,
+    pub source: String,
+    /// `local` for `path` entries, `git` for cloned `repo` entries.
+    pub checkout: String,
+    /// `ok`, `skipped`, or `error`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<EntryMetrics>,
+    /// Prior baseline metrics loaded from `--baselines`, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_baseline: Option<CorpusBaseline>,
+}
+
+/// Metrics collected for one corpus entry.
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+pub struct EntryMetrics {
+    /// Scan root relative to the checkout (the `subdir`, or `.`).
+    pub root: String,
+    pub files_total: u64,
+    pub files_by_language: BTreeMap<String, u64>,
+    pub generated_files: u64,
+    /// Files lowered to a semantic model (parseable languages only).
+    pub files_parsed: u64,
+    /// Structured parse/lowering diagnostics across parsed files.
+    pub parse_errors: u64,
+    pub files_with_parse_errors: u64,
+    pub scan_warnings: u64,
+    pub symbols: u64,
+    pub imports: u64,
+    pub call_sites: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callgraph: Option<CallgraphMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataflow: Option<DataflowMetrics>,
+    /// Stage name -> elapsed milliseconds.
+    pub stages_ms: BTreeMap<String, u64>,
+    pub runtime_ms: u64,
+    /// Peak resident set size (Linux `/proc`), when measurable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+/// Call-graph coverage metrics (with `--with-callgraph`).
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+pub struct CallgraphMetrics {
+    /// Project-loader seeds attempted.
+    pub seeds: u64,
+    /// Seeds that produced a call graph.
+    pub seeds_ok: u64,
+    /// Union of known function entity ids across seeds.
+    pub functions: u64,
+    pub edges: u64,
+    pub resolved_edges: u64,
+    pub unresolved_edges: u64,
+}
+
+/// Data-flow coverage metrics (with `--with-dataflow`).
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+pub struct DataflowMetrics {
+    /// CFG graphs lowered across all parsed files.
+    pub graphs: u64,
+    /// Facts produced per analysis name.
+    pub facts_by_analysis: BTreeMap<String, u64>,
+    /// Total facts across all analyses.
+    pub facts_total: u64,
+}
+
+/// Full `corpus run` report.
+#[derive(Debug, Serialize)]
+pub struct CorpusRunReport {
+    pub manifest: String,
+    pub checkout_dir: String,
+    pub entries: Vec<EntryRun>,
+}
+
+/// Run every enabled (or `--only`-selected) manifest entry and collect
+/// metrics. Individual entry failures are reported in-band; the run
+/// only errors out when the manifest itself cannot be loaded.
+pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, String> {
+    let (manifest, problems) = load_manifest(manifest_path)?;
+    for p in &problems {
+        eprintln!("problem: {p}");
+    }
+    let manifest_dir = manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let checkout_dir = opts.checkout_dir.clone().unwrap_or_else(|| {
+        // Prefer the enclosing repo's gitignored target dir; fall back
+        // to a sibling of the manifest.
+        let mut dir = manifest_dir.clone();
+        for _ in 0..2 {
+            if dir.join(".git").exists() {
+                return dir.join("target").join("corpus-checkouts");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        manifest_dir.join("corpus-checkouts")
+    });
+    std::fs::create_dir_all(&checkout_dir)
+        .map_err(|e| format!("cannot create checkout dir {}: {e}", checkout_dir.display()))?;
+
+    // Semantic-artifact cache shared across entries: content-keyed, so
+    // reuse across projects is safe and repeat runs get cache hits.
+    // It lives OUTSIDE the checkout tree — entry scan roots are inside
+    // `checkout_dir`, and the scanner does not skip arbitrary dot-dirs,
+    // so an in-tree cache would inflate `files_total` on reruns.
+    let cache_dir = checkout_dir
+        .parent()
+        .map(|p| p.join(".strata-corpus-cache"))
+        .unwrap_or_else(|| checkout_dir.join(".strata-cache"));
+    let cache = ContentCache::open(&cache_dir).ok();
+
+    let mut entries = Vec::new();
+    for entry in manifest.enabled() {
+        if !opts.only.is_empty()
+            && !opts
+                .only
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&entry.project))
+        {
+            continue;
+        }
+        entries.push(run_entry(
+            entry,
+            &manifest_dir,
+            &checkout_dir,
+            opts,
+            cache.as_ref(),
+        ));
+    }
+
+    // Persist baselines and attach prior values for comparison.
+    if let Some(dir) = &opts.baselines_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create baselines dir {}: {e}", dir.display()))?;
+        for run in &mut entries {
+            if run.status != "ok" {
+                continue;
+            }
+            let path = dir.join(format!("{}.json", slug_for(&run.project)));
+            run.previous_baseline = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<BaselineFile>(&s).ok())
+                .map(|b| b.baseline);
+            let baseline = run.metrics.as_ref().map(|m| CorpusBaseline {
+                files: Some(m.files_total),
+                symbols: Some(m.symbols),
+                call_edges: m.callgraph.as_ref().map(|c| c.edges),
+                resolved_call_edges: m.callgraph.as_ref().map(|c| c.resolved_edges),
+                facts: m.dataflow.as_ref().map(|d| d.facts_total),
+                runtime_ms: Some(m.runtime_ms),
+                memory_bytes: m.memory_bytes,
+                recorded_at: Some(jiff::Timestamp::now().to_string()),
+            });
+            if let (Some(b), Some(m)) = (&baseline, run.metrics.clone()) {
+                let file = BaselineFile {
+                    project: run.project.clone(),
+                    revision: run
+                        .resolved_revision
+                        .clone()
+                        .or_else(|| run.revision.clone()),
+                    recorded_at: b.recorded_at.clone().unwrap_or_default(),
+                    metrics: m,
+                    baseline: b.clone(),
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&file) {
+                    let _ = std::fs::write(&path, json);
+                }
+            }
+        }
+    }
+
+    Ok(CorpusRunReport {
+        manifest: manifest_path.display().to_string(),
+        checkout_dir: checkout_dir.display().to_string(),
+        entries,
+    })
+}
+
+/// Filesystem slug matching [`CorpusEntry::slug`] for report rows.
+fn slug_for(project: &str) -> String {
+    CorpusEntry {
+        project: project.to_string(),
+        repo: None,
+        path: None,
+        revision: None,
+        license: None,
+        languages: vec![],
+        build_systems: vec![],
+        subdir: None,
+        exclusions: vec![],
+        expected_capabilities: vec![],
+        known_limitations: vec![],
+        enabled: true,
+        baseline: None,
+    }
+    .slug()
+}
+
+/// On-disk baseline file format (`<baselines>/<slug>.json`).
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct BaselineFile {
+    project: String,
+    revision: Option<String>,
+    recorded_at: String,
+    metrics: EntryMetrics,
+    baseline: CorpusBaseline,
+}
+
+/// Run one manifest entry end to end.
+fn run_entry(
+    entry: &CorpusEntry,
+    manifest_dir: &Path,
+    checkout_dir: &Path,
+    opts: &RunOptions,
+    cache: Option<&ContentCache>,
+) -> EntryRun {
+    let mut run = EntryRun {
+        project: entry.project.clone(),
+        revision: entry.revision.clone(),
+        resolved_revision: None,
+        source: entry_source(entry),
+        checkout: String::new(),
+        status: "error".to_string(),
+        error: None,
+        metrics: None,
+        previous_baseline: None,
+    };
+
+    // Resolve the scan root.
+    let (mut root, checkout_kind) = match (&entry.repo, &entry.path) {
+        (Some(repo), _) => {
+            let rev = entry
+                .revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty());
+            match rev {
+                Some(rev) => match ensure_checkout(repo, rev, checkout_dir, entry) {
+                    Ok((dir, sha)) => {
+                        run.resolved_revision = Some(sha);
+                        (dir, "git")
+                    }
+                    Err(e) => {
+                        run.error = Some(e);
+                        return run;
+                    }
+                },
+                None => {
+                    run.error = Some("repo entry has no pinned revision".to_string());
+                    return run;
+                }
+            }
+        }
+        (None, Some(path)) => {
+            let dir = manifest_dir.join(path);
+            if !dir.is_dir() {
+                run.error = Some(format!("local path '{}' does not exist", path));
+                return run;
+            }
+            run.resolved_revision = git_head(&dir);
+            (dir, "local")
+        }
+        (None, None) => {
+            run.error = Some("entry has neither repo nor path".to_string());
+            return run;
+        }
+    };
+    run.checkout = checkout_kind.to_string();
+    if let Some(sub) = &entry.subdir {
+        root = root.join(sub);
+        if !root.is_dir() {
+            run.error = Some(format!("subdir '{sub}' does not exist"));
+            return run;
+        }
+    }
+
+    let metrics = collect_metrics(entry, &root, opts, cache);
+    run.status = "ok".to_string();
+    run.metrics = Some(metrics);
+    run
+}
+
+/// Check out `repo` at `rev` under `checkout_dir/<slug>`, cloning on
+/// first use. Returns the checkout dir and resolved HEAD sha.
+fn ensure_checkout(
+    repo: &str,
+    rev: &str,
+    checkout_dir: &Path,
+    entry: &CorpusEntry,
+) -> Result<(PathBuf, String), String> {
+    let dir = checkout_dir.join(entry.slug());
+    if !dir.join(".git").exists() {
+        if dir.exists() {
+            // Stale partial checkout: remove and reclone.
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let slug = entry.slug();
+        git(
+            &["clone", "--filter=blob:none", repo, &slug],
+            Some(checkout_dir),
+        )
+        .or_else(|_| git(&["clone", repo, &slug], Some(checkout_dir)))
+        .map_err(|e| format!("git clone {repo}: {e}"))?;
+    }
+    // Ensure the pinned revision is present, then detach HEAD.
+    if git(
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+        Some(&dir),
+    )
+    .is_err()
+    {
+        git(&["fetch", "--depth", "1", "origin", rev], Some(&dir))
+            .map_err(|e| format!("git fetch {rev}: {e}"))?;
+    }
+    git(&["checkout", "--detach", rev], Some(&dir))
+        .map_err(|e| format!("git checkout {rev}: {e}"))?;
+    let sha = git(&["rev-parse", "HEAD"], Some(&dir)).unwrap_or_else(|_| rev.to_string());
+    Ok((dir, sha.trim().to_string()))
+}
+
+/// Run `git <args>` with `cwd` as the working directory; returns
+/// trimmed stdout or the stderr message.
+fn git(args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// `git rev-parse HEAD` for a local checkout, when it is a repo.
+fn git_head(dir: &Path) -> Option<String> {
+    git(&["rev-parse", "HEAD"], Some(dir)).ok()
+}
+
+/// Collect scan/semantic/call-graph/data-flow metrics for one entry
+/// root. Stage timings are recorded per phase.
+fn collect_metrics(
+    entry: &CorpusEntry,
+    root: &Path,
+    opts: &RunOptions,
+    cache: Option<&ContentCache>,
+) -> EntryMetrics {
+    let total_start = Instant::now();
+    let mut metrics = EntryMetrics {
+        root: entry.subdir.clone().unwrap_or_else(|| ".".to_string()),
+        ..Default::default()
+    };
+
+    // --- scan ---
+    let t = Instant::now();
+    let excludes = entry.excludes_matcher(root);
+    let scan_opts = ScanOptions {
+        excludes: Some(&excludes),
+        ..Default::default()
+    };
+    let repo = match scan::scan_repository_opts(root, &scan_opts) {
+        Ok(r) => r,
+        Err(e) => {
+            metrics
+                .stages_ms
+                .insert("scan".into(), t.elapsed().as_millis() as u64);
+            metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
+            metrics.memory_bytes = peak_memory_bytes();
+            // Surface the failure through a zero-file report plus the
+            // error channel is not available here; record as warning.
+            metrics.scan_warnings = 1;
+            let _ = e;
+            return metrics;
+        }
+    };
+    metrics
+        .stages_ms
+        .insert("scan".into(), t.elapsed().as_millis() as u64);
+    metrics.files_total = repo.files.len() as u64;
+    metrics.scan_warnings = repo.warnings.len() as u64;
+    for f in &repo.files {
+        *metrics
+            .files_by_language
+            .entry(f.language.name().to_string())
+            .or_insert(0) += 1;
+        if f.generated {
+            metrics.generated_files += 1;
+        }
+    }
+
+    // --- semantic extraction (entities pass, no fact store) ---
+    let t = Instant::now();
+    for f in &repo.files {
+        let Some((sf, diags)) =
+            semantic_file_and_diagnostics_cached(&f.absolute_path, f.language, cache)
+        else {
+            continue;
+        };
+        metrics.files_parsed += 1;
+        metrics.symbols += sf.symbols.len() as u64;
+        metrics.imports += sf.imports.len() as u64;
+        metrics.call_sites += sf.calls.iter().map(|c| c.calls.len()).sum::<usize>() as u64;
+        metrics.parse_errors += diags.len() as u64;
+        if !diags.is_empty() {
+            metrics.files_with_parse_errors += 1;
+        }
+    }
+    metrics
+        .stages_ms
+        .insert("entities".into(), t.elapsed().as_millis() as u64);
+
+    // --- call graph (opt-in) ---
+    if opts.with_callgraph {
+        let t = Instant::now();
+        metrics.callgraph = Some(collect_callgraph(&repo.files));
+        metrics
+            .stages_ms
+            .insert("callgraph".into(), t.elapsed().as_millis() as u64);
+    }
+
+    // --- data-flow analyses (opt-in) ---
+    if opts.with_dataflow {
+        let t = Instant::now();
+        metrics.dataflow = Some(collect_dataflow(&repo.files));
+        metrics
+            .stages_ms
+            .insert("dataflow".into(), t.elapsed().as_millis() as u64);
+    }
+
+    metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
+    metrics.memory_bytes = peak_memory_bytes();
+    metrics
+}
+
+/// Union call graphs from a bounded set of per-language entry seeds.
+fn collect_callgraph(files: &[scan::FileEntry]) -> CallgraphMetrics {
+    let mut out = CallgraphMetrics::default();
+    let mut functions = std::collections::BTreeSet::new();
+    // Dedup key -> resolved flag; overlapping seeds (same package
+    // reached via two entry files) would otherwise double-count.
+    let mut edges: std::collections::BTreeMap<(String, String, usize, usize, String), bool> =
+        std::collections::BTreeMap::new();
+
+    for seed in callgraph_seeds(files) {
+        out.seeds += 1;
+        if let Ok(g) = crate::calls::build_call_graph(&seed) {
+            out.seeds_ok += 1;
+            functions.extend(g.functions);
+            for e in g.edges {
+                edges.insert(
+                    (
+                        e.caller_file.display().to_string(),
+                        e.caller.clone(),
+                        e.row,
+                        e.col,
+                        e.callee_text.clone(),
+                    ),
+                    e.callee.is_some(),
+                );
+            }
+        }
+    }
+    out.edges = edges.len() as u64;
+    out.resolved_edges = edges.values().filter(|r| **r).count() as u64;
+    out.unresolved_edges = out.edges - out.resolved_edges;
+    out.functions = functions.len() as u64;
+    out
+}
+
+/// Pick project-loader seeds per language, preferring conventional
+/// entry-point filenames and spreading across directories so distinct
+/// packages/crates are covered. Seed caps differ by loader scope:
+/// Go projects resolve to the whole module from any seed (few seeds
+/// needed), while Python/C/JS/TS loaders cover the seed's directory
+/// subtree and Rust follows `mod` declarations from crate roots.
+fn callgraph_seeds(files: &[scan::FileEntry]) -> Vec<PathBuf> {
+    const MAX_SEEDS: usize = 8;
+    const MAX_GO_SEEDS: usize = 2;
+    const PREFERRED: &[&str] = &[
+        "main.rs",
+        "lib.rs",
+        "mod.rs",
+        "build.rs",
+        "main.go",
+        "main.py",
+        "__main__.py",
+        "index.ts",
+        "index.js",
+        "main.c",
+        "main.cpp",
+    ];
+
+    let mut by_lang: BTreeMap<String, Vec<&scan::FileEntry>> = BTreeMap::new();
+    for f in files {
+        match f.language {
+            Language::Rust
+            | Language::Python
+            | Language::Go
+            | Language::C
+            | Language::Cpp
+            | Language::JavaScript
+            | Language::TypeScript => {
+                by_lang
+                    .entry(f.language.name().to_string())
+                    .or_default()
+                    .push(f);
+            }
+            _ => {}
+        }
+    }
+
+    let mut seeds = Vec::new();
+    for (lang, group) in by_lang {
+        let cap = if lang == "Go" {
+            MAX_GO_SEEDS
+        } else {
+            MAX_SEEDS
+        };
+        // Shallowest directories first: recursive directory loaders
+        // cover a seed's whole subtree, so shallow seeds subsume deep
+        // ones and maximize coverage per seed.
+        let mut sorted: Vec<&scan::FileEntry> = group;
+        sorted.sort_by(|a, b| {
+            let da = a.path.matches('/').count();
+            let db = b.path.matches('/').count();
+            da.cmp(&db).then_with(|| a.path.cmp(&b.path))
+        });
+        let mut chosen: Vec<&scan::FileEntry> = Vec::new();
+        // Project keys already covered: Go seeds collapse to their
+        // `go.mod` module root (any seed loads the whole module), and
+        // recursive directory loaders (Python/JS/TS) make seeds inside
+        // an already-chosen directory redundant.
+        let mut covered_roots: Vec<PathBuf> = Vec::new();
+        let mut covered_dirs: Vec<String> = Vec::new();
+
+        // Pass 1: preferred entry-point names.
+        for f in &sorted {
+            let name = Path::new(&f.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if PREFERRED.contains(&name.as_str()) {
+                try_add_seed(
+                    f,
+                    lang.as_str(),
+                    cap,
+                    &mut chosen,
+                    &mut covered_roots,
+                    &mut covered_dirs,
+                );
+            }
+        }
+        // Pass 2: remaining files in path order.
+        for f in &sorted {
+            try_add_seed(
+                f,
+                lang.as_str(),
+                cap,
+                &mut chosen,
+                &mut covered_roots,
+                &mut covered_dirs,
+            );
+        }
+        seeds.extend(chosen.into_iter().map(|f| f.absolute_path.clone()));
+    }
+    seeds
+}
+
+/// Attempt to add `f` as a call-graph seed, respecting the per-
+/// language coverage dedup described in [`callgraph_seeds`].
+fn try_add_seed<'a>(
+    f: &'a scan::FileEntry,
+    lang: &str,
+    cap: usize,
+    chosen: &mut Vec<&'a scan::FileEntry>,
+    covered_roots: &mut Vec<PathBuf>,
+    covered_dirs: &mut Vec<String>,
+) {
+    if chosen.len() >= cap {
+        return;
+    }
+    let dir = f
+        .absolute_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    if lang == "Go" {
+        // Module-scoped loader: dedupe by `go.mod` root.
+        let root = go_module_root(&dir).unwrap_or_else(|| dir.clone());
+        if covered_roots.contains(&root) {
+            return;
+        }
+        covered_roots.push(root);
+    } else if matches!(lang, "Python" | "JavaScript" | "TypeScript") {
+        // Recursive dir loaders: a seed's project covers its whole
+        // subtree, so skip dirs inside an already-covered dir.
+        let rel = dir_key(&dir);
+        if covered_dirs
+            .iter()
+            .any(|c| rel == *c || rel.starts_with(&format!("{c}/")))
+        {
+            return;
+        }
+        covered_dirs.push(rel);
+    } else {
+        // C/C++/Rust: sibling/include or `mod`-tree scoped — dedupe
+        // identical parent dirs only.
+        let rel = dir_key(&dir);
+        if covered_dirs.contains(&rel) {
+            return;
+        }
+        covered_dirs.push(rel);
+    }
+    chosen.push(f);
+}
+
+/// Directory key for coverage dedup (canonicalized when possible).
+fn dir_key(dir: &Path) -> String {
+    dir.canonicalize()
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .display()
+        .to_string()
+}
+
+/// Walk upward from `dir` to the nearest `go.mod`, returning its
+/// directory (the module root the Go project loader resolves to).
+fn go_module_root(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join("go.mod").is_file() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Lower every parseable file to CFGs and run all data-flow analyses,
+/// recording per-analysis fact counts.
+fn collect_dataflow(files: &[scan::FileEntry]) -> DataflowMetrics {
+    let mut out = DataflowMetrics::default();
+    for f in files {
+        for g in cfg_graphs(&f.absolute_path, f.language) {
+            out.graphs += 1;
+            *out.facts_by_analysis
+                .entry("reaching-definitions".to_string())
+                .or_insert(0) += dataflow::reaching_definitions(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("liveness".to_string())
+                .or_insert(0) += dataflow::liveness(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("dead-stores".to_string())
+                .or_insert(0) += dataflow::dead_stores(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("use-def-chains".to_string())
+                .or_insert(0) += dataflow::use_def_chains(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("available-variables".to_string())
+                .or_insert(0) += dataflow::available_variables(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("available-definitions".to_string())
+                .or_insert(0) += dataflow::available_definitions(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("available-expressions".to_string())
+                .or_insert(0) += dataflow::available_expressions(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("constant-propagation".to_string())
+                .or_insert(0) += dataflow::constant_propagation(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("unused-variables".to_string())
+                .or_insert(0) += dataflow::unused_variables(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("unreachable-blocks".to_string())
+                .or_insert(0) += dataflow::unreachable_blocks(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("branch-pruning".to_string())
+                .or_insert(0) += dataflow::branch_pruning(&g).len() as u64;
+            *out.facts_by_analysis
+                .entry("interval-analysis".to_string())
+                .or_insert(0) += dataflow::interval_analysis(&g).len() as u64;
+        }
+    }
+    out.facts_total = out.facts_by_analysis.values().sum();
+    out
+}
+
+/// Lower one file to CFG graphs for the supported languages.
+/// Compile-command defines are not applied (metrics measure coverage,
+/// not per-variant precision).
+fn cfg_graphs(abs: &Path, language: Language) -> Vec<FunctionGraph> {
+    use strata_frontends::{c, cpp, go, js, python, rust, ts};
+    match language {
+        Language::Rust => rust::RustFile::parse(abs)
+            .map(|f| rust::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::Python => python::PythonFile::parse(abs)
+            .map(|f| python::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::Go => go::GoFile::parse(abs)
+            .map(|f| go::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::C => c::CFile::parse(abs)
+            .map(|f| c::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::Cpp => cpp::CppFile::parse(abs)
+            .map(|f| cpp::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::JavaScript => js::JsFile::parse(abs)
+            .map(|f| js::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::TypeScript => ts::TsFile::parse(abs)
+            .map(|f| ts::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Peak resident set size in bytes (Linux `/proc/self/status`), or
+/// `None` on other platforms.
+fn peak_memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_collects_metrics_for_path_entry() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let manifest_path =
+            std::env::temp_dir().join(format!("strata-corpus-test-{}.toml", std::process::id()));
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"c-sample\"\npath = \"{}\"\nlanguages = [\"c\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let report = run(&manifest_path, &RunOptions::default()).unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+
+        assert_eq!(report.entries.len(), 1);
+        let e = &report.entries[0];
+        assert_eq!(e.status, "ok", "error: {:?}", e.error);
+        assert_eq!(e.checkout, "local");
+        let m = e.metrics.as_ref().unwrap();
+        assert!(m.files_total > 0);
+        assert!(m.symbols > 0);
+        assert_eq!(m.files_parsed, m.files_total);
+    }
+
+    #[test]
+    fn run_reports_missing_path_entry() {
+        let manifest_path = std::env::temp_dir().join(format!(
+            "strata-corpus-test-{}-missing.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &manifest_path,
+            "version = 1\n\n[[entries]]\nproject = \"ghost\"\npath = \"/nonexistent-xyz\"\n",
+        )
+        .unwrap();
+        let report = run(&manifest_path, &RunOptions::default()).unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+        assert_eq!(report.entries[0].status, "error");
+    }
+}

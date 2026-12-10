@@ -1,0 +1,51 @@
+# release-plz configuration — https://release-plz.dev/docs/config
+#
+# Strata is versioned as a single product: all three workspace crates
+# share one version via `version_group`, `strata-cli` (the installed
+# binary) owns the single `v{{ version }}` git tag and GitHub release,
+# and its CHANGELOG.md aggregates commits from every crate.
+#
+# `git_only` mode: crates are not published to crates.io — versions are
+# tracked through git tags. To start publishing later, remove
+# `git_only`/`publish` settings and add a CARGO_REGISTRY_TOKEN secret.
+
+[workspace]
+git_only = true
+
+# Only the facade package creates tags/releases (see [[package]] below).
+git_tag_enable = false
+git_release_enable = false
+
+# Unified product tag/release naming.
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+
+# Conventional-commit-driven bumps; label the automated release PR.
+pr_name = "chore(release): v{{ version }}"
+pr_labels = ["release"]
+
+# No crates.io publishing yet — skip cargo-semver-checks (it compares
+# against published registry versions, which do not exist).
+semver_check = false
+
+# Bump all dependencies (`cargo update`) in the release PR.
+dependencies_update = true
+
+[[package]]
+name = "strata-cli"
+version_group = "strata"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["strata-core", "strata-frontends"]
+git_tag_enable = true
+git_release_enable = true
+
+[[package]]
+name = "strata-core"
+version_group = "strata"
+# Covered by strata-cli's changelog — don't emit per-crate changelogs.
+changelog_update = false
+
+[[package]]
+name = "strata-frontends"
+version_group = "strata"
+changelog_update = false

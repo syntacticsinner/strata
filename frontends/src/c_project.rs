@@ -29,11 +29,12 @@
 //!   translation units, and a header's definitions are shared by all
 //!   includers rather than duplicated per TU.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use strata_core::build::compile_commands::CompileCommandResolver;
+use strata_core::semantic_model::TextRange;
 use strata_core::variant::Variant;
 
 use crate::c::CFile;
@@ -146,13 +147,36 @@ impl CProject {
     fn call_graph_inner(&self, defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>) -> CallGraph {
         let mut graph = CallGraph::default();
 
-        // Function definitions per file and per name across the project.
+        // Function definitions per file and per name across the
+        // project. `symbols()` walks the whole tree, so each file's
+        // function names (definitions AND prototypes — the `declared`
+        // pass below needs both) are collected once up front rather
+        // than recomputed per include-closure member.
         let mut file_defs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut fn_names: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut defs_by_name: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+        // Definition-site ranges per (file, name) for `detail.is_empty()`
+        // function symbols — lets `c_entity_variant` skip a `symbols()`
+        // tree walk per resolved call edge.
+        let mut entity_ranges: BTreeMap<PathBuf, BTreeMap<String, Vec<TextRange>>> =
+            BTreeMap::new();
         for (path, file) in &self.files {
             let mut names = BTreeSet::new();
+            let mut all_names = BTreeSet::new();
             for sym in file.symbols() {
-                if sym.kind != SymbolKind::Function || sym.detail == "prototype" {
+                if sym.kind != SymbolKind::Function {
+                    continue;
+                }
+                all_names.insert(sym.name.clone());
+                if sym.detail.is_empty() {
+                    entity_ranges
+                        .entry(path.clone())
+                        .or_default()
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .push(sym.range);
+                }
+                if sym.detail == "prototype" {
                     continue;
                 }
                 names.insert(sym.name.clone());
@@ -163,6 +187,31 @@ impl CProject {
                 graph.functions.insert(entity_id(path, &sym.name));
             }
             file_defs.insert(path.clone(), names);
+            fn_names.insert(path.clone(), all_names);
+        }
+
+        // Quoted-`#include` adjacency per file. `include_directives()`
+        // walks the whole tree, so collect each file's targets once
+        // up front; the per-file closures below then traverse this
+        // cheap adjacency instead of re-walking trees per closure
+        // member.
+        let mut include_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        for (path, cfile) in &self.files {
+            let dirs = self
+                .include_dirs
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut targets = Vec::new();
+            for inc in cfile.include_directives() {
+                if !inc.quoted {
+                    continue;
+                }
+                if let Some(target) = resolve_include(&inc.path, path, dirs) {
+                    targets.push(target);
+                }
+            }
+            include_edges.insert(path.clone(), targets);
         }
 
         // Per-file include closure and the function names declared
@@ -170,27 +219,33 @@ impl CProject {
         let mut closures: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
         let mut declared: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in self.files.keys() {
-            let closure = self.include_closure(path);
+            let closure = self.include_closure(path, &include_edges);
             let mut names = BTreeSet::new();
             for member in &closure {
-                if let Some(f) = self.files.get(member) {
-                    for sym in f.symbols() {
-                        if sym.kind == SymbolKind::Function {
-                            names.insert(sym.name.clone());
-                        }
-                    }
+                if let Some(member_names) = fn_names.get(member) {
+                    names.extend(member_names.iter().cloned());
                 }
             }
             declared.insert(path.clone(), names);
             closures.insert(path.clone(), closure);
         }
 
+        // Callee-variant cache: `c_entity_variant` resolves the
+        // definition node per (file, name) — many call sites share
+        // the same target, so compute each once.
+        let mut callee_variants: HashMap<(PathBuf, String), Variant> = HashMap::new();
         for (path, file) in &self.files {
             for fc in file.call_sites() {
                 if fc.name == "<anonymous>" {
                     continue;
                 }
                 let caller_id = entity_id(path, &fc.name);
+                // The caller's preprocessor variant is per-function,
+                // not per-call-site.
+                let caller_variant = file
+                    .function_node(&fc.range)
+                    .map(|n| c_variant_for(file, path, &n, defines))
+                    .unwrap_or_default();
                 for site in &fc.calls {
                     let callee_text = match &site.callee {
                         Callee::Path(p) => p.clone(),
@@ -218,12 +273,19 @@ impl CProject {
                     // An edge holds only where both endpoint functions
                     // are compiled under their preprocessor conditionals;
                     // unresolved edges depend on the caller alone.
-                    let caller_variant = file
-                        .function_node(&fc.range)
-                        .map(|n| c_variant_for(file, path, &n, defines))
-                        .unwrap_or_default();
                     let callee_variant = match &callee_file {
-                        Some(cf) => c_entity_variant(&self.files, cf, &callee_text, defines),
+                        Some(cf) => callee_variants
+                            .entry((cf.clone(), callee_text.clone()))
+                            .or_insert_with(|| {
+                                c_entity_variant(
+                                    &self.files,
+                                    &entity_ranges,
+                                    cf,
+                                    &callee_text,
+                                    defines,
+                                )
+                            })
+                            .clone(),
                         None => Variant::agnostic(),
                     };
                     let edge_variant = caller_variant
@@ -294,7 +356,14 @@ impl CProject {
 
     /// The transitive quoted-include closure of `file`, including the
     /// file itself. Only files loaded into the project are returned.
-    fn include_closure(&self, file: &Path) -> BTreeSet<PathBuf> {
+    /// Transitive quoted-`#include` closure of `file` over `edges`
+    /// (precomputed per-file include targets — see
+    /// [`CProject::call_graph_inner`]).
+    fn include_closure(
+        &self,
+        file: &Path,
+        edges: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    ) -> BTreeSet<PathBuf> {
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
         let mut queue = VecDeque::new();
         if let Ok(canon) = file.canonicalize() {
@@ -302,22 +371,9 @@ impl CProject {
             queue.push_back(canon);
         }
         while let Some(path) = queue.pop_front() {
-            let Some(cfile) = self.files.get(&path) else {
-                continue;
-            };
-            for inc in cfile.include_directives() {
-                if !inc.quoted {
-                    continue;
-                }
-                let dirs = self
-                    .include_dirs
-                    .get(&path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if let Some(target) = resolve_include(&inc.path, &path, dirs) {
-                    if seen.insert(target.clone()) {
-                        queue.push_back(target);
-                    }
+            for target in edges.get(&path).into_iter().flatten() {
+                if seen.insert(target.clone()) {
+                    queue.push_back(target.clone());
                 }
             }
         }
@@ -331,6 +387,7 @@ impl CProject {
 /// compile-command macro sets (see [`CProject::call_graph_with_defines`]).
 fn c_entity_variant(
     files: &BTreeMap<PathBuf, CFile>,
+    entity_ranges: &BTreeMap<PathBuf, BTreeMap<String, Vec<TextRange>>>,
     file: &Path,
     name: &str,
     defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>,
@@ -338,11 +395,12 @@ fn c_entity_variant(
     let Some(cfile) = files.get(file) else {
         return Variant::agnostic();
     };
-    cfile
-        .symbols()
-        .into_iter()
-        .filter(|s| s.kind == SymbolKind::Function && s.detail.is_empty() && s.name == name)
-        .find_map(|s| cfile.function_node(&s.range))
+    let Some(ranges) = entity_ranges.get(file).and_then(|m| m.get(name)) else {
+        return Variant::agnostic();
+    };
+    ranges
+        .iter()
+        .find_map(|r| cfile.function_node(r))
         .map(|node| c_variant_for(cfile, file, &node, defines))
         .unwrap_or_default()
 }

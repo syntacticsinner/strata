@@ -39,11 +39,12 @@
 //!   resolve across translation units, and a header's definitions are
 //!   shared by all includers rather than duplicated per TU.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use strata_core::build::compile_commands::CompileCommandResolver;
+use strata_core::semantic_model::TextRange;
 use strata_core::variant::Variant;
 
 use crate::c_project::resolve_include;
@@ -166,17 +167,44 @@ impl CppProject {
 
         // Function definitions per file, indexed by qualified name and
         // by leaf name (leaf -> file -> qualified names defined there).
+        // `symbols()` walks the whole tree, so each file's declared
+        // function names (definitions AND prototypes — the `declared`
+        // pass below needs both) are collected once up front rather
+        // than recomputed per include-closure member.
         let mut file_defs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut defs_by_qualified: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
         let mut defs_by_leaf: BTreeMap<String, BTreeMap<PathBuf, BTreeSet<String>>> =
             BTreeMap::new();
+        let mut decl_qualified: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut decl_leaf: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        // Definition-site ranges per (file, qualified name) for
+        // `detail.is_empty()` function symbols — lets
+        // `cpp_entity_variant` skip a `symbols()` tree walk per
+        // resolved call edge.
+        let mut entity_ranges: BTreeMap<PathBuf, BTreeMap<String, Vec<TextRange>>> =
+            BTreeMap::new();
         for (path, file) in &self.files {
             let mut names = BTreeSet::new();
+            let mut qual_names = BTreeSet::new();
+            let mut leaf_names = BTreeSet::new();
             for sym in file.symbols() {
-                if sym.kind != SymbolKind::Function || sym.detail == "prototype" {
+                if sym.kind != SymbolKind::Function {
                     continue;
                 }
                 let qualified = qualified_name(&sym.name, sym.container.as_deref());
+                leaf_names.insert(leaf_name(&qualified).to_string());
+                qual_names.insert(qualified.clone());
+                if sym.detail.is_empty() {
+                    entity_ranges
+                        .entry(path.clone())
+                        .or_default()
+                        .entry(qualified.clone())
+                        .or_default()
+                        .push(sym.range);
+                }
+                if sym.detail == "prototype" {
+                    continue;
+                }
                 names.insert(qualified.clone());
                 defs_by_qualified
                     .entry(qualified.clone())
@@ -191,6 +219,32 @@ impl CppProject {
                     .insert(qualified);
             }
             file_defs.insert(path.clone(), names);
+            decl_qualified.insert(path.clone(), qual_names);
+            decl_leaf.insert(path.clone(), leaf_names);
+        }
+
+        // Quoted-`#include` adjacency per file. `include_directives()`
+        // walks the whole tree, so collect each file's targets once
+        // up front; the per-file closures below then traverse this
+        // cheap adjacency instead of re-walking trees per closure
+        // member.
+        let mut include_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        for (path, cppfile) in &self.files {
+            let dirs = self
+                .include_dirs
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut targets = Vec::new();
+            for inc in cppfile.include_directives() {
+                if !inc.quoted {
+                    continue;
+                }
+                if let Some(target) = resolve_include(&inc.path, path, dirs) {
+                    targets.push(target);
+                }
+            }
+            include_edges.insert(path.clone(), targets);
         }
 
         // Per-file include closure plus the function names (qualified
@@ -199,18 +253,15 @@ impl CppProject {
         let mut declared_qualified: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut declared_leaf: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in self.files.keys() {
-            let closure = self.include_closure(path);
+            let closure = self.include_closure(path, &include_edges);
             let mut qual = BTreeSet::new();
             let mut leaf = BTreeSet::new();
             for member in &closure {
-                if let Some(f) = self.files.get(member) {
-                    for sym in f.symbols() {
-                        if sym.kind == SymbolKind::Function {
-                            let q = qualified_name(&sym.name, sym.container.as_deref());
-                            leaf.insert(leaf_name(&q).to_string());
-                            qual.insert(q);
-                        }
-                    }
+                if let Some(q) = decl_qualified.get(member) {
+                    qual.extend(q.iter().cloned());
+                }
+                if let Some(l) = decl_leaf.get(member) {
+                    leaf.extend(l.iter().cloned());
                 }
             }
             declared_qualified.insert(path.clone(), qual);
@@ -218,6 +269,10 @@ impl CppProject {
             closures.insert(path.clone(), closure);
         }
 
+        // Callee-variant cache: `cpp_entity_variant` resolves the
+        // definition node per (file, qualified name) — many call
+        // sites share the same target, so compute each once.
+        let mut callee_variants: HashMap<(PathBuf, String), Variant> = HashMap::new();
         for (path, file) in &self.files {
             for fc in file.call_sites() {
                 if fc.name == "<anonymous>" {
@@ -225,6 +280,12 @@ impl CppProject {
                 }
                 let caller_qualified = qualified_name(&fc.name, fc.container.as_deref());
                 let caller_id = entity_id(path, &caller_qualified);
+                // The caller's preprocessor variant is per-function,
+                // not per-call-site.
+                let caller_variant = file
+                    .function_node(&fc.range)
+                    .map(|n| cpp_variant_for(file, path, &n, defines))
+                    .unwrap_or_default();
                 for site in &fc.calls {
                     let callee_text = match &site.callee {
                         Callee::Path(p) => p.clone(),
@@ -255,14 +316,19 @@ impl CppProject {
                     // An edge holds only where both endpoint functions
                     // are compiled under their preprocessor conditionals;
                     // unresolved edges depend on the caller alone.
-                    let caller_variant = file
-                        .function_node(&fc.range)
-                        .map(|n| cpp_variant_for(file, path, &n, defines))
-                        .unwrap_or_default();
                     let callee_variant = match &resolved {
-                        Some((file, qualified)) => {
-                            cpp_entity_variant(&self.files, file, qualified, defines)
-                        }
+                        Some((file, qualified)) => callee_variants
+                            .entry((file.clone(), qualified.clone()))
+                            .or_insert_with(|| {
+                                cpp_entity_variant(
+                                    &self.files,
+                                    &entity_ranges,
+                                    file,
+                                    qualified,
+                                    defines,
+                                )
+                            })
+                            .clone(),
                         None => Variant::agnostic(),
                     };
                     let edge_variant = caller_variant
@@ -390,7 +456,14 @@ impl CppProject {
 
     /// The transitive quoted-include closure of `file`, including the
     /// file itself. Only files loaded into the project are returned.
-    fn include_closure(&self, file: &Path) -> BTreeSet<PathBuf> {
+    /// Transitive quoted-`#include` closure of `file` over `edges`
+    /// (precomputed per-file include targets — see
+    /// [`CppProject::call_graph_inner`]).
+    fn include_closure(
+        &self,
+        file: &Path,
+        edges: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    ) -> BTreeSet<PathBuf> {
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
         let mut queue = VecDeque::new();
         if let Ok(canon) = file.canonicalize() {
@@ -398,22 +471,9 @@ impl CppProject {
             queue.push_back(canon);
         }
         while let Some(path) = queue.pop_front() {
-            let Some(cppfile) = self.files.get(&path) else {
-                continue;
-            };
-            for inc in cppfile.include_directives() {
-                if !inc.quoted {
-                    continue;
-                }
-                let dirs = self
-                    .include_dirs
-                    .get(&path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if let Some(target) = resolve_include(&inc.path, &path, dirs) {
-                    if seen.insert(target.clone()) {
-                        queue.push_back(target);
-                    }
+            for target in edges.get(&path).into_iter().flatten() {
+                if seen.insert(target.clone()) {
+                    queue.push_back(target.clone());
                 }
             }
         }
@@ -512,6 +572,7 @@ fn pick_unique(
 /// function node is found.
 fn cpp_entity_variant(
     files: &BTreeMap<PathBuf, CppFile>,
+    entity_ranges: &BTreeMap<PathBuf, BTreeMap<String, Vec<TextRange>>>,
     file: &Path,
     qualified: &str,
     defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>,
@@ -519,15 +580,12 @@ fn cpp_entity_variant(
     let Some(cppfile) = files.get(file) else {
         return Variant::agnostic();
     };
-    cppfile
-        .symbols()
-        .into_iter()
-        .filter(|s| {
-            s.kind == SymbolKind::Function
-                && s.detail.is_empty()
-                && qualified_name(&s.name, s.container.as_deref()) == qualified
-        })
-        .find_map(|s| cppfile.function_node(&s.range))
+    let Some(ranges) = entity_ranges.get(file).and_then(|m| m.get(qualified)) else {
+        return Variant::agnostic();
+    };
+    ranges
+        .iter()
+        .find_map(|r| cppfile.function_node(r))
         .map(|node| cpp_variant_for(cppfile, file, &node, defines))
         .unwrap_or_default()
 }

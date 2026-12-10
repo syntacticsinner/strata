@@ -7,9 +7,9 @@ use std::process::ExitCode;
 use strata_core::build::{cargo, cmake, cmake_presets, compile_commands, meson, package_json};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
-    available_definitions, available_expressions, available_variables, constant_propagation,
-    dead_stores, liveness, reaching_definitions, unreachable_blocks, unused_variables,
-    use_def_chains,
+    available_definitions, available_expressions, available_variables, branch_pruning,
+    constant_propagation, dead_stores, interval_analysis, liveness, reaching_definitions,
+    taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -42,7 +42,7 @@ use strata_frontends::ts::cfg::{
 };
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
-use strata_cli::{calls, concepts, diff, entities, facts, summaries};
+use strata_cli::{calls, concepts, corpus, diff, entities, facts, summaries};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -71,7 +71,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks] [--variant JSON] [--cache <dir>] [--json]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning|interval-analysis|taint-analysis] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -96,6 +96,9 @@ fn usage() -> ! {
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
+    eprintln!("  corpus <manifest.toml> [--json] [--strict]");
+    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--baselines DIR] [--json]");
+    eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
     eprintln!("  search <facts.db> <query> [--limit N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!(
@@ -546,6 +549,9 @@ fn main() -> ExitCode {
                         }
                         if let Some(p) = &d.package {
                             suffix.push_str(&format!(" (package {p})"));
+                        }
+                        if let Some(r) = &d.registry {
+                            suffix.push_str(&format!(" (registry {r})"));
                         }
                         if let Some(p) = &d.patch {
                             suffix.push_str(&format!(" (patch -> {})", source_desc(&p.source)));
@@ -1538,6 +1544,9 @@ fn main() -> ExitCode {
                         }
                         Some("unused-variables") => analysis = "unused-variables".to_string(),
                         Some("unreachable-blocks") => analysis = "unreachable-blocks".to_string(),
+                        Some("branch-pruning") => analysis = "branch-pruning".to_string(),
+                        Some("interval-analysis") => analysis = "interval-analysis".to_string(),
+                        Some("taint-analysis") => analysis = "taint-analysis".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
@@ -2345,6 +2354,163 @@ fn main() -> ExitCode {
                 }
                 if !json {
                     println!("{} unreachable blocks", total);
+                }
+            } else if analysis == "branch-pruning" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let dead = branch_pruning(graph);
+                    if dead.is_empty() {
+                        continue;
+                    }
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": dead,
+                        }));
+                        json_total += dead.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
+                    for d in &dead {
+                        total += 1;
+                        if !json {
+                            println!(
+                                "  dead branch {} -> {} (guard {:?} is false)",
+                                d.from, d.to, d.guard
+                            );
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::DeadBranch {
+                                analysis: analysis.clone(),
+                                function: d.function.clone(),
+                                from: d.from,
+                                to: d.to,
+                                guard: d.guard.clone(),
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !json {
+                    println!("{} dead branches", total);
+                }
+            } else if analysis == "interval-analysis" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let facts = interval_analysis(graph);
+                    if facts.is_empty() {
+                        continue;
+                    }
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": facts,
+                        }));
+                        json_total += facts.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
+                    for f in &facts {
+                        total += 1;
+                        if !json {
+                            println!(
+                                "  use '{}' at {}:{} in [{}, {}]",
+                                f.variable,
+                                f.use_pos.row + 1,
+                                f.use_pos.col,
+                                f.lo.map_or("-inf".to_string(), |v| v.to_string()),
+                                f.hi.map_or("+inf".to_string(), |v| v.to_string()),
+                            );
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::IntervalBound {
+                                analysis: analysis.clone(),
+                                function: f.function.clone(),
+                                variable: f.variable.clone(),
+                                use_row: f.use_pos.row,
+                                use_col: f.use_pos.col,
+                                lo: f.lo,
+                                hi: f.hi,
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !json {
+                    println!("{} bounded interval uses", total);
+                }
+            } else if analysis == "taint-analysis" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let facts = taint_analysis(graph);
+                    if facts.is_empty() {
+                        continue;
+                    }
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": facts,
+                        }));
+                        json_total += facts.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
+                    for f in &facts {
+                        total += 1;
+                        if !json {
+                            let src_desc: Vec<String> = f
+                                .sources
+                                .iter()
+                                .map(|s| {
+                                    format!("'{}'@{}:{}", s.variable, s.pos.row + 1, s.pos.col)
+                                })
+                                .collect();
+                            println!(
+                                "  use '{}' at {}:{} tainted by [{}]{}",
+                                f.variable,
+                                f.use_pos.row + 1,
+                                f.use_pos.col,
+                                src_desc.join(", "),
+                                if f.truncated { ", ..." } else { "" },
+                            );
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::TaintedUse {
+                                analysis: analysis.clone(),
+                                function: f.function.clone(),
+                                variable: f.variable.clone(),
+                                use_row: f.use_pos.row,
+                                use_col: f.use_pos.col,
+                                sources: f.sources.clone(),
+                                truncated: f.truncated,
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !json {
+                    println!("{} tainted uses", total);
                 }
             } else {
                 let mut total = 0usize;
@@ -3596,6 +3762,218 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             summaries::run(path, json)
+        }
+        Some("corpus") => {
+            let mut positional = Vec::new();
+            let mut json = false;
+            let mut strict = false;
+            let mut run_mode = false;
+            let mut checkout_dir: Option<PathBuf> = None;
+            let mut only: Vec<String> = Vec::new();
+            let mut baselines_dir: Option<PathBuf> = None;
+            let mut with_callgraph = false;
+            let mut with_dataflow = false;
+            let args_vec: Vec<String> = args.by_ref().collect();
+            let mut args_vec = args_vec;
+            // `strata corpus run <manifest>` selects the runner; flags
+            // may appear in any order.
+            if args_vec.first().map(String::as_str) == Some("run") {
+                run_mode = true;
+                args_vec.remove(0);
+            }
+            let mut i = 0;
+            while i < args_vec.len() {
+                match args_vec[i].as_str() {
+                    "--json" => json = true,
+                    "--strict" => strict = true,
+                    "--with-callgraph" => with_callgraph = true,
+                    "--with-dataflow" => with_dataflow = true,
+                    "--checkout-dir" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(d) => checkout_dir = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    "--only" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(n) => only.push(n.clone()),
+                            None => usage(),
+                        }
+                    }
+                    "--baselines" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(d) => baselines_dir = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    _ => positional.push(args_vec[i].clone()),
+                }
+                i += 1;
+            }
+            if positional.len() != 1 {
+                usage();
+            }
+            let path = Path::new(&positional[0]);
+            if run_mode {
+                let opts = corpus::RunOptions {
+                    checkout_dir,
+                    only,
+                    with_callgraph,
+                    with_dataflow,
+                    baselines_dir,
+                };
+                let report = match corpus::run(path, &opts) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let errors = report
+                    .entries
+                    .iter()
+                    .filter(|e| e.status == "error")
+                    .count();
+                if json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => {
+                            eprintln!("error serializing report: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    println!(
+                        "corpus run: {} entries, checkout dir {}",
+                        report.entries.len(),
+                        report.checkout_dir
+                    );
+                    for e in &report.entries {
+                        match &e.metrics {
+                            Some(m) => {
+                                let langs = m
+                                    .files_by_language
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let cg = m
+                                    .callgraph
+                                    .as_ref()
+                                    .map(|c| {
+                                        format!(" edges={}/{} resolved", c.resolved_edges, c.edges)
+                                    })
+                                    .unwrap_or_default();
+                                let df = m
+                                    .dataflow
+                                    .as_ref()
+                                    .map(|d| format!(" dfacts={}", d.facts_total))
+                                    .unwrap_or_default();
+                                println!(
+                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}",
+                                    e.project,
+                                    e.status,
+                                    e.checkout,
+                                    m.files_total,
+                                    langs,
+                                    m.symbols,
+                                    m.call_sites,
+                                    m.parse_errors,
+                                    m.files_with_parse_errors,
+                                    m.runtime_ms,
+                                    cg,
+                                    df,
+                                );
+                            }
+                            None => {
+                                println!(
+                                    "  {:<18} {:<7} {:<5} error: {}",
+                                    e.project,
+                                    e.status,
+                                    e.checkout,
+                                    e.error.as_deref().unwrap_or("unknown")
+                                );
+                            }
+                        }
+                    }
+                    if errors > 0 {
+                        println!(
+                            "{errors} entr{} failed",
+                            if errors == 1 { "y" } else { "ies" }
+                        );
+                    }
+                }
+                return if errors > 0 {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
+            let (manifest, problems) = match corpus::load_manifest(path) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if json {
+                let out = serde_json::json!({
+                    "manifest": manifest,
+                    "problems": problems,
+                });
+                match serde_json::to_string_pretty(&out) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing manifest: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "corpus manifest {} (schema v{})",
+                    path.display(),
+                    manifest.version
+                );
+                for e in &manifest.entries {
+                    let state = if e.enabled { "enabled" } else { "candidate" };
+                    println!(
+                        "  {:<20} {:<10} {}",
+                        e.project,
+                        state,
+                        corpus::entry_source(e)
+                    );
+                    println!(
+                        "      languages={:?} build={:?} caps={}",
+                        e.languages,
+                        e.build_systems,
+                        e.expected_capabilities.len()
+                    );
+                }
+                if problems.is_empty() {
+                    println!(
+                        "{} entries ({} enabled), no problems",
+                        manifest.entries.len(),
+                        manifest.enabled().count()
+                    );
+                } else {
+                    for p in &problems {
+                        eprintln!("problem: {p}");
+                    }
+                    println!(
+                        "{} entries ({} enabled), {} problem(s)",
+                        manifest.entries.len(),
+                        manifest.enabled().count(),
+                        problems.len()
+                    );
+                }
+            }
+            if strict && !problems.is_empty() {
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
         Some("passes") => {
             let mut json = false;
