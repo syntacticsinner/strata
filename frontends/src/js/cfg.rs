@@ -2096,7 +2096,7 @@ mod tests {
             assert_eq!(valued.len(), 2, "{var}: one valued def per arm");
         }
 
-        let facts = interval_analysis(&g);
+        let facts = interval_analysis(g);
         let fact = |var: &str| {
             facts
                 .iter()
