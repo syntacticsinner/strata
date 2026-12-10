@@ -2596,7 +2596,15 @@ fn def_to_expr(d: DefValue) -> Expr {
 /// Summarize an expression node into an [`Expr`] tree for call
 /// arguments, receivers, and return operands — the same syntactic
 /// subset [`rhs_value`] handles for definition right-hand sides.
+/// `&expr`/`&mut expr` unwrap to the operand: a reference call
+/// argument carries the referent's value for sink attribution.
 fn expr_summary(node: Node, source: &str) -> Option<Expr> {
+    if node.kind() == "reference_expression" {
+        let inner = node
+            .named_children(&mut node.walk())
+            .find(|c| !matches!(c.kind(), "mutable_specifier" | "lifetime"))?;
+        return expr_summary(inner, source);
+    }
     rhs_value(node, source).map(def_to_expr)
 }
 

@@ -9,12 +9,14 @@ Roadmap 2D/D6 item 3 calls for "taint-style source-to-sink tracking
 over a documented subset." Constraints from the existing substrate:
 
 - `FunctionGraph` records variable uses, compound expression uses
-  (`ExprUse`), and per-definition value summaries (`DefValue`:
+  (`ExprUse`), per-definition value summaries (`DefValue`:
   `Const`/`Var`/`Expr`, or `None` when the frontend cannot
-  summarize). It does **not** record call expressions, callee names,
-  field accesses, or sink positions — so a conventional
-  source/sink-name taint engine is not yet expressible
-  intra-procedurally.
+  summarize), and — in the Rust lowering — `CallRecord`s for call
+  expressions. Sink positions are approximated by
+  `TaintedUse::call_context` (callee names for calls whose
+  arguments/receiver read the used variable); other frontends do
+  not yet populate `CallRecord`s, and field accesses and
+  source/sink-name tables remain unmodeled.
 - `DefValue::None` is the frontend's explicit "assigned something
   not summarizable" marker: call results, parameter bindings,
   destructuring bindings, and arithmetic the frontend declined to
@@ -42,7 +44,14 @@ tracks which *unmodeled definitions* may flow to each use:
   reaching-definitions ordering.
 - **Sinks.** Every `VariableUse` and every `Expr::Var` leaf inside
   `ExprUse`s is a sink; each `(variable, position)` is reported at
-  most once per statement.
+  most once per statement. When the use feeds a recorded
+  [`CallRecord`] argument or receiver in the same statement, the
+  callee name is attached as `call_context` — the first slice of
+  call-use recording (2D/D6), currently populated by the Rust CFG
+  lowering only. Matching is by variable name against summarized
+  argument expressions (`&x` unwraps to `x`); arguments the frontend
+  could not summarize (`CallRecord::args` `None` entries) yield no
+  context.
 - **Bounding.** Each reported use carries at most
   `MAX_TAINT_SOURCES` (16) sources ordered by position then id, with
   a `truncated` flag when the cap fired — fact volume stays bounded
@@ -55,10 +64,10 @@ tracks which *unmodeled definitions* may flow to each use:
 ## Alternatives considered
 
 - **Name-based source/sink tables** (e.g., `argv`, `system`,
-  `eval`): the standard taint shape, but `FunctionGraph` records no
-  call expressions or callee names, so it cannot be expressed
-  without a new CFG schema field across all seven frontends.
-  Deferred until call-use recording lands.
+  `eval`): the standard taint shape. `call_context` now supplies
+  callee names for uses feeding recorded calls (Rust lowering only),
+  so a name-based sink table is expressible for Rust; extending
+  `CallRecord` population to the other six lowerings remains open.
 - **Interprocedural taint summaries** (parameter→sink flows composed
   across the call graph): the roadmap's D4 "taint-like summaries"
   option; strictly more powerful but requires the same call-use
@@ -84,7 +93,8 @@ tracks which *unmodeled definitions* may flow to each use:
 - Nearly every use downstream of a parameter or call result is
   reported; consumers should treat results as "depends on unmodeled
   input" evidence (coverage/uncertainty), not as vulnerability
-  findings. Sink-side filtering awaits call-use recording.
+  findings. Sink-side filtering uses `call_context` where populated
+  (Rust only).
 - Known limits: no interprocedural flow, no path sensitivity, no
   sanitizers, `truncated` sets lose tail sources, and `None` defs
   conflate parameters with call results and other unmodeled RHSs.

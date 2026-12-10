@@ -479,6 +479,11 @@ pub enum Fact {
         sources: Vec<TaintSource>,
         /// Whether `sources` was truncated at the analysis cap.
         truncated: bool,
+        /// Callees of calls whose arguments/receiver read the used
+        /// variable in the same statement (sink context; empty for
+        /// non-call uses). Additive — rows predating the field read
+        /// back empty.
+        call_context: Vec<String>,
         provenance: Provenance,
     },
     /// An available-expressions analysis result for one basic block:
@@ -1403,6 +1408,7 @@ impl FactStore {
                 use_col,
                 sources,
                 truncated,
+                call_context,
                 provenance,
             } => (
                 "tainted_use",
@@ -1412,7 +1418,8 @@ impl FactStore {
                     "variable": variable,
                     "use": { "row": use_row, "col": use_col },
                     "sources": sources,
-                    "truncated": truncated
+                    "truncated": truncated,
+                    "call_context": call_context
                 })
                 .to_string(),
                 provenance,
@@ -2784,6 +2791,14 @@ impl FactStore {
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     sources,
                     truncated: value["truncated"].as_bool().unwrap_or(false),
+                    call_context: value["call_context"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     provenance,
                 })
             }
@@ -5330,6 +5345,7 @@ mod tests {
                 pos: SourcePos { row: 1, col: 2 },
             }],
             truncated: true,
+            call_context: vec!["exec".to_string()],
             provenance: Provenance {
                 source: "src/lib.rs".to_string(),
                 producer: "rust-dataflow".to_string(),
@@ -5351,6 +5367,7 @@ mod tests {
                 use_col,
                 sources,
                 truncated,
+                call_context,
                 ..
             } => {
                 assert_eq!(analysis, "taint-analysis");
@@ -5361,6 +5378,7 @@ mod tests {
                 assert_eq!(sources[0].variable, "x");
                 assert_eq!(sources[0].pos, SourcePos { row: 1, col: 2 });
                 assert!(*truncated);
+                assert_eq!(call_context, &["exec".to_string()]);
             }
             other => panic!("unexpected fact variant: {other:?}"),
         }
