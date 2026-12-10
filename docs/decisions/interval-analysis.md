@@ -54,13 +54,19 @@ over a per-variable lattice {integer interval, `Top`}:
   poison may-analysis joins.
 - **Guard strengthening.** Each [`BranchGuard`] edge refines the
   environment flowing along it before the join: `x > 5` on `p -> b`
-  tightens `x`'s lower bound for `b`'s contribution only. Conjunctions
-  (`&&`), negations (`!`), and `var <cmp> const` comparisons
-  (`< <= > >= ==`, bool constants as 0/1) tighten bounds; `!=`,
-  disjunctions, and non-comparison guards are ignored. A guard that
-  contradicts the environment makes the edge infeasible — it
-  contributes bottom to the join rather than `Top`. This is what lets
-  `if (x > 5) { if (x > 5) ... }` prune the inner false edge.
+  tightens `x`'s lower bound for `b`'s contribution only.
+  Conjunctions (`&&`) refine sequentially on their true edge;
+  disjunctions (`||`) join the refinements of their two sides — the
+  interval hull keeps only bounds both sides agree on
+  (`x > 5 || x > 3` leaves `x ≥ 4`), an infeasible side drops out, and
+  both sides infeasible proves the edge dead (`x < 0 || x > 10`
+  under `x ∈ [0, 10]`). Negations (`!`) swap the polarity, and
+  `var <cmp> const` comparisons (`< <= > >= ==`, bool constants as
+  0/1) tighten bounds; `!=` and non-comparison guards are ignored. A
+  guard that contradicts the environment makes the edge infeasible —
+  it contributes bottom to the join rather than `Top`. This is what
+  lets `if (x > 5) { if (x > 5) ... }` prune the inner false edge and
+  `if (x > 5 || x > 3) { if (x < 4) ... }` prune the inner true edge.
 - **Results.** `interval_analysis` reports `IntervalFact` per use
   whose variable has a non-degenerate interval (point intervals are
   left to `constant_propagation`), persisted as `interval_bound`
@@ -92,6 +98,7 @@ over a per-variable lattice {integer interval, `Top`}:
   proved them (accepted loss of provenance detail for now).
 - Known limits: division/remainder by possibly-infinite divisors is
   `Top`, non-`i64` results collapse to `Top`, widening is one-shot
-  (no narrowing iterations), `!=`/disjunctive guards do not refine,
-  and loop bounds are typically `[init, ∞)` rather than exact trip
+  (no narrowing iterations), `!=` guards and non-comparison guards do
+  not refine (disjunctive joins keep only hull-agreed bounds), and
+  loop bounds are typically `[init, ∞)` rather than exact trip
   counts.

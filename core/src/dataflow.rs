@@ -2170,10 +2170,32 @@ fn refine_cmp(
     }
 }
 
-/// Refine `env` assuming `guard` holds. Conjunctions and negations
-/// recurse; disjunctions and non-comparison guards are ignored.
-/// Returns `false` when the guard contradicts the environment.
-fn refine_true(env: &mut HashMap<String, IntervalLat>, guard: &Expr) -> bool {
+/// Join two alternative refined environments (the two sides of a
+/// disjunction). `None` marks an infeasible side; if both sides are
+/// infeasible the disjunction itself is infeasible.
+fn join_refinements(
+    a: Option<HashMap<String, IntervalLat>>,
+    b: Option<HashMap<String, IntervalLat>>,
+) -> Option<HashMap<String, IntervalLat>> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(x), Some(y)) => Some(interval_env_join(&x, &y)),
+    }
+}
+
+/// Refine `env` assuming `guard` holds, returning the refined
+/// environment or `None` when the guard contradicts it (the edge is
+/// infeasible). Conjunctions refine sequentially; a disjunction's
+/// true edge joins the refinements of its two sides — the interval
+/// hull keeps only bounds both sides agree on, but an infeasible
+/// side drops out entirely, so `x < 0 || x > 10` under `x ∈ [0,10]`
+/// proves the edge dead while `x > 5 || x > 3` still tightens `x`'s
+/// lower bound.
+fn refine_true(
+    env: &HashMap<String, IntervalLat>,
+    guard: &Expr,
+) -> Option<HashMap<String, IntervalLat>> {
     match guard {
         Expr::Unary {
             op: UnOp::Not,
@@ -2183,16 +2205,27 @@ fn refine_true(env: &mut HashMap<String, IntervalLat>, guard: &Expr) -> bool {
             op: BinOp::And,
             lhs,
             rhs,
-        } => refine_true(env, lhs) && refine_true(env, rhs),
-        Expr::Binary { op, lhs, rhs } => refine_cmp(env, *op, true, lhs, rhs),
-        _ => true,
+        } => refine_true(env, lhs).and_then(|e| refine_true(&e, rhs)),
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => join_refinements(refine_true(env, lhs), refine_true(env, rhs)),
+        Expr::Binary { op, lhs, rhs } => {
+            let mut out = env.clone();
+            refine_cmp(&mut out, *op, true, lhs, rhs).then_some(out)
+        }
+        _ => Some(env.clone()),
     }
 }
 
-/// Refine `env` assuming `guard` does *not* hold (the false edge of a
-/// conditional). `!(a || b)` refines both sides; `!(a && b)` is a
-/// disjunction and is ignored.
-fn refine_false(env: &mut HashMap<String, IntervalLat>, guard: &Expr) -> bool {
+/// Refine `env` assuming `guard` does *not* hold — the mirror of
+/// [`refine_true`]: `a || b` false refines both sides sequentially,
+/// `a && b` false joins the single-side failures.
+fn refine_false(
+    env: &HashMap<String, IntervalLat>,
+    guard: &Expr,
+) -> Option<HashMap<String, IntervalLat>> {
     match guard {
         Expr::Unary {
             op: UnOp::Not,
@@ -2202,10 +2235,17 @@ fn refine_false(env: &mut HashMap<String, IntervalLat>, guard: &Expr) -> bool {
             op: BinOp::Or,
             lhs,
             rhs,
-        } => refine_false(env, lhs) && refine_false(env, rhs),
-        Expr::Binary { op: BinOp::And, .. } => true,
-        Expr::Binary { op, lhs, rhs } => refine_cmp(env, *op, false, lhs, rhs),
-        _ => true,
+        } => refine_false(env, lhs).and_then(|e| refine_false(&e, rhs)),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => join_refinements(refine_false(env, lhs), refine_false(env, rhs)),
+        Expr::Binary { op, lhs, rhs } => {
+            let mut out = env.clone();
+            refine_cmp(&mut out, *op, false, lhs, rhs).then_some(out)
+        }
+        _ => Some(env.clone()),
     }
 }
 
@@ -2217,8 +2257,7 @@ fn refine_interval_env(
     env: &HashMap<String, IntervalLat>,
     guard: &Expr,
 ) -> Option<HashMap<String, IntervalLat>> {
-    let mut out = env.clone();
-    refine_true(&mut out, guard).then_some(out)
+    refine_true(env, guard)
 }
 
 /// Evaluate a definition's summarized value under an interval
@@ -4522,5 +4561,183 @@ mod tests {
         // there makes `!(x > 5)` evaluate to `{0}`.
         assert_eq!(dead.len(), 1);
         assert_eq!((dead[0].from, dead[0].to), (4, 7));
+    }
+
+    /// A disjunction's true edge joins the refinements of its sides:
+    /// `x > 5 || x > 3` under `x ∈ [0, 10]` keeps the hull
+    /// `[4, 10]`, and the false edge `!(a || b)` refines both sides
+    /// to `x ∈ [0, 3]`.
+    #[test]
+    fn interval_analysis_refines_disjunctive_guards() {
+        let gt = |k: i64| Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(k))),
+        };
+        let or = Expr::Binary {
+            op: BinOp::Or,
+            lhs: Box::new(gt(5)),
+            rhs: Box::new(gt(3)),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![stmt(vec![use_("x", 5)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: or.clone(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(or),
+                    },
+                },
+            ],
+        };
+        let facts = interval_analysis(&func);
+        let true_edge = facts.iter().find(|f| f.use_pos.row == 4).unwrap();
+        assert_eq!((true_edge.lo, true_edge.hi), (Some(4), Some(10)));
+        let false_edge = facts.iter().find(|f| f.use_pos.row == 5).unwrap();
+        assert_eq!((false_edge.lo, false_edge.hi), (Some(0), Some(3)));
+    }
+
+    /// Inside the `x > 5 || x > 3` true branch the disjunctive
+    /// refinement leaves `x ∈ [4, 10]`, so a nested `x < 4` guard is
+    /// statically false — constant propagation alone cannot decide
+    /// either guard.
+    #[test]
+    fn branch_pruning_uses_disjunctive_refinement() {
+        let gt = |k: i64| Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(k))),
+        };
+        let lt = |k: i64| Expr::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Const(ConstValue::Int(k))),
+        };
+        let not = |e: Expr| Expr::Unary {
+            op: UnOp::Not,
+            expr: Box::new(e),
+        };
+        let or = Expr::Binary {
+            op: BinOp::Or,
+            lhs: Box::new(gt(5)),
+            rhs: Box::new(gt(3)),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def_val(2, "x", 0, int(10))])],
+                    successors: vec![3],
+                },
+                // Outer decision: `if (x > 5 || x > 3)`.
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                // Inner decision inside the true branch: `if (x < 4)`.
+                BasicBlock {
+                    id: 4,
+                    statements: vec![],
+                    successors: vec![6, 7],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 6,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 7,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: or.clone(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: not(or.clone()),
+                },
+                BranchGuard {
+                    from: 4,
+                    to: 6,
+                    guard: lt(4),
+                },
+                BranchGuard {
+                    from: 4,
+                    to: 7,
+                    guard: not(lt(4)),
+                },
+            ],
+        };
+        let dead = branch_pruning(&func);
+        // Only the inner true edge (4 -> 6) is dead: the disjunctive
+        // refinement leaves `x ∈ [4, 10]` there, so `x < 4` is `{0}`.
+        assert_eq!(dead.len(), 1);
+        assert_eq!((dead[0].from, dead[0].to), (4, 6));
     }
 }
