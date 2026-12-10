@@ -14,6 +14,7 @@
 use std::fmt;
 use std::path::Path;
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 
 /// Manifest format version understood by this parser.
@@ -211,6 +212,42 @@ impl CorpusManifest {
     }
 }
 
+impl CorpusEntry {
+    /// Gitignore matcher for `exclusions`, rooted at `root` so the
+    /// patterns apply to the entry's scan root. Malformed patterns are
+    /// skipped rather than failing the run.
+    pub fn excludes_matcher(&self, root: &Path) -> Gitignore {
+        let mut builder = GitignoreBuilder::new(root);
+        for pat in &self.exclusions {
+            let _ = builder.add_line(None, pat);
+        }
+        builder.build().unwrap_or_else(|_| Gitignore::empty())
+    }
+
+    /// Filesystem-safe slug for checkout directories and baseline
+    /// files (`Visual Studio Code` -> `visual-studio-code`).
+    pub fn slug(&self) -> String {
+        let mut slug = String::new();
+        let mut dash = false;
+        for ch in self.project.chars() {
+            if ch.is_ascii_alphanumeric() {
+                if dash && !slug.is_empty() {
+                    slug.push('-');
+                }
+                dash = false;
+                slug.push(ch.to_ascii_lowercase());
+            } else {
+                dash = true;
+            }
+        }
+        if slug.is_empty() {
+            "entry".to_string()
+        } else {
+            slug
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +290,53 @@ repo = "https://example.com/x.git"
 "#;
         let m = CorpusManifest::parse(text).unwrap();
         assert!(m.validate().iter().any(|p| p.contains("revision")));
+    }
+
+    #[test]
+    fn slug_sanitizes_project_names() {
+        let e = CorpusEntry {
+            project: "Visual Studio Code".to_string(),
+            repo: None,
+            path: None,
+            revision: None,
+            license: None,
+            languages: vec![],
+            build_systems: vec![],
+            subdir: None,
+            exclusions: vec![],
+            expected_capabilities: vec![],
+            known_limitations: vec![],
+            enabled: true,
+            baseline: None,
+        };
+        assert_eq!(e.slug(), "visual-studio-code");
+    }
+
+    #[test]
+    fn excludes_matcher_filters_scan() {
+        let e = CorpusEntry {
+            project: "x".to_string(),
+            repo: None,
+            path: None,
+            revision: None,
+            license: None,
+            languages: vec![],
+            build_systems: vec![],
+            subdir: None,
+            exclusions: vec!["deps/".to_string(), "**/test/**".to_string()],
+            expected_capabilities: vec![],
+            known_limitations: vec![],
+            enabled: true,
+            baseline: None,
+        };
+        let m = e.excludes_matcher(Path::new("/root"));
+        assert!(m
+            .matched_path_or_any_parents("deps/foo.c", false)
+            .is_ignore());
+        assert!(m
+            .matched_path_or_any_parents("src/test/x.c", false)
+            .is_ignore());
+        assert!(m.matched_path_or_any_parents("src/main.c", false).is_none());
     }
 
     #[test]

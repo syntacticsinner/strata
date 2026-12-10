@@ -667,7 +667,11 @@ implemented (2026-12-10): `core::corpus` parses versioned TOML manifests,
 `strata corpus <manifest> [--json] [--strict]` validates and lists entries,
 and `corpus/manifest.toml` pins the six pilot projects plus disabled
 candidates ([`../decisions/corpus-manifest.md`](../decisions/corpus-manifest.md)).
-No corpus runner or baseline measurements exist yet.
+The runner exists (2026-12-10): `strata corpus run` checks out pinned
+revisions, applies entry `subdir`/`exclusions`, and records baseline
+metrics (scan/semantic coverage, parse diagnostics, optional call-graph
+and data-flow coverage, timings, memory) persisted via `--baselines`;
+first pilot measurements are in `corpus/baselines/`.
 
 ### Planned work
 

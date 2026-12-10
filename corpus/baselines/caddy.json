@@ -1,0 +1,52 @@
+{
+  "project": "caddy",
+  "revision": "0d98caea58f794f88e709b1bef2880996a471bca",
+  "recorded_at": "2026-12-10T10:51:25.217601280+00:00",
+  "metrics": {
+    "root": ".",
+    "files_total": 740,
+    "files_by_language": {
+      "CSS": 1,
+      "Go": 389,
+      "HTML": 4,
+      "JSON": 1,
+      "JavaScript": 2,
+      "Markdown": 6,
+      "Shell": 4,
+      "Unknown": 318,
+      "YAML": 15
+    },
+    "generated_files": 0,
+    "files_parsed": 391,
+    "parse_errors": 0,
+    "files_with_parse_errors": 0,
+    "scan_warnings": 0,
+    "symbols": 10271,
+    "imports": 3123,
+    "call_sites": 30224,
+    "callgraph": {
+      "seeds": 3,
+      "seeds_ok": 3,
+      "functions": 1190,
+      "edges": 5959,
+      "resolved_edges": 576,
+      "unresolved_edges": 5383
+    },
+    "stages_ms": {
+      "callgraph": 53576,
+      "entities": 7086,
+      "scan": 344
+    },
+    "runtime_ms": 61007,
+    "memory_bytes": 37720064
+  },
+  "baseline": {
+    "files": 740,
+    "symbols": 10271,
+    "call_edges": 5959,
+    "resolved_call_edges": 576,
+    "runtime_ms": 61007,
+    "memory_bytes": 37720064,
+    "recorded_at": "2026-12-10T10:51:25.217601280+00:00"
+  }
+}
