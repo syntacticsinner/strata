@@ -72,3 +72,38 @@ jobs:
 
       - name: Format check
         run: cargo fmt --all -- --check
+
+  cargo-deny:
+    name: cargo deny
+    # Advisories, licenses, bans, and sources — see deny.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  machete:
+    name: unused dependencies
+    # cargo-machete walks subdirectories and would flag the intentional
+    # unused deps in tests/fixtures — scope the check to workspace members.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+
+      - name: Check workspace members
+        run: |
+          for d in core cli frontends; do
+            echo "== $d =="
+            (cd "$d" && cargo machete)
+          done
