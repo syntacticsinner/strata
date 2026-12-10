@@ -1,7 +1,7 @@
 {
   "project": "redis",
   "revision": "080b99d9827eac9e8a6639922d64b8a8cc5c930c",
-  "recorded_at": "2026-12-10T11:00:57.366303506+00:00",
+  "recorded_at": "2026-12-10T11:25:05.146916306+00:00",
   "metrics": {
     "root": ".",
     "files_total": 596,
@@ -30,20 +30,20 @@
       "unresolved_edges": 12366
     },
     "stages_ms": {
-      "callgraph": 772910,
-      "entities": 9364,
-      "scan": 268
+      "callgraph": 6690,
+      "entities": 527,
+      "scan": 273
     },
-    "runtime_ms": 782544,
-    "memory_bytes": 180973568
+    "runtime_ms": 7490,
+    "memory_bytes": 185356288
   },
   "baseline": {
     "files": 596,
     "symbols": 9342,
     "call_edges": 32285,
     "resolved_call_edges": 19919,
-    "runtime_ms": 782544,
-    "memory_bytes": 180973568,
-    "recorded_at": "2026-12-10T11:00:57.366303506+00:00"
+    "runtime_ms": 7490,
+    "memory_bytes": 185356288,
+    "recorded_at": "2026-12-10T11:25:05.146916306+00:00"
   }
 }
