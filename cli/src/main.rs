@@ -8,8 +8,8 @@ use strata_core::build::{cargo, cmake, cmake_presets, compile_commands, meson, p
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
-    constant_propagation, dead_stores, liveness, reaching_definitions, unreachable_blocks,
-    unused_variables, use_def_chains,
+    constant_propagation, dead_stores, interval_analysis, liveness, reaching_definitions,
+    unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Provenance};
 use strata_core::variant::Variant;
@@ -71,7 +71,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning] [--variant JSON] [--cache <dir>] [--json]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning|interval-analysis] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -1542,6 +1542,7 @@ fn main() -> ExitCode {
                         Some("unused-variables") => analysis = "unused-variables".to_string(),
                         Some("unreachable-blocks") => analysis = "unreachable-blocks".to_string(),
                         Some("branch-pruning") => analysis = "branch-pruning".to_string(),
+                        Some("interval-analysis") => analysis = "interval-analysis".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
@@ -2395,6 +2396,58 @@ fn main() -> ExitCode {
                 }
                 if !json {
                     println!("{} dead branches", total);
+                }
+            } else if analysis == "interval-analysis" {
+                let mut total = 0usize;
+                for (graph, graph_variant) in &graphs {
+                    let stored_variant = variant.merge(graph_variant);
+                    let facts = interval_analysis(graph);
+                    if facts.is_empty() {
+                        continue;
+                    }
+                    if json {
+                        json_functions.push(serde_json::json!({
+                            "function": graph.name,
+                            "results": facts,
+                        }));
+                        json_total += facts.len();
+                    } else {
+                        println!("function {}", graph.name);
+                    }
+                    for f in &facts {
+                        total += 1;
+                        if !json {
+                            println!(
+                                "  use '{}' at {}:{} in [{}, {}]",
+                                f.variable,
+                                f.use_pos.row + 1,
+                                f.use_pos.col,
+                                f.lo.map_or("-inf".to_string(), |v| v.to_string()),
+                                f.hi.map_or("+inf".to_string(), |v| v.to_string()),
+                            );
+                        }
+                        if let Some(s) = &store {
+                            let fact = Fact::IntervalBound {
+                                analysis: analysis.clone(),
+                                function: f.function.clone(),
+                                variable: f.variable.clone(),
+                                use_row: f.use_pos.row,
+                                use_col: f.use_pos.col,
+                                lo: f.lo,
+                                hi: f.hi,
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(fact_variant) = &stored_variant {
+                                if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                                    eprintln!("error storing fact: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !json {
+                    println!("{} bounded interval uses", total);
                 }
             } else {
                 let mut total = 0usize;
