@@ -174,7 +174,9 @@ pub static PASSES: &[AnalysisPass] = &[
     callgraph_pass("callgraph.python"),
     callgraph_pass("callgraph.go"),
     callgraph_pass("callgraph.c"),
+    callgraph_pass("callgraph.cpp"),
     callgraph_pass("callgraph.js"),
+    callgraph_pass("callgraph.ts"),
     AnalysisPass {
         name: "entities",
         version: 1,

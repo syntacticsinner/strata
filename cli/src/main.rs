@@ -42,7 +42,7 @@ use strata_frontends::ts::cfg::{
 };
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
-use strata_cli::{calls, concepts, diff, entities, facts};
+use strata_cli::{calls, concepts, corpus, diff, entities, facts};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -96,6 +96,8 @@ fn usage() -> ! {
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
+    eprintln!("  corpus <manifest.toml> [--json] [--strict]");
+    eprintln!("                           validate a corpus manifest and list its entries (2H/H1)");
     eprintln!("  search <facts.db> <query> [--limit N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!(
@@ -3576,6 +3578,84 @@ fn main() -> ExitCode {
                 }
                 _ => usage(),
             }
+        }
+        Some("corpus") => {
+            let mut positional = Vec::new();
+            let mut json = false;
+            let mut strict = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "--strict" => strict = true,
+                    _ => positional.push(arg),
+                }
+            }
+            if positional.len() != 1 {
+                usage();
+            }
+            let path = Path::new(&positional[0]);
+            let (manifest, problems) = match corpus::load_manifest(path) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if json {
+                let out = serde_json::json!({
+                    "manifest": manifest,
+                    "problems": problems,
+                });
+                match serde_json::to_string_pretty(&out) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error serializing manifest: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "corpus manifest {} (schema v{})",
+                    path.display(),
+                    manifest.version
+                );
+                for e in &manifest.entries {
+                    let state = if e.enabled { "enabled" } else { "candidate" };
+                    println!(
+                        "  {:<20} {:<10} {}",
+                        e.project,
+                        state,
+                        corpus::entry_source(e)
+                    );
+                    println!(
+                        "      languages={:?} build={:?} caps={}",
+                        e.languages,
+                        e.build_systems,
+                        e.expected_capabilities.len()
+                    );
+                }
+                if problems.is_empty() {
+                    println!(
+                        "{} entries ({} enabled), no problems",
+                        manifest.entries.len(),
+                        manifest.enabled().count()
+                    );
+                } else {
+                    for p in &problems {
+                        eprintln!("problem: {p}");
+                    }
+                    println!(
+                        "{} entries ({} enabled), {} problem(s)",
+                        manifest.entries.len(),
+                        manifest.enabled().count(),
+                        problems.len()
+                    );
+                }
+            }
+            if strict && !problems.is_empty() {
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
         Some("passes") => {
             let mut json = false;
