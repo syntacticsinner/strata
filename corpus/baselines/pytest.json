@@ -1,0 +1,68 @@
+{
+  "project": "pytest",
+  "revision": "ae1d0ff57b8bd4252da9ade7353523ac0ac73281",
+  "recorded_at": "2026-12-10T10:54:41.241393189+00:00",
+  "metrics": {
+    "root": ".",
+    "files_total": 137,
+    "files_by_language": {
+      "Markdown": 6,
+      "Python": 86,
+      "TOML": 2,
+      "Unknown": 27,
+      "YAML": 16
+    },
+    "generated_files": 0,
+    "files_parsed": 86,
+    "parse_errors": 0,
+    "files_with_parse_errors": 0,
+    "scan_warnings": 0,
+    "symbols": 4296,
+    "imports": 1905,
+    "call_sites": 8238,
+    "callgraph": {
+      "seeds": 4,
+      "seeds_ok": 4,
+      "functions": 2055,
+      "edges": 8238,
+      "resolved_edges": 1629,
+      "unresolved_edges": 6609
+    },
+    "dataflow": {
+      "graphs": 2153,
+      "facts_by_analysis": {
+        "available-definitions": 10326,
+        "available-expressions": 10326,
+        "available-variables": 10326,
+        "branch-pruning": 18,
+        "constant-propagation": 96,
+        "dead-stores": 474,
+        "interval-analysis": 10,
+        "liveness": 10326,
+        "reaching-definitions": 30590,
+        "unreachable-blocks": 30,
+        "unused-variables": 423,
+        "use-def-chains": 8253
+      },
+      "facts_total": 81198
+    },
+    "stages_ms": {
+      "callgraph": 30406,
+      "dataflow": 4940,
+      "entities": 138,
+      "scan": 68
+    },
+    "runtime_ms": 35553,
+    "memory_bytes": 64581632
+  },
+  "baseline": {
+    "files": 137,
+    "symbols": 4296,
+    "call_edges": 8238,
+    "resolved_call_edges": 1629,
+    "facts": 81198,
+    "runtime_ms": 35553,
+    "memory_bytes": 64581632,
+    "recorded_at": "2026-12-10T10:54:41.241393189+00:00"
+  }
+}

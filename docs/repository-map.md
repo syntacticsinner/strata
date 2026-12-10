@@ -33,7 +33,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization; `Symbol.container`/`qualified_name()` carry syntactic scope qualifiers for canonical entity ids)
   - `src/variant.rs` (canonical configuration-variant type)
   - `src/config.rs` (per-project `strata.toml` discovery/parsing, `[analysis] enabled` engine gating via `engine_enabled`)
-  - `src/corpus.rs` (corpus manifest format: `CorpusManifest`/`CorpusEntry`/`CorpusBaseline` TOML parsing, `MANIFEST_VERSION`, structural `validate`, `enabled` filtering; roadmap 2H/H1)
+  - `src/corpus.rs` (corpus manifest format: `CorpusManifest`/`CorpusEntry`/`CorpusBaseline` TOML parsing, `MANIFEST_VERSION`, structural `validate`, `enabled` filtering, `excludes_matcher`/`slug` helpers; roadmap 2H/H1)
   - `src/diff.rs` (semantic snapshots and entity-level diff)
   - `src/passes.rs` (analysis-pass metadata contract + in-process registry: `AnalysisPass` name/version/inputs/outputs/scope/precision/assumptions/resource-budget/cache-key/invalidation/determinism/limitations; `PASSES` registers all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, `deps` passes; roadmap 2D/D1)
   - `src/plugin.rs` (plugin runtime: `plugin.toml` manifests with per-command `[commands.<name>]` specs (`CommandSpec`/`JsonSchema` — `type`/`required`/`properties`/`items`/`enum` subset validated host-side on request input and response output), protocol-v1 JSON stdio request/response, `run_plugin` child-process host with timeout/capability enforcement/bounded stderr/schema checks, `discover_plugins`)
@@ -133,7 +133,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/main.rs` — argument parsing shell
   - `src/calls.rs` — call-graph reporting and `call_edge` fact persistence for `strata calls` (Rust crates, Python projects, Go packages, C link clusters, JavaScript projects, and TypeScript projects; replace-on-rerun via `FactStore::delete_for_source`)
   - `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python/Go/C/JavaScript/TypeScript call-graph evidence), `export_entities` (`strata-entities/1` JSON for `concepts --export`), per-entity build-variant derivation (`entity_variants`) for fact tagging, and classification reporting for `strata concepts`/`strata query`
-  - `src/corpus.rs` — corpus manifest loading/validation for `strata corpus` (`load_manifest`, `entry_source`; local `path` entries resolve relative to the manifest file)
+  - `src/corpus.rs` — corpus manifest loading/validation plus the `strata corpus run` pilot runner (`load_manifest`, `entry_source`, `run`/`RunOptions`/`EntryRun`/`EntryMetrics`: git checkout at pinned revisions under `--checkout-dir`, scan + semantic metrics, `--with-callgraph` coverage-deduped project-loader seeds, `--with-dataflow` per-analysis fact counts, `--baselines` JSON persistence)
   - `src/diff.rs` — `SemanticSnapshot` builder (incl. per-symbol `body_fingerprint` — comment-masked, whitespace-collapsed FNV-1a over each declaration span) and diff reporting for `strata diff`
   - `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`
   - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids (qualified `Container::name` paths via `Symbol::container`), per-fact variant tagging via `VariantFile` (C/C++ preprocessor variants evaluated against compile-command defines, Go `//go:build`/filename file variants, Rust `#[cfg]`/`#![cfg]` variants), and per-file replace-on-rerun invalidation
@@ -164,6 +164,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores)
   - `passes [--json]` (registered analysis-pass metadata contract, 2D/D1)
   - `corpus <manifest.toml> [--json] [--strict]` (corpus manifest validation + entry listing, 2H/H1)
+  - `corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--baselines DIR] [--json]` (pilot runs with baseline metrics, 2H/H2–H4)
   - `plugin list <dir>`/`plugin run <dir> <command> [--input file.json] [--timeout secs]` (protocol-v1 plugin runtime: manifest discovery and child-process invocation)
   - `version` subcommand
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
@@ -247,7 +248,7 @@ strata/
 ├── language-server/       # LSP implementation (proposed)
 ├── plugins/               # Plugin system and plugins (runtime in core::plugin; examples at plugins/echo/ and plugins/classify-report/)
 ├── tests/                 # Test suites and fixtures (partial)
-├── corpus/                # Real-project evaluation corpus (manifest.toml pilot entries; format in core::corpus, 2H/H1)
+├── corpus/                # Real-project evaluation corpus (manifest.toml pilot entries + baselines/ run metrics; format in core::corpus, runner in cli::corpus, 2H)
 └── tools/                 # Utility tools and scripts (proposed)
 ```
 
@@ -425,3 +426,4 @@ Update this document when:
 2026-12-09 (fact-store lookup columns for remaining fact families: `module`/`ecosystem`/`diag_kind` columns + `idx_module`/`idx_ecosystem`/`idx_diag_kind` on `import`/`dependency_version`/`diagnostic` facts, `name` indexing extended to `build_target`/`language_version`/`dependency_version`, `FactQuery::module`/`::ecosystem`/`::diag_kind` filters exposed via `strata facts --module`/`--ecosystem`/`--diag-kind`, roadmap 2.3)
 2026-12-10 (branch guards + branch-pruning analysis: `FunctionGraph.branches`/`BranchGuard` record conditional edges with guard `Expr`s (`#[serde(default)]`); `rust::cfg` annotates plain-expression `if`/`while` conditions (negated on the false edge; `let`/control-flow conditions unguarded); `core::dataflow::branch_pruning` reuses the const-prop fixpoint (`const_envs`) to report `DeadBranch`/`dead_branch` facts via `strata dataflow --analysis branch-pruning`; decision `docs/decisions/branch-guards.md`)
 2026-12-10 (branch guards for JS/TS, Go, Python, C/C++: `js::cfg`/`go::cfg`/`python::cfg` annotate `if`/`while`/`for(;;)`/`do-while`/`for cond`/`if`-`elif`-`while` conditions via `edge_guarded`/`cond_edges`; `c::cfg` (shared with `cpp::cfg`) annotates single-block `gen_cond` decisions via `cond_guard`/`record_cond_guards`/`single_block_cond` — `&&`/`||`/`?:` stay unguarded; `branch_pruning` treats `Int(0)` as falsy (`guard_is_false`) and `Expr::eval` folds `!` on integers; Python `not_operator` now summarizes via `unary_def_value`)
+2026-12-10 (corpus runner: `strata corpus run` executes manifest pilot runs — `repo` entries clone/fetch pinned revisions under `--checkout-dir` (default `target/corpus-checkouts`), `path` entries resolve locally, `subdir` scopes scan roots, `exclusions` become scan matchers; per-entry metrics cover files-by-language/generated counts/parse diagnostics/semantic symbols+imports+call-sites/optional `--with-callgraph` coverage-deduped project-loader seeds/`--with-dataflow` per-analysis fact counts/stage timings/wall time/Linux peak RSS, persisted per project via `--baselines`; first pilot baselines under `corpus/baselines/`; `core::corpus` gained `excludes_matcher`/`slug`; `CProject`/`CppProject` call-graph `declared` passes now reuse per-file symbol-name sets instead of recomputing `symbols()` per include-closure member)

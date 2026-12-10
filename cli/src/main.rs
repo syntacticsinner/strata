@@ -97,7 +97,8 @@ fn usage() -> ! {
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
-    eprintln!("                           validate a corpus manifest and list its entries (2H/H1)");
+    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--baselines DIR] [--json]");
+    eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
     eprintln!("  search <facts.db> <query> [--limit N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!(
@@ -3686,17 +3687,151 @@ fn main() -> ExitCode {
             let mut positional = Vec::new();
             let mut json = false;
             let mut strict = false;
-            for arg in args.by_ref() {
-                match arg.as_str() {
+            let mut run_mode = false;
+            let mut checkout_dir: Option<PathBuf> = None;
+            let mut only: Vec<String> = Vec::new();
+            let mut baselines_dir: Option<PathBuf> = None;
+            let mut with_callgraph = false;
+            let mut with_dataflow = false;
+            let args_vec: Vec<String> = args.by_ref().collect();
+            let mut args_vec = args_vec;
+            // `strata corpus run <manifest>` selects the runner; flags
+            // may appear in any order.
+            if args_vec.first().map(String::as_str) == Some("run") {
+                run_mode = true;
+                args_vec.remove(0);
+            }
+            let mut i = 0;
+            while i < args_vec.len() {
+                match args_vec[i].as_str() {
                     "--json" => json = true,
                     "--strict" => strict = true,
-                    _ => positional.push(arg),
+                    "--with-callgraph" => with_callgraph = true,
+                    "--with-dataflow" => with_dataflow = true,
+                    "--checkout-dir" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(d) => checkout_dir = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    "--only" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(n) => only.push(n.clone()),
+                            None => usage(),
+                        }
+                    }
+                    "--baselines" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(d) => baselines_dir = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    _ => positional.push(args_vec[i].clone()),
                 }
+                i += 1;
             }
             if positional.len() != 1 {
                 usage();
             }
             let path = Path::new(&positional[0]);
+            if run_mode {
+                let opts = corpus::RunOptions {
+                    checkout_dir,
+                    only,
+                    with_callgraph,
+                    with_dataflow,
+                    baselines_dir,
+                };
+                let report = match corpus::run(path, &opts) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let errors = report
+                    .entries
+                    .iter()
+                    .filter(|e| e.status == "error")
+                    .count();
+                if json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => {
+                            eprintln!("error serializing report: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    println!(
+                        "corpus run: {} entries, checkout dir {}",
+                        report.entries.len(),
+                        report.checkout_dir
+                    );
+                    for e in &report.entries {
+                        match &e.metrics {
+                            Some(m) => {
+                                let langs = m
+                                    .files_by_language
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let cg = m
+                                    .callgraph
+                                    .as_ref()
+                                    .map(|c| {
+                                        format!(" edges={}/{} resolved", c.resolved_edges, c.edges)
+                                    })
+                                    .unwrap_or_default();
+                                let df = m
+                                    .dataflow
+                                    .as_ref()
+                                    .map(|d| format!(" dfacts={}", d.facts_total))
+                                    .unwrap_or_default();
+                                println!(
+                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}",
+                                    e.project,
+                                    e.status,
+                                    e.checkout,
+                                    m.files_total,
+                                    langs,
+                                    m.symbols,
+                                    m.call_sites,
+                                    m.parse_errors,
+                                    m.files_with_parse_errors,
+                                    m.runtime_ms,
+                                    cg,
+                                    df,
+                                );
+                            }
+                            None => {
+                                println!(
+                                    "  {:<18} {:<7} {:<5} error: {}",
+                                    e.project,
+                                    e.status,
+                                    e.checkout,
+                                    e.error.as_deref().unwrap_or("unknown")
+                                );
+                            }
+                        }
+                    }
+                    if errors > 0 {
+                        println!(
+                            "{errors} entr{} failed",
+                            if errors == 1 { "y" } else { "ies" }
+                        );
+                    }
+                }
+                return if errors > 0 {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
             let (manifest, problems) = match corpus::load_manifest(path) {
                 Ok(v) => v,
                 Err(e) => {

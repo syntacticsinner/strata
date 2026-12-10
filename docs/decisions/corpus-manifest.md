@@ -1,7 +1,8 @@
 # Decision: Corpus manifest format and pilot corpus selection
 
-**Status:** Accepted — format implemented in `core::corpus` + `strata corpus`
-(2026-12-10); pilot runs and the corpus runner remain future work
+**Status:** Accepted — format implemented in `core::corpus` + `strata corpus`,
+runner implemented in `cli::corpus` (`strata corpus run`, 2026-12-10);
+first pilot baselines recorded under `corpus/baselines/`
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -79,9 +80,11 @@ without failing the load):
   `runtime_ms`/`memory_bytes` are observations, not correctness signals.
 - `strata corpus <manifest> [--json] [--strict]` validates the manifest,
   lists entries, and exits non-zero under `--strict` when problems exist.
-- A future `strata corpus run` validates the manifest, fetches pinned
-  revisions to a cache dir outside the repo, runs the standard pass set,
-  and updates/compares baselines.
+- `strata corpus run` validates the manifest, fetches pinned
+  revisions to a checkout dir (default `<repo>/target/corpus-checkouts`,
+  outside the scanned tree), runs scan/semantic metrics plus optional
+  call-graph and data-flow coverage, and writes per-project baseline
+  JSON via `--baselines`.
 
 ### 2. Pilot corpus (first slice: 6 projects, one per language family)
 
@@ -196,9 +199,9 @@ flagships without baselines produce unactionable numbers and long runtimes.
 
 Based on `docs/research/real-world-corpus-projects.md`, near-term/mid-term
 planning docs, and the integration contracts as of 2026-12-09. The manifest
-format is implemented (`core::corpus`, `strata corpus`,
-`corpus/manifest.toml` pilot entries pinned 2026-12-10); no corpus runner
-or baseline runs exist yet.
+format (`core::corpus`, `strata corpus`, `corpus/manifest.toml` pilot
+entries pinned 2026-12-10) and the runner (`strata corpus run`,
+`corpus/baselines/` first measurements) are implemented as of 2026-12-10.
 
 ## Last updated
 
