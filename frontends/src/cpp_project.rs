@@ -208,13 +208,37 @@ impl CppProject {
             decl_leaf.insert(path.clone(), leaf_names);
         }
 
+        // Quoted-`#include` adjacency per file. `include_directives()`
+        // walks the whole tree, so collect each file's targets once
+        // up front; the per-file closures below then traverse this
+        // cheap adjacency instead of re-walking trees per closure
+        // member.
+        let mut include_edges: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        for (path, cppfile) in &self.files {
+            let dirs = self
+                .include_dirs
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut targets = Vec::new();
+            for inc in cppfile.include_directives() {
+                if !inc.quoted {
+                    continue;
+                }
+                if let Some(target) = resolve_include(&inc.path, path, dirs) {
+                    targets.push(target);
+                }
+            }
+            include_edges.insert(path.clone(), targets);
+        }
+
         // Per-file include closure plus the function names (qualified
         // and leaf) declared — prototype or definition — anywhere in it.
         let mut closures: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
         let mut declared_qualified: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut declared_leaf: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in self.files.keys() {
-            let closure = self.include_closure(path);
+            let closure = self.include_closure(path, &include_edges);
             let mut qual = BTreeSet::new();
             let mut leaf = BTreeSet::new();
             for member in &closure {
@@ -402,7 +426,14 @@ impl CppProject {
 
     /// The transitive quoted-include closure of `file`, including the
     /// file itself. Only files loaded into the project are returned.
-    fn include_closure(&self, file: &Path) -> BTreeSet<PathBuf> {
+    /// Transitive quoted-`#include` closure of `file` over `edges`
+    /// (precomputed per-file include targets — see
+    /// [`CppProject::call_graph_inner`]).
+    fn include_closure(
+        &self,
+        file: &Path,
+        edges: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    ) -> BTreeSet<PathBuf> {
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
         let mut queue = VecDeque::new();
         if let Ok(canon) = file.canonicalize() {
@@ -410,22 +441,9 @@ impl CppProject {
             queue.push_back(canon);
         }
         while let Some(path) = queue.pop_front() {
-            let Some(cppfile) = self.files.get(&path) else {
-                continue;
-            };
-            for inc in cppfile.include_directives() {
-                if !inc.quoted {
-                    continue;
-                }
-                let dirs = self
-                    .include_dirs
-                    .get(&path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if let Some(target) = resolve_include(&inc.path, &path, dirs) {
-                    if seen.insert(target.clone()) {
-                        queue.push_back(target);
-                    }
+            for target in edges.get(&path).into_iter().flatten() {
+                if seen.insert(target.clone()) {
+                    queue.push_back(target.clone());
                 }
             }
         }
