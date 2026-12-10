@@ -439,6 +439,26 @@ pub enum Fact {
         value: String,
         provenance: Provenance,
     },
+    /// An interval-analysis result: a variable use whose integer
+    /// range is bounded on at least one side on every path reaching
+    /// it (roadmap 2.2 abstract interpretation). Point intervals are
+    /// omitted — `constant_propagation` covers exact values.
+    IntervalBound {
+        /// Analysis that produced this fact (e.g., "interval-analysis").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Lower bound of the interval (`None` = unbounded below).
+        lo: Option<i64>,
+        /// Upper bound of the interval (`None` = unbounded above).
+        hi: Option<i64>,
+        provenance: Provenance,
+    },
     /// An available-expressions analysis result for one basic block:
     /// compound expressions computed on every path to block entry/exit.
     AvailableExpressions {
@@ -1327,6 +1347,28 @@ impl FactStore {
                     "variable": variable,
                     "use": { "row": use_row, "col": use_col },
                     "value": value
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::IntervalBound {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                lo,
+                hi,
+                provenance,
+            } => (
+                "interval_bound",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "lo": lo,
+                    "hi": hi
                 })
                 .to_string(),
                 provenance,
@@ -2643,6 +2685,29 @@ impl FactStore {
                     use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     value: value["value"].as_str().ok_or("missing value")?.to_string(),
+                    provenance,
+                })
+            }
+            "interval_bound" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse interval_bound fact: {}", e))?;
+                Ok(Fact::IntervalBound {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    lo: value["lo"].as_i64(),
+                    hi: value["hi"].as_i64(),
                     provenance,
                 })
             }
