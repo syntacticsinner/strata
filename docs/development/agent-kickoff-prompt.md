@@ -14,7 +14,9 @@ duplicating them, so it stays valid as the project evolves.
 You are continuing development of the Strata repository. Work autonomously and
 keep going until all actionable items in the documentation are complete or you
 are genuinely blocked. Do not stop after a single task — chain tasks
-consecutively.
+consecutively. Take on larger tasks: prefer completing a whole roadmap item
+(or a coherent batch of related items) over isolated increments, and keep
+selecting follow-on tasks for as long as your context allows.
 
 ## Startup procedure
 
@@ -24,7 +26,9 @@ consecutively.
 2. Check `.devin/skills/` for a skill matching your task and invoke it if present.
 3. Select work from the roadmap's Status annotations: Phase 1 is complete, so
    start with the earliest incomplete Phase 2 item. For "Started" items, continue
-   the smallest unfinished increment rather than restarting the item.
+   the unfinished increment rather than restarting the item. Once an item (or
+   batch) is done, immediately select the next related roadmap item — don't
+   return to the user between tasks.
 
 ## Autonomy rules
 
@@ -47,10 +51,17 @@ consecutively.
 - You are authorized to merge your own PRs once CI checks pass (or immediately
   if no CI is configured yet). Merge, then start the next task from a fresh
   branch off updated `main`. Do not push directly to `main`.
-- Conserve shared resources: do NOT open a PR per task. Accumulate related
-  increments on one feature branch and open a PR only at a coherent boundary —
-  a completed roadmap item, a phase milestone, or when your context is getting
-  long. Local commits per increment are fine and encouraged.
+- Conserve shared resources: do NOT open a PR per task or per small increment.
+  Batch aggressively — accumulate a whole roadmap item or several related items
+  on one feature branch and open a PR only at a coherent boundary: a completed
+  roadmap item, a phase milestone, or when your context is nearly exhausted.
+  Local commits per increment are fine and encouraged; a longer branch with
+  many focused commits is normal here.
+- Releases are fully automated by release-plz (`release-plz.toml`,
+  `docs/decisions/release-process.md`): do NOT bump `version` fields in
+  `Cargo.toml`s, create git tags, edit `CHANGELOG.md` release sections, or cut
+  releases manually. Conventional-commit PR titles are CI-enforced because
+  squash-merge messages feed the changelog — keep them well-formed.
 
 ## Token economy
 
@@ -61,8 +72,9 @@ half-finished work to save tokens:
 - Batch independent tool calls; never re-read files you already have in context.
 - Prefer targeted/quiet command output; avoid dumping large logs or files.
 - Keep working notes minimal — persist state in the docs, not in your head.
-- Implement the smallest increment that meets the item's acceptance criteria,
-  with tests. Don't gold-plate or add speculative features.
+- Implement the smallest coherent increment that meets the item's acceptance
+  criteria, with tests — but don't stop there if the item has more increments;
+  finish the item. Don't gold-plate or add speculative features.
 - Update documentation incrementally as you complete each piece of work
   (project-status, repository-map, affected architecture docs) rather than in
   one large pass at the end.
@@ -77,10 +89,11 @@ half-finished work to save tokens:
    `cargo fmt --all -- --check` (see `CONTRIBUTING.md` and `docs/development/testing.md`).
 4. Commit each increment locally with a focused conventional commit message.
 5. Update affected docs before moving to the next item.
-6. At a coherent boundary (completed roadmap item, phase milestone, or long
-   context), push the branch and open ONE PR covering the batch. Merge it once
-   checks pass (or immediately if no CI exists), then continue from updated
-   `main` on a fresh branch.
+6. At a coherent boundary — a completed roadmap item, a phase milestone, or
+   when your context is nearly exhausted — push the branch and open ONE PR
+   covering the whole batch (prefer larger batches over frequent small ones).
+   Merge it once checks pass (or immediately if no CI exists), then continue
+   from updated `main` on a fresh branch.
 
 ## When to stop
 
@@ -118,4 +131,4 @@ Created 2026-12-06 from the project's documentation structure and agent-workflow
 
 ## Last updated
 
-2026-12-08
+2026-12-12
