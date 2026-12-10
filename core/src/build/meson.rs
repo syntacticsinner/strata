@@ -27,9 +27,11 @@
 //!   method calls, `run_command()`/`generator()` result objects,
 //!   `configuration_data()`, `and`/`or`/`in` short-circuit logic —
 //!   evaluates to [`MValue::Unknown`]. `run_command()` and
-//!   `generator()` *calls* are still recorded on the model
-//!   ([`MesonModel::run_commands`]/[`MesonModel::generators`]) when
-//!   they appear in statement or assignment position.
+//!   `generator()` *calls* are recorded on the model
+//!   ([`MesonModel::run_commands`]/[`MesonModel::generators`]) wherever
+//!   they appear — statement/assignment position, nested inside method
+//!   receivers (`run_command(...).stdout().strip()`), call arguments,
+//!   collection items, and `if`/`foreach` expressions.
 //! - `if`/`elif`/`else`/`endif` conditions that evaluate to a boolean
 //!   (or `"true"`/`"false"` string, e.g. feature options) select a
 //!   single branch; undecidable conditions keep the over-approximation
@@ -1256,18 +1258,21 @@ impl<'a> Interp<'a> {
                                 self.exec_stmts(&stmts[start..end], file, vars, depth)?;
                                 decided = true;
                             }
-                            Some(e) => match cond_truthy(&eval(&e, vars, self.options)) {
-                                Some(true) => {
-                                    self.exec_stmts(&stmts[start..end], file, vars, depth)?;
-                                    decided = true;
+                            Some(e) => {
+                                self.record_nested_calls(&e, false, file, vars, depth)?;
+                                match cond_truthy(&eval(&e, vars, self.options)) {
+                                    Some(true) => {
+                                        self.exec_stmts(&stmts[start..end], file, vars, depth)?;
+                                        decided = true;
+                                    }
+                                    Some(false) => {}
+                                    // Unknown: process the body without
+                                    // deciding the chain.
+                                    None => {
+                                        self.exec_stmts(&stmts[start..end], file, vars, depth)?;
+                                    }
                                 }
-                                Some(false) => {}
-                                // Unknown: process the body without
-                                // deciding the chain.
-                                None => {
-                                    self.exec_stmts(&stmts[start..end], file, vars, depth)?;
-                                }
-                            },
+                            }
                         }
                     }
                     i = next;
@@ -1277,6 +1282,7 @@ impl<'a> Interp<'a> {
                     iterable,
                 } => {
                     let (start, end, next) = collect_for_body(stmts, i);
+                    self.record_nested_calls(iterable, false, file, vars, depth)?;
                     let items = match eval(iterable, vars, self.options) {
                         MValue::Array(items) => items,
                         MValue::Dict(d) => d.keys().map(|k| MValue::Str(k.clone())).collect(),
@@ -1350,6 +1356,7 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
+                self.record_nested_calls(expr, matches!(expr, Expr::Call(..)), file, vars, depth)?;
             }
             Stmt::Expr(expr) => {
                 if let Expr::Call(func, args, kwargs) = expr {
@@ -1357,6 +1364,7 @@ impl<'a> Interp<'a> {
                         let _ = self.exec_call(fname, args, kwargs, file, vars, depth)?;
                     }
                 }
+                self.record_nested_calls(expr, matches!(expr, Expr::Call(..)), file, vars, depth)?;
             }
             // Block markers are consumed by `exec_stmts`.
             Stmt::If(_)
@@ -1365,6 +1373,80 @@ impl<'a> Interp<'a> {
             | Stmt::EndIf
             | Stmt::Foreach { .. }
             | Stmt::EndFor => {}
+        }
+        Ok(())
+    }
+
+    /// Dispatch model side effects for calls nested inside an
+    /// expression — method receivers (`run_command(...).stdout()`),
+    /// call arguments, and collection items — which the top-level
+    /// `Expr::Call` dispatch cannot see. `skip_root` suppresses
+    /// dispatch for the outermost node, which `exec` already handled
+    /// (and whose produced value is bound on assignment); children are
+    /// always walked.
+    fn record_nested_calls(
+        &mut self,
+        expr: &Expr,
+        skip_root: bool,
+        file: &Path,
+        vars: &mut BTreeMap<String, MValue>,
+        depth: usize,
+    ) -> io::Result<()> {
+        match expr {
+            Expr::Call(func, args, kwargs) => {
+                if !skip_root {
+                    if let Expr::Var(name) = func.as_ref() {
+                        let _ = self.exec_call(name, args, kwargs, file, vars, depth)?;
+                    }
+                }
+                self.record_nested_calls(func, false, file, vars, depth)?;
+                for a in args {
+                    self.record_nested_calls(a, false, file, vars, depth)?;
+                }
+                for (_, v) in kwargs {
+                    self.record_nested_calls(v, false, file, vars, depth)?;
+                }
+            }
+            Expr::Method(recv, _, args, kwargs) => {
+                self.record_nested_calls(recv, false, file, vars, depth)?;
+                for a in args {
+                    self.record_nested_calls(a, false, file, vars, depth)?;
+                }
+                for (_, v) in kwargs {
+                    self.record_nested_calls(v, false, file, vars, depth)?;
+                }
+            }
+            Expr::Array(items) => {
+                for item in items {
+                    self.record_nested_calls(item, false, file, vars, depth)?;
+                }
+            }
+            Expr::Dict(entries) => {
+                for (_, v) in entries {
+                    self.record_nested_calls(v, false, file, vars, depth)?;
+                }
+            }
+            Expr::Index(target, index) => {
+                self.record_nested_calls(target, false, file, vars, depth)?;
+                self.record_nested_calls(index, false, file, vars, depth)?;
+            }
+            Expr::Unary { expr, .. } => {
+                self.record_nested_calls(expr, false, file, vars, depth)?;
+            }
+            Expr::BinOp { lhs, rhs, .. } => {
+                self.record_nested_calls(lhs, false, file, vars, depth)?;
+                self.record_nested_calls(rhs, false, file, vars, depth)?;
+            }
+            Expr::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.record_nested_calls(cond, false, file, vars, depth)?;
+                self.record_nested_calls(then, false, file, vars, depth)?;
+                self.record_nested_calls(otherwise, false, file, vars, depth)?;
+            }
+            Expr::Lit(_) | Expr::Var(_) => {}
         }
         Ok(())
     }
@@ -2039,6 +2121,39 @@ custom_target('ct', input: gen.process('in.dat'), output: 'out.c',
         let model = parse_meson(&path).unwrap();
         let exe = &model.targets[0];
         assert_eq!(exe.dependencies, vec!["foo"]);
+        // The `run_command()` nested inside the `.stdout().strip()`
+        // method chain is still recorded on the model.
+        assert_eq!(model.run_commands.len(), 1);
+        assert_eq!(model.run_commands[0].program, "git");
+    }
+
+    #[test]
+    fn nested_calls_in_conditions_and_args_are_recorded() {
+        let dir = temp_dir("nested");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            r#"project('p', 'c')
+gen = generator('gen.py', output: 'gen.c')
+if run_command('git', 'describe').returncode() == 0
+  executable('a', 'a.c', gen.process('in.dat'))
+endif
+custom_target('ct', input: files(run_command('echo', 'x').stdout()), output: 'o',
+              command: [find_program('cat'), '@INPUT@', '@OUTPUT@'])
+"#,
+        );
+        let model = parse_meson(&path).unwrap();
+        // `run_command` inside the `if` condition receiver chain.
+        assert!(model
+            .run_commands
+            .iter()
+            .any(|r| r.program == "git" && r.args == vec!["describe"]));
+        // `run_command` nested inside `files(...)` arguments of a
+        // statement-level `custom_target` call.
+        assert!(model.run_commands.iter().any(|r| r.program == "echo"));
+        // `gen.process(...)` still resolves to the declared outputs.
+        let exe = model.targets.iter().find(|t| t.name == "a").unwrap();
+        assert_eq!(exe.sources, vec!["a.c", "gen.c"]);
     }
 
     #[test]
