@@ -146,13 +146,23 @@ impl CProject {
     fn call_graph_inner(&self, defines: Option<&BTreeMap<PathBuf, BTreeSet<String>>>) -> CallGraph {
         let mut graph = CallGraph::default();
 
-        // Function definitions per file and per name across the project.
+        // Function definitions per file and per name across the
+        // project. `symbols()` walks the whole tree, so each file's
+        // function names (definitions AND prototypes — the `declared`
+        // pass below needs both) are collected once up front rather
+        // than recomputed per include-closure member.
         let mut file_defs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut fn_names: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut defs_by_name: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
         for (path, file) in &self.files {
             let mut names = BTreeSet::new();
+            let mut all_names = BTreeSet::new();
             for sym in file.symbols() {
-                if sym.kind != SymbolKind::Function || sym.detail == "prototype" {
+                if sym.kind != SymbolKind::Function {
+                    continue;
+                }
+                all_names.insert(sym.name.clone());
+                if sym.detail == "prototype" {
                     continue;
                 }
                 names.insert(sym.name.clone());
@@ -163,6 +173,7 @@ impl CProject {
                 graph.functions.insert(entity_id(path, &sym.name));
             }
             file_defs.insert(path.clone(), names);
+            fn_names.insert(path.clone(), all_names);
         }
 
         // Per-file include closure and the function names declared
@@ -173,12 +184,8 @@ impl CProject {
             let closure = self.include_closure(path);
             let mut names = BTreeSet::new();
             for member in &closure {
-                if let Some(f) = self.files.get(member) {
-                    for sym in f.symbols() {
-                        if sym.kind == SymbolKind::Function {
-                            names.insert(sym.name.clone());
-                        }
-                    }
+                if let Some(member_names) = fn_names.get(member) {
+                    names.extend(member_names.iter().cloned());
                 }
             }
             declared.insert(path.clone(), names);

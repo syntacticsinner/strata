@@ -166,17 +166,30 @@ impl CppProject {
 
         // Function definitions per file, indexed by qualified name and
         // by leaf name (leaf -> file -> qualified names defined there).
+        // `symbols()` walks the whole tree, so each file's declared
+        // function names (definitions AND prototypes — the `declared`
+        // pass below needs both) are collected once up front rather
+        // than recomputed per include-closure member.
         let mut file_defs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut defs_by_qualified: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
         let mut defs_by_leaf: BTreeMap<String, BTreeMap<PathBuf, BTreeSet<String>>> =
             BTreeMap::new();
+        let mut decl_qualified: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut decl_leaf: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for (path, file) in &self.files {
             let mut names = BTreeSet::new();
+            let mut qual_names = BTreeSet::new();
+            let mut leaf_names = BTreeSet::new();
             for sym in file.symbols() {
-                if sym.kind != SymbolKind::Function || sym.detail == "prototype" {
+                if sym.kind != SymbolKind::Function {
                     continue;
                 }
                 let qualified = qualified_name(&sym.name, sym.container.as_deref());
+                leaf_names.insert(leaf_name(&qualified).to_string());
+                qual_names.insert(qualified.clone());
+                if sym.detail == "prototype" {
+                    continue;
+                }
                 names.insert(qualified.clone());
                 defs_by_qualified
                     .entry(qualified.clone())
@@ -191,6 +204,8 @@ impl CppProject {
                     .insert(qualified);
             }
             file_defs.insert(path.clone(), names);
+            decl_qualified.insert(path.clone(), qual_names);
+            decl_leaf.insert(path.clone(), leaf_names);
         }
 
         // Per-file include closure plus the function names (qualified
@@ -203,14 +218,11 @@ impl CppProject {
             let mut qual = BTreeSet::new();
             let mut leaf = BTreeSet::new();
             for member in &closure {
-                if let Some(f) = self.files.get(member) {
-                    for sym in f.symbols() {
-                        if sym.kind == SymbolKind::Function {
-                            let q = qualified_name(&sym.name, sym.container.as_deref());
-                            leaf.insert(leaf_name(&q).to_string());
-                            qual.insert(q);
-                        }
-                    }
+                if let Some(q) = decl_qualified.get(member) {
+                    qual.extend(q.iter().cloned());
+                }
+                if let Some(l) = decl_leaf.get(member) {
+                    leaf.extend(l.iter().cloned());
                 }
             }
             declared_qualified.insert(path.clone(), qual);
