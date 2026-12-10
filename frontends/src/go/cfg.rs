@@ -2005,9 +2005,17 @@ mod tests {
 
         let dead = branch_pruning(g);
         assert!(!dead.is_empty());
-        assert!(dead.iter().all(|d| {
-            is_flag(&d.guard)
-                || matches!(&d.guard, Expr::Unary { op: UnOp::Not, expr } if matches!(**expr, Expr::Unary { op: UnOp::Not, .. }))
-        }));
+        // Every dead guard mentions `flag` — including the
+        // `x == 5 && flag` conjunction, which interval analysis now
+        // proves false because `flag` is the constant `false`.
+        fn mentions_flag(e: &Expr) -> bool {
+            match e {
+                Expr::Var(v) => v == "flag",
+                Expr::Unary { expr, .. } => mentions_flag(expr),
+                Expr::Binary { lhs, rhs, .. } => mentions_flag(lhs) || mentions_flag(rhs),
+                _ => false,
+            }
+        }
+        assert!(dead.iter().all(|d| mentions_flag(&d.guard)));
     }
 }

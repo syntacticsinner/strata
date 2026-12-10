@@ -2283,11 +2283,39 @@ fn interval_transfer(def: &Definition, env: &HashMap<String, IntervalLat>) -> In
     }
 }
 
+/// Blocks that lie on a cycle (can reach themselves through
+/// successors). Only these need widening: an acyclic join's inputs
+/// are all final once its predecessors settle, so widening there
+/// would misread a late-arriving predecessor's bound as unbounded
+/// growth — e.g. `let x = if c { 0 } else { 10 }` joins `[0,0]` and
+/// `[10,10]` into `[0, +inf)` when the else block happens to be
+/// numbered after the join.
+fn blocks_on_cycle(func: &FunctionGraph) -> Vec<bool> {
+    let mut on_cycle = vec![false; func.blocks.len()];
+    for b in &func.blocks {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<usize> = b.successors.clone();
+        while let Some(s) = stack.pop() {
+            if s == b.id {
+                on_cycle[b.id] = true;
+                break;
+            }
+            if seen.insert(s) {
+                if let Some(sb) = func.blocks.get(s) {
+                    stack.extend(sb.successors.iter().copied());
+                }
+            }
+        }
+    }
+    on_cycle
+}
+
 /// Compute per-block interval environments (the widened fixpoint
 /// half of [`interval_analysis`]).
 fn interval_envs(func: &FunctionGraph) -> IntervalEnvs {
     let preds = predecessors(func);
     let reachable = reachable_blocks(func);
+    let on_cycle = blocks_on_cycle(func);
 
     // Guarded edges refine the environment flowing along them:
     // `x > 5` on `p -> b` tightens `x`'s lower bound for `b`'s
@@ -2349,7 +2377,12 @@ fn interval_envs(func: &FunctionGraph) -> IntervalEnvs {
             }
             let new_in = match raw_in {
                 None => HashMap::new(),
-                Some(raw) => interval_env_widen(&ins[block.id], &raw),
+                // Widen only at cycle blocks: elsewhere the join is
+                // already the least fixpoint once predecessors
+                // settle, and widening would turn a late-arriving
+                // bound into infinity (see `blocks_on_cycle`).
+                Some(raw) if on_cycle[block.id] => interval_env_widen(&ins[block.id], &raw),
+                Some(raw) => raw,
             };
             let mut new_out = new_in.clone();
             for stmt in &block.statements {
@@ -4739,5 +4772,46 @@ mod tests {
         // refinement leaves `x ∈ [4, 10]` there, so `x < 4` is `{0}`.
         assert_eq!(dead.len(), 1);
         assert_eq!((dead[0].from, dead[0].to), (4, 6));
+    }
+
+    /// Acyclic joins must not widen: the join block (id 2) is
+    /// numbered *before* one of its predecessors (id 3), so the
+    /// first fixpoint sweep sees only `[0, 0]`; when `[10, 10]`
+    /// arrives the bound "grows" — but this is not a loop, so the
+    /// result is the exact `[0, 10]`, not `[0, +inf)`.
+    #[test]
+    fn interval_analysis_acyclic_join_does_not_widen() {
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 3],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, int(0))])],
+                    successors: vec![2],
+                },
+                // Join numbered before predecessor 3.
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 2)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![], vec![def_val(3, "x", 0, int(10))])],
+                    successors: vec![2],
+                },
+            ],
+            branches: vec![],
+        };
+        let facts = interval_analysis(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!((facts[0].lo, facts[0].hi), (Some(0), Some(10)));
     }
 }

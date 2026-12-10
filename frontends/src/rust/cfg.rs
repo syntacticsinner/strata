@@ -69,13 +69,19 @@
 //!   real branches through `if`/`match`/`for`/`while`/`loop`/`block`
 //!   nodes (looking through parentheses), so definitions inside
 //!   their arms reach the join — including `block` expressions, whose
-//!   bindings ignore block scoping (name-only identity). Control-flow
-//!   expressions nested inside other expressions (call arguments,
-//!   binary operands, literals) and `?`-wrapped values
+//!   bindings ignore block scoping (name-only identity). For a single
+//!   simple `let`/assignment target the binding distributes to each
+//!   value-producing leaf (`let x = if c { 0 } else { 10 }` defines
+//!   `x` per arm with that arm's `DefValue` summary), with a `Top`
+//!   fallback at the join for unmodeled values (`loop`/`while`/`for`).
+//!   Control-flow expressions nested inside other expressions (call
+//!   arguments, binary operands, literals) and `?`-wrapped values
 //!   stay straight-line uses
 //! - Variable identity is by name only (see `core::dataflow`)
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
@@ -368,6 +374,15 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// A definition awaiting its value while a control-flow value
+    /// expression lowers (`let x = if ..`, `x = match ..`): each
+    /// leaf that produces the value emits `x = <leaf summary>` in its
+    /// own block, so arm results carry per-arm `DefValue`s instead of
+    /// a single `Top` join definition. The `Cell` flag records whether
+    /// any leaf fired; the binding site emits a fallback definition
+    /// only when none did (e.g. `loop`/`while` values, which are
+    /// unmodeled). `None` everywhere outside value-position lowering.
+    pending_result: Option<(Definition, Rc<Cell<bool>>)>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -381,6 +396,7 @@ impl<'a> CfgBuilder<'a> {
             label_targets: HashMap::new(),
             exit_block: None,
             branches: Vec::new(),
+            pending_result: None,
         }
     }
 
@@ -508,6 +524,21 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
+    /// Definitions a value-position leaf expression contributes to a
+    /// pending result binding (`let x = if c { <leaf> } else { .. }`):
+    /// the leaf's summarized RHS becomes `x`'s definition in this
+    /// block. Marks the binding as emitted so the join skips its
+    /// fallback definition.
+    fn result_defs(&mut self, node: Node) -> Vec<Definition> {
+        let Some((def, emitted)) = self.pending_result.clone() else {
+            return Vec::new();
+        };
+        let mut d = def;
+        d.value = rhs_value(node, self.source);
+        emitted.set(true);
+        vec![d]
+    }
+
     /// If `node` carries a `'a:` label, record its break/continue
     /// targets so labeled jumps inside the loop body resolve to this
     /// loop rather than the innermost one. Returns the label name for
@@ -527,15 +558,24 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Process all named children of a block-like node in order.
+    /// Only the last child can yield the block's value, so a pending
+    /// result binding stays armed for it alone; earlier children
+    /// (and an empty block, which yields `()`) see none.
     fn gen_seq(&mut self, container: Node) {
-        let mut cursor = container.walk();
-        for child in container.named_children(&mut cursor) {
+        let children: Vec<Node> = container.named_children(&mut container.walk()).collect();
+        let saved = self.pending_result.take();
+        let last = children.len().saturating_sub(1);
+        for (i, child) in children.into_iter().enumerate() {
+            if i == last {
+                self.pending_result = saved.clone();
+            }
             self.gen_node(child);
             if self.current.is_none() {
                 // Dead fallthrough: remaining statements are unreachable.
                 break;
             }
         }
+        self.pending_result = None;
     }
 
     fn gen_node(&mut self, node: Node) {
@@ -560,7 +600,8 @@ impl<'a> CfgBuilder<'a> {
                 // Tail expression or other statement-level expression.
                 let uses = self.uses_of(node);
                 let expr_uses = self.expr_uses_of(node);
-                self.emit_with_try(uses, expr_uses, vec![], contains_try(node));
+                let defs = self.result_defs(node);
+                self.emit_with_try(uses, expr_uses, defs, contains_try(node));
             }
         }
     }
@@ -658,12 +699,17 @@ impl<'a> CfgBuilder<'a> {
             _ => {
                 let uses = self.uses_of(expr);
                 let expr_uses = self.expr_uses_of(expr);
-                self.emit_with_try(uses, expr_uses, vec![], contains_try(expr));
+                let defs = self.result_defs(expr);
+                self.emit_with_try(uses, expr_uses, defs, contains_try(expr));
             }
         }
     }
 
     fn gen_let(&mut self, node: Node) {
+        // A `let` never yields a value: a pending result binding
+        // reaching here belongs to an outer value block whose tail is
+        // this declaration (`{ let y = 1; }` yields `()`), so drop it.
+        self.pending_result = None;
         let value = node.child_by_field_name("value");
         let pattern = node.child_by_field_name("pattern");
         let mut defs = pattern.map(|p| self.pattern_defs(p)).unwrap_or_default();
@@ -680,11 +726,32 @@ impl<'a> CfgBuilder<'a> {
         }
 
         // A control-flow value (`let x = if ..`, `let x = match ..`,
-        // `let x = { .. }`) lowers to real branches; the pattern
-        // bindings land on the post-value join. `?` operators inside
-        // are modeled per statement, so no extra split is needed.
+        // `let x = { .. }`) lowers to real branches; for a single
+        // simple binding the pattern definition is distributed to
+        // each value-producing leaf so arm results carry their own
+        // `DefValue` summaries, with a `Top` fallback at the join
+        // when no leaf fires (`loop`/`while`/`for` values are
+        // unmodeled). `?` operators inside are modeled per statement,
+        // so no extra split is needed.
         if let Some(v) = value.and_then(value_expr) {
+            let bindable = defs.len() == 1
+                && pattern.is_some_and(|p| {
+                    simple_pattern_name(p, self.source).as_deref()
+                        == Some(defs[0].variable.as_str())
+                });
+            let result = bindable.then(|| (defs[0].clone(), Rc::new(Cell::new(false))));
+            if result.is_some() {
+                self.pending_result = result.clone();
+            }
             self.gen_expr(v);
+            self.pending_result = None;
+            // Leaves that fired already bound the variable on their
+            // paths; the join only needs the fallback definition.
+            let defs = if result.is_some_and(|(_, emitted)| emitted.get()) {
+                Vec::new()
+            } else {
+                defs
+            };
             let Some(c) = self.current else { return };
             let Some(alt) = node.child_by_field_name("alternative") else {
                 if !defs.is_empty() || !pat_uses.is_empty() {
@@ -801,13 +868,26 @@ impl<'a> CfgBuilder<'a> {
         }
 
         // A control-flow RHS (`x = if ..`, `x = match ..`) lowers to
-        // real branches; the target binds on the post-value join.
+        // real branches; a single identifier target distributes to
+        // each value-producing leaf like `let` does, with a `Top`
+        // fallback at the join.
         if let Some(v) = right.and_then(value_expr) {
             let left_try = left.is_some_and(contains_try);
             if !place_uses.is_empty() || !place_expr_uses.is_empty() || left_try {
                 self.emit_with_try(place_uses, place_expr_uses, vec![], left_try);
             }
+            let result = (!compound && defs.len() == 1)
+                .then(|| (defs[0].clone(), Rc::new(Cell::new(false))));
+            if result.is_some() {
+                self.pending_result = result.clone();
+            }
             self.gen_expr(v);
+            self.pending_result = None;
+            let defs = if result.is_some_and(|(_, emitted)| emitted.get()) {
+                Vec::new()
+            } else {
+                defs
+            };
             if !read_uses.is_empty() || !defs.is_empty() {
                 self.emit(Statement {
                     uses: read_uses,
@@ -873,6 +953,10 @@ impl<'a> CfgBuilder<'a> {
     fn gen_if(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
+        // A pending result binding belongs to the arms, not the
+        // condition: park it for the arm bodies and clear it while
+        // the condition lowers.
+        let result = self.pending_result.take();
         let (cond_uses, cond_expr_uses, pat_defs, cond_try) = self.condition_parts(node);
 
         // A control-flow condition (`if if ..`, `if match ..`) lowers
@@ -930,6 +1014,7 @@ impl<'a> CfgBuilder<'a> {
 
         // Then branch: `let` pattern bindings are visible inside it.
         self.current = Some(then_b);
+        self.pending_result = result.clone();
         if !pat_defs.is_empty() {
             self.emit(Statement {
                 uses: vec![],
@@ -949,6 +1034,7 @@ impl<'a> CfgBuilder<'a> {
         // Else branch: a block, or an `else if` (nested if_expression).
         if let (Some(alt), Some(e)) = (alt, else_b) {
             self.current = Some(e);
+            self.pending_result = result.clone();
             if let Some(inner) = first_named_child(alt) {
                 match inner.kind() {
                     "block" => self.gen_seq(inner),
@@ -970,12 +1056,16 @@ impl<'a> CfgBuilder<'a> {
             }
         }
 
+        self.pending_result = None;
         self.current = Some(join);
     }
 
     /// `while` / `while let`.
     fn gen_while(&mut self, node: Node) {
         let Some(c) = self.current else { return };
+        // `while` yields `()`: a pending result binding has no leaf
+        // here, so drop it and let the join emit the fallback.
+        self.pending_result = None;
 
         // The condition gets its own block: the back edge must
         // re-evaluate only the condition, not preceding statements.
@@ -1063,6 +1153,9 @@ impl<'a> CfgBuilder<'a> {
     /// `loop { ... }`.
     fn gen_loop(&mut self, node: Node) {
         let Some(c) = self.current else { return };
+        // `loop` values come from `break` operands, which are
+        // unmodeled: drop any pending result binding.
+        self.pending_result = None;
 
         let body_b = self.new_block();
         let exit = self.new_block();
@@ -1091,6 +1184,8 @@ impl<'a> CfgBuilder<'a> {
     /// back-edge block.
     fn gen_for(&mut self, node: Node) {
         let Some(c) = self.current else { return };
+        // `for` yields `()`: drop any pending result binding.
+        self.pending_result = None;
 
         let iter = node.child_by_field_name("value");
         let iter_struct = iter.and_then(value_expr);
@@ -1165,6 +1260,9 @@ impl<'a> CfgBuilder<'a> {
     fn gen_match(&mut self, node: Node) {
         let Some(c) = self.current else { return };
 
+        // A pending result binding belongs to the arm values, not
+        // the scrutinee or patterns/guards.
+        let result = self.pending_result.take();
         let scrut = node.child_by_field_name("value");
 
         // A control-flow scrutinee lowers to real branches whose join
@@ -1228,7 +1326,9 @@ impl<'a> CfgBuilder<'a> {
                     }
                 }
                 if let Some(val) = arm.child_by_field_name("value") {
+                    self.pending_result = result.clone();
                     self.gen_expr(val);
+                    self.pending_result = None;
                 }
                 let arm_exit = self.current.take();
                 if let Some(x) = arm_exit {
@@ -1236,6 +1336,7 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
+        self.pending_result = None;
         self.current = Some(join);
     }
 
@@ -2430,16 +2531,18 @@ fn f(x: i32) -> i32 {
             .filter(|u| u.variable == "x")
             .count();
         assert_eq!(x_uses, 3, "condition and both arms use x");
-        let y_defs = g
+        // The binding distributes to each arm's leaf: two `y` defs,
+        // one per arm exit, each carrying the arm tail's summary —
+        // no single join definition.
+        let y_defs: Vec<_> = g
             .blocks
             .iter()
             .flat_map(|b| b.statements.iter())
             .flat_map(|s| s.defs.iter())
             .filter(|d| d.variable == "y")
-            .count();
-        assert_eq!(y_defs, 1);
-        // The `y` def sits on the if-expression's join block, not in
-        // the entry block.
+            .collect();
+        assert_eq!(y_defs.len(), 2);
+        assert!(y_defs.iter().all(|d| d.value.is_some()));
         let entry = &g.blocks[g.entry];
         assert!(!entry
             .statements
@@ -2475,6 +2578,52 @@ fn f(c: bool) {
         // name-only identity leaks the arm-local binding, which is
         // the documented approximation.
         assert_eq!(reaching_rows(&g, "a", 3).len(), 2);
+    }
+
+    /// `let x = if ..` / `let x = match ..` distribute the binding
+    /// to each value-producing leaf, so arm results carry their own
+    /// `DefValue` summaries — interval analysis sees `[0, 10]`
+    /// instead of `Top`.
+    #[test]
+    fn value_position_control_flow_binds_per_arm_values() {
+        use strata_core::dataflow::interval_analysis;
+
+        let src = r#"
+fn f(c: bool) {
+    let x = if c { 0 } else { 10 };
+    let y = match c { true => 1, false => 4 };
+    let z = x + y;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        // Two `x` defs (one per if arm), two `y` defs (one per match
+        // arm), each with a constant `DefValue`; no join fallback.
+        for var in ["x", "y"] {
+            let defs: Vec<_> = g
+                .blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .filter(|d| d.variable == var)
+                .collect();
+            assert_eq!(defs.len(), 2, "{var}: one def per arm");
+            assert!(defs.iter().all(|d| d.value.is_some()));
+        }
+
+        // `x + y` uses see the joined arm intervals: x in [0, 10].
+        let facts = interval_analysis(&g);
+        let x_use = facts
+            .iter()
+            .find(|f| f.variable == "x")
+            .expect("expected interval fact for x");
+        assert_eq!((x_use.lo, x_use.hi), (Some(0), Some(10)));
+        let y_use = facts
+            .iter()
+            .find(|f| f.variable == "y")
+            .expect("expected interval fact for y");
+        assert_eq!((y_use.lo, y_use.hi), (Some(1), Some(4)));
     }
 
     #[test]
