@@ -1,0 +1,125 @@
+# Strata evaluation corpus manifest (schema v1).
+#
+# Entries pin external revisions; repositories are never vendored here.
+# See docs/decisions/corpus-manifest.md for the format rationale and
+# docs/research/real-world-corpus-projects.md for candidate sizing.
+# Validate with: strata corpus corpus/manifest.toml [--strict]
+
+version = 1
+
+# --- Pilot corpus: one project per implemented language family ---
+
+[[entries]]
+project = "ripgrep"
+repo = "https://github.com/BurntSushi/ripgrep"
+revision = "669cb4c755db20b26c3af3d923c042ae224c7496"  # 16.0.0
+license = "MIT OR Unlicense"
+languages = ["rust"]
+build_systems = ["cargo"]
+exclusions = ["vendor/", "tests/"]
+expected_capabilities = ["entities", "callgraph.rust", "dataflow.*", "versions", "deps", "concepts"]
+known_limitations = [
+    "macro-heavy crates under-resolved",
+    "proc-macro generated code invisible",
+]
+
+[[entries]]
+project = "redis"
+repo = "https://github.com/redis/redis"
+revision = "080b99d9827eac9e8a6639922d64b8a8cc5c930c"  # 7.2.9 (last BSD-licensed line; 7.4+ is RSALv2/SSPLv1)
+license = "BSD-3-Clause"
+languages = ["c"]
+build_systems = ["make"]
+exclusions = ["deps/", "tests/", "utils/", "modules/"]
+expected_capabilities = ["entities", "callgraph.c", "dataflow.*", "deps"]
+known_limitations = [
+    "heavy macro use; deps/ vendored code excluded",
+    "function pointers and computed goto unresolved",
+]
+
+[[entries]]
+project = "caddy"
+repo = "https://github.com/caddyserver/caddy"
+revision = "0d98caea58f794f88e709b1bef2880996a471bca"  # v2.11.9
+license = "Apache-2.0"
+languages = ["go"]
+build_systems = ["go"]
+exclusions = ["modules/caddyhttp/", "tests/"]
+expected_capabilities = ["entities", "callgraph.go", "dataflow.*", "versions", "deps"]
+known_limitations = [
+    "generics and type-switch approximations",
+    "func-literal bodies lowered as separate graphs",
+]
+
+[[entries]]
+project = "pytest"
+repo = "https://github.com/pytest-dev/pytest"
+revision = "ae1d0ff57b8bd4252da9ade7353523ac0ac73281"  # 9.2.0
+license = "MIT"
+languages = ["python"]
+build_systems = ["setuptools"]
+exclusions = ["testing/", "bench/", "extra/", "doc/"]
+expected_capabilities = ["entities", "callgraph.python", "dataflow.*", "versions", "deps"]
+known_limitations = [
+    "dynamic imports and decorator-driven registration under-resolved",
+    "class-body uses over-counted at statement granularity",
+]
+
+[[entries]]
+project = "vscode"
+repo = "https://github.com/microsoft/vscode"
+revision = "c1c08d4bc39acf595a956a93846b9cd257d466af"  # 1.150.0
+license = "MIT"
+languages = ["typescript"]
+build_systems = ["npm"]
+subdir = "src/vs"
+exclusions = ["**/test/**", "**/tests/**", "out/"]
+expected_capabilities = ["entities", "callgraph.ts", "dataflow.*", "deps"]
+known_limitations = [
+    "subset pilot: src/vs only, not the full monorepo",
+    "type-aware resolution unmodeled",
+]
+
+[[entries]]
+project = "postgres"
+repo = "https://github.com/postgres/postgres"
+revision = "5c839a2a08b9b87a349be97371fac6c5a2873b10"  # REL_19_0
+license = "PostgreSQL"
+languages = ["c"]
+build_systems = ["meson", "make"]
+subdir = "src/backend/utils"
+exclusions = ["src/test/", "src/interfaces/"]
+expected_capabilities = ["entities", "callgraph.c", "dataflow.*"]
+known_limitations = [
+    "subset pilot: src/backend/utils only; meson.build lives at repo root",
+    "heavy preprocessor conditionals; compile_commands.json not generated",
+]
+
+# --- Candidates: declared for screening, not part of pilot runs ---
+
+[[entries]]
+project = "fd"
+repo = "https://github.com/sharkdp/fd"
+revision = ""
+license = "MIT OR Apache-2.0"
+languages = ["rust"]
+build_systems = ["cargo"]
+enabled = false
+
+[[entries]]
+project = "httpx"
+repo = "https://github.com/encode/httpx"
+revision = ""
+license = "BSD-3-Clause"
+languages = ["python"]
+build_systems = ["setuptools"]
+enabled = false
+
+[[entries]]
+project = "curl"
+repo = "https://github.com/curl/curl"
+revision = ""
+license = "curl"
+languages = ["c"]
+build_systems = ["cmake", "make"]
+enabled = false

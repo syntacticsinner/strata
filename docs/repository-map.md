@@ -33,6 +33,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/semantic_model.rs` (canonical cross-language semantic model; `SEMANTIC_SCHEMA_VERSION` versioned serialization; `Symbol.container`/`qualified_name()` carry syntactic scope qualifiers for canonical entity ids)
   - `src/variant.rs` (canonical configuration-variant type)
   - `src/config.rs` (per-project `strata.toml` discovery/parsing, `[analysis] enabled` engine gating via `engine_enabled`)
+  - `src/corpus.rs` (corpus manifest format: `CorpusManifest`/`CorpusEntry`/`CorpusBaseline` TOML parsing, `MANIFEST_VERSION`, structural `validate`, `enabled` filtering; roadmap 2H/H1)
   - `src/diff.rs` (semantic snapshots and entity-level diff)
   - `src/passes.rs` (analysis-pass metadata contract + in-process registry: `AnalysisPass` name/version/inputs/outputs/scope/precision/assumptions/resource-budget/cache-key/invalidation/determinism/limitations; `PASSES` registers all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, `deps` passes; roadmap 2D/D1)
   - `src/plugin.rs` (plugin runtime: `plugin.toml` manifests with per-command `[commands.<name>]` specs (`CommandSpec`/`JsonSchema` — `type`/`required`/`properties`/`items`/`enum` subset validated host-side on request input and response output), protocol-v1 JSON stdio request/response, `run_plugin` child-process host with timeout/capability enforcement/bounded stderr/schema checks, `discover_plugins`)
@@ -132,6 +133,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/main.rs` — argument parsing shell
   - `src/calls.rs` — call-graph reporting and `call_edge` fact persistence for `strata calls` (Rust crates, Python projects, Go packages, C link clusters, JavaScript projects, and TypeScript projects; replace-on-rerun via `FactStore::delete_for_source`)
   - `src/concepts.rs` — entity-profile extraction (scan + frontends + build model + Rust/Python/Go/C/JavaScript/TypeScript call-graph evidence), `export_entities` (`strata-entities/1` JSON for `concepts --export`), per-entity build-variant derivation (`entity_variants`) for fact tagging, and classification reporting for `strata concepts`/`strata query`
+  - `src/corpus.rs` — corpus manifest loading/validation for `strata corpus` (`load_manifest`, `entry_source`; local `path` entries resolve relative to the manifest file)
   - `src/diff.rs` — `SemanticSnapshot` builder (incl. per-symbol `body_fingerprint` — comment-masked, whitespace-collapsed FNV-1a over each declaration span) and diff reporting for `strata diff`
   - `src/facts.rs` — JSON export/import of fact stores for `strata export`/`strata import`
   - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import` facts with canonical `EntityKey` ids (qualified `Container::name` paths via `Symbol::container`), per-fact variant tagging via `VariantFile` (C/C++ preprocessor variants evaluated against compile-command defines, Go `//go:build`/filename file variants, Rust `#[cfg]`/`#![cfg]` variants), and per-file replace-on-rerun invalidation
@@ -161,6 +163,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `diff <dir-a> <dir-b>` (semantic diff between revisions)
   - `export <facts.db>`/`import <facts.db> <file.json>` (lossless JSON portability for fact stores)
   - `passes [--json]` (registered analysis-pass metadata contract, 2D/D1)
+  - `corpus <manifest.toml> [--json] [--strict]` (corpus manifest validation + entry listing, 2H/H1)
   - `plugin list <dir>`/`plugin run <dir> <command> [--input file.json] [--timeout secs]` (protocol-v1 plugin runtime: manifest discovery and child-process invocation)
   - `version` subcommand
 - **Depends on:** `strata-core`, `strata-frontends`, `rusqlite`, `serde_json`
@@ -244,7 +247,7 @@ strata/
 ├── language-server/       # LSP implementation (proposed)
 ├── plugins/               # Plugin system and plugins (runtime in core::plugin; examples at plugins/echo/ and plugins/classify-report/)
 ├── tests/                 # Test suites and fixtures (partial)
-├── corpus/                # Real-project test corpus (proposed)
+├── corpus/                # Real-project evaluation corpus (manifest.toml pilot entries; format in core::corpus, 2H/H1)
 └── tools/                 # Utility tools and scripts (proposed)
 ```
 
@@ -284,6 +287,7 @@ Update this document when:
 
 ## Last updated
 
+2026-12-10 (corpus manifest slice: `core::corpus` — versioned TOML `CorpusManifest`/`CorpusEntry`/`CorpusBaseline` parsing + structural validation; `cli::corpus` + `strata corpus <manifest> [--json] [--strict]`; `corpus/manifest.toml` pilot entries (ripgrep/redis/caddy/pytest/vscode/postgres) plus disabled candidates; `PASSES` gained `callgraph.cpp`/`callgraph.ts`; roadmap 2H/H1)
 2026-12-09 (Meson result objects: `MValue::RunCommand`/`MValue::Generator` bind `run_command()`/`generator()` assignment results — `.returncode()` is `0` under `check: true` (deciding `if` arms), `.process()` yields declared `output:` names into `sources:`/`custom_target()` `input:`/`command:` (`MesonTarget` gains `inputs`/`command`); `==`/`!=` against `MValue::Unknown` now stays unknown instead of folding false; captured output text remains unknown)
 2026-12-09 (compile-command variants extended: `strata entities` tags C/C++ `symbol`/`import` facts with per-declaration preprocessor variants evaluated against `compile_commands.json` `-D`/`-U` defines via `CFile`/`CppFile::node_for_range`; `CProject`/`CppProject` quoted-`#include` resolution searches each including file's `CompileEntry::include_directories()` (`-I`/`-isystem`/`-iquote`) before ancestor/`include` heuristics; `compile_commands` gains `CompileCommandResolver` + `CompileEntry::include_directories`)
 2026-12-09 (C++ call graph: `frontends::cpp_project` — `CppProject` link cluster (`.cpp`/`.cc`/`.cxx` siblings) + quoted-include closure via shared `c_project::resolve_include`; qualified callees resolve by exact `::`-joined `container::name`, bare callees by leaf name within visible scopes (global or caller-container prefixes); `strata calls` accepts `.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx` under the `cpp-call-graph` producer with C++ call evidence in concept classification)

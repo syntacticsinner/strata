@@ -1,6 +1,6 @@
 # Project Status
 
-Current state of the Strata repository as of 2026-12-09.
+Current state of the Strata repository as of 2026-12-10.
 
 ## Summary
 
@@ -28,6 +28,7 @@ Current state of the Strata repository as of 2026-12-09.
 - C++ CFG lowering: `frontends::cpp::cfg` lowers C++ `function_definition` bodies to CFGs via the shared `c::cfg::build_function_inner` builder (extended for C++-only node kinds — `for_range_loop`, `try_statement`/`catch_clause`, `throw_statement`, `co_return_statement`, `condition_clause` conditions, `field_initializer_list` mem-initializers, and `structured_binding_declarator`s — all inert for C inputs) with C++ name resolution (`qualified_identifier`, `operator_name`, `destructor_name`) and `c::preproc`-derived per-function `Variant`s, so all shared data-flow analyses run on `.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx` via `strata dataflow` with `CPP_CFG_ASSUMPTIONS` provenance
 - `strata calls` accepts `.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx` via `cpp_project` (see the C++ call-graph bullet above)
 - Compile-command-driven preprocessor variants: `strata dataflow`, `strata calls`, `strata entities` fact tagging, and concept-classification entity variants on `.c`/`.h`/`.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx` discover each file's `compile_commands.json` entry (`compile_commands::find_for_file`/`CompileCommandResolver` — bounded ancestor walk probing `compile_commands.json` then `build/compile_commands.json`, stopping at `.git` roots; first matching entry wins) and evaluate `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else` conditions against its `-D`/`-U` defines — `strata dataflow` via `c::preproc`'s defines-aware pass (`CFile`/`CppFile::variant_for_with_defines`, `c::cfg`/`cpp::cfg::function_graphs_with_defines`), `strata calls` via `CProject`/`CppProject::call_graph_with_defines`, `strata entities` via per-declaration `symbol`/`import` fact variants (`CFile`/`CppFile::node_for_range`), and `concept_classification` entity variants via `cli::concepts::entity_variants` — so defined macros satisfy `#ifdef`/`defined()` atoms and excluded `#ifndef`/`#else` branches become `c:if:false`; both content-cache keys cover the define set / database contents and fact provenance records the database path. C/C++ quoted-`#include` resolution in `CProject`/`CppProject` also searches the including file's `CompileEntry::include_directories()` (`-I`/`-isystem`/`-iquote`) after the including-file directory and before the ancestor/`include` heuristics ([`decisions/compile-command-variants.md`](decisions/compile-command-variants.md))
+- Phase 2H/H1 corpus manifest: `core::corpus` parses versioned TOML corpus manifests (`CorpusManifest`/`CorpusEntry`/`CorpusBaseline`, `MANIFEST_VERSION`, structural `validate`, `enabled` filtering); `cli::corpus` + `strata corpus <manifest.toml> [--json] [--strict]` validate and list entries (local `path` entries resolve relative to the manifest file and missing checkouts are reported); `corpus/manifest.toml` declares the six pilot projects (ripgrep, redis@7.2.9 BSD line, caddy, pytest, vscode `src/vs` subset, postgres `src/backend/utils` subset) pinned to commit SHAs plus disabled screening candidates (fd, httpx, curl); `PASSES` gained the missing `callgraph.cpp`/`callgraph.ts` entries ([`decisions/corpus-manifest.md`](decisions/corpus-manifest.md), now Accepted for the format)
 
 The repository now contains a buildable Rust workspace (`core/`, `frontends/`, `cli/`), a repository scanner, CI, and the full documentation foundation.
 The Phase 1 vertical slice is complete: repository scanning, Makefile build-model parsing, generated-artifact tracking, a fact store, a graph library, Rust and Python frontends, data-flow analyses over Rust and Python CFGs (reaching definitions, liveness, dead-store detection, use-def chains), and an executable concept system are implemented.
@@ -303,4 +304,4 @@ This status document is based on direct inspection of the Cargo workspace, CLI, 
 
 ## Last updated
 
-2026-12-09
+2026-12-10

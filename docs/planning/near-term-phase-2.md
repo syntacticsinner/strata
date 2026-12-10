@@ -662,7 +662,12 @@ Validate Phase 2 against real projects before Phase 3 UI work.
 
 ### Current state
 
-Research identifies candidate corpus tiers, but no corpus runner or baseline format exists.
+Research identifies candidate corpus tiers. The manifest format is
+implemented (2026-12-10): `core::corpus` parses versioned TOML manifests,
+`strata corpus <manifest> [--json] [--strict]` validates and lists entries,
+and `corpus/manifest.toml` pins the six pilot projects plus disabled
+candidates ([`../decisions/corpus-manifest.md`](../decisions/corpus-manifest.md)).
+No corpus runner or baseline measurements exist yet.
 
 ### Planned work
 
@@ -777,4 +782,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-08
+2026-12-10
