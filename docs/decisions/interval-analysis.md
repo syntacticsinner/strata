@@ -52,6 +52,15 @@ over a per-variable lattice {integer interval, `Top`}:
   that have not run yet contribute bottom (skipped via a `computed`
   mask) because an empty environment would read as all-`Top` and
   poison may-analysis joins.
+- **Guard strengthening.** Each [`BranchGuard`] edge refines the
+  environment flowing along it before the join: `x > 5` on `p -> b`
+  tightens `x`'s lower bound for `b`'s contribution only. Conjunctions
+  (`&&`), negations (`!`), and `var <cmp> const` comparisons
+  (`< <= > >= ==`, bool constants as 0/1) tighten bounds; `!=`,
+  disjunctions, and non-comparison guards are ignored. A guard that
+  contradicts the environment makes the edge infeasible — it
+  contributes bottom to the join rather than `Top`. This is what lets
+  `if (x > 5) { if (x > 5) ... }` prune the inner false edge.
 - **Results.** `interval_analysis` reports `IntervalFact` per use
   whose variable has a non-degenerate interval (point intervals are
   left to `constant_propagation`), persisted as `interval_bound`
@@ -82,6 +91,7 @@ over a per-variable lattice {integer interval, `Top`}:
   the interval engine; `DeadBranch` facts do not record which level
   proved them (accepted loss of provenance detail for now).
 - Known limits: division/remainder by possibly-infinite divisors is
-  `Top`, non-`i64` results collapse to `Top`, and widening is
-  one-shot (no narrowing iterations), so loop bounds are typically
-  `[init, ∞)` rather than exact trip counts.
+  `Top`, non-`i64` results collapse to `Top`, widening is one-shot
+  (no narrowing iterations), `!=`/disjunctive guards do not refine,
+  and loop bounds are typically `[init, ∞)` rather than exact trip
+  counts.
