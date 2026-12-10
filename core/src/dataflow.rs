@@ -2575,6 +2575,16 @@ pub struct TaintedUse {
     pub sources: Vec<TaintSource>,
     /// Whether `sources` was truncated at the cap.
     pub truncated: bool,
+    /// Callees of calls evaluated by the same statement whose
+    /// argument or receiver expressions read this variable — the
+    /// sink context (`exec(cmd)` reports `cmd` with `["exec"]`;
+    /// roadmap 2D/D6 call-use recording). Empty when the use does
+    /// not feed a recorded call. Matching is by variable name
+    /// against [`CallRecord::args`]/[`CallRecord::receiver`], so a
+    /// use inside a nested expression of an argument still
+    /// attributes to that call's callee.
+    #[serde(default)]
+    pub call_context: Vec<String>,
 }
 
 /// Source set contributed by one definition, given the taint
@@ -2690,47 +2700,87 @@ pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
     }
 
     // Result pass: walk statements in order, reporting uses whose
-    // variable carries sources.
+    // variable carries sources. `call_vars` collects, per recorded
+    // call in the statement, the variable names its receiver and
+    // argument expressions read — a tainted use feeding a call
+    // argument is a sink candidate and gets the callee as
+    // `call_context` (2D/D6 call-use recording).
     let mut results = Vec::new();
-    let report_use =
-        |env: &TaintEnv, variable: &str, use_pos: SourcePos, results: &mut Vec<TaintedUse>| {
-            let Some(source_ids) = env.get(variable) else {
-                return;
-            };
-            if source_ids.is_empty() {
-                return;
-            }
-            let mut sources: Vec<TaintSource> = source_ids
-                .iter()
-                .filter_map(|id| defs_by_id.get(id))
-                .map(|d| TaintSource {
-                    def_id: d.id.0,
-                    variable: d.variable.clone(),
-                    pos: d.pos,
-                })
-                .collect();
-            sources.sort_by_key(|s| (s.pos.row, s.pos.col, s.def_id));
-            let truncated = sources.len() > MAX_TAINT_SOURCES;
-            sources.truncate(MAX_TAINT_SOURCES);
-            results.push(TaintedUse {
-                function: func.name.clone(),
-                variable: variable.to_string(),
-                use_pos,
-                sources,
-                truncated,
-            });
+    let report_use = |env: &TaintEnv,
+                      variable: &str,
+                      use_pos: SourcePos,
+                      call_context: Vec<String>,
+                      results: &mut Vec<TaintedUse>| {
+        let Some(source_ids) = env.get(variable) else {
+            return;
         };
+        if source_ids.is_empty() {
+            return;
+        }
+        let mut sources: Vec<TaintSource> = source_ids
+            .iter()
+            .filter_map(|id| defs_by_id.get(id))
+            .map(|d| TaintSource {
+                def_id: d.id.0,
+                variable: d.variable.clone(),
+                pos: d.pos,
+            })
+            .collect();
+        sources.sort_by_key(|s| (s.pos.row, s.pos.col, s.def_id));
+        let truncated = sources.len() > MAX_TAINT_SOURCES;
+        sources.truncate(MAX_TAINT_SOURCES);
+        results.push(TaintedUse {
+            function: func.name.clone(),
+            variable: variable.to_string(),
+            use_pos,
+            sources,
+            truncated,
+            call_context,
+        });
+    };
 
     for block in &func.blocks {
         let mut env = ins[block.id].clone();
         for stmt in &block.statements {
+            // Per-call variable sets read by receiver/argument
+            // expressions, for sink attribution.
+            let call_vars: Vec<(String, BTreeSet<&str>)> = stmt
+                .calls
+                .iter()
+                .map(|c| {
+                    let mut vars = BTreeSet::new();
+                    if let Some(r) = &c.receiver {
+                        expr_vars(r, &mut vars);
+                    }
+                    for arg in c.args.iter().flatten() {
+                        expr_vars(arg, &mut vars);
+                    }
+                    (c.callee.clone(), vars)
+                })
+                .collect();
+            let context_of = |variable: &str| -> Vec<String> {
+                let mut ctx: Vec<String> = call_vars
+                    .iter()
+                    .filter(|(_, vars)| vars.contains(variable))
+                    .map(|(callee, _)| callee.clone())
+                    .collect();
+                ctx.sort();
+                ctx.dedup();
+                ctx
+            };
             // Frontends may record the same variable read both as a
             // `VariableUse` and as a leaf of an `ExprUse`; report each
             // (variable, position) once per statement.
             let mut seen: BTreeSet<(&str, SourcePos)> = BTreeSet::new();
             for u in &stmt.uses {
                 if seen.insert((u.variable.as_str(), u.pos)) {
-                    report_use(&env, &u.variable, u.pos, &mut results);
+                    report_use(
+                        &env,
+                        &u.variable,
+                        u.pos,
+                        context_of(&u.variable),
+                        &mut results,
+                    );
                 }
             }
             for eu in &stmt.expr_uses {
@@ -2738,7 +2788,7 @@ pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
                 expr_vars(&eu.expr, &mut vars);
                 for v in vars {
                     if seen.insert((v, eu.pos)) {
-                        report_use(&env, v, eu.pos, &mut results);
+                        report_use(&env, v, eu.pos, context_of(v), &mut results);
                     }
                 }
             }
@@ -5355,5 +5405,73 @@ mod tests {
         assert_eq!(tainted[0].variable, "y");
         assert_eq!(tainted[0].sources.len(), 1);
         assert_eq!(tainted[0].sources[0].def_id, 1);
+    }
+
+    /// `x = <unmodeled>; exec(x)` — the tainted use feeding a call
+    /// argument records the callee as `call_context` (sink
+    /// attribution, 2D/D6).
+    #[test]
+    fn taint_analysis_attributes_call_sinks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    Statement {
+                        uses: vec![use_("x", 1)],
+                        calls: vec![CallRecord {
+                            callee: "exec".to_string(),
+                            method: false,
+                            receiver: None,
+                            args: vec![Some(Expr::Var("x".into()))],
+                            pos: pos(1),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 1);
+        assert_eq!(tainted[0].variable, "x");
+        assert_eq!(tainted[0].call_context, vec!["exec".to_string()]);
+    }
+
+    /// A tainted use that does not feed a call argument keeps an
+    /// empty `call_context`.
+    #[test]
+    fn taint_analysis_non_call_use_has_no_context() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    Statement {
+                        uses: vec![use_("x", 1), use_("x", 1)],
+                        calls: vec![CallRecord {
+                            callee: "exec".to_string(),
+                            method: false,
+                            receiver: None,
+                            args: vec![Some(Expr::Var("other".into()))],
+                            pos: pos(1),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 1);
+        assert!(tainted[0].call_context.is_empty());
     }
 }

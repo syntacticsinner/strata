@@ -2488,6 +2488,9 @@ fn main() -> ExitCode {
                                 src_desc.join(", "),
                                 if f.truncated { ", ..." } else { "" },
                             );
+                            if !f.call_context.is_empty() {
+                                println!("    call context: {}", f.call_context.join(", "));
+                            }
                         }
                         if let Some(s) = &store {
                             let fact = Fact::TaintedUse {
@@ -2498,6 +2501,7 @@ fn main() -> ExitCode {
                                 use_col: f.use_pos.col,
                                 sources: f.sources.clone(),
                                 truncated: f.truncated,
+                                call_context: f.call_context.clone(),
                                 provenance: provenance.clone(),
                             };
                             if let Some(fact_variant) = &stored_variant {

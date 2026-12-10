@@ -315,7 +315,7 @@ Current limitations:
 - no path/context sensitivity
 - no interprocedural summaries
 - taint tracking covers only the documented unmodeled-source subset
-  (no call-use/sink recording yet)
+  (`call_context` sink attribution populated by the Rust lowering only)
 - no effect/resource analyses
 - no unified scheduler or analysis profiles
 
@@ -380,8 +380,9 @@ Recommended order:
 1. Unused variable/parameter detection from existing liveness/use-def data. (done)
 2. Unreachable code/block detection from CFG reachability. (done)
 3. Taint-style source-to-sink tracking over a documented subset. (done —
-   unmodeled-`DefValue` sources to recorded uses; call-use/sink
-   recording and interprocedural summaries remain)
+   unmodeled-`DefValue` sources to recorded uses with `call_context`
+   sink attribution on the Rust lowering; `CallRecord` population for
+   the other frontends and interprocedural summaries remain)
 4. Null/optional-value reasoning where language semantics permit.
 5. Resource/effect summaries for I/O, allocation, locks, and state changes.
 6. Bounded symbolic execution for selected questions.
