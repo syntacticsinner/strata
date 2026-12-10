@@ -39,8 +39,14 @@ The Rust lowering (`rust::cfg::CfgBuilder::edge_guarded`) annotates
 summarizable by `rhs_value`/`def_to_expr`. `let`/`let_chain`
 conditions (pattern semantics) and control-flow conditions
 (`if if ..`, lowered to real branches whose value is not a simple
-expression) record no guards. Other frontends record none yet; the
-field stays empty for them.
+expression) record no guards. The other frontends annotate the same
+way where their lowering keeps conditions flat: JS/TS `if`/`while`/
+`for(;;)`/`do-while`, Go `if`/`for cond`, Python `if`/`elif`/`while`,
+and C/C++ `if`/`while`/`do-while` — the last only when `gen_cond`
+lowers the condition to a single-block decision (`&&`/`||`/`?:`
+conditions split into intermediate blocks and stay unguarded).
+`for`/`range`/`switch`/`match` conditions that express iteration or
+dispatch rather than a value test record no guards.
 
 `branch_pruning` (`core::dataflow`) is the consuming analysis: it
 reuses the constant-propagation fixpoint (extracted as `const_envs`)
@@ -69,9 +75,10 @@ successors are not removed, so downstream analyses are unaffected.
   extensible — more frontends can annotate guards incrementally, and
   richer abstract domains can feed the same `branch_pruning` entry
   point later.
-- **Negative:** guard coverage is currently Rust `if`/`while` plain
-  conditions only; `match`, `for`, `loop`, and other languages
-  produce no guards, so results are sparse until lowerings grow.
+- **Negative:** guard coverage is per-frontend and conservative —
+  pattern conditions, multi-block short-circuit lowerings, and
+  conditions the syntactic summarizer cannot express produce no
+  guards, so results are sparse until lowerings grow.
 - **Trade-off:** guards are per-edge pairs (true/negated) rather than
   a single branch record; this duplicates the condition expression
   but keeps evaluation uniform — each edge is judged independently.
