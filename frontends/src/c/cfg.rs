@@ -79,7 +79,9 @@
 //!   statements/blocks
 //! - Variable identity is by name only (see `core::dataflow`)
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use strata_core::dataflow::{
     BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition, Expr, ExprUse,
@@ -96,6 +98,7 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "nested function definitions are separate scopes and are not part of the enclosing function",
     "type expressions are not modeled as uses",
     "&&, ||, !, and ?: get short-circuit edges in condition position and at the top level of value positions (both outcomes converge on a join); nested inside other expressions they are evaluated straight-line",
+    "single identifier targets of structured value expressions bind per value leaf — `x = c ? 1 : 2` and `int x = c ? 1 : 2` define `x` in each ternary arm with that arm's DefValue summary (comma right operand, nested ternaries recurse; &&/||/! operands, GNU statement expressions, and non-identifier targets keep a whole-node Top fallback at the join)",
     "top-level comma expressions in value position emit one statement per operand; commas nested inside other expressions are flattened",
     "switch case values are evaluated in the head block; statements before the first case run in the head",
     "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
@@ -265,6 +268,17 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// A definition awaiting its value while a structured value
+    /// expression lowers (`x = c ? 1 : 2`, `int x = a && b`): each
+    /// leaf that produces the value emits `x = <leaf summary>` in its
+    /// own block, so ternary arms carry per-arm `DefValue`s instead
+    /// of a single `Top` join definition. The counter records how
+    /// many definitions were emitted — [`Self::gen_value_result`]
+    /// falls back to a whole-node summary at an exit block when a
+    /// subtree produced none, and the binding site skips its join
+    /// definition once any path emitted. `None` outside value
+    /// positions that bind a single identifier.
+    pending_result: Option<(Definition, Rc<Cell<u32>>)>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -280,6 +294,7 @@ impl<'a> CfgBuilder<'a> {
             pending_gotos: Vec::new(),
             goto_targets: HashSet::new(),
             branches: Vec::new(),
+            pending_result: None,
         }
     }
 
@@ -480,11 +495,15 @@ impl<'a> CfgBuilder<'a> {
         let n = unparen(node);
         match n.kind() {
             "comma_expression" => {
+                // Only the right operand yields the value; the left
+                // is evaluated for effect and must not bind.
                 if let Some(left) = n.child_by_field_name("left") {
+                    let saved = self.pending_result.take();
                     self.gen_value(left);
+                    self.pending_result = saved;
                 }
                 if let Some(right) = n.child_by_field_name("right") {
-                    self.gen_value(right);
+                    self.gen_value_result(right);
                 }
             }
             "compound_statement" => {
@@ -492,18 +511,76 @@ impl<'a> CfgBuilder<'a> {
                 // statements lower in order. Bindings ignore the
                 // statement expression's block scope (name-only
                 // identity — the same approximation as Rust `block`
-                // expressions in value position).
+                // expressions in value position). The tail-value
+                // discipline is not applied inside: a pending result
+                // binding is parked for the whole construct and the
+                // join fallback summarizes it (`Top`).
+                let saved = self.pending_result.take();
                 self.gen_seq(n);
+                self.pending_result = saved;
             }
             // C++ `condition_clause` in value position (`switch`
             // discriminant): unwrap to the condition expression.
             "condition_clause" => match n.child_by_field_name("value") {
-                Some(inner) => self.gen_value(inner),
+                Some(inner) => self.gen_value_result(inner),
                 None => self.emit_expr_stmt(n),
             },
-            _ if short_circuit_value(n) && self.current.is_some() => {
+            "conditional_expression" if self.current.is_some() => {
+                // `cond ? cons : alt` in value position: the condition
+                // picks which arm's value the expression yields. Each
+                // arm lowers as a value into blocks whose exits edge
+                // to a join, so a pending result binding distributes
+                // to the arms' leaves (and each arm gets a fallback
+                // definition when it emits none).
                 let join = self.new_block();
+                let cons_b = self.new_block();
+                let alt_b = self.new_block();
+                let c = self.current.expect("gen_value requires a live path");
+                // The condition is not a value: park the binding
+                // while it lowers (its operand leaves must not bind).
+                let saved = self.pending_result.take();
+                match n.child_by_field_name("condition") {
+                    Some(cond) => self.gen_cond(cond, cons_b, alt_b),
+                    None => {
+                        self.edge(c, cons_b);
+                        self.edge(c, alt_b);
+                    }
+                }
+                self.pending_result = saved;
+                self.current = Some(cons_b);
+                match n.child_by_field_name("consequence") {
+                    Some(cons) => self.gen_value_result(cons),
+                    None => {
+                        self.edge(cons_b, join);
+                        self.edge(cons_b, join);
+                    }
+                }
+                if let Some(t) = self.current.take() {
+                    self.edge(t, join);
+                }
+                self.current = Some(alt_b);
+                match n.child_by_field_name("alternative") {
+                    Some(alt) => self.gen_value_result(alt),
+                    None => {
+                        self.edge(alt_b, join);
+                        self.edge(alt_b, join);
+                    }
+                }
+                if let Some(t) = self.current.take() {
+                    self.edge(t, join);
+                }
+                self.current = Some(join);
+            }
+            _ if short_circuit_value(n) && self.current.is_some() => {
+                // `&&`/`||`/`!` operands do not yield the value (the
+                // expression's truth value does): park the binding
+                // while the condition-style lowering runs; the
+                // [`Self::gen_value_result`] fallback summarizes the
+                // whole node at the join.
+                let join = self.new_block();
+                let saved = self.pending_result.take();
                 self.gen_cond(n, join, join);
+                self.pending_result = saved;
                 self.current = Some(join);
             }
             _ => self.emit_expr_stmt(n),
@@ -554,7 +631,22 @@ impl<'a> CfgBuilder<'a> {
                         expr_uses: left_place_exprs,
                     });
                 }
-                self.gen_value(right);
+                // A plain `x = <structured>` binds `x` per value leaf
+                // (e.g. `x = c ? 1 : 2` defines `x` in each arm);
+                // compound targets (`x += ..`) and non-identifier
+                // targets keep the post-value join definition.
+                let result = (!reads_target && t_defs.len() == 1)
+                    .then(|| (t_defs[0].clone(), Rc::new(Cell::new(0u32))));
+                if result.is_some() {
+                    self.pending_result = result.clone();
+                }
+                self.gen_value_result(right);
+                self.pending_result = None;
+                let t_defs = if result.is_some_and(|(_, emitted)| emitted.get() > 0) {
+                    Vec::new()
+                } else {
+                    t_defs
+                };
                 if !post.is_empty() || !t_defs.is_empty() {
                     self.emit(Statement {
                         uses: post,
@@ -662,11 +754,49 @@ impl<'a> CfgBuilder<'a> {
         out
     }
 
+    /// Definitions a value-position leaf expression contributes to a
+    /// pending result binding (`x = c ? <leaf> : ..`): the leaf's
+    /// summarized RHS becomes `x`'s definition in this block.
+    fn result_defs(&mut self, node: Node) -> Vec<Definition> {
+        let Some((def, emitted)) = self.pending_result.clone() else {
+            return Vec::new();
+        };
+        let mut d = def;
+        d.value = rhs_value(node, self.source);
+        emitted.set(emitted.get() + 1);
+        vec![d]
+    }
+
+    /// Lower `node` as a value that may bind a pending result: after
+    /// `gen_value`, any live exit block that saw no leaf emission
+    /// gets a fallback definition summarizing the whole node (often
+    /// `Top` — e.g. `&&`/`||` operands never reach leaf position).
+    fn gen_value_result(&mut self, node: Node) {
+        let Some((def, emitted)) = self.pending_result.clone() else {
+            self.gen_value(node);
+            return;
+        };
+        let before = emitted.get();
+        self.gen_value(node);
+        if emitted.get() == before && self.current.is_some() {
+            let mut d = def;
+            d.value = rhs_value(node, self.source);
+            emitted.set(emitted.get() + 1);
+            self.emit(Statement {
+                uses: vec![],
+                defs: vec![d],
+
+                expr_uses: Vec::new(),
+            });
+        }
+    }
+
     /// Emit uses and definitions of an expression-ish node into the
     /// current block.
     fn emit_expr_stmt(&mut self, node: Node) {
-        let (uses, defs) = self.expr_parts(node);
+        let (uses, mut defs) = self.expr_parts(node);
         let expr_uses = self.expr_uses_of(node);
+        defs.extend(self.result_defs(node));
         if uses.is_empty() && expr_uses.is_empty() && defs.is_empty() {
             return;
         }
@@ -1242,16 +1372,23 @@ impl<'a> CfgBuilder<'a> {
                 if structured_value(value) {
                     // Structured initializer lowers to real control
                     // flow / ordered statements; the declared name
-                    // binds on the post-value point.
-                    self.gen_value(value);
+                    // binds on the post-value point — or per value
+                    // leaf when the initializer is a ternary/comma
+                    // (`int x = c ? 1 : 2` defines `x` per arm).
                     let pos = pos_of(&name_node);
                     let def = self.def(&name, pos);
-                    self.emit(Statement {
-                        uses: Vec::new(),
-                        defs: vec![def],
+                    let emitted = Rc::new(Cell::new(0u32));
+                    self.pending_result = Some((def.clone(), emitted.clone()));
+                    self.gen_value_result(value);
+                    self.pending_result = None;
+                    if emitted.get() == 0 {
+                        self.emit(Statement {
+                            uses: Vec::new(),
+                            defs: vec![def],
 
-                        expr_uses: Vec::new(),
-                    });
+                            expr_uses: Vec::new(),
+                        });
+                    }
                     return;
                 }
                 let (u, d) = self.expr_parts(value);
@@ -2484,12 +2621,61 @@ int f(int lc, int la, int lb) {
         let c_blk = block_using(g, "lc");
         let a_blk = block_using(g, "la");
         let b_blk = block_using(g, "lb");
-        let x_blk = block_defining_row(g, "x", 2);
         assert_ne!(a_blk, b_blk);
         assert!(g.blocks[c_blk].successors.contains(&a_blk));
         assert!(g.blocks[c_blk].successors.contains(&b_blk));
-        assert!(g.blocks[a_blk].successors.contains(&x_blk));
-        assert!(g.blocks[b_blk].successors.contains(&x_blk));
+        // The binding distributes to each arm: `x` is defined in both
+        // arm blocks with that arm's `DefValue` (`Var("la")` /
+        // `Var("lb")`), and both arms converge on a shared join.
+        let x_defs: Vec<_> = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .filter(|d| d.variable == "x")
+            .collect();
+        assert_eq!(x_defs.len(), 2);
+        let def_blocks: Vec<usize> = g
+            .blocks
+            .iter()
+            .filter(|b| {
+                b.statements
+                    .iter()
+                    .flat_map(|s| s.defs.iter())
+                    .any(|d| d.variable == "x")
+            })
+            .map(|b| b.id)
+            .collect();
+        assert!(def_blocks.contains(&a_blk));
+        assert!(def_blocks.contains(&b_blk));
+        // Both arm exits reach a common successor (the join).
+        let a_succ: HashSet<usize> = g.blocks[a_blk].successors.iter().copied().collect();
+        let b_succ: HashSet<usize> = g.blocks[b_blk].successors.iter().copied().collect();
+        assert!(!a_succ.is_disjoint(&b_succ));
+    }
+
+    /// `int x = c ? 1 : 2` distributes the binding to each arm, so
+    /// interval analysis sees `x ∈ [1, 2]` instead of `Top`.
+    #[test]
+    fn ternary_binds_per_arm_values() {
+        use strata_core::dataflow::interval_analysis;
+
+        let src = r#"
+int f(int c) {
+    int x = c ? 1 : 2;
+    int y = x + 1;
+    return y;
+}
+"#;
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let facts = interval_analysis(g);
+        let x_use = facts
+            .iter()
+            .find(|f| f.variable == "x")
+            .expect("expected interval fact for x");
+        assert_eq!((x_use.lo, x_use.hi), (Some(1), Some(2)));
     }
 
     #[test]

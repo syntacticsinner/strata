@@ -48,8 +48,13 @@
 //!   case body is reachable from the discriminant (a may-analysis
 //!   approximation of ordered matching); implicit fallthrough edges
 //!   go to the next clause in source order
-//! - `&&`/`||`/`??`/ternary short-circuiting is not modeled: all
-//!   operand uses are emitted straight-line
+//! - `x = c ? a : b` / `let x = c ? a : b` with an identifier target
+//!   lowers to real branches (condition evaluated once up front with
+//!   a [`BranchGuard`], each arm binding the target with its own
+//!   [`DefValue`]); `&&`/`||`/`??` and ternaries elsewhere stay
+//!   straight-line
+//! - `&&`/`||`/`??`/ternary short-circuiting is otherwise not
+//!   modeled: all operand uses are emitted straight-line
 //! - `await`/`yield`/generators are treated as ordinary expressions;
 //!   suspension points are not modeled
 //! - Variable identity is by name only (see `core::dataflow`);
@@ -73,7 +78,7 @@ pub const JS_CFG_ASSUMPTIONS: &[&str] = &[
     "class field initializers and static blocks are not modeled; extends heritage is a use",
     "try/catch is approximated: the catch body is reachable from the try body's exit, not every throwing statement",
     "switch case values are evaluated in the head block; every case body is reachable and clauses fall through in source order",
-    "logical operators and ternaries are not short-circuit modeled; all operand uses are straight-line",
+    "logical operators and ternaries are not short-circuit modeled except identifier-target ternary bindings (x = c ? a : b), which lower to branches with per-arm DefValues; all other operand uses are straight-line",
     "await/yield suspension points and generator semantics are not modeled",
     "var hoisting and TDZ are not modeled; variable identity is by name only",
 ];
@@ -423,6 +428,16 @@ impl<'a> CfgBuilder<'a> {
                 defs.extend(d);
             }
             if let Some(value) = decl.child_by_field_name("value") {
+                // `let x = c ? a : b` with an identifier name: real
+                // branches with per-arm `DefValue`s.
+                let v = unwrap_value(value);
+                if v.kind() == "ternary_expression" {
+                    if let Some(name) = decl.child_by_field_name("name") {
+                        if name.kind() == "identifier" && self.gen_ternary_bind(name, v) {
+                            continue;
+                        }
+                    }
+                }
                 uses.extend(self.node_uses(value));
                 expr_uses.extend(self.expr_uses_in(value));
                 // `let x = <literal|ident>`: record the summarized RHS
@@ -448,6 +463,19 @@ impl<'a> CfgBuilder<'a> {
     /// `x = e`, `x.y = e`, `{a, b} = e`, `x += e`.
     fn gen_assign(&mut self, node: Node) {
         let is_augmented = node.kind() == "augmented_assignment_expression";
+        // `x = c ? a : b` with an identifier target: real branches
+        // with per-arm `DefValue`s.
+        if !is_augmented {
+            if let (Some(l), Some(r)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                let r = unwrap_value(r);
+                if r.kind() == "ternary_expression" && self.gen_ternary_bind(l, r) {
+                    return;
+                }
+            }
+        }
         let mut uses = Vec::new();
         let mut defs = Vec::new();
         let mut expr_uses = Vec::new();
@@ -479,6 +507,62 @@ impl<'a> CfgBuilder<'a> {
             expr_uses,
             defs,
         });
+    }
+
+    /// `x = c ? a : b` (and `let x = c ? a : b`) with an identifier
+    /// target: real branches — the condition's reads evaluate once
+    /// up front, guarded edges pick between two arm blocks that each
+    /// bind the target with that arm's [`DefValue`] summary. Returns
+    /// `false` for non-identifier targets, dead paths, and malformed
+    /// ternaries (the caller then takes the flat path). Nested
+    /// ternaries inside the arms stay flat.
+    fn gen_ternary_bind(&mut self, target: Node, ternary: Node) -> bool {
+        if self.current.is_none() || target.kind() != "identifier" {
+            return false;
+        }
+        let (Some(cond), Some(cons), Some(alt)) = (
+            ternary.child_by_field_name("condition"),
+            ternary.child_by_field_name("consequence"),
+            ternary.child_by_field_name("alternative"),
+        ) else {
+            return false;
+        };
+
+        let c = self.current.unwrap();
+        self.emit_reads(cond);
+        let then_b = self.new_block();
+        let else_b = self.new_block();
+        let join = self.new_block();
+        match self.guard_expr(cond) {
+            Some(g) => {
+                self.edge_guarded(c, then_b, &g);
+                let neg = Expr::Unary {
+                    op: UnOp::Not,
+                    expr: Box::new(g),
+                };
+                self.edge_guarded(c, else_b, &neg);
+            }
+            None => {
+                self.edge(c, then_b);
+                self.edge(c, else_b);
+            }
+        }
+
+        for (arm_b, arm) in [(then_b, cons), (else_b, alt)] {
+            self.current = Some(arm_b);
+            let mut d = self.def(node_text(&target, self.source), pos_of(&target));
+            d.value = rhs_value(arm, self.source);
+            self.emit(Statement {
+                uses: self.node_uses(arm),
+                expr_uses: self.expr_uses_in(arm),
+                defs: vec![d],
+            });
+            if let Some(t) = self.current.take() {
+                self.edge(t, join);
+            }
+        }
+        self.current = Some(join);
+        true
     }
 
     /// `++x` / `x--`: the argument is read and written when it is a
@@ -1318,6 +1402,22 @@ fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
 /// The value expression inside a TypeScript wrapper node
 /// (`x!`, `x as T`, `x satisfies T`, `<T>x`, `f<T>`); `None` for other
 /// kinds. Type-side children are never returned.
+/// Strip value-position wrappers — parentheses and TS `as`/`satisfies`/
+/// `non_null`/`type_assertion`/`instantiation` expressions — to find
+/// the effective expression.
+fn unwrap_value(mut node: Node) -> Node {
+    loop {
+        let inner = match node.kind() {
+            "parenthesized_expression" => node.named_children(&mut node.walk()).next(),
+            _ => ts_value_child(node),
+        };
+        match inner {
+            Some(i) => node = i,
+            None => return node,
+        }
+    }
+}
+
 fn ts_value_child(node: Node) -> Option<Node> {
     match node.kind() {
         "instantiation_expression" => node.child_by_field_name("function"),
@@ -1961,5 +2061,76 @@ mod tests {
         let dead = branch_pruning(g);
         assert!(!dead.is_empty());
         assert!(dead.iter().all(|d| is_flag(&d.guard)));
+    }
+
+    /// `x = c ? a : b` / `let x = c ? a : b` lower to real branches:
+    /// each arm binds the target with its own `DefValue`, so interval
+    /// analysis sees `[1, 2]` at later uses instead of `Top`. Parenthesized
+    /// and TS-wrapped ternaries (`(c ? ..)`, `x as T ? ..`) unwrap too.
+    #[test]
+    fn ternary_binds_per_arm_values() {
+        use strata_core::dataflow::interval_analysis;
+
+        let f = parse_str(
+            "function f(c) {\n\
+             \x20 let x = c ? 1 : 2;\n\
+             \x20 const y = (c ? 10 : 20);\n\
+             \x20 var z;\n\
+             \x20 z = c ? x : y;\n\
+             \x20 return z;\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        for var in ["x", "y", "z"] {
+            // `var z;` also binds a valueless declaration def, so
+            // count only the per-arm defs carrying `DefValue`s.
+            let valued: Vec<_> = g
+                .blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .filter(|d| d.variable == var && d.value.is_some())
+                .collect();
+            assert_eq!(valued.len(), 2, "{var}: one valued def per arm");
+        }
+
+        let facts = interval_analysis(g);
+        let fact = |var: &str| {
+            facts
+                .iter()
+                .find(|f| f.variable == var)
+                .unwrap_or_else(|| panic!("no interval fact for {var}"))
+        };
+        assert_eq!((fact("x").lo, fact("x").hi), (Some(1), Some(2)));
+        assert_eq!((fact("y").lo, fact("y").hi), (Some(10), Some(20)));
+        // `z = c ? x : y` hulls the arm intervals: [1, 20].
+        assert_eq!((fact("z").lo, fact("z").hi), (Some(1), Some(20)));
+    }
+
+    /// Non-identifier targets and augmented assignments keep the
+    /// flat lowering (no arm split).
+    #[test]
+    fn ternary_stays_flat_for_non_identifier_targets() {
+        let f = parse_str(
+            "function f(c, d) {\n\
+             \x20 d[0] = c ? 1 : 2;\n\
+             \x20 let x = 0;\n\
+             \x20 x += c ? 1 : 2;\n\
+             \x20 return x;\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .filter(|d| d.variable == "x")
+                .count(),
+            2
+        );
     }
 }

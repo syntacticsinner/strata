@@ -14,6 +14,13 @@
 //!   `break`/`continue`
 //! - Control flow: `if`/`elif`/`else`, `for`/`else`, `while`/`else`,
 //!   `try`/`except`/`else`/`finally`, `with ... as`, `match`/`case`
+//! - `x = a if c else b`: a conditional expression in simple
+//!   assignment RHS position lowers to real branches — the condition
+//!   is evaluated once up front (recording a [`BranchGuard`]), then
+//!   each arm binds the target with that arm's [`DefValue`] summary,
+//!   so `x = 1 if c else 2` gives `x ∈ [1, 2]` under interval
+//!   analysis; nested conditionals inside the arms, non-identifier
+//!   targets, and augmented assignments stay flat
 //! - Branch guards: `if`/`elif`/`while` conditions that [`rhs_value`]
 //!   summarizes record [`BranchGuard`]s on their outgoing edges
 //!   (negated on the false edge) for the `branch-pruning` analysis
@@ -82,6 +89,7 @@ pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
     "lambda bodies lower to separate <lambda@LINE:COL> graphs whose free variables count as uses of the enclosing function; nested def bodies lower to their own graphs (skipped within the enclosing function's CFG); def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
     "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
+    "conditional expressions (a if c else b) lower to branches only as simple assignment RHS; nested conditionals, other value positions, and non-identifier/augmented targets stay flat",
     "comprehension loop targets are not definitions",
     "global/nonlocal declarations are no-ops; type alias statements contribute RHS uses but bind no definition",
     "type annotations are counted as uses",
@@ -458,6 +466,15 @@ impl<'a, 't> CfgBuilder<'a, 't> {
 
     /// `x = e`, `x: T = e`, `x += e`, and chained `a = b = e`.
     fn gen_assign(&mut self, node: Node) {
+        // `x = a if c else b`: the conditional expression lowers to
+        // real branches with per-arm `DefValue`s when the target is
+        // a single identifier.
+        if let Some(right) = node.child_by_field_name("right") {
+            if right.kind() == "conditional_expression" && self.gen_conditional_assign(node, right)
+            {
+                return;
+            }
+        }
         let (uses, defs) = self.assign_parts(node);
         let expr_uses = self.expr_uses_of(node);
         self.emit(Statement {
@@ -465,6 +482,72 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             expr_uses,
             defs,
         });
+    }
+
+    /// `x = <consequence> if <condition> else <alternative>`: real
+    /// branches — the condition's uses evaluate once up front, then
+    /// guarded edges pick between two arm blocks that each bind the
+    /// target with that arm's [`DefValue`] summary. Returns `false`
+    /// for augmented/chained assignments, non-identifier targets,
+    /// dead paths, and malformed conditionals (the caller then takes
+    /// the flat path). Nested conditionals inside the arms stay
+    /// flat, matching the documented value-position subset.
+    fn gen_conditional_assign(&mut self, node: Node, right: Node) -> bool {
+        if node.kind() == "augmented_assignment" || self.current.is_none() {
+            return false;
+        }
+        let Some(left) = node.child_by_field_name("left") else {
+            return false;
+        };
+        if !matches!(left.kind(), "identifier" | "keyword_identifier") {
+            return false;
+        }
+        // `conditional_expression` children are positional:
+        // [if-true value, condition, else value].
+        let children: Vec<Node> = right.named_children(&mut right.walk()).collect();
+        let [cons, cond, alt] = children.as_slice() else {
+            return false;
+        };
+        let (cons, cond, alt) = (*cons, *cond, *alt);
+
+        // The annotation (`x: T = ...`) evaluates before the value.
+        if let Some(ty) = node.child_by_field_name("type") {
+            let uses = self.uses_of(ty);
+            if !uses.is_empty() {
+                self.emit(Statement {
+                    uses,
+                    expr_uses: vec![],
+                    defs: vec![],
+                });
+            }
+        }
+
+        let c = self.current.unwrap();
+        // Condition uses (and walrus bindings) evaluate once, before
+        // the split; its value decides which arm runs.
+        self.emit_expr_stmt(cond);
+        let then_b = self.new_block();
+        let else_b = self.new_block();
+        let join = self.new_block();
+        self.cond_edges(c, Some(cond), then_b, else_b);
+
+        for (arm_b, arm) in [(then_b, cons), (else_b, alt)] {
+            self.current = Some(arm_b);
+            let mut d = self.def(node_text(&left, self.source), pos_of(&left));
+            d.value = rhs_value(arm, self.source);
+            let mut defs = self.walrus_defs_of(arm);
+            defs.push(d);
+            self.emit(Statement {
+                uses: self.uses_of(arm),
+                expr_uses: self.expr_uses_of(arm),
+                defs,
+            });
+            if let Some(t) = self.current.take() {
+                self.edge(t, join);
+            }
+        }
+        self.current = Some(join);
+        true
     }
 
     /// Collect uses and definitions for an assignment subtree,
@@ -2534,5 +2617,71 @@ def f(x):
             is_flag(&d.guard)
                 || matches!(&d.guard, Expr::Unary { op: UnOp::Not, expr } if matches!(**expr, Expr::Unary { op: UnOp::Not, .. }))
         }));
+    }
+
+    /// `x = a if c else b` lowers to real branches: each arm binds
+    /// the target with its own `DefValue`, so interval analysis sees
+    /// `[1, 2]` at later uses instead of `Top`.
+    #[test]
+    fn conditional_expression_binds_per_arm_values() {
+        use strata_core::dataflow::interval_analysis;
+
+        let f = parse_str(
+            "def f(c):\n\
+            \x20   x = 1 if c else 2\n\
+            \x20   y: int = 10 if c else 20\n\
+            \x20   z = x + y\n\
+            \x20   return z\n",
+        );
+        let g = function_graphs(&f).remove(0);
+
+        for var in ["x", "y"] {
+            let defs: Vec<_> = g
+                .blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .filter(|d| d.variable == var)
+                .collect();
+            assert_eq!(defs.len(), 2, "{var}: one def per arm");
+            assert!(defs.iter().all(|d| d.value.is_some()));
+        }
+
+        let facts = interval_analysis(&g);
+        let x_use = facts
+            .iter()
+            .find(|f| f.variable == "x")
+            .expect("expected interval fact for x");
+        assert_eq!((x_use.lo, x_use.hi), (Some(1), Some(2)));
+        let y_use = facts
+            .iter()
+            .find(|f| f.variable == "y")
+            .expect("expected interval fact for y");
+        assert_eq!((y_use.lo, y_use.hi), (Some(10), Some(20)));
+    }
+
+    /// Non-identifier targets and augmented assignments keep the
+    /// flat lowering (no arm split).
+    #[test]
+    fn conditional_expression_stays_flat_for_non_identifier_targets() {
+        let f = parse_str(
+            "def f(c, d):\n\
+            \x20   d[0] = 1 if c else 2\n\
+            \x20   x = 0\n\
+            \x20   x += 1 if c else 2\n\
+            \x20   return x\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        // No conditional-expression arm blocks: `d` never gets a
+        // per-arm def and `x` keeps a single flat def.
+        assert_eq!(
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .filter(|d| d.variable == "x")
+                .count(),
+            2
+        );
     }
 }
