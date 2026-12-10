@@ -1,7 +1,7 @@
 # Decision: Release Automation via release-plz
 
 **Status:** Accepted
-**Date:** 2026-12-12
+**Date:** 2026-12-10
 
 ## Context and forces
 
@@ -88,4 +88,4 @@ dropping `version_group` and giving each crate its own tag template.
 
 ## Last updated
 
-2026-12-12
+2026-12-10

@@ -131,4 +131,4 @@ Created 2026-12-06 from the project's documentation structure and agent-workflow
 
 ## Last updated
 
-2026-12-12
+2026-12-10

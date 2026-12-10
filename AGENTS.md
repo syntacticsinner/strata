@@ -77,7 +77,7 @@ Use conventional commits with issue references: `fix: handle edge case (#123)`
 
 **Conventional commits:**
 Use format: `type(scope): description`
-Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `build`, `style`, `perf`
+Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `build`, `style`, `perf`, `revert`
 Breaking changes: add `!` after type or `BREAKING CHANGE:` in footer
 PR titles must follow the same convention (enforced by CI) because
 squash-merge messages feed release-plz.
