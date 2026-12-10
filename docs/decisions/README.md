@@ -68,6 +68,7 @@ Each decision record should contain:
 | [`storage-normalization.md`](storage-normalization.md) | Proposed | 2026-12-09 | JSON facts canonical; normalized columns per measured query pattern |
 | [`branch-guards.md`](branch-guards.md) | Accepted | 2026-12-10 | `BranchGuard` edge annotations enable value-dependent CFG pruning (`branch-pruning` analysis) |
 | [`interval-analysis.md`](interval-analysis.md) | Accepted | 2026-12-10 | Integer-interval abstract interpretation (`interval-analysis`) feeds `interval_bound` facts and interval-guided branch pruning |
+| [`taint-analysis.md`](taint-analysis.md) | Accepted | 2026-12-10 | Documented-subset taint: unmodeled `DefValue::None` definitions as sources flowing to recorded uses (`tainted_use` facts) |
 
 ## Creating a decision record
 

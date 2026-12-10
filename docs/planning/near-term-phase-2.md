@@ -299,6 +299,13 @@ Implemented analyses:
 - available definitions
 - available expressions
 - constant propagation
+- unused variables
+- unreachable blocks
+- branch pruning (guard-constant and interval-guard folding)
+- interval analysis (integer intervals + per-edge guard strengthening)
+- taint analysis (documented-subset: `value: None` definitions as
+  sources flowing to recorded uses — `tainted_use` facts;
+  [`../decisions/taint-analysis.md`](../decisions/taint-analysis.md))
 
 Current limitations:
 
@@ -307,7 +314,9 @@ Current limitations:
 - expression-use recording is incomplete
 - no path/context sensitivity
 - no interprocedural summaries
-- no taint/effect/resource analyses
+- taint tracking covers only the documented unmodeled-source subset
+  (no call-use/sink recording yet)
+- no effect/resource analyses
 - no unified scheduler or analysis profiles
 
 ### Planned work
@@ -368,9 +377,11 @@ Add named profiles rather than a single deep mode:
 
 Recommended order:
 
-1. Unused variable/parameter detection from existing liveness/use-def data.
-2. Unreachable code/block detection from CFG reachability.
-3. Taint-style source-to-sink tracking over a documented subset.
+1. Unused variable/parameter detection from existing liveness/use-def data. (done)
+2. Unreachable code/block detection from CFG reachability. (done)
+3. Taint-style source-to-sink tracking over a documented subset. (done —
+   unmodeled-`DefValue` sources to recorded uses; call-use/sink
+   recording and interprocedural summaries remain)
 4. Null/optional-value reasoning where language semantics permit.
 5. Resource/effect summaries for I/O, allocation, locks, and state changes.
 6. Bounded symbolic execution for selected questions.
