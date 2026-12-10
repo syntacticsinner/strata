@@ -226,6 +226,7 @@ pub(crate) fn build_function_inner(
         name,
         entry,
         blocks: b.blocks,
+        branches: Vec::new(),
     }
 }
 

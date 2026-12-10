@@ -158,6 +158,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        branches: Vec::new(),
     }
 }
 

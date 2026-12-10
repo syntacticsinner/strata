@@ -66,6 +66,7 @@ Each decision record should contain:
 | [`diagnostics-model.md`](diagnostics-model.md) | Proposed | 2026-12-09 | Diagnostic payload v2: rule IDs, evidence refs, coverage/known-unknowns |
 | [`product-direction.md`](product-direction.md) | Accepted | 2026-12-09 | Wedge sequence, read-only-now/write-later boundary, temporal-identity posture, surface order |
 | [`storage-normalization.md`](storage-normalization.md) | Proposed | 2026-12-09 | JSON facts canonical; normalized columns per measured query pattern |
+| [`branch-guards.md`](branch-guards.md) | Accepted | 2026-12-10 | `BranchGuard` edge annotations enable value-dependent CFG pruning (`branch-pruning` analysis) |
 
 ## Creating a decision record
 

@@ -10,7 +10,7 @@
 //! contract future schedulers, cache layers, and corpus runners
 //! consume — the registry matters more than any deployment shape.
 //!
-//! This first slice registers the passes that exist today: the ten
+//! This first slice registers the passes that exist today: the
 //! `dataflow.*` analyses, the five `callgraph.*` language frontends,
 //! `entities`, `concepts`, `diff`, `versions`, and `deps`. Build-model
 //! parsers (`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`)
@@ -170,6 +170,7 @@ pub static PASSES: &[AnalysisPass] = &[
     dataflow_pass("dataflow.constant-propagation", &["constant_propagation"]),
     dataflow_pass("dataflow.unused-variables", &["unused_variable"]),
     dataflow_pass("dataflow.unreachable-blocks", &["unreachable_block"]),
+    dataflow_pass("dataflow.branch-pruning", &["dead_branch"]),
     callgraph_pass("callgraph.rust"),
     callgraph_pass("callgraph.python"),
     callgraph_pass("callgraph.go"),
