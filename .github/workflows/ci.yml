@@ -2,9 +2,6 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
   push:
     branches: [main]
     paths-ignore:
@@ -22,6 +19,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  pr-title:
+    name: conventional PR title
+    # Squash-merge commit messages come from PR titles; release-plz
+    # derives versions and the changelog from conventional commits, so
+    # titles must follow the convention documented in AGENTS.md.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            docs
+            refactor
+            test
+            chore
+            ci
+            build
+            style
+            perf
+            revert
+          requireScope: false
+
   check:
     name: build, test, clippy, fmt
     runs-on: ubuntu-latest
@@ -47,3 +72,38 @@ jobs:
 
       - name: Format check
         run: cargo fmt --all -- --check
+
+  cargo-deny:
+    name: cargo deny
+    # Advisories, licenses, bans, and sources — see deny.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  machete:
+    name: unused dependencies
+    # cargo-machete walks subdirectories and would flag the intentional
+    # unused deps in tests/fixtures — scope the check to workspace members.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+
+      - name: Check workspace members
+        run: |
+          for d in core cli frontends; do
+            echo "== $d =="
+            (cd "$d" && cargo machete)
+          done

@@ -1564,7 +1564,7 @@ impl FactStore {
 
         let assumptions_json = serde_json::to_string(&provenance.assumptions).unwrap_or_default();
         let variant = variant.to_canonical_string();
-        let created_at = chrono::Utc::now().timestamp();
+        let created_at = jiff::Timestamp::now().as_second();
         let (caller, callee) = if fact_type == "call_edge" {
             call_edge_columns(&data)
         } else {
@@ -1861,7 +1861,7 @@ impl FactStore {
     /// Import exported facts, preserving payloads verbatim. Returns the
     /// number of facts inserted. `created_at` is set to import time.
     pub fn import_facts(&self, facts: &[ExportedFact]) -> SqliteResult<usize> {
-        let created_at = chrono::Utc::now().timestamp();
+        let created_at = jiff::Timestamp::now().as_second();
         let mut count = 0;
         for fact in facts {
             let assumptions_json =
@@ -4015,7 +4015,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "strata-facts-migrate-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();
@@ -4241,7 +4241,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "strata-facts-nameconcept-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();
@@ -5181,7 +5181,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "strata-facts-fn-migrate-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();

@@ -249,7 +249,7 @@ pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, S
                 facts: m.dataflow.as_ref().map(|d| d.facts_total),
                 runtime_ms: Some(m.runtime_ms),
                 memory_bytes: m.memory_bytes,
-                recorded_at: Some(chrono::Utc::now().to_rfc3339()),
+                recorded_at: Some(jiff::Timestamp::now().to_string()),
             });
             if let (Some(b), Some(m)) = (&baseline, run.metrics.clone()) {
                 let file = BaselineFile {

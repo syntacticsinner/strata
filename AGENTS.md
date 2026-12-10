@@ -77,8 +77,15 @@ Use conventional commits with issue references: `fix: handle edge case (#123)`
 
 **Conventional commits:**
 Use format: `type(scope): description`
-Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `build`, `style`, `perf`
+Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `build`, `style`, `perf`, `revert`
 Breaking changes: add `!` after type or `BREAKING CHANGE:` in footer
+PR titles must follow the same convention (enforced by CI) because
+squash-merge messages feed release-plz.
+
+**Releases:**
+release-plz opens a `chore(release): vX.Y.Z` PR after releasable
+commits land on `main`; merging it tags `vX.Y.Z` and creates the GitHub
+release. See [`docs/decisions/release-process.md`](docs/decisions/release-process.md).
 
 See [research note](docs/research/git-github-integration.md) for details.
 
