@@ -290,6 +290,7 @@ mod tests {
                 }],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         }
     }
 

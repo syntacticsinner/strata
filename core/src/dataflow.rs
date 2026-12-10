@@ -44,6 +44,7 @@ pub const ANALYSES: &[&str] = &[
     "available-expressions",
     "unused-variables",
     "unreachable-blocks",
+    "branch-pruning",
 ];
 
 /// A source position: zero-based row and column.
@@ -337,6 +338,21 @@ pub struct BasicBlock {
     pub successors: Vec<usize>,
 }
 
+/// A conditional CFG edge annotated by the frontend: taking the edge
+/// from block `from` to block `to` requires `guard` to evaluate true
+/// (roadmap 2.2 branch guards). The complementary edge carries the
+/// negated guard, so a statically-known condition makes exactly one of
+/// the pair prunable.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BranchGuard {
+    /// Source block of the conditional edge.
+    pub from: usize,
+    /// Destination block of the conditional edge.
+    pub to: usize,
+    /// Guard expression that must hold to take this edge.
+    pub guard: Expr,
+}
+
 /// A function lowered to a control-flow graph.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FunctionGraph {
@@ -346,6 +362,11 @@ pub struct FunctionGraph {
     pub entry: usize,
     /// Blocks indexed by block id.
     pub blocks: Vec<BasicBlock>,
+    /// Conditional edges with their guard expressions. Empty for
+    /// graphs whose frontend does not annotate branches yet;
+    /// `#[serde(default)]` keeps pre-guard payloads deserializable.
+    #[serde(default)]
+    pub branches: Vec<BranchGuard>,
 }
 
 /// One reaching-definitions result: which definitions of `variable`
@@ -1344,7 +1365,18 @@ fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) -> ConstLat
 /// [`Definition::value`]. It does not evaluate arithmetic, Boolean
 /// operators, or comparisons, does not fold branches, and treats any
 /// non-summarizable assignment as `Overdefined`.
-pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
+/// Per-block constant environments for a function CFG: the
+/// fixpoint `in`/`out` environments plus the reachable-block mask.
+/// Shared by [`constant_propagation`] and [`branch_pruning`].
+struct ConstEnvs {
+    ins: Vec<HashMap<String, ConstLat>>,
+    outs: Vec<HashMap<String, ConstLat>>,
+    reachable: Vec<bool>,
+}
+
+/// Compute per-block constant-propagation environments (the fixpoint
+/// half of [`constant_propagation`]).
+fn const_envs(func: &FunctionGraph) -> ConstEnvs {
     // predecessors
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
     for block in &func.blocks {
@@ -1404,6 +1436,16 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
         }
     }
 
+    ConstEnvs {
+        ins,
+        outs,
+        reachable,
+    }
+}
+
+pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
+    let ConstEnvs { ins, reachable, .. } = const_envs(func);
+
     // Result pass: replay each reachable block, recording uses whose
     // variable is a known constant.
     let mut results = Vec::new();
@@ -1429,6 +1471,54 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
         }
     }
 
+    results
+}
+
+/// A statically-dead conditional edge: the frontend recorded a
+/// [`BranchGuard`] on `from -> to` whose guard evaluates to `false`
+/// under constant propagation at the end of `from` (roadmap 2.2
+/// branch pruning).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DeadBranch {
+    /// Function containing the edge.
+    pub function: String,
+    /// Source block of the pruned edge.
+    pub from: usize,
+    /// Destination block unreachable via this edge.
+    pub to: usize,
+    /// The guard expression that evaluated to `false`.
+    pub guard: Expr,
+}
+
+/// Run branch pruning over a function CFG.
+///
+/// Evaluates every [`BranchGuard`] against the constant-propagation
+/// environment at the end of its source block. Guards that evaluate to
+/// `ConstValue::Bool(false)` mark the edge as statically dead; unknown
+/// or non-boolean results are conservatively kept. Only frontend-
+/// annotated guards participate — unannotated conditional edges are
+/// never reported.
+pub fn branch_pruning(func: &FunctionGraph) -> Vec<DeadBranch> {
+    if func.branches.is_empty() {
+        return Vec::new();
+    }
+    let ConstEnvs {
+        outs, reachable, ..
+    } = const_envs(func);
+    let mut results = Vec::new();
+    for g in &func.branches {
+        if g.from >= outs.len() || g.to >= func.blocks.len() || !reachable[g.from] {
+            continue;
+        }
+        if g.guard.eval(&outs[g.from]) == Some(ConstValue::Bool(false)) {
+            results.push(DeadBranch {
+                function: func.name.clone(),
+                from: g.from,
+                to: g.to,
+                guard: g.guard.clone(),
+            });
+        }
+    }
     results
 }
 
@@ -1480,6 +1570,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 2);
@@ -1516,6 +1607,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 1);
@@ -1555,6 +1647,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let results = reaching_definitions(&func);
         // use at row 1 (loop head): sees def 1 (first iter) and def 2 (later iters)
@@ -1584,6 +1677,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = reaching_definitions(&func);
         assert_eq!(results[0].reaching, vec![def(1, "x", 0)]);
@@ -1601,6 +1695,7 @@ mod tests {
                 statements: vec![stmt(vec![use_("y", 0)], vec![])],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = reaching_definitions(&func);
         assert_eq!(results.len(), 1);
@@ -1628,6 +1723,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let live = liveness(&func);
         assert_eq!(live.len(), 1);
@@ -1663,6 +1759,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let live = liveness(&func);
         // After stmt 1 (the redefinition with self-use) x is dead;
@@ -1690,6 +1787,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let live = liveness(&func);
         assert_eq!(names(&live[0].live_out), vec!["x"]);
@@ -1727,6 +1825,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let live = liveness(&func);
         assert_eq!(names(&live[0].live_out), vec!["x"]); // union over successors
@@ -1764,6 +1863,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let live = liveness(&func);
         // Head block: x live in (used in body on some iteration) and out
@@ -1793,6 +1893,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let live = liveness(&func);
         // Block 1 uses x before defining it: x is upward-exposed → live_in.
@@ -1824,6 +1925,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let stores = dead_stores(&func);
         // x is used at row 1, y is used... no — y is defined but never
@@ -1847,6 +1949,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let stores = dead_stores(&func);
         assert_eq!(stores.len(), 1);
@@ -1872,6 +1975,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(dead_stores(&func).is_empty());
     }
@@ -1891,6 +1995,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let stores = dead_stores(&func);
         assert_eq!(stores.len(), 1);
@@ -1927,6 +2032,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(dead_stores(&func).is_empty());
     }
@@ -1961,6 +2067,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(dead_stores(&func).is_empty());
     }
@@ -1983,6 +2090,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let chains = use_def_chains(&func);
         // def 3 (y) reaches no use and is omitted.
@@ -2025,6 +2133,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let chains = use_def_chains(&func);
         // def 1 reaches the use via block 1; def 2 via block 2.
@@ -2049,6 +2158,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let chains = use_def_chains(&func);
         assert_eq!(chains.len(), 1);
@@ -2086,6 +2196,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let avail = available_variables(&func);
         let join = avail.iter().find(|a| a.block == 3).unwrap();
@@ -2121,6 +2232,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let avail = available_variables(&func);
         let join = avail.iter().find(|a| a.block == 3).unwrap();
@@ -2165,6 +2277,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let avail = available_variables(&func);
         let head = avail.iter().find(|a| a.block == 1).unwrap();
@@ -2193,6 +2306,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let avail = available_definitions(&func);
         assert_eq!(avail.len(), 1);
@@ -2236,6 +2350,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let avail = available_definitions(&func);
         let join = avail.iter().find(|a| a.block == 3).unwrap();
@@ -2273,6 +2388,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let avail = available_definitions(&func);
         // Block 1: incoming x@0 is killed by its own redefinition.
@@ -2317,6 +2433,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let avail = available_definitions(&func);
         let head = avail.iter().find(|a| a.block == 1).unwrap();
@@ -2364,6 +2481,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let facts = constant_propagation(&func);
         assert_eq!(facts.len(), 2);
@@ -2445,6 +2563,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let facts = constant_propagation(&func);
         let val = |var: &str| {
@@ -2503,6 +2622,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(constant_propagation(&func).is_empty());
     }
@@ -2551,6 +2671,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let facts = constant_propagation(&func);
         assert_eq!(facts.len(), 1);
@@ -2571,6 +2692,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         assert!(constant_propagation(&func).is_empty());
     }
@@ -2609,6 +2731,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(constant_propagation(&func).is_empty());
     }
@@ -2654,6 +2777,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         let join = results.iter().find(|b| b.block == 3).unwrap();
@@ -2689,6 +2813,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         let join = results.iter().find(|b| b.block == 3).unwrap();
@@ -2718,6 +2843,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         assert!(results[0].available_out.is_empty());
@@ -2739,6 +2865,7 @@ mod tests {
                 statements: vec![stmt(vec![], vec![expr_def(1, "x", 0, inc())])],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         assert!(results[0].available_out.is_empty());
@@ -2760,6 +2887,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         assert_eq!(results[0].available_out, vec![x_plus_y()]);
@@ -2808,6 +2936,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         let uses = &results[0].expr_uses;
@@ -2844,6 +2973,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = available_expressions(&func);
         assert!(results[0].available_in.is_empty());
@@ -2878,6 +3008,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         let results = unused_variables(&func);
         let vars: Vec<&str> = results.iter().map(|u| u.variable.as_str()).collect();
@@ -2901,6 +3032,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         assert!(unused_variables(&func).is_empty());
         // Same name used in a *different* function does not count.
@@ -2915,6 +3047,7 @@ mod tests {
                 ],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         assert_eq!(unused_variables(&other).len(), 0);
         let lonely = FunctionGraph {
@@ -2925,6 +3058,7 @@ mod tests {
                 statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
                 successors: vec![],
             }],
+            branches: Vec::new(),
         };
         assert_eq!(unused_variables(&lonely).len(), 1);
     }
@@ -2959,6 +3093,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let results = unreachable_blocks(&func);
         assert_eq!(results.len(), 1);
@@ -2985,6 +3120,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(unreachable_blocks(&func).is_empty());
     }
@@ -3008,6 +3144,7 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         let results = unreachable_blocks(&func);
         assert_eq!(results.len(), 1);
@@ -3049,7 +3186,128 @@ mod tests {
                     successors: vec![],
                 },
             ],
+            branches: Vec::new(),
         };
         assert!(unreachable_blocks(&func).is_empty());
+    }
+
+    /// A guard that evaluates to `false` under constant propagation
+    /// marks its edge dead; the sibling edge (negated guard) and
+    /// unknown guards stay live.
+    #[test]
+    fn branch_pruning_reports_only_statically_false_guards() {
+        use crate::dataflow::{BinOp, BranchGuard, Expr};
+        // 0 defines flag = false and n = 1, then branches to 1/2 on
+        // `flag`; 2 -> 3 on `n == 2` (unknown -> wait, n is const 1,
+        // so `n == 2` is false too). 1 -> 3 unguarded.
+        let eq = |l: Expr, r: Expr| Expr::Binary {
+            op: BinOp::Eq,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+        };
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![
+                            def_val(1, "flag", 0, Some(DefValue::Const(ConstValue::Bool(false)))),
+                            def_val(2, "n", 0, Some(DefValue::Const(ConstValue::Int(1)))),
+                        ],
+                    )],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                // flag == false -> dead
+                BranchGuard {
+                    from: 0,
+                    to: 1,
+                    guard: Expr::Var("flag".into()),
+                },
+                // !flag == true -> live
+                BranchGuard {
+                    from: 0,
+                    to: 2,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(Expr::Var("flag".into())),
+                    },
+                },
+                // n == 2 -> false (n is 1) -> dead
+                BranchGuard {
+                    from: 2,
+                    to: 3,
+                    guard: eq(Expr::Var("n".into()), Expr::Const(ConstValue::Int(2))),
+                },
+            ],
+        };
+        let dead = branch_pruning(&func);
+        assert_eq!(dead.len(), 2);
+        assert!(dead.iter().any(|d| d.from == 0 && d.to == 1));
+        assert!(dead.iter().any(|d| d.from == 2 && d.to == 3));
+    }
+
+    /// Guards on unreachable source blocks are ignored, and graphs
+    /// without recorded branches produce no results.
+    #[test]
+    fn branch_pruning_ignores_unreachable_and_unannotated() {
+        use crate::dataflow::{BranchGuard, Expr};
+        // Block 1 is unreachable; its false guard must not be
+        // reported.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Bool(false))),
+                        )],
+                    )],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![BranchGuard {
+                from: 1,
+                to: 0,
+                guard: Expr::Var("x".into()),
+            }],
+        };
+        assert!(branch_pruning(&func).is_empty());
+        // No branches recorded at all.
+        let bare = FunctionGraph {
+            branches: Vec::new(),
+            ..func
+        };
+        assert!(branch_pruning(&bare).is_empty());
     }
 }

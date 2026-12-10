@@ -170,6 +170,7 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        branches: Vec::new(),
     }
 }
 
@@ -220,6 +221,7 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        branches: Vec::new(),
     }
 }
 

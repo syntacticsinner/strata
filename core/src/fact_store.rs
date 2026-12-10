@@ -407,6 +407,22 @@ pub enum Fact {
         block: usize,
         provenance: Provenance,
     },
+    /// A branch-pruning result: a conditional CFG edge whose guard
+    /// evaluates to `false` under constant propagation, so the edge
+    /// is statically dead (roadmap 2.2).
+    DeadBranch {
+        /// Analysis that produced this fact (e.g., "branch-pruning").
+        analysis: String,
+        /// Function containing the edge.
+        function: String,
+        /// Source block of the pruned edge.
+        from: usize,
+        /// Destination block unreachable via this edge.
+        to: usize,
+        /// The guard expression that evaluated to `false`.
+        guard: Expr,
+        provenance: Provenance,
+    },
     /// A constant-propagation result: a variable use whose value is a
     /// single known constant on every path reaching it.
     ConstantPropagation {
@@ -1272,6 +1288,25 @@ impl FactStore {
                     "analysis": analysis,
                     "function": function,
                     "block": block
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::DeadBranch {
+                analysis,
+                function,
+                from,
+                to,
+                guard,
+                provenance,
+            } => (
+                "dead_branch",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "from": from,
+                    "to": to,
+                    "guard": guard
                 })
                 .to_string(),
                 provenance,
@@ -2566,6 +2601,26 @@ impl FactStore {
                         .ok_or("missing function")?
                         .to_string(),
                     block: value["block"].as_u64().ok_or("missing block")? as usize,
+                    provenance,
+                })
+            }
+            "dead_branch" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse dead_branch fact: {}", e))?;
+                let guard: Expr = serde_json::from_value(value["guard"].clone())
+                    .map_err(|e| format!("dead_branch guard is not an expression: {}", e))?;
+                Ok(Fact::DeadBranch {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    from: value["from"].as_u64().ok_or("missing from")? as usize,
+                    to: value["to"].as_u64().ok_or("missing to")? as usize,
+                    guard,
                     provenance,
                 })
             }
