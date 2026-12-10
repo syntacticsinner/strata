@@ -130,8 +130,10 @@ pub struct MesonTarget {
     /// `output:` names.
     pub inputs: Vec<String>,
     /// `custom_target()` `command:` entries flattened to strings
-    /// (empty for other kinds). Generator objects themselves are not
-    /// rendered; `@INPUT@`/`@OUTPUT@` placeholders are kept verbatim.
+    /// (empty for other kinds) with `@INPUT@`/`@OUTPUT@`/
+    /// `@INPUT<n>@`/`@OUTPUT<n>@` placeholders expanded against the
+    /// declared `input:`/`output:` lists. Generator objects themselves
+    /// are not rendered.
     pub command: Vec<String>,
     /// `meson.build` file that declared the target.
     pub file: PathBuf,
@@ -1205,6 +1207,22 @@ struct Interp<'a> {
 
 const MAX_SUBDIR_DEPTH: usize = 32;
 
+/// Expand `custom_target()` command placeholders against the target's
+/// declared `input:`/`output:` lists: `@INPUT@`/`@OUTPUT@` become the
+/// space-joined lists, `@INPUT<n>@`/`@OUTPUT<n>@` the n-th entry
+/// (0-based). Out-of-range indices stay verbatim.
+fn expand_placeholders(cmd: &str, inputs: &[String], outputs: &[String]) -> String {
+    let mut out = cmd.to_string();
+    for (i, inp) in inputs.iter().enumerate() {
+        out = out.replace(&format!("@INPUT{i}@"), inp);
+    }
+    for (i, o) in outputs.iter().enumerate() {
+        out = out.replace(&format!("@OUTPUT{i}@"), o);
+    }
+    out.replace("@INPUT@", &inputs.join(" "))
+        .replace("@OUTPUT@", &outputs.join(" "))
+}
+
 impl<'a> Interp<'a> {
     /// Process one `meson.build` file. `vars` is the incoming scope —
     /// callers pass a clone for `subdir()` children.
@@ -1646,7 +1664,12 @@ impl<'a> Interp<'a> {
             .map(|e| strings_of(&eval(e, vars, self.options)))
             .unwrap_or_default();
         let command = kwarg(kwargs, "command")
-            .map(|e| strings_of(&eval(e, vars, self.options)))
+            .map(|e| {
+                strings_of(&eval(e, vars, self.options))
+                    .iter()
+                    .map(|c| expand_placeholders(c, &inputs, &outputs))
+                    .collect()
+            })
             .unwrap_or_default();
         self.model.targets.push(MesonTarget {
             name,
@@ -2078,8 +2101,28 @@ custom_target('ct', input: gen.process('in.dat'), output: 'out.c',
         assert_eq!(exe.sources, vec!["main.c", "gen.c"]);
         let ct = model.targets.iter().find(|t| t.name == "ct").unwrap();
         assert_eq!(ct.inputs, vec!["gen.c"]);
-        // The bare generator object is not rendered; placeholders stay.
-        assert_eq!(ct.command, vec!["@INPUT@", "@OUTPUT@"]);
+        // The bare generator object is not rendered; `@INPUT@`/
+        // `@OUTPUT@` expand against the declared input/output lists.
+        assert_eq!(ct.command, vec!["gen.c", "out.c"]);
+    }
+
+    #[test]
+    fn custom_target_command_expands_placeholders() {
+        let dir = temp_dir("placeholders");
+        let path = write_meson(
+            &dir,
+            "meson.build",
+            r#"project('p', 'c')
+custom_target('ct', input: ['a.in', 'b.in'], output: ['o1', 'o2'],
+              command: ['tool', '@INPUT@', '@INPUT0@', '@OUTPUT1@', '@OUTPUT@', '@INPUT9@'])
+"#,
+        );
+        let model = parse_meson(&path).unwrap();
+        let ct = model.targets.iter().find(|t| t.name == "ct").unwrap();
+        assert_eq!(
+            ct.command,
+            vec!["tool", "a.in b.in", "a.in", "o2", "o1 o2", "@INPUT9@",]
+        );
     }
 
     #[test]
