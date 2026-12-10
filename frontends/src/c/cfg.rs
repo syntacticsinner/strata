@@ -38,6 +38,11 @@
 //!   in value position emit one statement per operand, preserving
 //!   evaluation order; commas and short-circuit operators nested
 //!   inside other expressions stay flat
+//! - Branch guards: `if`/`while`/`do`-`while` conditions record
+//!   [`BranchGuard`]s on every leaf decision edge `gen_cond` emits —
+//!   `&&`/`||`/`!`/`?:` operands each guard their own edges (negated
+//!   on the falsey edge) — for the `branch-pruning` analysis;
+//!   shared with `cpp::cfg`
 //! - Preprocessor conditionals inside bodies (`#if`/`#ifdef`/`#else`/
 //!   `#elif`) are descended into unconditionally — all branches parse
 //! - Function parameters (incl. pointer/array declarators) are
@@ -77,8 +82,8 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    BasicBlock, BinOp, ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph,
-    SourcePos, Statement, UnOp, VariableUse,
+    BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition, Expr, ExprUse,
+    FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -226,7 +231,7 @@ pub(crate) fn build_function_inner(
         name,
         entry,
         blocks: b.blocks,
-        branches: Vec::new(),
+        branches: b.branches,
     }
 }
 
@@ -257,6 +262,9 @@ struct CfgBuilder<'a> {
     /// Labels targeted by some `goto` in the function (pre-scanned so
     /// dead-code labels know whether they revive the path).
     goto_targets: HashSet<String>,
+    /// Conditional edges annotated with their guard expressions
+    /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
+    branches: Vec<BranchGuard>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -271,6 +279,7 @@ impl<'a> CfgBuilder<'a> {
             labels: HashMap::new(),
             pending_gotos: Vec::new(),
             goto_targets: HashSet::new(),
+            branches: Vec::new(),
         }
     }
 
@@ -304,6 +313,50 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// If `gen_cond` will lower `node` to a single-block decision
+    /// (exactly `edge(c, tt); edge(c, ft)` from the entry block) and
+    /// the condition summarizes to an [`Expr`], return that guard —
+    /// the true-edge guard; callers negate it for the false edge.
+    /// `&&`/`||`/`?:` split into multiple blocks and are rejected, as
+    /// are conditions [`rhs_value`] cannot express.
+    fn cond_guard(&self, node: Node) -> Option<Expr> {
+        if !single_block_cond(node) {
+            return None;
+        }
+        let inner = cond_inner(node)?;
+        rhs_value(inner, self.source).map(def_to_expr)
+    }
+
+    /// Emit the two edges of a leaf condition decision — `c -> tt`
+    /// (operand truthy) and `c -> ft` (operand falsey) — recording
+    /// [`BranchGuard`]s when the operand summarizes to an [`Expr`]:
+    /// the truthy edge gets the guard, the falsey edge its negation.
+    /// `gen_cond` recurses through `&&`/`||`/`!`/`?:`, so each leaf
+    /// operand's edges carry that operand's guard — enclosing
+    /// operators need no special handling because the polarity is
+    /// already encoded in which target each edge points to.
+    fn leaf_edges(&mut self, c: usize, node: Node, tt: usize, ft: usize) {
+        self.edge(c, tt);
+        self.edge(c, ft);
+        let Some(g) = self.cond_guard(node) else {
+            return;
+        };
+        self.branches.push(BranchGuard {
+            from: c,
+            to: tt,
+            guard: g.clone(),
+        });
+        let neg = Expr::Unary {
+            op: UnOp::Not,
+            expr: Box::new(g),
+        };
+        self.branches.push(BranchGuard {
+            from: c,
+            to: ft,
+            guard: neg,
+        });
     }
 
     /// Process all named children of a block-like node in order.
@@ -688,8 +741,7 @@ impl<'a> CfgBuilder<'a> {
                 }
                 _ => {
                     self.emit_expr_stmt(node);
-                    self.edge(c, tt);
-                    self.edge(c, ft);
+                    self.leaf_edges(c, node, tt, ft);
                 }
             },
             "unary_expression" if is_logical_not(node) => {
@@ -744,8 +796,7 @@ impl<'a> CfgBuilder<'a> {
             },
             _ => {
                 self.emit_expr_stmt(node);
-                self.edge(c, tt);
-                self.edge(c, ft);
+                self.leaf_edges(c, node, tt, ft);
             }
         }
     }
@@ -1404,6 +1455,36 @@ fn unparen(mut node: Node) -> Node {
         }
     }
     node
+}
+
+/// The condition expression inside a `condition_clause` (C++
+/// `if (init; cond)`), or `node` itself otherwise; parentheses are
+/// left for [`rhs_value`] to unwrap.
+fn cond_inner(node: Node) -> Option<Node> {
+    match node.kind() {
+        "condition_clause" => node.child_by_field_name("value"),
+        _ => Some(node),
+    }
+}
+
+/// Whether [`CfgBuilder::gen_cond`] lowers `node` to a single-block
+/// decision — exactly `edge(c, tt); edge(c, ft)` from the entry
+/// block. Parentheses and `condition_clause`s are transparent; `!`
+/// preserves the shape iff its operand does; `&&`/`||`/`?:` split
+/// into intermediate blocks and return `false`.
+fn single_block_cond(node: Node) -> bool {
+    let Some(n) = cond_inner(node) else {
+        return false;
+    };
+    let n = unparen(n);
+    match n.kind() {
+        "conditional_expression" => false,
+        "binary_expression" => logical_operator(n).is_none(),
+        "unary_expression" if is_logical_not(n) => n
+            .child_by_field_name("argument")
+            .is_some_and(single_block_cond),
+        _ => true,
+    }
 }
 
 /// Whether `node` is a short-circuiting expression spine — `&&`,
@@ -2587,5 +2668,68 @@ int f(int n) {
             "condition and call-arg reads should see a + b as available"
         );
         assert!(uses.iter().any(|u| u.expr == mul() && !u.available));
+    }
+
+    /// `if`/`while`/`do-while` conditions record [`BranchGuard`]s on
+    /// every leaf decision edge `gen_cond` emits — including inside
+    /// `&&`/`||`/`?:` subconditions. Integer-zero conditions prune
+    /// via `guard_is_false`, and `branch_pruning` reports the
+    /// statically-dead edges.
+    #[test]
+    fn records_branch_guards_and_prunes_dead_edges() {
+        use strata_core::dataflow::branch_pruning;
+
+        let f = parse_str(
+            "int f(int x) {\n\
+             \x20int flag = 0;\n\
+             \x20int n = 0;\n\
+             \x20if (flag) { n = 1; }\n\
+             \x20while (flag) { n = 2; }\n\
+             \x20do { n++; } while (flag);\n\
+             \x20if (!flag) { n = 4; }\n\
+             \x20if (x == 5 && flag) { n = 3; }\n\
+             \x20return n;\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let guards: Vec<Expr> = g.branches.iter().map(|b| b.guard.clone()).collect();
+        let is_flag = |e: &Expr| matches!(e, Expr::Var(v) if v == "flag");
+        assert!(guards.iter().any(&is_flag));
+        // `!flag` records a Unary-Not guard.
+        assert!(guards
+            .iter()
+            .any(|e| { matches!(e, Expr::Unary { op: UnOp::Not, .. }) }));
+
+        let dead = branch_pruning(g);
+        assert!(!dead.is_empty());
+        assert!(dead.iter().all(|d| {
+            is_flag(&d.guard)
+                || matches!(&d.guard, Expr::Unary { op: UnOp::Not, expr } if matches!(**expr, Expr::Unary { op: UnOp::Not, .. }))
+        }));
+    }
+
+    /// `&&`/`||`/`?:` conditions lower each operand to its own
+    /// guarded leaf edges rather than a whole-condition guard.
+    #[test]
+    fn logical_conditions_guard_their_leaf_edges() {
+        use strata_core::dataflow::branch_pruning;
+        let f = parse_str(
+            "int f(int x, int y, int z) {\n\
+             \x20int n = 0;\n\
+             \x20if (x == 1 && y == 2) { n = 1; }\n\
+             \x20if (x == 1 || y == 2) { n = 2; }\n\
+             \x20if (x == 1 ? y : z) { n = 3; }\n\
+             \x20return n;\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        // Leaf operands `x == 1`/`y == 2`/`y` each contribute a
+        // guard and its negation.
+        assert!(g.branches.len() >= 6);
+        // Unknown operands: nothing prunes.
+        assert!(branch_pruning(g).is_empty());
     }
 }

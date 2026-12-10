@@ -189,6 +189,10 @@ impl Expr {
                 match (op, v) {
                     (UnOp::Neg, ConstValue::Int(i)) => i.checked_neg().map(ConstValue::Int),
                     (UnOp::Not, ConstValue::Bool(b)) => Some(ConstValue::Bool(!b)),
+                    // C/JS-style truthiness: `!` on an integer yields a
+                    // boolean (`!0` is true). Rust `!` only reaches
+                    // here on bools, so this cannot mis-fold Rust code.
+                    (UnOp::Not, ConstValue::Int(i)) => Some(ConstValue::Bool(i == 0)),
                     _ => None,
                 }
             }
@@ -1486,18 +1490,27 @@ pub struct DeadBranch {
     pub from: usize,
     /// Destination block unreachable via this edge.
     pub to: usize,
-    /// The guard expression that evaluated to `false`.
+    /// The guard expression that evaluated to a falsy constant.
     pub guard: Expr,
+}
+
+/// The falsy constants a guard may evaluate to: `Bool(false)` for
+/// boolean conditions, and `Int(0)` for C-style truthiness tests
+/// (and integer-zero conditions in other languages). Other constants
+/// (`Int(n != 0)`, non-empty `Str`) are truthy; non-constant results
+/// stay unknown.
+fn guard_is_false(v: &ConstValue) -> bool {
+    matches!(v, ConstValue::Bool(false) | ConstValue::Int(0))
 }
 
 /// Run branch pruning over a function CFG.
 ///
 /// Evaluates every [`BranchGuard`] against the constant-propagation
-/// environment at the end of its source block. Guards that evaluate to
-/// `ConstValue::Bool(false)` mark the edge as statically dead; unknown
-/// or non-boolean results are conservatively kept. Only frontend-
-/// annotated guards participate — unannotated conditional edges are
-/// never reported.
+/// environment at the end of its source block. Guards that evaluate
+/// to a falsy constant ([`guard_is_false`]) mark the edge as
+/// statically dead; unknown or truthy results are conservatively
+/// kept. Only frontend-annotated guards participate — unannotated
+/// conditional edges are never reported.
 pub fn branch_pruning(func: &FunctionGraph) -> Vec<DeadBranch> {
     if func.branches.is_empty() {
         return Vec::new();
@@ -1510,7 +1523,10 @@ pub fn branch_pruning(func: &FunctionGraph) -> Vec<DeadBranch> {
         if g.from >= outs.len() || g.to >= func.blocks.len() || !reachable[g.from] {
             continue;
         }
-        if g.guard.eval(&outs[g.from]) == Some(ConstValue::Bool(false)) {
+        if g.guard
+            .eval(&outs[g.from])
+            .is_some_and(|v| guard_is_false(&v))
+        {
             results.push(DeadBranch {
                 function: func.name.clone(),
                 from: g.from,
