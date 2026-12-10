@@ -25,7 +25,7 @@
 //! type names, and other non-local bindings are the frontend's
 //! responsibility to exclude when emitting uses.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,7 @@ pub const ANALYSES: &[&str] = &[
     "unreachable-blocks",
     "branch-pruning",
     "interval-analysis",
+    "taint-analysis",
 ];
 
 /// A source position: zero-based row and column.
@@ -2468,6 +2469,217 @@ pub fn interval_analysis(func: &FunctionGraph) -> Vec<IntervalFact> {
     results
 }
 
+/// Maximum number of source definitions reported per tainted use;
+/// larger sets are truncated and flagged via [`TaintedUse::truncated`].
+const MAX_TAINT_SOURCES: usize = 16;
+
+/// Per-variable taint environment: variable name → set of source
+/// [`DefId`]s that may flow into it. Invariant: only non-empty sets
+/// are stored (a killed/clean variable is absent).
+type TaintEnv = BTreeMap<String, BTreeSet<DefId>>;
+
+/// One unmodeled definition that may flow to a tainted use.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaintSource {
+    /// CFG-local id of the source definition.
+    pub def_id: usize,
+    /// Variable the source definition binds.
+    pub variable: String,
+    /// Position of the source definition.
+    pub pos: SourcePos,
+}
+
+/// A variable use that may depend on unmodeled definitions — the
+/// documented-subset taint analysis (roadmap 2D/D6 item 3).
+///
+/// **Sources** are [`Definition`]s with `value: None`: right-hand
+/// sides the frontend could not summarize (call results, parameter
+/// bindings, destructuring, field/index reads). Each is treated as
+/// an independent external input. **Propagation** follows the
+/// frontend-summarized [`DefValue`] trees: `Const` kills taint,
+/// `Var`/`Expr` defs inherit the union of their operand variables'
+/// sources, and `None` defs start a fresh source. **Sinks** are
+/// every recorded [`VariableUse`] and every [`Expr::Var`] leaf inside
+/// [`ExprUse`]s.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaintedUse {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// Source definitions that may taint this use, ordered by
+    /// position then id and bounded by [`MAX_TAINT_SOURCES`].
+    pub sources: Vec<TaintSource>,
+    /// Whether `sources` was truncated at the cap.
+    pub truncated: bool,
+}
+
+/// Source set contributed by one definition, given the taint
+/// environment at its program point.
+fn taint_def_sources(def: &Definition, env: &TaintEnv) -> BTreeSet<DefId> {
+    match &def.value {
+        // Unmodeled RHS: the definition is itself a source.
+        None => BTreeSet::from([def.id]),
+        Some(DefValue::Const(_)) => BTreeSet::new(),
+        Some(DefValue::Var(v)) => env.get(v).cloned().unwrap_or_default(),
+        Some(DefValue::Expr(e)) => {
+            let mut vars = BTreeSet::new();
+            expr_vars(e, &mut vars);
+            vars.iter()
+                .filter_map(|v| env.get(*v))
+                .flatten()
+                .copied()
+                .collect()
+        }
+    }
+}
+
+/// Fold one statement's definitions into `env` (uses are observed
+/// before defs, matching reaching-definitions ordering).
+fn taint_apply_defs(env: &mut TaintEnv, stmt: &Statement) {
+    for def in &stmt.defs {
+        let sources = taint_def_sources(def, env);
+        if sources.is_empty() {
+            env.remove(&def.variable);
+        } else {
+            env.insert(def.variable.clone(), sources);
+        }
+    }
+}
+
+/// Block exit environment: `in` folded through the block's
+/// statements.
+fn taint_block_out(ins: &TaintEnv, block: &BasicBlock) -> TaintEnv {
+    let mut env = ins.clone();
+    for stmt in &block.statements {
+        taint_apply_defs(&mut env, stmt);
+    }
+    env
+}
+
+/// Merge `other`'s per-variable source sets into `env` (union join).
+fn taint_env_merge(env: &mut TaintEnv, other: &TaintEnv) {
+    for (var, sources) in other {
+        env.entry(var.clone())
+            .or_default()
+            .extend(sources.iter().copied());
+    }
+}
+
+/// Run the documented-subset taint analysis over a function CFG.
+///
+/// Forward may-analysis: each block's input environment is the union
+/// of its predecessors' outputs; a definition kills its variable's
+/// previous sources and contributes the sources of the variables its
+/// summarized value reads (or itself, when unsummarized). Iterates to
+/// a fixpoint — source sets only grow and are bounded by the number
+/// of definitions, so termination is guaranteed. Reports every use
+/// whose variable may carry at least one source, with the bounded
+/// source list.
+pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
+    // def_id -> Definition lookup for source reconstruction.
+    let mut defs_by_id: HashMap<DefId, &Definition> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                defs_by_id.insert(def.id, def);
+            }
+        }
+    }
+
+    // predecessors
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    // in[b] / out[b]: per-variable source sets
+    let mut ins: Vec<TaintEnv> = vec![TaintEnv::new(); func.blocks.len()];
+    let mut outs: Vec<TaintEnv> = vec![TaintEnv::new(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let mut new_in = TaintEnv::new();
+            for &p in &preds[block.id] {
+                taint_env_merge(&mut new_in, &outs[p]);
+            }
+            let new_out = taint_block_out(&new_in, block);
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    // Result pass: walk statements in order, reporting uses whose
+    // variable carries sources.
+    let mut results = Vec::new();
+    let report_use =
+        |env: &TaintEnv, variable: &str, use_pos: SourcePos, results: &mut Vec<TaintedUse>| {
+            let Some(source_ids) = env.get(variable) else {
+                return;
+            };
+            if source_ids.is_empty() {
+                return;
+            }
+            let mut sources: Vec<TaintSource> = source_ids
+                .iter()
+                .filter_map(|id| defs_by_id.get(id))
+                .map(|d| TaintSource {
+                    def_id: d.id.0,
+                    variable: d.variable.clone(),
+                    pos: d.pos,
+                })
+                .collect();
+            sources.sort_by_key(|s| (s.pos.row, s.pos.col, s.def_id));
+            let truncated = sources.len() > MAX_TAINT_SOURCES;
+            sources.truncate(MAX_TAINT_SOURCES);
+            results.push(TaintedUse {
+                function: func.name.clone(),
+                variable: variable.to_string(),
+                use_pos,
+                sources,
+                truncated,
+            });
+        };
+
+    for block in &func.blocks {
+        let mut env = ins[block.id].clone();
+        for stmt in &block.statements {
+            // Frontends may record the same variable read both as a
+            // `VariableUse` and as a leaf of an `ExprUse`; report each
+            // (variable, position) once per statement.
+            let mut seen: BTreeSet<(&str, SourcePos)> = BTreeSet::new();
+            for u in &stmt.uses {
+                if seen.insert((u.variable.as_str(), u.pos)) {
+                    report_use(&env, &u.variable, u.pos, &mut results);
+                }
+            }
+            for eu in &stmt.expr_uses {
+                let mut vars = BTreeSet::new();
+                expr_vars(&eu.expr, &mut vars);
+                for v in vars {
+                    if seen.insert((v, eu.pos)) {
+                        report_use(&env, v, eu.pos, &mut results);
+                    }
+                }
+            }
+            taint_apply_defs(&mut env, stmt);
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4813,5 +5025,154 @@ mod tests {
         let facts = interval_analysis(&func);
         assert_eq!(facts.len(), 1);
         assert_eq!((facts[0].lo, facts[0].hi), (Some(0), Some(10)));
+    }
+
+    // ----- taint analysis (documented-subset source-to-sink) -----
+
+    /// `x = <unmodeled>; y = x + 1; use y` — both the `x` read in the
+    /// RHS and the `y` read are tainted by `x`'s definition.
+    #[test]
+    fn taint_analysis_reports_unmodeled_sources() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(
+                        vec![use_("x", 1)],
+                        vec![def_val(
+                            2,
+                            "y",
+                            1,
+                            Some(DefValue::Expr(Expr::Binary {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var("x".into())),
+                                rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+                            })),
+                        )],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 2);
+        // x's use inside `x + 1` is tainted by x's own definition.
+        assert_eq!(tainted[0].variable, "x");
+        assert_eq!(tainted[0].sources.len(), 1);
+        assert_eq!(tainted[0].sources[0].def_id, 1);
+        assert_eq!(tainted[0].sources[0].variable, "x");
+        // y's use inherits x's source through the Expr def.
+        assert_eq!(tainted[1].variable, "y");
+        assert_eq!(tainted[1].sources.len(), 1);
+        assert_eq!(tainted[1].sources[0].def_id, 1);
+        assert!(!tainted[1].truncated);
+    }
+
+    /// `x = <unmodeled>; x = 5; use x` — the constant definition
+    /// kills the taint, so nothing is reported.
+    #[test]
+    fn taint_analysis_constant_kills_sources() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    ),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+        };
+        assert!(taint_analysis(&func).is_empty());
+    }
+
+    /// `if (c) { x = <unmodeled> } else { x = 5 }; use x` — the join
+    /// keeps the tainted path's source.
+    #[test]
+    fn taint_analysis_joins_branch_sources() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def_val(1, "x", 0, None)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 1);
+        assert_eq!(tainted[0].variable, "x");
+        assert_eq!(tainted[0].sources.len(), 1);
+        assert_eq!(tainted[0].sources[0].def_id, 1);
+    }
+
+    /// `x = <unmodeled>; y = x; use y` — a `Var` copy propagates the
+    /// source without adding a new one.
+    #[test]
+    fn taint_analysis_var_copy_propagates() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "y", 1, Some(DefValue::Var("x".into())))],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+        };
+        let tainted = taint_analysis(&func);
+        assert_eq!(tainted.len(), 1);
+        assert_eq!(tainted[0].variable, "y");
+        assert_eq!(tainted[0].sources.len(), 1);
+        assert_eq!(tainted[0].sources[0].def_id, 1);
     }
 }

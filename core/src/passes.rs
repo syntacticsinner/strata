@@ -172,6 +172,7 @@ pub static PASSES: &[AnalysisPass] = &[
     dataflow_pass("dataflow.unreachable-blocks", &["unreachable_block"]),
     dataflow_pass("dataflow.branch-pruning", &["dead_branch"]),
     dataflow_pass("dataflow.interval-analysis", &["interval_bound"]),
+    dataflow_pass("dataflow.taint-analysis", &["tainted_use"]),
     callgraph_pass("callgraph.rust"),
     callgraph_pass("callgraph.python"),
     callgraph_pass("callgraph.go"),

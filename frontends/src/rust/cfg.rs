@@ -2626,6 +2626,43 @@ fn f(c: bool) {
         assert_eq!((y_use.lo, y_use.hi), (Some(1), Some(4)));
     }
 
+    /// Taint analysis over real lowering: parameter bindings and call
+    /// results are `value: None` sources; `Var`/`Expr` defs propagate
+    /// them to downstream uses.
+    #[test]
+    fn taint_analysis_tracks_unmodeled_def_sources() {
+        use strata_core::dataflow::taint_analysis;
+
+        let src = r#"
+fn g(x: i32) -> i32 {
+    x + 1
+}
+fn f() {
+    let a = g(1);
+    let b = a * 2;
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let g = graphs.iter().find(|g| g.name == "g").unwrap();
+        let fgraph = graphs.iter().find(|g| g.name == "f").unwrap();
+
+        // In `g`, the parameter `x` is an unmodeled source; its use in
+        // `x + 1` is tainted by the parameter definition.
+        let g_tainted = taint_analysis(g);
+        assert!(g_tainted.iter().any(|t| t.variable == "x"));
+
+        // In `f`, `a`'s call-result def is a source; the `a` read in
+        // `a * 2` is tainted by it.
+        let f_tainted = taint_analysis(fgraph);
+        let a_use = f_tainted
+            .iter()
+            .find(|t| t.variable == "a")
+            .expect("expected tainted use of a");
+        assert_eq!(a_use.sources.len(), 1);
+        assert_eq!(a_use.sources[0].variable, "a");
+    }
+
     #[test]
     fn value_position_match_lowers_arms() {
         let src = r#"

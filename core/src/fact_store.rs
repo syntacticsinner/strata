@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dataflow::{Expr, ExprRecompute, ExprUseResult};
+use crate::dataflow::{Expr, ExprRecompute, ExprUseResult, TaintSource};
 use crate::variant::Variant;
 
 /// Certainty category for a derived fact, per the evidence-first
@@ -457,6 +457,28 @@ pub enum Fact {
         lo: Option<i64>,
         /// Upper bound of the interval (`None` = unbounded above).
         hi: Option<i64>,
+        provenance: Provenance,
+    },
+    /// A taint-analysis result: a variable use that may depend on
+    /// unmodeled definitions — call results, parameter bindings, and
+    /// any other right-hand side the frontend could not summarize
+    /// (roadmap 2D/D6 taint-style source-to-sink tracking; see
+    /// `dataflow::taint_analysis` for the documented subset).
+    TaintedUse {
+        /// Analysis that produced this fact (e.g., "taint-analysis").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Source definitions that may taint this use, bounded and
+        /// ordered by position then id.
+        sources: Vec<TaintSource>,
+        /// Whether `sources` was truncated at the analysis cap.
+        truncated: bool,
         provenance: Provenance,
     },
     /// An available-expressions analysis result for one basic block:
@@ -1369,6 +1391,28 @@ impl FactStore {
                     "use": { "row": use_row, "col": use_col },
                     "lo": lo,
                     "hi": hi
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::TaintedUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                sources,
+                truncated,
+                provenance,
+            } => (
+                "tainted_use",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "sources": sources,
+                    "truncated": truncated
                 })
                 .to_string(),
                 provenance,
@@ -2711,6 +2755,38 @@ impl FactStore {
                     provenance,
                 })
             }
+            "tainted_use" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse tainted_use fact: {}", e))?;
+                let sources = value["sources"]
+                    .as_array()
+                    .ok_or("missing sources")?
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| format!("sources entry is invalid: {e}"))
+                    })
+                    .collect::<Result<Vec<TaintSource>, String>>()?;
+                Ok(Fact::TaintedUse {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    sources,
+                    truncated: value["truncated"].as_bool().unwrap_or(false),
+                    provenance,
+                })
+            }
             "available_expressions" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse available_expressions fact: {}", e))?;
@@ -2957,6 +3033,7 @@ fn source_scope_params(source: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataflow::SourcePos;
 
     fn temp_store() -> FactStore {
         let path = Path::new(":memory:");
@@ -5236,5 +5313,56 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].provenance.source, "src/a.rs");
         assert_eq!(rows[1].provenance.source, "src/b.py");
+    }
+
+    #[test]
+    fn tainted_use_fact_roundtrips() {
+        let store = temp_store();
+        let fact = Fact::TaintedUse {
+            analysis: "taint-analysis".to_string(),
+            function: "f".to_string(),
+            variable: "y".to_string(),
+            use_row: 3,
+            use_col: 7,
+            sources: vec![TaintSource {
+                def_id: 4,
+                variable: "x".to_string(),
+                pos: SourcePos { row: 1, col: 2 },
+            }],
+            truncated: true,
+            provenance: Provenance {
+                source: "src/lib.rs".to_string(),
+                producer: "rust-dataflow".to_string(),
+                configuration: None,
+                assumptions: vec![],
+                ..Default::default()
+            },
+        };
+        store.insert(&fact).unwrap();
+
+        let rows = store.query_by_type("tainted_use").unwrap();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Fact::TaintedUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                sources,
+                truncated,
+                ..
+            } => {
+                assert_eq!(analysis, "taint-analysis");
+                assert_eq!(function, "f");
+                assert_eq!(variable, "y");
+                assert_eq!((*use_row, *use_col), (3, 7));
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0].variable, "x");
+                assert_eq!(sources[0].pos, SourcePos { row: 1, col: 2 });
+                assert!(*truncated);
+            }
+            other => panic!("unexpected fact variant: {other:?}"),
+        }
     }
 }
