@@ -1318,3 +1318,40 @@ fn entities_command_applies_go_and_rust_variants() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn summaries_propagate_constants_through_calls() {
+    use strata_core::summaries::SummaryVal;
+
+    // Roadmap 2D/D4: a small crate where `add1` is called with a
+    // literal through one hop; its parameter and return summaries
+    // must reflect the propagated constant.
+    let dir = std::env::temp_dir().join(format!("strata-summaries-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn add1(x: i64) -> i64 { x + 1 }\n\
+         fn caller() -> i64 { add1(41) }\n",
+    )
+    .unwrap();
+
+    let reports = strata_cli::summaries::compute(&dir.join("src/lib.rs")).unwrap();
+    let add1 = reports
+        .iter()
+        .find(|(entity, _)| entity.ends_with("::add1"))
+        .map(|(_, s)| s)
+        .expect("add1 summary");
+    assert_eq!(
+        add1.params,
+        vec![SummaryVal::Const(strata_core::dataflow::ConstValue::Int(
+            41
+        ))]
+    );
+    // `x + 1` with x = 41 evaluates to 42.
+    assert_eq!(
+        add1.returns,
+        SummaryVal::Const(strata_core::dataflow::ConstValue::Int(42))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

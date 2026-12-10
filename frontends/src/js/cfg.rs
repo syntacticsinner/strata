@@ -165,6 +165,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         entry,
         blocks: b.blocks,
         branches: b.branches,
+        ..Default::default()
     }
 }
 
@@ -400,6 +401,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs: vec![],
+
+            ..Default::default()
         });
     }
 
@@ -455,6 +458,8 @@ impl<'a> CfgBuilder<'a> {
                     uses,
                     expr_uses,
                     defs,
+
+                    ..Default::default()
                 });
             }
         }
@@ -506,6 +511,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -556,6 +563,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: self.node_uses(arm),
                 expr_uses: self.expr_uses_in(arm),
                 defs: vec![d],
+
+                ..Default::default()
             });
             if let Some(t) = self.current.take() {
                 self.edge(t, join);
@@ -581,6 +590,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -1265,6 +1276,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
         }
     }
@@ -1281,6 +1294,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: vec![def],
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }

@@ -161,12 +161,12 @@ impl CallGraph {
 pub const MAX_UNRESOLVED_CANDIDATES: usize = 8;
 
 /// A function (free or method) known within one file.
-struct FuncInfo {
-    name: String,
+pub(crate) struct FuncInfo {
+    pub(crate) name: String,
     /// `name` for free functions, `SelfType::name` for impl methods.
-    entity: String,
-    range: TextRange,
-    impl_type: Option<String>,
+    pub(crate) entity: String,
+    pub(crate) range: TextRange,
+    pub(crate) impl_type: Option<String>,
 }
 
 impl RustProject {
@@ -385,7 +385,7 @@ fn callee_text(callee: &Callee) -> String {
 }
 
 /// All functions in a file, with impl-method qualification.
-fn file_functions(file: &RustFile) -> Vec<FuncInfo> {
+pub(crate) fn file_functions(file: &RustFile) -> Vec<FuncInfo> {
     let symbols = file.symbols();
     let impls: Vec<(TextRange, String)> = symbols
         .iter()

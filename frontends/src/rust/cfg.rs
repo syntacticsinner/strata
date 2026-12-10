@@ -85,8 +85,8 @@ use std::rc::Rc;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition,
-    Expr, ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
+    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -121,14 +121,20 @@ pub fn function_graphs(file: &RustFile) -> Vec<FunctionGraph> {
 /// variant; multiple `#[cfg]` attributes are conjoined.
 pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Variant)> {
     let mut graphs = Vec::new();
+    let funcs = crate::callgraph::file_functions(file);
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
         match node.kind() {
             "function_item" => {
-                graphs.push((
-                    build_function(&file.source, node),
-                    function_variant(file, &node),
-                ));
+                let mut graph = build_function(&file.source, node);
+                graph.qualifier = funcs
+                    .iter()
+                    .find(|f| {
+                        f.range.start_byte == node.start_byte()
+                            && f.range.end_byte == node.end_byte()
+                    })
+                    .map(|f| f.entity.clone());
+                graphs.push((graph, function_variant(file, &node)));
             }
             // `move`/non-`move`/`async` closures share
             // `closure_expression` (tree-sitter-rust has no distinct
@@ -197,16 +203,32 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     let mut b = CfgBuilder::new(source);
     let entry = b.new_block();
     b.current = Some(entry);
+    // One entry per parameter, in order: simple single-binding
+    // patterns record the bound name (matching the entry `Definition`s
+    // below); anything else records a positional placeholder call
+    // arguments cannot bind to.
+    let mut params = Vec::new();
 
     // Parameters are definitions at function entry.
-    if let Some(params) = func.child_by_field_name("parameters") {
-        let mut cursor = params.walk();
-        for param in params.named_children(&mut cursor) {
+    if let Some(param_list) = func.child_by_field_name("parameters") {
+        let mut cursor = param_list.walk();
+        for param in param_list.named_children(&mut cursor) {
             match param.kind() {
                 "parameter" => {
                     if let Some(pattern) = param.child_by_field_name("pattern") {
-                        let defs = b.pattern_defs(pattern);
+                        let mut defs = b.pattern_defs(pattern);
                         let uses = b.pattern_uses_of(pattern);
+                        params.push(if defs.len() == 1 {
+                            let name = defs[0].variable.clone();
+                            // `x = x` keeps the incoming environment
+                            // value: interprocedural summaries seed
+                            // parameter bindings, and analyses without
+                            // a seed see `Overdefined` as before.
+                            defs[0].value = Some(DefValue::Var(name.clone()));
+                            name
+                        } else {
+                            format!("<param{}>", params.len())
+                        });
                         if !defs.is_empty() || !uses.is_empty() {
                             b.emit(Statement {
                                 uses,
@@ -217,28 +239,35 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
                     }
                 }
                 k if k.contains("self") => {
-                    let def = b.def("self", pos_of(&param));
+                    params.push("self".to_string());
+                    let mut def = b.def("self", pos_of(&param));
+                    def.value = Some(DefValue::Var("self".to_string()));
                     b.emit(Statement {
                         uses: vec![],
                         defs: vec![def],
 
                         expr_uses: Vec::new(),
+
+                        ..Default::default()
                     });
                 }
-                _ => {}
+                _ => params.push(format!("<param{}>", params.len())),
             }
         }
     }
 
     if let Some(body) = func.child_by_field_name("body") {
         b.gen_seq(body);
+        record_tail_return(&mut b, body, source);
     }
 
     FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        params,
         branches: b.branches,
+        ..Default::default()
     }
 }
 
@@ -253,20 +282,28 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
     let mut b = CfgBuilder::new(source);
     let entry = b.new_block();
     b.current = Some(entry);
+    let mut params = Vec::new();
 
     // `closure_parameters` children are bare patterns (`|x|`,
     // `|(a, b)|`) or typed `parameter` nodes (`|x: i32|`).
-    if let Some(params) = closure.child_by_field_name("parameters") {
-        let mut cursor = params.walk();
-        for param in params.named_children(&mut cursor) {
+    if let Some(param_list) = closure.child_by_field_name("parameters") {
+        let mut cursor = param_list.walk();
+        for param in param_list.named_children(&mut cursor) {
             let pattern = if param.kind() == "parameter" {
                 param.child_by_field_name("pattern")
             } else {
                 Some(param)
             };
             if let Some(pattern) = pattern {
-                let defs = b.pattern_defs(pattern);
+                let mut defs = b.pattern_defs(pattern);
                 let uses = b.pattern_uses_of(pattern);
+                params.push(if defs.len() == 1 {
+                    let name = defs[0].variable.clone();
+                    defs[0].value = Some(DefValue::Var(name.clone()));
+                    name
+                } else {
+                    format!("<param{}>", params.len())
+                });
                 if !defs.is_empty() || !uses.is_empty() {
                     b.emit(Statement {
                         uses,
@@ -281,10 +318,20 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
     if let Some(body) = closure.child_by_field_name("body") {
         if body.kind() == "block" {
             b.gen_seq(body);
+            record_tail_return(&mut b, body, source);
         } else {
             let uses = b.uses_of(body);
             let expr_uses = b.expr_uses_of(body);
             b.emit_with_try(uses, expr_uses, vec![], contains_try(body));
+            // An expression body is the closure's return value.
+            let rv = ReturnValue {
+                expr: expr_summary(body, source),
+                pos: pos_of(&body),
+            };
+            b.emit(Statement {
+                returns: vec![rv],
+                ..Default::default()
+            });
         }
     }
 
@@ -292,7 +339,9 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        params,
         branches: b.branches,
+        ..Default::default()
     }
 }
 
@@ -314,6 +363,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
     for child in node.named_children(&mut cursor) {
         if child.kind() == "block" {
             b.gen_seq(child);
+            record_tail_return(&mut b, child, source);
         }
     }
 
@@ -322,6 +372,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         entry,
         blocks: b.blocks,
         branches: b.branches,
+        ..Default::default()
     }
 }
 
@@ -371,6 +422,10 @@ struct CfgBuilder<'a> {
     /// Shared dead-end block that `?` early returns edge to: no
     /// statements, no successors. Created lazily on first use.
     exit_block: Option<usize>,
+    /// Call records collected by [`Self::uses_of`] since the last
+    /// emitted statement; drained into `Statement::calls` by
+    /// [`Self::emit`].
+    pending_calls: Vec<CallRecord>,
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
@@ -395,6 +450,7 @@ impl<'a> CfgBuilder<'a> {
             loop_stack: Vec::new(),
             label_targets: HashMap::new(),
             exit_block: None,
+            pending_calls: Vec::new(),
             branches: Vec::new(),
             pending_result: None,
         }
@@ -422,7 +478,10 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Append a statement to the current block, if the path is live.
-    fn emit(&mut self, stmt: Statement) {
+    /// Call records gathered while computing the statement's uses
+    /// attach here; on a dead path they are discarded with it.
+    fn emit(&mut self, mut stmt: Statement) {
+        stmt.calls = std::mem::take(&mut self.pending_calls);
         if let Some(c) = self.current {
             self.blocks[c].statements.push(stmt);
         }
@@ -501,14 +560,18 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 expr_uses,
                 defs,
+
+                ..Default::default()
             });
             return;
         }
-        if !uses.is_empty() || !expr_uses.is_empty() {
+        if !uses.is_empty() || !expr_uses.is_empty() || !self.pending_calls.is_empty() {
             self.emit(Statement {
                 uses,
                 expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
         }
         if self.current.is_none() {
@@ -643,6 +706,8 @@ impl<'a> CfgBuilder<'a> {
                     defs: vec![d],
 
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 });
             }
             return;
@@ -669,6 +734,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: vec![d],
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }
@@ -894,6 +961,8 @@ impl<'a> CfgBuilder<'a> {
                     defs,
 
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 });
             }
             return;
@@ -975,6 +1044,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: cond_uses,
                 expr_uses: cond_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             // A `?` in the condition early-returns: the then/else
             // edges leave the success continuation.
@@ -1021,6 +1092,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
         if let Some(cons) = node.child_by_field_name("consequence") {
@@ -1046,6 +1119,8 @@ impl<'a> CfgBuilder<'a> {
                             uses,
                             expr_uses,
                             defs: vec![],
+
+                            ..Default::default()
                         });
                     }
                 }
@@ -1090,6 +1165,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: cond_uses,
                 expr_uses: cond_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             // A `?` in the condition early-returns: body/exit edges
             // leave the success continuation. `continue` still
@@ -1131,6 +1208,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
         let ctx = LoopCtx {
@@ -1214,6 +1293,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: iter_uses,
                 expr_uses: iter_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             if iter.is_some_and(contains_try) {
                 self.try_split()
@@ -1236,6 +1317,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: pat_defs,
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
         let ctx = LoopCtx {
@@ -1280,6 +1363,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: scrut_uses,
                 expr_uses: scrut_expr_uses,
                 defs: vec![],
+
+                ..Default::default()
             });
             // A `?` in the scrutinee early-returns: arm edges leave
             // the success continuation.
@@ -1412,7 +1497,19 @@ impl<'a> CfgBuilder<'a> {
     /// shared exit block while the success continuation dies with the
     /// return.
     fn gen_return(&mut self, node: Node) {
-        if let Some(op) = first_named_child(node).and_then(value_expr) {
+        let operand = first_named_child(node);
+        // Record the return marker before lowering the operand: the
+        // operand contributes uses only, so its expression evaluates
+        // against the pre-operand environment.
+        let rv = ReturnValue {
+            expr: operand.and_then(|o| expr_summary(o, self.source)),
+            pos: pos_of(&node),
+        };
+        self.emit(Statement {
+            returns: vec![rv],
+            ..Default::default()
+        });
+        if let Some(op) = operand.and_then(value_expr) {
             self.gen_expr(op);
         } else {
             let uses = self.uses_of(node);
@@ -1549,9 +1646,10 @@ impl<'a> CfgBuilder<'a> {
         out
     }
 
-    fn uses_of(&self, node: Node) -> Vec<VariableUse> {
+    fn uses_of(&mut self, node: Node) -> Vec<VariableUse> {
         let mut out = Vec::new();
         collect_uses(node, self.source, &mut out);
+        collect_calls(node, self.source, &mut self.pending_calls);
         out
     }
 
@@ -2289,6 +2387,92 @@ fn def_to_expr(d: DefValue) -> Expr {
         DefValue::Var(v) => Expr::Var(v),
         DefValue::Expr(e) => e,
     }
+}
+
+/// Summarize an expression node into an [`Expr`] tree for call
+/// arguments, receivers, and return operands — the same syntactic
+/// subset [`rhs_value`] handles for definition right-hand sides.
+fn expr_summary(node: Node, source: &str) -> Option<Expr> {
+    rhs_value(node, source).map(def_to_expr)
+}
+
+/// Collect [`CallRecord`]s from an expression subtree: every
+/// `call_expression` node contributes one record, and the walk
+/// descends into it so nested calls (arguments, receivers) are
+/// recorded separately.
+fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
+    if node.kind() == "call_expression" {
+        if let Some(rec) = call_record(node, source) {
+            out.push(rec);
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_calls(child, source, out);
+    }
+}
+
+/// Build a [`CallRecord`] for a `call_expression` node. `x.f(...)`
+/// (a `field_expression` callee) is a method call whose receiver is
+/// summarized separately; every other callee form is a path call.
+/// Arguments keep positional alignment: unsummarizable arguments
+/// record `None`.
+fn call_record(node: Node, source: &str) -> Option<CallRecord> {
+    let func = node.child_by_field_name("function")?;
+    let method = func.kind() == "field_expression";
+    let receiver = if method {
+        func.child_by_field_name("value")
+            .or_else(|| func.named_children(&mut func.walk()).next())
+            .and_then(|v| expr_summary(v, source))
+    } else {
+        None
+    };
+    let mut args = Vec::new();
+    if let Some(arguments) = node.child_by_field_name("arguments") {
+        let mut cursor = arguments.walk();
+        for arg in arguments.named_children(&mut cursor) {
+            args.push(expr_summary(arg, source));
+        }
+    }
+    Some(CallRecord {
+        callee: node_text(&func, source).to_string(),
+        method,
+        receiver,
+        args,
+        pos: pos_of(&node),
+    })
+}
+
+/// Whether a block's last named child is a statement/item rather
+/// than a tail expression — used to find implicit return values.
+fn is_tail_statement(kind: &str) -> bool {
+    matches!(
+        kind,
+        "let_declaration"
+            | "expression_statement"
+            | "return_expression"
+            | "break_expression"
+            | "continue_expression"
+    ) || is_item_or_comment(kind)
+}
+
+/// Record a block body's tail expression as a [`ReturnValue`] marker
+/// statement on the live fallthrough path, so summaries evaluate it
+/// against the final environment.
+fn record_tail_return(b: &mut CfgBuilder, body: Node, source: &str) {
+    let tail = body
+        .named_children(&mut body.walk())
+        .last()
+        .filter(|c| !is_tail_statement(c.kind()));
+    let Some(tail) = tail else { return };
+    let rv = ReturnValue {
+        expr: expr_summary(tail, source),
+        pos: pos_of(&tail),
+    };
+    b.emit(Statement {
+        returns: vec![rv],
+        ..Default::default()
+    });
 }
 
 /// Parse a Rust `integer_literal` as `i64`: decimal/`0x`/`0b`/`0o`

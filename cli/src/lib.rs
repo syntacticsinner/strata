@@ -10,3 +10,4 @@ pub mod corpus;
 pub mod diff;
 pub mod entities;
 pub mod facts;
+pub mod summaries;

@@ -235,6 +235,7 @@ pub(crate) fn build_function_inner(
         entry,
         blocks: b.blocks,
         branches: b.branches,
+        ..Default::default()
     }
 }
 
@@ -629,6 +630,8 @@ impl<'a> CfgBuilder<'a> {
                         uses: pre,
                         defs: Vec::new(),
                         expr_uses: left_place_exprs,
+
+                        ..Default::default()
                     });
                 }
                 // A plain `x = <structured>` binds `x` per value leaf
@@ -653,6 +656,8 @@ impl<'a> CfgBuilder<'a> {
                         defs: t_defs,
 
                         expr_uses: Vec::new(),
+
+                        ..Default::default()
                     });
                 }
                 return;
@@ -684,6 +689,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             defs,
             expr_uses,
+
+            ..Default::default()
         });
     }
 
@@ -700,6 +707,8 @@ impl<'a> CfgBuilder<'a> {
                 uses,
                 defs,
                 expr_uses,
+
+                ..Default::default()
             });
         }
     }
@@ -787,6 +796,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: vec![d],
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }
@@ -804,6 +815,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             expr_uses,
             defs,
+
+            ..Default::default()
         });
     }
 
@@ -1059,6 +1072,8 @@ impl<'a> CfgBuilder<'a> {
                     uses: Vec::new(),
                     defs,
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 });
             }
         }
@@ -1361,6 +1376,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: size_uses,
                 defs: vec![],
                 expr_uses: size_expr_uses,
+
+                ..Default::default()
             });
         }
 
@@ -1387,6 +1404,8 @@ impl<'a> CfgBuilder<'a> {
                             defs: vec![def],
 
                             expr_uses: Vec::new(),
+
+                            ..Default::default()
                         });
                     }
                     return;
@@ -1413,6 +1432,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             defs,
             expr_uses,
+
+            ..Default::default()
         });
     }
 
@@ -1448,6 +1469,8 @@ impl<'a> CfgBuilder<'a> {
             uses,
             defs,
             expr_uses,
+
+            ..Default::default()
         });
     }
 
@@ -1471,6 +1494,8 @@ impl<'a> CfgBuilder<'a> {
                 uses: Vec::new(),
                 defs,
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }
@@ -1502,6 +1527,8 @@ impl<'a> CfgBuilder<'a> {
                 defs: vec![def],
 
                 expr_uses: Vec::new(),
+
+                ..Default::default()
             });
         }
     }

@@ -287,10 +287,14 @@ mod tests {
                     }],
 
                     expr_uses: Vec::new(),
+
+                    ..Default::default()
                 }],
                 successors: vec![],
             }],
             branches: Vec::new(),
+
+            ..Default::default()
         }
     }
 

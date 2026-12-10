@@ -42,7 +42,7 @@ use strata_frontends::ts::cfg::{
 };
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
-use strata_cli::{calls, concepts, corpus, diff, entities, facts};
+use strata_cli::{calls, concepts, corpus, diff, entities, facts, summaries};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -117,6 +117,8 @@ fn usage() -> ! {
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
     eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
     eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
+    eprintln!("  summaries <lib.rs|main.rs> [--json]");
+    eprintln!("                           compute interprocedural parameter/return constant summaries (2D/D4; Rust only)");
     eprintln!("  version                  print the version");
     std::process::exit(2);
 }
@@ -3742,6 +3744,24 @@ fn main() -> ExitCode {
                 }
                 _ => usage(),
             }
+        }
+        Some("summaries") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let path = Path::new(&path);
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                eprintln!("error: summaries supports .rs crate roots only");
+                return ExitCode::FAILURE;
+            }
+            summaries::run(path, json)
         }
         Some("corpus") => {
             let mut positional = Vec::new();
