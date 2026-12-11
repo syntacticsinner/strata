@@ -707,8 +707,7 @@ Research identifies candidate corpus tiers. The manifest format is
 implemented (2026-12-10): `core::corpus` parses versioned TOML manifests,
 `strata corpus <manifest> [--json] [--strict]` validates and lists entries,
 and `corpus/manifest.toml` pins the eight pilot projects (the original
-six plus fmt for C++ and axios for JavaScript, completing
-one-project-per-frontend-family coverage) plus disabled
+six plus fmt for C++, axios for JavaScript, and gson for Java) plus disabled
 candidates ([`../decisions/corpus-manifest.md`](../decisions/corpus-manifest.md)).
 The runner exists (2026-12-10): `strata corpus run` checks out pinned
 revisions, applies entry `subdir`/`exclusions`, and records baseline
@@ -742,8 +741,8 @@ Start with 5–10 projects, not flagship Linux/Firefox yet:
 - VS Code or a smaller TypeScript app once TS frontend exists
 - CPython/Django subset for Python (pytest pilot landed)
 - Proton WebClients only after TS/package support is meaningful
-- fmt (C++) and axios (JavaScript) landed 2026-12-11, completing
-  one-project-per-full-frontend-family pilot coverage
+- fmt (C++), axios (JavaScript), and gson (Java — call-graph metrics
+  only; no CFG/dataflow lowering yet) landed 2026-12-11
 
 #### H3. Metrics
 

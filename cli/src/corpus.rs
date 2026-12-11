@@ -575,7 +575,7 @@ fn collect_callgraph(files: &[scan::FileEntry]) -> CallgraphMetrics {
 /// entry-point filenames and spreading across directories so distinct
 /// packages/crates are covered. Seed caps differ by loader scope:
 /// Go projects resolve to the whole module from any seed (few seeds
-/// needed), while Python/C/JS/TS loaders cover the seed's directory
+/// needed), while Python/C/JS/TS/Java loaders cover the seed's directory
 /// subtree and Rust follows `mod` declarations from crate roots.
 pub(crate) fn callgraph_seeds(files: &[scan::FileEntry]) -> Vec<PathBuf> {
     const MAX_SEEDS: usize = 8;
@@ -603,7 +603,8 @@ pub(crate) fn callgraph_seeds(files: &[scan::FileEntry]) -> Vec<PathBuf> {
             | Language::C
             | Language::Cpp
             | Language::JavaScript
-            | Language::TypeScript => {
+            | Language::TypeScript
+            | Language::Java => {
                 by_lang
                     .entry(f.language.name().to_string())
                     .or_default()
@@ -695,7 +696,7 @@ fn try_add_seed<'a>(
             return;
         }
         covered_roots.push(root);
-    } else if matches!(lang, "Python" | "JavaScript" | "TypeScript") {
+    } else if matches!(lang, "Python" | "JavaScript" | "TypeScript" | "Java") {
         // Recursive dir loaders: a seed's project covers its whole
         // subtree, so skip dirs inside an already-covered dir.
         let rel = dir_key(&dir);
@@ -863,6 +864,38 @@ mod tests {
         assert!(m.files_total > 0);
         assert!(m.symbols > 0);
         assert_eq!(m.files_parsed, m.files_total);
+    }
+
+    #[test]
+    fn run_measures_java_callgraph_seeds() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/java-sample")
+            .canonicalize()
+            .unwrap();
+        let manifest_path =
+            std::env::temp_dir().join(format!("strata-corpus-java-{}.toml", std::process::id()));
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"java-sample\"\npath = \"{}\"\nlanguages = [\"java\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                with_callgraph: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+
+        let m = report.entries[0].metrics.as_ref().unwrap();
+        let cg = m.callgraph.as_ref().expect("callgraph metrics");
+        assert!(cg.seeds > 0, "expected Java call-graph seeds");
+        assert!(cg.edges > 0, "expected Java call edges");
     }
 
     #[test]

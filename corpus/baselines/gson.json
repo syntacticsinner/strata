@@ -1,0 +1,54 @@
+{
+  "project": "gson",
+  "revision": "686fad782d969d8f15c7581a5435a208b810caa7",
+  "recorded_at": "2026-12-11T13:58:39.207456234Z",
+  "metrics": {
+    "root": ".",
+    "files_total": 158,
+    "files_by_language": {
+      "Java": 118,
+      "Markdown": 15,
+      "Unknown": 17,
+      "YAML": 8
+    },
+    "generated_files": 0,
+    "files_parsed": 118,
+    "parse_errors": 0,
+    "files_with_parse_errors": 0,
+    "scan_warnings": 0,
+    "symbols": 2650,
+    "imports": 856,
+    "call_sites": 3359,
+    "callgraph": {
+      "seeds": 8,
+      "seeds_ok": 8,
+      "functions": 840,
+      "edges": 3359,
+      "resolved_edges": 1030,
+      "unresolved_edges": 2329
+    },
+    "dataflow": {
+      "graphs": 0,
+      "facts_by_analysis": {},
+      "facts_total": 0
+    },
+    "stages_ms": {
+      "callgraph": 1013,
+      "dataflow": 0,
+      "entities": 1133,
+      "scan": 93
+    },
+    "runtime_ms": 2241,
+    "memory_bytes": 32780288
+  },
+  "baseline": {
+    "files": 158,
+    "symbols": 2650,
+    "call_edges": 3359,
+    "resolved_call_edges": 1030,
+    "facts": 0,
+    "runtime_ms": 2241,
+    "memory_bytes": 32780288,
+    "recorded_at": "2026-12-11T13:58:39.207456234Z"
+  }
+}

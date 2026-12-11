@@ -124,6 +124,20 @@ known_limitations = [
     "promise chains and dynamic require under-resolved",
 ]
 
+[[entries]]
+project = "gson"
+repo = "https://github.com/google/gson"
+revision = "686fad782d969d8f15c7581a5435a208b810caa7"  # gson-parent-2.13.2
+license = "Apache-2.0"
+languages = ["java"]
+build_systems = ["maven"]
+exclusions = ["**/src/test/**", "proto/"]
+expected_capabilities = ["entities", "callgraph.java"]
+known_limitations = [
+    "no CFG/dataflow lowering for Java yet — dataflow metrics are zero",
+    "implicit default constructors and unresolved receiver types stay unresolved",
+]
+
 # --- Candidates: declared for screening, not part of pilot runs ---
 
 [[entries]]
