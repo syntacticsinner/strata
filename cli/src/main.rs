@@ -4030,6 +4030,7 @@ fn main() -> ExitCode {
                                     "call_sites": summary.call_sites,
                                     "classifications": summary.classifications,
                                     "language_versions": summary.language_versions,
+                                    "language_capabilities": summary.language_capabilities,
                                     "dependency_versions": summary.dependency_versions,
                                     "call_graphs": summary.call_graphs,
                                     "call_edges": summary.call_edges,
@@ -4056,6 +4057,10 @@ fn main() -> ExitCode {
                                 println!("  call sites:    {}", summary.call_sites);
                                 println!("  classifications: {}", summary.classifications);
                                 println!("  language versions: {}", summary.language_versions);
+                                println!(
+                                    "  language capabilities: {}",
+                                    summary.language_capabilities
+                                );
                                 println!("  dependency versions: {}", summary.dependency_versions);
                                 if with_callgraph {
                                     println!(

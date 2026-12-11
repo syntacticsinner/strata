@@ -18,7 +18,7 @@ use strata_core::config::ProjectConfig;
 use strata_core::deps;
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
 use strata_core::variant::Variant;
-use strata_core::versions;
+use strata_core::{capabilities, versions};
 
 use crate::{concepts, entities};
 
@@ -39,6 +39,9 @@ pub struct AnalyzeSummary {
     pub classifications: usize,
     /// `language_version` facts stored.
     pub language_versions: usize,
+    /// `language_capability` facts stored (KB verdicts per gated
+    /// feature per detected declaration).
+    pub language_capabilities: usize,
     /// `dependency_version` facts stored.
     pub dependency_versions: usize,
     /// Call-graph seeds successfully built (`--with-callgraph`).
@@ -137,8 +140,8 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
 
     // Language/tool version declarations.
     let found_versions = versions::detect_versions(root)?;
-    store_versions(store, root, &found_versions, &variant, config)?;
     summary.language_versions = found_versions.len();
+    summary.language_capabilities = store_versions(store, root, &found_versions, &variant, config)?;
 
     // Dependency versions from lockfiles/requirements files.
     let found_deps = deps::detect_dependencies(root)?;
@@ -260,11 +263,12 @@ fn store_versions(
     found: &[versions::LanguageVersion],
     variant: &Variant,
     config: Option<&ProjectConfig>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let scope = root.display().to_string();
     store
         .delete_for_source_and_variant("version-detection", &scope, variant)
         .map_err(io::Error::other)?;
+    let mut capabilities_stored = 0usize;
     for v in found {
         let mut assumptions = vec![format!("declared in repository {scope}")];
         if let Some(c) = config {
@@ -288,7 +292,33 @@ fn store_versions(
             .insert_with_variant(&fact, variant)
             .map_err(io::Error::other)?;
     }
-    Ok(())
+    // Capability verdicts for every KB feature under each detected
+    // declaration (audit F3) — same producer/scope/variant so the
+    // scoped delete above covers both families on rerun.
+    for v in found {
+        for f in capabilities::for_language(&v.name) {
+            let fact = Fact::LanguageCapability {
+                language: v.name.clone(),
+                feature: f.feature.to_string(),
+                since: f.since.to_string(),
+                availability: capabilities::evaluate(f, v).as_str().to_string(),
+                source_file: v.source.display().to_string(),
+                provenance: Provenance {
+                    source: v.source.display().to_string(),
+                    producer: "version-detection".to_string(),
+                    configuration: None,
+                    assumptions: vec![format!("declared in repository {scope}")],
+                    certainty: Certainty::Certain,
+                    ..Default::default()
+                },
+            };
+            store
+                .insert_with_variant(&fact, variant)
+                .map_err(io::Error::other)?;
+            capabilities_stored += 1;
+        }
+    }
+    Ok(capabilities_stored)
 }
 
 /// Store `dependency_version` facts, replacing prior facts for this

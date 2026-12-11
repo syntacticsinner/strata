@@ -678,8 +678,8 @@ See [`../research/plugin-and-build-sandboxing.md`](../research/plugin-and-build-
 #### G5. Unified analysis command
 
 `strata analyze <dir>` landed 2026-12-11 (`cli::analyze::run`): it
-composes the repository-scoped passes — entities, versions, deps,
-concepts — into one fact store, and `--with-callgraph`/`--with-dataflow`
+composes the repository-scoped passes — entities, versions (incl.
+`language_capability` KB verdicts), deps, concepts — into one fact store, and `--with-callgraph`/`--with-dataflow`
 opt into the expensive passes: call graphs over corpus-style entry
 seeds (`calls::build_call_graph` + `store_call_edges`) and every
 data-flow analysis over every supported file via the extracted
