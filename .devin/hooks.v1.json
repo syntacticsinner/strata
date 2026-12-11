@@ -1,0 +1,25 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^(exec|write_to_process)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 .devin/hooks/block_destructive.py",
+          "timeout": 10
+        }
+      ]
+    }
+  ],
+  "SessionStart": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 .devin/hooks/session_context.py",
+          "timeout": 10
+        }
+      ]
+    }
+  ]
+}

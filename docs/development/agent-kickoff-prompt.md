@@ -24,6 +24,11 @@ selecting follow-on tasks for as long as your context allows.
    `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, and
    `docs/risks-and-unknowns.md`.
 2. Check `.devin/skills/` for a skill matching your task and invoke it if present.
+   Note that `.devin/` also provides enforced guardrails: `hooks.v1.json` blocks
+   destructive shell commands (force-push, `git reset --hard`, `rm -rf` outside
+   `target/`+`/tmp`, `sudo`) and `config.json` pre-approves read-only/verification
+   commands — do not work around blocked commands; if one is genuinely needed,
+   stop and record it as a blocker instead.
 3. Select work from the roadmap's Status annotations: Phase 1 is complete, so
    start with the earliest incomplete Phase 2 item. For "Started" items, continue
    the unfinished increment rather than restarting the item. Once an item (or
@@ -131,4 +136,4 @@ Created 2026-12-06 from the project's documentation structure and agent-workflow
 
 ## Last updated
 
-2026-12-10
+2026-12-11

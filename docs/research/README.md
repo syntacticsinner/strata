@@ -57,6 +57,7 @@ See [`../development/research-protocol.md`](../development/research-protocol.md)
 | Automated Refactoring and Change Planning | How should Strata support codemods/refactoring without becoming an unsafe universal rewriting engine? | 2026-12-08 | [`evidence-first.md`](../decisions/evidence-first.md), [`no-universal-ir.md`](../decisions/no-universal-ir.md), [`canonical-semantic-model.md`](../decisions/canonical-semantic-model.md), [`variant-dimension.md`](../decisions/variant-dimension.md), [`plugin-runtime.md`](../decisions/plugin-runtime.md) |
 | Temporal Knowledge Graphs and Longitudinal Software Intelligence | How should Strata model time, history, and longitudinal software intelligence without conflating source revisions, fact validity, inference time, and inferred entity continuity? | 2026-12-08 | [`evidence-first.md`](../decisions/evidence-first.md), [`no-universal-ir.md`](../decisions/no-universal-ir.md), [`canonical-semantic-model.md`](../decisions/canonical-semantic-model.md), [`variant-dimension.md`](../decisions/variant-dimension.md) |
 | Ecosystem, Dependency, and Supply-Chain Modeling | How should Strata model packages, dependencies, lockfiles, advisories, licenses, provenance, and supply-chain evidence without becoming a vulnerability scanner or SBOM tool? | 2026-12-08 | [`evidence-first.md`](../decisions/evidence-first.md), [`no-universal-ir.md`](../decisions/no-universal-ir.md), [`canonical-semantic-model.md`](../decisions/canonical-semantic-model.md), [`variant-dimension.md`](../decisions/variant-dimension.md) |
+| Supporting AI Agents That Develop Strata | What mechanisms (skills, hooks, permissions, subagents, env setup, MCP) should support AI coding agents working on the Strata repo itself, beyond the docs already in place? | 2026-12-11 | [`evidence-first.md`](../decisions/evidence-first.md), [`plugin-runtime.md`](../decisions/plugin-runtime.md) |
 
 ## Creating a research note
 
@@ -104,8 +105,8 @@ Keep these distinct. Research notes go here. Project observations go in document
 
 ## Evidence basis
 
-Research notes cover git/GitHub integration, the programming language landscape, prior art, corpus projects, configuration files, code-intelligence interchange schemas, frontend/search substrate options, editor/LSP integration, plugin/build sandboxing, compiler-backed semantic extraction, historical entity identity, agent-facing semantic interfaces, automated refactoring/change planning, temporal knowledge graphs/longitudinal software intelligence, and ecosystem/dependency/supply-chain modeling. They record external evidence and planning implications; current implementation state is tracked in [`../project-status.md`](../project-status.md).
+Research notes cover git/GitHub integration, the programming language landscape, prior art, corpus projects, configuration files, code-intelligence interchange schemas, frontend/search substrate options, editor/LSP integration, plugin/build sandboxing, compiler-backed semantic extraction, historical entity identity, agent-facing semantic interfaces, automated refactoring/change planning, temporal knowledge graphs/longitudinal software intelligence, ecosystem/dependency/supply-chain modeling, and support for AI agents developing the repo itself. They record external evidence and planning implications; current implementation state is tracked in [`../project-status.md`](../project-status.md).
 
 ## Last updated
 
-2026-12-08
+2026-12-11

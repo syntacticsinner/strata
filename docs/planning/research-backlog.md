@@ -155,6 +155,7 @@ The eight dreaming reports surfaced questions that are not yet roadmap commitmen
 | [`../research/automated-refactoring-and-change-planning.md`](../research/automated-refactoring-and-change-planning.md) | How should Strata support codemods/refactoring without becoming an unsafe universal rewriting engine? | Partially answered |
 | [`../research/temporal-knowledge-graphs-and-longitudinal-software-intelligence.md`](../research/temporal-knowledge-graphs-and-longitudinal-software-intelligence.md) | How should Strata model time, history, and longitudinal software intelligence? | Partially answered |
 | [`../research/ecosystem-dependency-and-supply-chain-modeling.md`](../research/ecosystem-dependency-and-supply-chain-modeling.md) | How should Strata model packages, dependencies, advisories, licenses, provenance, and supply-chain evidence? | Partially answered |
+| [`../research/agent-development-support.md`](../research/agent-development-support.md) | What mechanisms should support AI agents developing the Strata repo itself (skills, hooks, permissions, subagents, env setup)? | Answered — first batch implemented 2026-12-11 (`.devin/` skills/hooks/config/agents + `environment.yaml`); deferred items tracked in the note's Project consequence |
 
 ## Research sequencing rules
 
@@ -176,4 +177,4 @@ The eight dreaming reports surfaced questions that are not yet roadmap commitmen
 
 ## Last updated
 
-2026-12-10
+2026-12-11

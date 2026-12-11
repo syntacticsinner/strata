@@ -34,3 +34,10 @@ dist/
 # Temporary
 *.tmp
 *.temp
+
+# Strata analysis output (strata analyze default store)
+/.strata/
+
+# Devin CLI local overrides (personal, never committed)
+/.devin/config.local.json
+/.devin/mcp_config.local.json
