@@ -604,14 +604,15 @@ Implemented:
   (`normalize_format_args` in `cli/src/main.rs`; `--json` retained)
 - `PluginTrust` levels, `PluginContext`, `SUPPORTED_PAYLOADS` incl.
   `strata-result/1`
+- plugin-fact provenance write path: `plugin run --db <facts.db>` stores
+  `strata-facts/1` output retagged per `plugin-payload-catalog.md` §3
+  (`cli::facts::import_plugin_facts`)
 
 Missing:
 
 - persistent/streaming protocol
 - remaining payload catalog entries (`strata-diagnostics/1`,
   `strata-build-model/1`, deferred `strata-change-plan/1`)
-- plugin-fact provenance write path (contract defined in
-  `plugin-payload-catalog.md`, no producer yet)
 - cursor pagination beyond `strata facts` (keyset cursors landed there; `search`/`reach` orderings not yet cursor-stable)
 - per-command payload normalization inside `strata-result/1` `results`
 - unified analysis command

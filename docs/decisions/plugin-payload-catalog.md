@@ -79,6 +79,13 @@ Facts derived from plugin output must record:
 Plugins must not write canonical facts directly; all plugin output enters
 through declared payloads the host validates and re-tags.
 
+**Implemented 2026-12-11:** `strata plugin run <dir> <command> --db
+<facts.db>` stores a plugin's `strata-facts/1` array output via
+`cli::facts::import_plugin_facts`, which applies exactly this retagging
+(producer `plugin:<name>`, manifest `producer_version`,
+`source_kind: plugin`, certainty reset to `possible`, `trust:<level>`
+assumption appended).
+
 ### 4. Request context (already implemented, restated as contract)
 
 `PluginContext` fields are the stable context surface: `project_root`,
@@ -170,7 +177,8 @@ commit to any runtime; sandboxing remains gated by M7.
 Based on inspection of `core/src/plugin.rs` (manifest, trust enum, context,
 payload advertisement, schema validation) and the plugin examples on
 2026-12-09. The catalog table proposes payloads beyond the three advertised
-today; nothing here is implemented beyond what is marked.
+today; the §3 plugin-fact provenance write path is implemented
+(`plugin run --db` + `cli::facts::import_plugin_facts`, 2026-12-11).
 
 ## Last updated
 

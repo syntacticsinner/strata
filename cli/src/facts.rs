@@ -51,6 +51,39 @@ pub fn import_json(store: &FactStore, text: &str) -> Result<usize, String> {
     store.import_facts(&facts).map_err(|e| e.to_string())
 }
 
+/// Import plugin-produced facts (`strata-facts/1` export rows) into
+/// `store`, re-tagging provenance per the plugin-fact contract
+/// (`plugin-payload-catalog.md` §3): producer becomes
+/// `plugin:<name>`, `producer_version` records the manifest version,
+/// `source_kind` is `Plugin`, certainty is reset to `Possible` at the
+/// trust boundary, and a `trust:<level>` assumption records the trust
+/// level at production time.
+pub fn import_plugin_facts(
+    store: &FactStore,
+    plugin_name: &str,
+    plugin_version: &str,
+    trust_level: &str,
+    output: &serde_json::Value,
+) -> Result<usize, String> {
+    let arr = output
+        .as_array()
+        .ok_or_else(|| "plugin output is not a JSON array of facts (strata-facts/1)".to_string())?;
+    let mut facts = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        let mut fact = json_to_exported(v).map_err(|e| format!("fact {i}: {e}"))?;
+        fact.provenance.producer = format!("plugin:{plugin_name}");
+        fact.provenance.producer_version = Some(plugin_version.to_string());
+        fact.provenance.source_kind = Some(SourceKind::Plugin);
+        fact.provenance.certainty = Certainty::Possible;
+        let trust_tag = format!("trust:{trust_level}");
+        if !fact.provenance.assumptions.contains(&trust_tag) {
+            fact.provenance.assumptions.push(trust_tag);
+        }
+        facts.push(fact);
+    }
+    store.import_facts(&facts).map_err(|e| e.to_string())
+}
+
 fn json_to_exported(value: &serde_json::Value) -> Result<ExportedFact, String> {
     let str_field = |key: &str| -> Result<String, String> {
         value[key]
@@ -190,5 +223,45 @@ mod tests {
     fn export_empty_store_is_empty_array() {
         let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
         assert_eq!(export_json(&store).unwrap(), "[]");
+    }
+
+    #[test]
+    fn plugin_facts_are_retagged_with_plugin_provenance() {
+        let src = populated_store();
+        let json = export_json(&src).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let dst = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        let n = import_plugin_facts(&dst, "my-plugin", "1.2.3", "trusted-local", &output).unwrap();
+        assert_eq!(n, 2);
+
+        let rows = dst.query_exported(&Default::default()).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.provenance.producer, "plugin:my-plugin");
+            assert_eq!(row.provenance.producer_version.as_deref(), Some("1.2.3"));
+            assert_eq!(row.provenance.source_kind, Some(SourceKind::Plugin));
+            assert_eq!(row.provenance.certainty, Certainty::Possible);
+            assert!(row
+                .provenance
+                .assumptions
+                .iter()
+                .any(|a| a == "trust:trusted-local"));
+        }
+        // Plugin-declared producer/certainty are overwritten, not trusted.
+        assert!(rows.iter().all(|r| r.provenance.producer != "build-parser"));
+    }
+
+    #[test]
+    fn plugin_facts_reject_non_array_output() {
+        let store = FactStore::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(import_plugin_facts(
+            &store,
+            "p",
+            "1",
+            "trusted-local",
+            &serde_json::json!({"pong": true})
+        )
+        .is_err());
     }
 }
