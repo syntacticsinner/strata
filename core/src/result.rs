@@ -96,7 +96,8 @@ pub struct PageInfo {
     pub returned: usize,
     /// Whether more items may exist beyond `returned`.
     pub truncated: bool,
-    /// Opaque cursor for fetching the next page (not yet implemented).
+    /// Opaque cursor for fetching the next page (keyset id on
+    /// `strata facts`; other commands leave it unset for now).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }

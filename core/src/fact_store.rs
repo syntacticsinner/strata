@@ -655,6 +655,9 @@ pub struct FactQuery {
     pub source_prefix: Option<String>,
     /// Maximum number of rows returned (insertion order).
     pub limit: Option<usize>,
+    /// Keyset cursor (roadmap 2G): only rows with `id > after_id`.
+    /// `None` starts from the beginning.
+    pub after_id: Option<i64>,
 }
 
 /// A fact row exported for portability (roadmap 2.6).
@@ -1734,19 +1737,13 @@ impl FactStore {
         Ok(rows)
     }
 
-    /// Structured fact query (roadmap 2E): returns stored rows as
-    /// [`ExportedFact`]s matching every filter in `query`, in insertion
-    /// order, capped by `query.limit`.
-    ///
-    /// Unlike [`FactStore::query_by_type`], this works for fact types
-    /// this build cannot deserialize and can filter on producer,
-    /// function, source scope, and variant without loading every row.
-    /// Variant matching mirrors [`FactStore::query_by_type_for_variant`]:
-    /// untagged (pre-variant) rows match only the agnostic variant.
-    pub fn query_exported(&self, query: &FactQuery) -> SqliteResult<Vec<ExportedFact>> {
+    /// Build the `facts` query for [`FactQuery`]: SELECT includes the
+    /// row `id` (column 13) so callers can derive keyset cursors.
+    fn exported_sql(query: &FactQuery) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
         let mut sql = String::from(
             "SELECT fact_type, data, source, producer, configuration, assumptions, variant,
-                    certainty, producer_version, revision, source_kind, derived_from, schema_version
+                    certainty, producer_version, revision, source_kind, derived_from, schema_version,
+                    id
              FROM facts WHERE 1 = 1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -1798,11 +1795,44 @@ impl FactStore {
             params.push(Box::new(source));
             params.push(Box::new(pattern));
         }
+        if let Some(after) = query.after_id {
+            sql.push_str(" AND id > ?");
+            params.push(Box::new(after));
+        }
         sql.push_str(" ORDER BY id");
         if let Some(limit) = query.limit {
             sql.push_str(" LIMIT ?");
             params.push(Box::new(limit as i64));
         }
+        (sql, params)
+    }
+
+    /// Map a `facts` row (as selected by [`Self::exported_sql`], with
+    /// `id` in column 13) to an [`ExportedFact`].
+    fn exported_from_row(row: &rusqlite::Row<'_>) -> SqliteResult<ExportedFact> {
+        let derived_from: Option<String> = row.get(11)?;
+        Ok(ExportedFact {
+            fact_type: row.get(0)?,
+            data: row.get(1)?,
+            variant: row.get(6)?,
+            schema_version: row.get(12)?,
+            provenance: Provenance::from_columns(
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                &row.get::<_, String>(5)?,
+                row.get(10)?,
+                row.get(9)?,
+                row.get(7)?,
+                row.get(8)?,
+                derived_from.as_deref(),
+            ),
+        })
+    }
+
+    /// Run an [`exported_sql`] query, returning each fact with its row id.
+    fn query_exported_rows(&self, query: &FactQuery) -> SqliteResult<Vec<(ExportedFact, i64)>> {
+        let (sql, params) = Self::exported_sql(query);
         let param_refs: Vec<&dyn rusqlite::ToSql> = params
             .iter()
             .map(|p| p.as_ref() as &dyn rusqlite::ToSql)
@@ -1810,27 +1840,41 @@ impl FactStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(param_refs.as_slice(), |row| {
-                let derived_from: Option<String> = row.get(11)?;
-                Ok(ExportedFact {
-                    fact_type: row.get(0)?,
-                    data: row.get(1)?,
-                    variant: row.get(6)?,
-                    schema_version: row.get(12)?,
-                    provenance: Provenance::from_columns(
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        &row.get::<_, String>(5)?,
-                        row.get(10)?,
-                        row.get(9)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                        derived_from.as_deref(),
-                    ),
-                })
+                Ok((Self::exported_from_row(row)?, row.get::<_, i64>(13)?))
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Structured fact query (roadmap 2E): returns stored rows as
+    /// [`ExportedFact`]s matching every filter in `query`, in insertion
+    /// order, capped by `query.limit`.
+    ///
+    /// Unlike [`FactStore::query_by_type`], this works for fact types
+    /// this build cannot deserialize and can filter on producer,
+    /// function, source scope, and variant without loading every row.
+    /// Variant matching mirrors [`FactStore::query_by_type_for_variant`]:
+    /// untagged (pre-variant) rows match only the agnostic variant.
+    pub fn query_exported(&self, query: &FactQuery) -> SqliteResult<Vec<ExportedFact>> {
+        Ok(self
+            .query_exported_rows(query)?
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect())
+    }
+
+    /// Query a page of exported facts plus the keyset cursor for the
+    /// next page: the last row's insertion id when the page came back
+    /// full (`returned == limit`), else `None`. Pass the cursor back as
+    /// [`FactQuery::after_id`] (decimal string via `strata facts
+    /// --cursor`) to fetch the following page (roadmap 2G).
+    pub fn query_page(&self, query: &FactQuery) -> SqliteResult<(Vec<ExportedFact>, Option<i64>)> {
+        let rows = self.query_exported_rows(query)?;
+        let cursor = match (query.limit, rows.len()) {
+            (Some(limit), n) if n == limit && n > 0 => rows.last().map(|(_, id)| *id),
+            _ => None,
+        };
+        Ok((rows.into_iter().map(|(f, _)| f).collect(), cursor))
     }
 
     /// Export every stored fact, ordered by insertion id.
@@ -5328,6 +5372,57 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].provenance.source, "src/a.rs");
         assert_eq!(rows[1].provenance.source, "src/b.py");
+    }
+
+    #[test]
+    fn query_page_returns_keyset_cursor() {
+        let store = temp_store();
+        for name in ["a", "b", "c"] {
+            store
+                .insert(&Fact::File {
+                    path: format!("src/{name}.rs"),
+                    language: "Rust".to_string(),
+                    provenance: Provenance {
+                        source: format!("src/{name}.rs"),
+                        producer: "scan".to_string(),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+        }
+
+        // Full page yields a cursor; following it returns the rest.
+        let (page1, cursor1) = store
+            .query_page(&FactQuery {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        let cursor1 = cursor1.expect("full page emits a cursor");
+        assert_eq!(page1[0].provenance.source, "src/a.rs");
+        assert_eq!(page1[1].provenance.source, "src/b.rs");
+
+        let (page2, cursor2) = store
+            .query_page(&FactQuery {
+                limit: Some(2),
+                after_id: Some(cursor1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].provenance.source, "src/c.rs");
+        assert!(cursor2.is_none(), "partial page has no cursor");
+
+        // after_id also composes with other filters via query_exported.
+        let rows = store
+            .query_exported(&FactQuery {
+                after_id: Some(cursor1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provenance.source, "src/c.rs");
     }
 
     #[test]

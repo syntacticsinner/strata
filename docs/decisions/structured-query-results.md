@@ -1,6 +1,6 @@
 # Decision: Structured query/result envelope for CLI, plugins, LSP, and UI
 
-**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output, `strata-error/1` structured errors implemented for `--json` command failures, the `--format json|text` alias, and populated `snapshot.revision`/`config_fingerprint` implemented (2026-12-11); cursor pagination and per-command payload normalization remain deferred (see Consequences).
+**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output, `strata-error/1` structured errors implemented for `--json` command failures, the `--format json|text` alias, populated `snapshot.revision`/`config_fingerprint`, and keyset cursor pagination on `strata facts` implemented (2026-12-11); per-command payload normalization remains deferred (see Consequences).
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -69,8 +69,10 @@ payload verbatim (the same shapes listed below, nested one level down)
 rather than being normalized into per-item arrays up front. Per-command
 payload shapes are versioned separately under the payload catalog
 (`plugin-payload-catalog.md`); normalization to typed item arrays is a
-follow-on once consumers exist. `page.truncated` is conservative
-(`returned >= limit`) until keyset cursors land; `cursor` is always null.
+follow-on once consumers exist. `page.cursor` carries the keyset
+cursor on `strata facts` (`--cursor <id>` continues a `--limit` page;
+the cursor is the last row's insertion id) and is unset elsewhere;
+`page.truncated` remains the conservative `returned >= limit` signal.
 `snapshot.revision` is populated from the enclosing git worktree
 (`core::vcs`, `.git` metadata reads — omitted outside worktrees) and
 `config_fingerprint` carries the hex `ProjectConfig::fingerprint` on
@@ -231,8 +233,12 @@ is populated from the enclosing git worktree via `core::vcs`
 (`.git` metadata reads, no subprocess) and `snapshot.config_fingerprint`
 carries the hex `ProjectConfig::fingerprint` on commands that discovered
 a `strata.toml`.
-Deferred per the table above: cursor pagination and per-command payload
-normalization.
+Implemented 2026-12-11 (same day, continued): keyset cursor
+pagination for `strata facts` — `FactQuery::after_id` +
+`FactStore::query_page` emit the last row id as `page.cursor` on full
+pages; other paginated commands keep `cursor: null` until their orderings
+are cursor-stable.
+Deferred per the table above: per-command payload normalization.
 
 ## Last updated
 
