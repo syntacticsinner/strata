@@ -4340,6 +4340,10 @@ fn main() -> ExitCode {
                                     "language_capabilities": summary.language_capabilities,
                                     "dependency_versions": summary.dependency_versions,
                                     "build_diagnostics": summary.build_diagnostics,
+                                    "build_projects": summary.build_projects,
+                                    "build_targets": summary.build_targets,
+                                    "build_edges": summary.build_edges,
+                                    "build_packages": summary.build_packages,
                                     "call_graphs": summary.call_graphs,
                                     "call_edges": summary.call_edges,
                                     "dataflow_runs": summary.dataflow_runs,
@@ -4371,6 +4375,13 @@ fn main() -> ExitCode {
                                 );
                                 println!("  dependency versions: {}", summary.dependency_versions);
                                 println!("  build diagnostics: {}", summary.build_diagnostics);
+                                println!(
+                                    "  build model facts: {} projects, {} targets, {} edges, {} packages",
+                                    summary.build_projects,
+                                    summary.build_targets,
+                                    summary.build_edges,
+                                    summary.build_packages
+                                );
                                 if with_callgraph {
                                     println!(
                                         "  call graphs: {} ({} edges)",

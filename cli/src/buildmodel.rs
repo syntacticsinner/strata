@@ -39,10 +39,20 @@ pub fn payload(project: &BuildProject) -> Value {
 /// are skipped — the same tolerance `strata build-model` applies to a
 /// single manifest.
 pub fn discover(files: &[FileEntry]) -> Vec<BuildProject> {
+    discover_entries(files)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// Like [`discover`] but keeps each manifest's path alongside its
+/// [`BuildProject`] — fact persistence needs the manifest identity
+/// the project model does not record.
+pub fn discover_entries(files: &[FileEntry]) -> Vec<(std::path::PathBuf, BuildProject)> {
     let mut out = Vec::new();
     for f in files {
         match project::lower_manifest(&f.absolute_path) {
-            Ok(Some(p)) => out.push(p),
+            Ok(Some(p)) => out.push((f.absolute_path.clone(), p)),
             Ok(None) => {}
             Err(e) => eprintln!("warning: {e}"),
         }
@@ -50,11 +60,162 @@ pub fn discover(files: &[FileEntry]) -> Vec<BuildProject> {
     out
 }
 
+/// Stored-fact counts from [`store_projects`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BuildFactCounts {
+    /// `build_project` summary facts stored.
+    pub projects: usize,
+    /// `build_target` facts stored (canonical payloads).
+    pub targets: usize,
+    /// `build_edge` facts stored.
+    pub edges: usize,
+    /// `package_dependency` facts stored.
+    pub packages: usize,
+    /// `diagnostic` facts stored from the same lowerings.
+    pub diagnostics: usize,
+}
+
+impl BuildFactCounts {
+    /// Total facts stored across all families.
+    pub fn total(&self) -> usize {
+        self.projects + self.targets + self.edges + self.packages + self.diagnostics
+    }
+}
+
+/// Persist the canonical [`BuildProject`] fragments of `entries` as
+/// facts (roadmap 2B fact-family persistence): one `build_project`
+/// summary fact per manifest plus `build_target`/`build_edge`/
+/// `package_dependency` facts per lowered element, all under the
+/// `build-model` producer. The scoped delete covers every `build-model`
+/// fact family — including `diagnostic` facts, which are stored here
+/// too so one replace-on-rerun pass keeps the families consistent
+/// (do not call [`store_diagnostics`] separately for the same scope).
+/// Returns per-family counts.
+pub fn store_projects(
+    store: &FactStore,
+    root: &Path,
+    entries: &[(std::path::PathBuf, BuildProject)],
+    variant: &Variant,
+    cfg: Option<&ProjectConfig>,
+) -> io::Result<BuildFactCounts> {
+    let scope = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let scope_str = scope.display().to_string();
+    store
+        .delete_for_source(DIAGNOSTICS_PRODUCER, &scope_str)
+        .map_err(io::Error::other)?;
+    let mut counts = BuildFactCounts::default();
+    for (manifest, p) in entries {
+        let mut assumptions = vec![format!("lowered from build project {}", p.id)];
+        if let Some(c) = cfg {
+            assumptions.push(c.provenance_assumption());
+        }
+        let provenance = || Provenance {
+            source: scope_str.clone(),
+            producer: DIAGNOSTICS_PRODUCER.to_string(),
+            configuration: None,
+            assumptions: assumptions.clone(),
+            certainty: Certainty::Certain,
+            ..Default::default()
+        };
+        let project_id = p.id.clone();
+        store
+            .insert_with_variant(
+                &Fact::BuildProject {
+                    id: p.id.clone(),
+                    kind: p.kind.as_str().to_string(),
+                    manifest: relativize(&scope, &manifest.display().to_string()),
+                    root: relativize(&scope, &p.root.display().to_string()),
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    members: p.members.len(),
+                    targets: p.targets.len(),
+                    edges: p.edges.len(),
+                    packages: p.packages.len(),
+                    commands: p.commands.len(),
+                    variants: p.variants.len(),
+                    diagnostics: p.diagnostics.len(),
+                    provenance: provenance(),
+                },
+                variant,
+            )
+            .map_err(io::Error::other)?;
+        counts.projects += 1;
+        for t in &p.targets {
+            store
+                .insert_with_variant(
+                    &Fact::CanonicalTarget {
+                        project: project_id.clone(),
+                        target: t.clone(),
+                        provenance: provenance(),
+                    },
+                    variant,
+                )
+                .map_err(io::Error::other)?;
+            counts.targets += 1;
+        }
+        for e in &p.edges {
+            store
+                .insert_with_variant(
+                    &Fact::BuildEdge {
+                        project: project_id.clone(),
+                        edge: e.clone(),
+                        provenance: provenance(),
+                    },
+                    variant,
+                )
+                .map_err(io::Error::other)?;
+            counts.edges += 1;
+        }
+        for pkg in &p.packages {
+            store
+                .insert_with_variant(
+                    &Fact::PackageDependency {
+                        project: project_id.clone(),
+                        package: pkg.clone(),
+                        provenance: provenance(),
+                    },
+                    variant,
+                )
+                .map_err(io::Error::other)?;
+            counts.packages += 1;
+        }
+    }
+    for (_, p) in entries {
+        for d in &p.diagnostics {
+            let mut diagnostic = d.clone();
+            diagnostic.file = relativize(&scope, &d.file);
+            let mut assumptions = vec![format!("lowered from build project {}", p.id)];
+            if let Some(c) = cfg {
+                assumptions.push(c.provenance_assumption());
+            }
+            let fact = Fact::Diagnostic {
+                diagnostic,
+                provenance: Provenance {
+                    source: scope_str.clone(),
+                    producer: DIAGNOSTICS_PRODUCER.to_string(),
+                    configuration: None,
+                    assumptions,
+                    certainty: Certainty::Certain,
+                    ..Default::default()
+                },
+            };
+            store
+                .insert_with_variant(&fact, variant)
+                .map_err(io::Error::other)?;
+            counts.diagnostics += 1;
+        }
+    }
+    Ok(counts)
+}
+
 /// Persist every [`BuildProject::diagnostics`] entry across `projects`
 /// as a `diagnostic` fact (roadmap 2B/B5), replacing prior `build-model`
 /// facts for the repository scope. Diagnostic `file` paths are
 /// relativized to `root` when they fall inside it. Returns the number
 /// of facts stored.
+///
+/// Prefer [`store_projects`] for full fact-family persistence; this
+/// standalone entry point remains for diagnostics-only callers.
 pub fn store_diagnostics(
     store: &FactStore,
     root: &Path,
@@ -160,6 +321,67 @@ mod tests {
         assert_eq!(doc["project"]["kind"], "make");
         assert!(doc["project"]["targets"].is_array());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_projects_persists_canonical_facts_and_replaces_on_rerun() {
+        use strata_core::build::project::{CanonicalPackage, EdgeKind, PackageKind, PackageSource};
+        let dir = std::env::temp_dir().join(format!("strata-buildfacts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mk = dir.join("Makefile");
+        fs::write(&mk, "all:\n\t@echo hi\n").unwrap();
+        let model = parse_makefile(&mk).unwrap();
+        let mut proj = lower_makefile(&model);
+        proj.packages.push(CanonicalPackage {
+            name: "serde".to_string(),
+            package: None,
+            kind: PackageKind::Normal,
+            spec: "^1.0".to_string(),
+            spec_kind: "semver".to_string(),
+            source: PackageSource::Registry,
+            resolved_version: None,
+            purl: Some("pkg:cargo/serde".to_string()),
+        });
+        proj.edges.push(strata_core::build::project::BuildEdge {
+            kind: EdgeKind::DependsOn,
+            from: proj.targets[0].id.clone(),
+            to: "build-target:x:phony:all".to_string(),
+            conditions: None,
+        });
+        let entries = vec![(mk.clone(), proj)];
+        let store = FactStore::open(Path::new(":memory:")).unwrap();
+        let variant = Variant::agnostic();
+        for _ in 0..2 {
+            let counts = store_projects(&store, &dir, &entries, &variant, None).unwrap();
+            assert_eq!(counts.projects, 1);
+            assert!(counts.targets > 0);
+            assert_eq!(counts.edges, proj_edge_count(&entries));
+            assert_eq!(counts.packages, 1);
+        }
+        assert_eq!(store.query_by_type("build_project").unwrap().len(), 1);
+        let targets = store.query_by_type("build_target").unwrap();
+        assert!(targets
+            .iter()
+            .all(|f| matches!(f, Fact::CanonicalTarget { .. })));
+        assert_eq!(store.query_by_type("build_edge").unwrap().len(), 1);
+        let pkgs = store.query_by_type("package_dependency").unwrap();
+        assert_eq!(pkgs.len(), 1);
+        assert!(matches!(pkgs[0], Fact::PackageDependency { .. }));
+        // Name index covers canonical targets and packages.
+        let by_name = store
+            .query_exported(&strata_core::fact_store::FactQuery {
+                fact_type: Some("build_target".to_string()),
+                name: Some("all".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!by_name.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn proj_edge_count(entries: &[(std::path::PathBuf, BuildProject)]) -> usize {
+        entries.iter().map(|(_, p)| p.edges.len()).sum()
     }
 
     #[test]

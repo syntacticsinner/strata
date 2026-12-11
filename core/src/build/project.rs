@@ -153,7 +153,7 @@ impl CanonicalTargetKind {
 }
 
 /// A build target or produced artifact in canonical form.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalTarget {
     /// Canonical id: `build-target:<project-id>:<kind>:<name>`.
     pub id: String,
@@ -191,7 +191,7 @@ pub enum EdgeKind {
 }
 
 /// A typed edge between canonical ids or repo-relative paths.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildEdge {
     pub kind: EdgeKind,
     pub from: String,
@@ -226,7 +226,7 @@ pub enum PackageSource {
 }
 
 /// A declared package dependency in canonical form.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalPackage {
     /// Local dependency name (rename key when renamed).
     pub name: String,
