@@ -28,6 +28,9 @@ use strata_frontends::go::cfg::{
     function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
 };
 use strata_frontends::go::GoFile;
+use strata_frontends::java::cfg::{
+    function_graphs_with_variants as java_graphs_with_variants, JAVA_CFG_ASSUMPTIONS,
+};
 use strata_frontends::java::JavaFile;
 use strata_frontends::js::cfg::{
     function_graphs_with_variants as js_graphs_with_variants, JS_CFG_ASSUMPTIONS,
@@ -72,7 +75,7 @@ fn usage() -> ! {
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning|interval-analysis|taint-analysis] [--variant JSON] [--cache <dir>] [--json]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning|interval-analysis|taint-analysis] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
@@ -1601,9 +1604,10 @@ fn main() -> ExitCode {
                 Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
                     TS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
                 }
+                Some("java") => JAVA_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
                 _ => {
                     eprintln!(
-                        "error: dataflow supports .rs, .py, .go, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, .js, and .ts files only"
+                        "error: dataflow supports .rs, .py, .go, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, .js, .ts, and .java files only"
                     );
                     return ExitCode::FAILURE;
                 }
@@ -1760,6 +1764,18 @@ fn main() -> ExitCode {
                             let he = file.has_error();
                             let diags = file.diagnostics();
                             (ts_graphs_with_variants(&file), he, diags)
+                        }
+                        Some("java") => {
+                            let file = match JavaFile::parse(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("error reading {}: {e}", path.display());
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            let he = file.has_error();
+                            let diags = file.diagnostics();
+                            (java_graphs_with_variants(&file), he, diags)
                         }
                         _ => unreachable!("extension checked above"),
                     };

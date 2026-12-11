@@ -55,6 +55,8 @@ use crate::model::{
 };
 
 /// Highest frontend tier this module currently supports.
+pub mod cfg;
+
 pub const SUPPORTED_TIER: Tier = Tier::Two;
 
 /// A parsed Java source file. Owns the tree-sitter tree and source text.
