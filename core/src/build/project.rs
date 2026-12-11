@@ -900,11 +900,16 @@ pub fn lower_cmake(model: &CMakeModel) -> BuildProject {
         let kind = target_kind(t.kind);
         let id = project.target_id(kind, &t.name);
         by_name.insert(t.name.clone(), id.clone());
+        // Sources are relative to the declaring directory scope
+        // (`add_subdirectory()`/`include()` tracked on `t.dir`,
+        // AUDIT-BUILD-003); `join_slash` passes absolute entries
+        // through.
+        let base = root.join(&t.dir);
         project.targets.push(CanonicalTarget {
             id,
             name: t.name.clone(),
             kind,
-            sources: t.sources.iter().map(|s| join_slash(&root, s)).collect(),
+            sources: t.sources.iter().map(|s| join_slash(&base, s)).collect(),
             outputs: Vec::new(),
             required_features: Vec::new(),
             conditions: None,
@@ -925,16 +930,19 @@ pub fn lower_cmake(model: &CMakeModel) -> BuildProject {
         }
     }
     for (i, gen) in model.generated.iter().enumerate() {
+        // Outputs/depends are relative to the declaring scope
+        // (`gen.dir`), same as target sources (AUDIT-BUILD-003).
+        let base = root.join(&gen.dir);
         project.commands.push(BuildCommand {
             id: format!("build-command:{proj}:custom-command:{i}"),
             tool: "cmake".to_string(),
             argv: gen.command.clone(),
             working_dir: Some(root.display().to_string()),
-            produces: gen.outputs.iter().map(|o| join_slash(&root, o)).collect(),
+            produces: gen.outputs.iter().map(|o| join_slash(&base, o)).collect(),
             consumes: gen
                 .depends_on
                 .iter()
-                .map(|d| join_slash(&root, d))
+                .map(|d| join_slash(&base, d))
                 .collect(),
             conditions: None,
         });
@@ -1251,6 +1259,10 @@ pub fn lower_compile_commands(db: &CompileDatabase) -> BuildProject {
         );
     }
     let origin = db.database.display().to_string();
+    // Canonical target names must be unique within the project —
+    // same-basename outputs/inputs in different directories get an
+    // `-<entry index>` suffix (AUDIT-BUILD-004).
+    let mut used_names: BTreeMap<String, usize> = BTreeMap::new();
     for (i, entry) in db.entries.iter().enumerate() {
         let tool = entry.compiler().unwrap_or("cc").to_string();
         let mut produces = Vec::new();
@@ -1278,6 +1290,17 @@ pub fn lower_compile_commands(db: &CompileDatabase) -> BuildProject {
                     .map(|n| n.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| format!("compile-{i}"));
+        let base_name = name;
+        let mut name = base_name.clone();
+        if used_names.contains_key(&name) {
+            name = format!("{base_name}-{i}");
+            let mut k = 1;
+            while used_names.contains_key(&name) {
+                name = format!("{base_name}-{i}-{k}");
+                k += 1;
+            }
+        }
+        used_names.insert(name.clone(), i);
         project.targets.push(CanonicalTarget {
             id: project.target_id(CanonicalTargetKind::Artifact, &name),
             name,
@@ -1975,6 +1998,83 @@ tasks.register('shadowJar')
             .variants
             .iter()
             .any(|v| v.dimension == VariantDimension::Versions));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmake_subdirectory_sources_rebase_to_declaring_scope() {
+        // AUDIT-BUILD-003: targets declared in add_subdirectory()'d
+        // files record sources relative to that scope; include()d
+        // files keep the includer's scope (CMake directory-scope
+        // semantics).
+        let dir = tmpdir("cmake-sub");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("cmake")).unwrap();
+        let manifest = dir.join("CMakeLists.txt");
+        fs::write(
+            &manifest,
+            "cmake_minimum_required(VERSION 3.20)\nproject(demo)\nadd_subdirectory(sub)\ninclude(cmake/helpers.cmake)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sub/CMakeLists.txt"),
+            "add_executable(app main.c helper.c)\nadd_custom_command(OUTPUT gen.c COMMAND gen --out gen.c DEPENDS in.txt)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("cmake/helpers.cmake"),
+            "add_library(util util.c)\n",
+        )
+        .unwrap();
+        let model = super::super::cmake::parse_cmake(&manifest).unwrap();
+        let proj = lower_cmake(&model);
+        let app = proj.targets.iter().find(|t| t.name == "app").unwrap();
+        assert!(
+            app.sources.iter().any(|s| s.ends_with("sub/main.c")),
+            "sources: {:?}",
+            app.sources
+        );
+        assert!(app.sources.iter().any(|s| s.ends_with("sub/helper.c")));
+        // include()d target keeps the includer's (root) scope.
+        let util = proj.targets.iter().find(|t| t.name == "util").unwrap();
+        assert!(
+            util.sources
+                .iter()
+                .any(|s| s.ends_with("util.c") && !s.contains("cmake/")),
+            "sources: {:?}",
+            util.sources
+        );
+        let cmd = proj
+            .commands
+            .iter()
+            .find(|c| c.id.contains("custom-command"))
+            .unwrap();
+        assert!(cmd.produces.iter().any(|p| p.ends_with("sub/gen.c")));
+        assert!(cmd.consumes.iter().any(|p| p.ends_with("sub/in.txt")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_commands_same_basename_outputs_get_unique_target_ids() {
+        // AUDIT-BUILD-004: same-basename outputs in different
+        // directories must not collide on canonical target id.
+        let dir = tmpdir("cc-collide");
+        let db = dir.join("compile_commands.json");
+        fs::write(
+            &db,
+            r#"[{"directory": ".", "file": "a/main.c", "output": "a/main.o",
+                 "arguments": ["cc", "-c", "a/main.c", "-o", "a/main.o"]},
+                {"directory": ".", "file": "b/main.c", "output": "b/main.o",
+                 "arguments": ["cc", "-c", "b/main.c", "-o", "b/main.o"]}]"#,
+        )
+        .unwrap();
+        let model = super::super::compile_commands::parse_compile_commands(&db).unwrap();
+        let proj = lower_compile_commands(&model);
+        let ids: std::collections::BTreeSet<_> =
+            proj.targets.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids.len(), proj.targets.len());
+        assert!(proj.targets.iter().any(|t| t.name == "main.o"));
+        assert!(proj.targets.iter().any(|t| t.name == "main.o-1"));
         let _ = fs::remove_dir_all(&dir);
     }
 

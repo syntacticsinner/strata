@@ -34,34 +34,37 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-BUILD-001 | `strip_jsonc`/`strip_trailing_commas` corrupt non-ASCII UTF-8 (per-byte `b as char` pushes) in tsconfig files | core/src/build/tsconfig.rs | Observed defect | Medium | Low | Resolved | 2026-12-11: both passes now copy bytes verbatim into `Vec<u8>` and `String::from_utf8` the result; `preserves_non_ascii_utf8` regression test added |
 | AUDIT-BUILD-002 | Extends-merged `include`/`exclude`/`files`/`references`/path-bearing `compilerOptions` keep base-relative strings without rebasing to the originating config's directory | core/src/build/tsconfig.rs | Observed gap | Low (latent) | Certain once consumed | Resolved | Per-field `field_sources` provenance added; consumers resolve inherited paths against the recorded origin (2026-12-11) |
 | AUDIT-CONCEPT-001 | `apply_overrides` records override evidence in `supporting` even for downgrading/rejecting verdicts | cli/src/concepts.rs | Observed gap | Low | Certain | Resolved | 2026-12-11: downgrading/rejecting overrides now record the dispute note in `relation_notes`; promotions/confirmations keep `supporting` evidence |
+| AUDIT-BUILD-003 | `lower_cmake` joins all target/custom-command paths against the root manifest dir, but sources/outputs are recorded relative to the declaring file — `add_subdirectory()` targets get wrong canonical paths | core/src/build/project.rs, core/src/build/cmake.rs | Observed defect | Medium | Certain for subdir-using projects | Resolved | 2026-12-11: `CMakeTarget::dir`/`CMakeGenerated::dir` record the declaring directory scope (manifest-relative; `include()` inherits the includer's scope); `lower_cmake` rebases via `root.join(dir)`; subdir/include fixture test added |
+| AUDIT-BUILD-004 | `lower_compile_commands` artifact target ids derive from output basename/file stem — same-basename entries produce duplicate canonical target ids | core/src/build/project.rs | Observed gap | Low–Medium | Medium | Resolved | 2026-12-11: colliding names get a deterministic `-<entry index>` suffix; same-basename fixture test added |
+| AUDIT-BUILD-005 | `BuildProject::merge` dedups edges on `(kind,from,to)` ignoring `conditions`, targets/commands later-wins by id, and never dedups variants/diagnostics | core/src/build/project.rs | Improvement opportunity | Low (latent) | Medium once merge is CLI-exposed | Open | Settle merge semantics before wiring `BuildProject::merge` to a command |
 
-*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md)*
+*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md)*
 
 ## Summary statistics
 
-**Total findings:** 17
-**Open:** 1
+**Total findings:** 20
+**Open:** 2
 **In progress:** 2
-**Resolved:** 14
+**Resolved:** 16
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3
 
 **By type:**
-- Observed defects: 1
+- Observed defects: 2
 - Risks: 2
-- Gaps: 2
+- Gaps: 3
 - Design questions: 0
 - Missing evidence: 0
-- Improvement opportunities: 5
+- Improvement opportunities: 6
 - Observed gaps (analyzer limitations): 4
 - Positive observations: 3
 
 **By impact:**
 - Critical: 0
 - High: 3
-- Medium: 5
-- Low: 6
+- Medium: 6
+- Low: 7 (includes one Low–Medium)
 - N/A: 3
 
 ## Adding findings
@@ -104,6 +107,7 @@ Findings should be prioritized by:
 | 2026-12-08-documentation-audit.md | Documentation consistency and alignment audit | Subsystem audit | 2026-12-08 | 8 | Devin |
 | 2026-12-09-self-analysis-audit.md | Self-analysis (dogfooding) audit | Repository baseline audit | 2026-12-09 | 6 | Devin |
 | 2026-12-11-session-batch-audit.md | Change-level audit of session batch (PRs #245, #246) | Change-level audit | 2026-12-11 | 3 | Devin |
+| 2026-12-11-build-model-batch-audit.md | Change-level audit of session batch (PRs #248–#251) | Change-level audit | 2026-12-11 | 3 | Devin |
 
 ## Example entry
 
@@ -122,7 +126,7 @@ Once audits are conducted, entries will look like:
 
 ## Evidence basis
 
-Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version-gated semantic checks are only partially implemented (the `core::capabilities` knowledge base landed 2026-12-11). Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification; all six actionable items (DOC-001–DOC-006) were resolved on 2026-12-11 — stale "Last updated" dates refreshed, and the handoff-template/report-README conventions confirmed as the standard for new reports (historical reports remain immutable per `reports/README.md`). Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps; all are resolved — Rust closure/async captures and import-use recording (path heads, type positions, trait-method heuristic) landed earlier, the remaining non-Rust closure lowerings (Python/JS/TS/C nested function-likes, C++ lambdas) emit capture uses as of 2026-12-11. Three findings were recorded by the 2026-12-11 session-batch change-level audit of PRs #245/#246 (tsconfig build model, `[concepts] disable`, override dispute surfacing, pass-registry consumers): one observed defect (non-ASCII UTF-8 corruption in the tsconfig JSONC stripper, AUDIT-BUILD-001) and two latent gaps (extends path rebasing, AUDIT-BUILD-002; override evidence category, AUDIT-CONCEPT-001). AUDIT-BUILD-001 and AUDIT-CONCEPT-001 were resolved on 2026-12-11 (byte-verbatim JSONC stripping + non-ASCII regression test; downgrade overrides routed to `relation_notes`); AUDIT-BUILD-002 was resolved on 2026-12-11 via per-field `field_sources` provenance on `TsConfig`.
+Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version-gated semantic checks are only partially implemented (the `core::capabilities` knowledge base landed 2026-12-11). Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification; all six actionable items (DOC-001–DOC-006) were resolved on 2026-12-11 — stale "Last updated" dates refreshed, and the handoff-template/report-README conventions confirmed as the standard for new reports (historical reports remain immutable per `reports/README.md`). Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps; all are resolved — Rust closure/async captures and import-use recording (path heads, type positions, trait-method heuristic) landed earlier, the remaining non-Rust closure lowerings (Python/JS/TS/C nested function-likes, C++ lambdas) emit capture uses as of 2026-12-11. Three findings were recorded by the 2026-12-11 session-batch change-level audit of PRs #245/#246 (tsconfig build model, `[concepts] disable`, override dispute surfacing, pass-registry consumers): one observed defect (non-ASCII UTF-8 corruption in the tsconfig JSONC stripper, AUDIT-BUILD-001) and two latent gaps (extends path rebasing, AUDIT-BUILD-002; override evidence category, AUDIT-CONCEPT-001). AUDIT-BUILD-001 and AUDIT-CONCEPT-001 were resolved on 2026-12-11 (byte-verbatim JSONC stripping + non-ASCII regression test; downgrade overrides routed to `relation_notes`); AUDIT-BUILD-002 was resolved on 2026-12-11 via per-field `field_sources` provenance on `TsConfig`. Three findings were recorded by the 2026-12-11 build-model-batch change-level audit of PRs #248–#251 (canonical `BuildProject` lowerings, concept stage evidence, `strata-build-model/1` payload, build diagnostics facts): one observed defect (CMake subdirectory path rebasing, AUDIT-BUILD-003), one latent identity gap (compile_commands artifact target-id collisions, AUDIT-BUILD-004), and one latent merge-semantics concern (AUDIT-BUILD-005) — AUDIT-BUILD-003 was resolved on 2026-12-11 (`CMakeTarget::dir`/`CMakeGenerated::dir` scope tracking + `lower_cmake` rebasing) and AUDIT-BUILD-004 on 2026-12-11 (deterministic `-<index>` suffix on colliding compile-command target names); AUDIT-BUILD-005 remains Open pending `BuildProject::merge` CLI exposure.
 
 ## Last updated
 
