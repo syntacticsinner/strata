@@ -158,7 +158,7 @@ as semi-stable.
 
 ## `strata-diagnostics/1`
 
-Status: **schema defined 2026-12-11; no standalone producer yet.** The
+Status: **landed 2026-12-11** — `strata diagnostics <facts.db>` emits this payload inside the `strata-result/1` envelope (`cli::diagnostics`). The
 payload is the versioned envelope around
 `core::diagnostics::Diagnostic` lists:
 
@@ -169,8 +169,8 @@ payload is the versioned envelope around
                      "file": "...", "row": 0, "col": 0,
                      "end_row": null, "end_col": null,
                      "snippet": null, "producer": "..." } ],
-  "coverage": { "files_analyzed": 0, "files_skipped": 0,
-                "notes": ["..."] }
+  "coverage": { "matched_rows": 0, "malformed_rows": 0,
+                "files_with_diagnostics": 0 }
 }
 ```
 
@@ -181,14 +181,16 @@ payload is the versioned envelope around
   unknown` (lowercase), `row`/`col` 0-based tree-sitter-convention
   positions in bytes, `end_row`/`end_col`/`snippet` optional,
   `producer` names the emitting frontend or analysis engine.
-- `coverage` is a small summary so consumers can distinguish "no
-  problems found" from "analysis did not run" — required because an
-  empty `diagnostics` array is ambiguous without it.
-- Current producers of the *element* shape: `dataflow --json` (embedded
-  per-file diagnostics) and `diagnostic` facts in the fact store
-  (producers `dataflow.parse`, `entities.parse`, `analysis.finding`).
-  A standalone `strata diagnostics` command or `--export` emitting this
-  envelope is the planned producer.
+- `coverage` is a small producer-chosen counter summary so consumers
+  can distinguish "no problems found" from "analysis did not run" —
+  required because an empty `diagnostics` array is ambiguous without
+  it. `strata diagnostics` emits `matched_rows`, `malformed_rows`
+  (fact payloads that failed `Diagnostic` deserialization), and
+  `files_with_diagnostics` (distinct `file` values).
+- Producers of the *element* shape: `dataflow --db`, `entities --db`,
+  and `analyze` store `diagnostic` facts (producers `dataflow.parse`,
+  `entities.parse`, analysis engines); `strata diagnostics` reads them
+  back. `dataflow --json` also embeds diagnostics per file.
 
 ## `strata-build-model/1`
 
