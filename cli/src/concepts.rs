@@ -38,6 +38,7 @@ use strata_frontends::cpp::CppFile;
 use strata_frontends::cpp_project::CppProject;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
+use strata_frontends::java::JavaFile;
 use strata_frontends::js::JsFile;
 use strata_frontends::js_project::{ModuleFile, ModuleProject};
 use strata_frontends::project::RustProject;
@@ -669,6 +670,9 @@ pub(crate) fn semantic_file_and_diagnostics_for(
         Language::TypeScript => TsFile::parse(abs)
             .ok()
             .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::Java => JavaFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
         _ => None,
     }
 }
@@ -739,6 +743,11 @@ fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool 
             .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         // CommonJS entry-point marker.
         Language::JavaScript => source.contains("require.main === module"),
+        // `public static void main(String[])` approximated by a
+        // function named `main` (same looseness as C/C++).
+        Language::Java => symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         _ => false,
     }
 }

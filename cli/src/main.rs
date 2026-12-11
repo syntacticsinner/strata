@@ -28,6 +28,7 @@ use strata_frontends::go::cfg::{
     function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
 };
 use strata_frontends::go::GoFile;
+use strata_frontends::java::JavaFile;
 use strata_frontends::js::cfg::{
     function_graphs_with_variants as js_graphs_with_variants, JS_CFG_ASSUMPTIONS,
 };
@@ -1467,6 +1468,9 @@ fn main() -> ExitCode {
                 }
                 Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
                     TsFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
+                }
+                Some("java") => {
+                    JavaFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments()))
                 }
                 _ => RustFile::parse(path).map(|f| (f.has_error(), f.symbols(), f.comments())),
             };
