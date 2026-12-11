@@ -402,10 +402,13 @@ impl BuildProject {
 
     /// Compose another project's fragments into this one (e.g. a
     /// Cargo workspace plus a wrapping Makefile). Collections append;
-    /// targets dedup by id (later wins), packages by
-    /// `(name, kind, spec)`, edges by `(kind, from, to)`, commands by
-    /// id. Extensions merge with `other` winning key conflicts.
-    /// Members/variants/diagnostics always append.
+    /// targets/commands dedup by id (later wins), members by id,
+    /// packages by `(name, kind, spec)`, edges by
+    /// `(kind, from, to, conditions)` — edges that differ only in
+    /// their configuration conditions are distinct — and variants /
+    /// diagnostics dedup on full equality (exact duplicates from
+    /// overlapping manifests collapse; differing entries keep both).
+    /// Extensions merge with `other` winning key conflicts.
     pub fn merge(&mut self, other: BuildProject) {
         for m in other.members {
             if !self.members.iter().any(|u| u.id == m.id) {
@@ -419,11 +422,9 @@ impl BuildProject {
             }
         }
         for e in other.edges {
-            if !self
-                .edges
-                .iter()
-                .any(|x| x.kind == e.kind && x.from == e.from && x.to == e.to)
-            {
+            if !self.edges.iter().any(|x| {
+                x.kind == e.kind && x.from == e.from && x.to == e.to && x.conditions == e.conditions
+            }) {
                 self.edges.push(e);
             }
         }
@@ -443,8 +444,16 @@ impl BuildProject {
                 None => self.commands.push(c),
             }
         }
-        self.variants.extend(other.variants);
-        self.diagnostics.extend(other.diagnostics);
+        for v in other.variants {
+            if !self.variants.contains(&v) {
+                self.variants.push(v);
+            }
+        }
+        for d in other.diagnostics {
+            if !self.diagnostics.contains(&d) {
+                self.diagnostics.push(d);
+            }
+        }
         self.extensions.extend(other.extensions);
         if self.name.is_none() {
             self.name = other.name;
@@ -2102,5 +2111,106 @@ tasks.register('shadowJar')
         assert_eq!(a.targets.len(), before);
         assert_eq!(a.commands.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_edge_dedup_includes_conditions() {
+        // AUDIT-BUILD-005: edges differing only in `conditions` are
+        // distinct; exact duplicates still collapse.
+        let mut a = BuildProject::new(
+            BuildProjectKind::Make,
+            "make:x",
+            PathBuf::from("."),
+            None,
+            None,
+        );
+        let edge = |conditions: Option<Variant>| BuildEdge {
+            kind: EdgeKind::DependsOn,
+            from: "t1".to_string(),
+            to: "t2".to_string(),
+            conditions,
+        };
+        let linux = Some(Variant::platform("linux"));
+        a.edges.push(edge(linux.clone()));
+        a.edges.push(edge(None));
+        let mut b = BuildProject::new(
+            BuildProjectKind::Make,
+            "make:y",
+            PathBuf::from("."),
+            None,
+            None,
+        );
+        b.edges.push(edge(linux));
+        b.edges.push(edge(Some(Variant::platform("windows"))));
+        a.merge(b);
+        assert_eq!(a.edges.len(), 3);
+    }
+
+    #[test]
+    fn merge_dedups_variants_and_diagnostics() {
+        // AUDIT-BUILD-005: exact-duplicate variants/diagnostics from
+        // overlapping manifests collapse; differing entries keep both.
+        let mut a = BuildProject::new(
+            BuildProjectKind::Make,
+            "make:x",
+            PathBuf::from("."),
+            None,
+            None,
+        );
+        let source = |expr: &str| VariantSource {
+            dimension: VariantDimension::Features,
+            expression: expr.to_string(),
+            variant: Variant::agnostic().with_feature("f"),
+            origin: "Makefile".to_string(),
+        };
+        a.variants.push(source("a"));
+        a.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::UnsupportedConstruct,
+            severity: Severity::Info,
+            message: "m1".to_string(),
+            file: "Makefile".to_string(),
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+            snippet: None,
+            producer: "build-project".to_string(),
+        });
+        let mut b = BuildProject::new(
+            BuildProjectKind::Make,
+            "make:x",
+            PathBuf::from("."),
+            None,
+            None,
+        );
+        b.variants.push(source("a"));
+        b.variants.push(source("b"));
+        b.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::UnsupportedConstruct,
+            severity: Severity::Info,
+            message: "m1".to_string(),
+            file: "Makefile".to_string(),
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+            snippet: None,
+            producer: "build-project".to_string(),
+        });
+        b.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::UnsupportedConstruct,
+            severity: Severity::Info,
+            message: "m2".to_string(),
+            file: "Makefile".to_string(),
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+            snippet: None,
+            producer: "build-project".to_string(),
+        });
+        a.merge(b);
+        assert_eq!(a.variants.len(), 2);
+        assert_eq!(a.diagnostics.len(), 2);
     }
 }

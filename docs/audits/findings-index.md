@@ -36,16 +36,16 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-CONCEPT-001 | `apply_overrides` records override evidence in `supporting` even for downgrading/rejecting verdicts | cli/src/concepts.rs | Observed gap | Low | Certain | Resolved | 2026-12-11: downgrading/rejecting overrides now record the dispute note in `relation_notes`; promotions/confirmations keep `supporting` evidence |
 | AUDIT-BUILD-003 | `lower_cmake` joins all target/custom-command paths against the root manifest dir, but sources/outputs are recorded relative to the declaring file — `add_subdirectory()` targets get wrong canonical paths | core/src/build/project.rs, core/src/build/cmake.rs | Observed defect | Medium | Certain for subdir-using projects | Resolved | 2026-12-11: `CMakeTarget::dir`/`CMakeGenerated::dir` record the declaring directory scope (manifest-relative; `include()` inherits the includer's scope); `lower_cmake` rebases via `root.join(dir)`; subdir/include fixture test added |
 | AUDIT-BUILD-004 | `lower_compile_commands` artifact target ids derive from output basename/file stem — same-basename entries produce duplicate canonical target ids | core/src/build/project.rs | Observed gap | Low–Medium | Medium | Resolved | 2026-12-11: colliding names get a deterministic `-<entry index>` suffix; same-basename fixture test added |
-| AUDIT-BUILD-005 | `BuildProject::merge` dedups edges on `(kind,from,to)` ignoring `conditions`, targets/commands later-wins by id, and never dedups variants/diagnostics | core/src/build/project.rs | Improvement opportunity | Low (latent) | Medium once merge is CLI-exposed | Open | Settle merge semantics before wiring `BuildProject::merge` to a command |
+| AUDIT-BUILD-005 | `BuildProject::merge` dedups edges on `(kind,from,to)` ignoring `conditions`, targets/commands later-wins by id, and never dedups variants/diagnostics | core/src/build/project.rs | Improvement opportunity | Low (latent) | Medium once merge is CLI-exposed | Resolved | 2026-12-11: edge dedup key now includes `conditions`; variants/diagnostics dedup on full equality; regression tests added |
 
 *Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md)*
 
 ## Summary statistics
 
 **Total findings:** 20
-**Open:** 2
+**Open:** 1
 **In progress:** 2
-**Resolved:** 16
+**Resolved:** 17
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3
