@@ -423,18 +423,23 @@ impl<'a> CfgBuilder<'a> {
             "if_statement" => self.gen_if(node),
             "for_statement" => self.gen_for(node),
             "for_range_loop" => self.gen_for_range(node),
-            // `try`/`catch` lower as a straight-line sequence: the try
-            // body and each catch clause's statements run in order.
-            // Exception edges are not modeled.
-            "try_statement" | "catch_clause" => self.gen_seq(node),
-            // `throw` contributes its operand's uses but does not kill
-            // the fallthrough path — exception edges (and the catch
-            // clauses that would receive them) are not modeled, so
-            // this over-approximates reachability.
+            // C++ `try { ... } catch (...) { ... }`: every block of
+            // the try-body region gets an edge to each catch entry
+            // (any statement may throw; catch types are unmatched) and
+            // normal exits join after the last catch. Catch clauses
+            // reached any other way (they cannot appear outside a
+            // `try_statement`) lower standalone via `gen_catch`.
+            "try_statement" => self.gen_try(node),
+            "catch_clause" => self.gen_catch(node),
+            // `throw` evaluates its operand then kills the path —
+            // inside a `try` body the region edges `gen_try` adds
+            // already reach the handlers; outside one the path dies
+            // (uncaught propagation to the caller is unmodeled).
             "throw_statement" => {
                 if let Some(arg) = first_named_child(node) {
                     self.gen_expression(arg);
                 }
+                self.current = None;
             }
             // `co_return` exits the coroutine like `return`.
             "co_return_statement" => {
@@ -549,11 +554,23 @@ impl<'a> CfgBuilder<'a> {
                 self.pending_result = saved;
             }
             // C++ `condition_clause` in value position (`switch`
-            // discriminant): unwrap to the condition expression.
-            "condition_clause" => match n.child_by_field_name("value") {
-                Some(inner) => self.gen_value_result(inner),
-                None => self.emit_expr_stmt(n),
-            },
+            // discriminant): lower any init statement first, then
+            // unwrap to the condition expression. A condition
+            // declaration binds its names; the declared variable's
+            // value is the discriminant — unmodeled, so nothing more
+            // is emitted.
+            "condition_clause" => {
+                if let Some(init) = n.child_by_field_name("initializer") {
+                    self.gen_init_statement(init);
+                }
+                match n.child_by_field_name("value") {
+                    Some(inner) if inner.kind() == "declaration" => {
+                        self.gen_condition_declaration(inner);
+                    }
+                    Some(inner) => self.gen_value_result(inner),
+                    None => self.emit_expr_stmt(n),
+                }
+            }
             "conditional_expression" if self.current.is_some() => {
                 // `cond ? cons : alt` in value position: the condition
                 // picks which arm's value the expression yields. Each
@@ -956,15 +973,35 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
             // C++ `if (init; cond)`/`while`/`for`/`switch` conditions
-            // wrap the expression in a `condition_clause`; the init
-            // statement (if any) is not modeled.
-            "condition_clause" => match node.child_by_field_name("value") {
-                Some(inner) => self.gen_cond(inner, tt, ft),
-                None => {
-                    self.edge(c, tt);
-                    self.edge(c, ft);
+            // wrap the pieces in a `condition_clause`: the init
+            // statement lowers first on the current path, then the
+            // condition. A condition *declaration* (`if (T x = e)`)
+            // binds the declared names; its contextual-bool test is
+            // unmodeled so both edges are taken.
+            "condition_clause" => {
+                if let Some(init) = node.child_by_field_name("initializer") {
+                    self.gen_init_statement(init);
                 }
-            },
+                if self.current.is_none() {
+                    return;
+                }
+                match node.child_by_field_name("value") {
+                    Some(inner) if inner.kind() == "declaration" => {
+                        self.gen_condition_declaration(inner);
+                        if let Some(c2) = self.current {
+                            self.edge(c2, tt);
+                            self.edge(c2, ft);
+                        }
+                    }
+                    Some(inner) => self.gen_cond(inner, tt, ft),
+                    None => {
+                        if let Some(c2) = self.current {
+                            self.edge(c2, tt);
+                            self.edge(c2, ft);
+                        }
+                    }
+                }
+            }
             _ => {
                 self.emit_expr_stmt(node);
                 self.leaf_edges(c, node, tt, ft);
@@ -1351,6 +1388,97 @@ impl<'a> CfgBuilder<'a> {
     /// Local `declaration`: each declarator emits its own statement —
     /// initializer uses then the bound name as a definition. Function
     /// prototypes (`int g();`) and `typedef`s bind no variable.
+    /// Lower a C++ `init_statement` (`if (init; cond)` and friends):
+    /// its single child is a declaration, expression statement, alias
+    /// declaration, or type definition. The first two lower normally;
+    /// alias/type definitions bind nothing in the CFG.
+    fn gen_init_statement(&mut self, node: Node) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "declaration" | "expression_statement" => self.gen_node(child),
+                _ => {}
+            }
+        }
+    }
+
+    /// C++ `try { body } catch (...) { ... }`: exception edges are
+    /// approximated — every block belonging to the try-body region
+    /// gets an edge to each catch entry (any statement may throw and
+    /// catch types are unmatched), normal try-body exits and catch
+    /// exits join at the continuation block. Catch entries and the
+    /// join are allocated before the body so the body's block range
+    /// is contiguous; blocks created by nested constructs inside the
+    /// body (including nested `try`s) are part of the region, while
+    /// catch bodies lowered afterwards are not.
+    fn gen_try(&mut self, node: Node) {
+        let mut catches = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "catch_clause" => catches.push(child),
+                // Ctor function-try `try : mem-init { }`: initializer
+                // uses evaluate before the body.
+                "field_initializer_list" => self.emit_expr_stmt(child),
+                _ => {}
+            }
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+
+        // The block live on entry holds the try body's first
+        // statements when the body is straight-line (it creates no
+        // blocks of its own), so it is an exception source too.
+        let entry_block = self.current;
+        let entries: Vec<usize> = catches.iter().map(|_| self.new_block()).collect();
+        let join = self.new_block();
+        let region_start = self.blocks.len();
+
+        self.gen_node(body);
+        let region_end = self.blocks.len();
+        if let Some(t) = self.current.take() {
+            self.edge(t, join);
+        }
+        for b in entry_block.into_iter().chain(region_start..region_end) {
+            for &e in &entries {
+                self.edge(b, e);
+            }
+        }
+
+        for (&entry, catch) in entries.iter().zip(&catches) {
+            self.current = Some(entry);
+            self.gen_catch(*catch);
+            if let Some(t) = self.current.take() {
+                self.edge(t, join);
+            }
+        }
+        self.current = Some(join);
+    }
+
+    /// A C++ condition declaration (`if (T x = e)`, `while`, `for`,
+    /// `switch`): unlike statement declarations the initializer sits
+    /// on the `declaration` node's own `value` field (there is no
+    /// `init_declarator`), so it lowers before the names bind.
+    fn gen_condition_declaration(&mut self, decl: Node) {
+        if let Some(value) = decl.child_by_field_name("value") {
+            self.gen_expression(value);
+        }
+        self.gen_declaration(decl);
+    }
+
+    /// One C++ `catch` clause: parameters bind definitions at the
+    /// handler entry, then the body lowers as an ordinary compound
+    /// statement.
+    fn gen_catch(&mut self, node: Node) {
+        if let Some(params) = node.child_by_field_name("parameters") {
+            self.param_defs(params);
+        }
+        if let Some(body) = node.child_by_field_name("body") {
+            self.gen_node(body);
+        }
+    }
+
     fn gen_declaration(&mut self, node: Node) {
         let mut cursor = node.walk();
         for declarator in node.children_by_field_name("declarator", &mut cursor) {
