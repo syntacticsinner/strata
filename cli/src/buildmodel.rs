@@ -11,6 +11,7 @@
 use std::io;
 use std::path::Path;
 
+use serde_json::{json, Value};
 use strata_core::build::project::{self, BuildProject};
 use strata_core::config::ProjectConfig;
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
@@ -19,6 +20,19 @@ use strata_core::variant::Variant;
 
 /// Provenance producer tag for build-parser diagnostic facts.
 pub const DIAGNOSTICS_PRODUCER: &str = "build-model";
+
+/// Schema name for the canonical build-model payload
+/// (`docs/architecture/payload-catalog.md` `strata-build-model/1`).
+pub const BUILD_MODEL_SCHEMA: &str = "strata-build-model/1";
+
+/// The `strata-build-model/1` document wrapping a canonical
+/// [`BuildProject`].
+pub fn payload(project: &BuildProject) -> Value {
+    json!({
+        "schema": BUILD_MODEL_SCHEMA,
+        "project": project,
+    })
+}
 
 /// Lower every recognized build manifest among `files` into a
 /// canonical [`BuildProject`]. Manifests that fail to parse warn and
@@ -127,6 +141,24 @@ mod tests {
         let projects = discover(&files);
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].kind, project::BuildProjectKind::Make);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payload_is_versioned_build_model_document() {
+        // 2G/G2: `strata build-model --json` emits the
+        // `strata-build-model/1` payload (project nested verbatim).
+        let dir = std::env::temp_dir().join(format!("strata-buildpay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mk = dir.join("Makefile");
+        fs::write(&mk, "all:\n\t@echo hi\n").unwrap();
+        let model = parse_makefile(&mk).unwrap();
+        let proj = lower_makefile(&model);
+        let doc = payload(&proj);
+        assert_eq!(doc["schema"], BUILD_MODEL_SCHEMA);
+        assert_eq!(doc["project"]["kind"], "make");
+        assert!(doc["project"]["targets"].is_array());
         let _ = fs::remove_dir_all(&dir);
     }
 

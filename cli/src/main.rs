@@ -23,8 +23,8 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
-    analyze, calls, cli_error, concepts, corpus, dataflow, diagnostics, diff, discover_config,
-    engine_disabled, engine_disabled_quiet, entities, facts, summaries,
+    analyze, buildmodel, calls, cli_error, concepts, corpus, dataflow, diagnostics, diff,
+    discover_config, engine_disabled, engine_disabled_quiet, entities, facts, summaries,
 };
 
 fn usage() -> ! {
@@ -213,11 +213,12 @@ fn build_model_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         Ok(proj) => {
             if json {
                 let root = proj.root.display().to_string();
+                let payload = buildmodel::payload(&proj);
                 return print_model_json(
                     "build-model",
                     serde_json::json!({"path": path, "kind": proj.kind.as_str()}),
                     &root,
-                    &proj,
+                    &payload,
                 );
             }
             println!("build-project {}", proj.id);

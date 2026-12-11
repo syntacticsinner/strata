@@ -198,11 +198,11 @@ payload is the versioned envelope around
 
 ## `strata-build-model/1`
 
-Status: **schema defined 2026-12-11; blocked on `core::build::project`.**
-Reserved for the canonical `BuildProject` model from
-`decisions/canonical-build-model.md` (roadmap build-model work). When
-`core::build::project::BuildProject` lands (`BUILD_MODEL_SCHEMA_VERSION`),
-the payload is:
+Status: **implemented 2026-12-12.** Produced by
+`strata build-model --json` as the `strata-result/1` envelope payload
+(`cli::buildmodel::payload`), serialized `core::build::project::BuildProject`
+verbatim under `project`. Advertised in `plugin::SUPPORTED_PAYLOADS`.
+The payload is:
 
 ```json
 {
@@ -217,10 +217,10 @@ The canonical model fields are specified in the decision record:
 (`CanonicalPackage`), `commands` (`BuildCommand`), `variants`
 (`VariantSource`), `diagnostics`, and `extensions`
 (`BTreeMap<String, Value>` native-model payloads — consumers must
-ignore unrecognized keys). Until then the per-parser `--json` commands
+ignore unrecognized keys). The per-parser `--json` commands
 (`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/
-`cmake-presets`/`generated`) emit their native model verbatim inside the
-`strata-result/1` envelope and are treated as unversioned.
+`cmake-presets`/`generated`) continue to emit their native model verbatim
+inside the `strata-result/1` envelope and are treated as unversioned.
 
 ## Reserved / planned
 
