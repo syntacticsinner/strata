@@ -646,11 +646,14 @@ Text output should become a renderer over structured results.
 
 Define and version payload schemas:
 
-- `strata-entities/1`
-- `strata-facts/1`
-- `strata-query-result/1`
-- `strata-diagnostics/1`
-- `strata-build-model/1`
+- `strata-entities/1` — done (stable)
+- `strata-facts/1` — done (stable)
+- `strata-query-result/1` — realized as `strata-result/1` (G1)
+- `strata-diagnostics/1` — schema defined in
+  `architecture/payload-catalog.md` (2026-12-11); standalone producer
+  still pending
+- `strata-build-model/1` — schema defined (2026-12-11); blocked on
+  `core::build::project` (canonical `BuildProject`)
 
 #### G3. Plugin request context
 

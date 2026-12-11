@@ -156,15 +156,70 @@ reported on stderr with a non-zero exit code. 2G/G1 coverage is
 otherwise complete. Until envelopes land, treat the field names above
 as semi-stable.
 
+## `strata-diagnostics/1`
+
+Status: **schema defined 2026-12-11; no standalone producer yet.** The
+payload is the versioned envelope around
+`core::diagnostics::Diagnostic` lists:
+
+```json
+{
+  "schema": "strata-diagnostics/1",
+  "diagnostics": [ { "kind": "...", "severity": "...", "message": "...",
+                     "file": "...", "row": 0, "col": 0,
+                     "end_row": null, "end_col": null,
+                     "snippet": null, "producer": "..." } ],
+  "coverage": { "files_analyzed": 0, "files_skipped": 0,
+                "notes": ["..."] }
+}
+```
+
+- `diagnostics[]` elements are `core::diagnostics::Diagnostic` verbatim
+  (`Serialize`/`Deserialize`): `kind` ∈ `parse_error | missing_token |
+  unsupported_construct | analysis_finding | unknown` (snake_case,
+  bump-compatible additions), `severity` ∈ `error | warning | info |
+  unknown` (lowercase), `row`/`col` 0-based tree-sitter-convention
+  positions in bytes, `end_row`/`end_col`/`snippet` optional,
+  `producer` names the emitting frontend or analysis engine.
+- `coverage` is a small summary so consumers can distinguish "no
+  problems found" from "analysis did not run" — required because an
+  empty `diagnostics` array is ambiguous without it.
+- Current producers of the *element* shape: `dataflow --json` (embedded
+  per-file diagnostics) and `diagnostic` facts in the fact store
+  (producers `dataflow.parse`, `entities.parse`, `analysis.finding`).
+  A standalone `strata diagnostics` command or `--export` emitting this
+  envelope is the planned producer.
+
+## `strata-build-model/1`
+
+Status: **schema defined 2026-12-11; blocked on `core::build::project`.**
+Reserved for the canonical `BuildProject` model from
+`decisions/canonical-build-model.md` (roadmap build-model work). When
+`core::build::project::BuildProject` lands (`BUILD_MODEL_SCHEMA_VERSION`),
+the payload is:
+
+```json
+{
+  "schema": "strata-build-model/1",
+  "project": { "<canonical BuildProject serialization>" }
+}
+```
+
+The canonical model fields are specified in the decision record:
+`id`/`kind`/`root`/`name`/`version`, `members`, `targets`
+(`CanonicalTarget`), `edges` (`BuildEdge`), `packages`
+(`CanonicalPackage`), `commands` (`BuildCommand`), `variants`
+(`VariantSource`), `diagnostics`, and `extensions`
+(`BTreeMap<String, Value>` native-model payloads — consumers must
+ignore unrecognized keys). Until then the per-parser `--json` commands
+(`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/
+`cmake-presets`/`generated`) emit their native model verbatim inside the
+`strata-result/1` envelope and are treated as unversioned.
+
 ## Reserved / planned
 
-- `strata-query-result/1` — structured `strata query` output (G1).
-- `strata-diagnostics/1` — **partially landed (2E/E3):** the
-  `core::diagnostics::Diagnostic` struct (`kind`, `severity`,
-  `message`, `file`, `row`/`col`, optional end position, `snippet`,
-  `producer`) is the diagnostic payload — stored as `diagnostic` facts
-  (producers `dataflow.parse`, `entities.parse`) and emitted in
-  `dataflow --json`. A standalone versioned envelope is still planned.
-- `strata-build-model/1` — reserved name for a future versioned envelope
-  around the build-model `--json` output (currently the raw serialized
-  model).
+- `strata-query-result/1` — **realized as `strata-result/1`** (G1):
+  `core::result::ResultEnvelope` wraps every CLI `--json` payload with
+  schema name, request parameters, snapshot identity, status,
+  limitations, coverage, and page metadata. The reserved name is kept
+  here only for history; new consumers should target `strata-result/1`.
