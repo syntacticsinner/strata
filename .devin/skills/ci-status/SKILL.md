@@ -1,6 +1,6 @@
 ---
 name: ci-status
-description: Check GitHub CI status for the current branch/PR and summarize failures
+description: Check GitHub CI status for the current branch or PR and summarize failures with actionable causes. Use when asked about CI, failing checks, build status, or PR check results.
 argument-hint: "[run-id|pr-number]"
 allowed-tools:
   - read

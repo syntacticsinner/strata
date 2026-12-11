@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+audit the Python frontend for Tier 2 readiness,true,train,explicit audit
+review the docs for accuracy against the code,true,train,implicit audit
+do a security pass over the plugin runtime,true,train,security audit
+check the repository baseline health,true,train,baseline audit
+fix the name resolver bug,false,train,implementation task
+what does the audit template require,false,train,doc question
+review my diff before I commit,false,train,belongs to review skill
+summarize the last milestone,false,validation,belongs to report

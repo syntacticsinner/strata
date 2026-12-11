@@ -1,6 +1,6 @@
 ---
 name: report
-description: Produce a Strata milestone/mission report in docs/reports
+description: Produce a milestone or mission report in docs/reports. Use for major multi-step missions, audits, or milestones — not for routine end-of-task handoffs (use /handoff).
 argument-hint: "<report topic>"
 allowed-tools:
   - read

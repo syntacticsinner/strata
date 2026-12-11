@@ -1,6 +1,6 @@
 ---
 name: decision
-description: Draft a Strata decision record following the docs/decisions format
+description: Draft a Strata architectural decision record in docs/decisions following the repo format. Use when an architectural or process choice needs a recorded decision with alternatives and trade-offs.
 argument-hint: "<decision topic>"
 allowed-tools:
   - read

@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Create a Strata pull request via gh following repo conventions
+description: Create a pull request for the current branch via gh following Strata conventions (conventional title, PR template, linked issues). Use when asked to open, create, or submit a PR.
 argument-hint: "[base-branch]"
 triggers:
   - user

@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+research how SCIP indexes cross-repo references,true,train,explicit
+find out whether tree-sitter supports incremental error recovery,true,train,external fact question
+investigate prior art for semantic diff tools,true,train,implicit research
+how do other analyzers handle build variants? record findings,true,train,contextual
+where is the call graph code,false,train,codebase question
+write a research note about our own fact schema,false,train,project observation = docs
+fix the parser crash,false,train,implementation
+summarize this file,false,validation,unrelated

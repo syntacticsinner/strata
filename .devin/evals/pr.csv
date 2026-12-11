@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+open a PR for this branch,true,train,explicit
+create a pull request with the conventional title,true,train,explicit
+submit this work for review on GitHub,true,train,implicit
+push the branch and make a PR,true,train,contextual
+check the PR checks status,false,train,belongs to ci-status
+review the PR someone else opened,false,train,review task
+merge this PR,false,train,merge not creation
+write the commit message,false,validation,commit help

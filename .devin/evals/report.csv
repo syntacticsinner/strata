@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+write a report on the Phase 2 milestone,true,train,explicit
+produce a mission report for the corpus work,true,train,implicit
+document what we accomplished this quarter,true,train,contextual
+create the release retrospective,true,train,report type
+write my end-of-task handoff,false,train,belongs to handoff
+update the README,false,train,routine doc
+draft a decision record,false,train,belongs to decision
+fix a typo in the report,false,validation,"edit, not create"

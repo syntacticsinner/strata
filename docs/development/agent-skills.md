@@ -4,9 +4,11 @@ This document describes how Strata adopts **agent skills** — reusable
 `SKILL.md` workflows for AI coding agents (Devin CLI and compatible tools) — to make
 repeated tasks consistent and reduce reliance on re-explaining procedures each session.
 
-The first batch is **implemented** (2026-12-11): `verify`, `audit`, `decision`,
-`research`, `report`, `handoff`, `pr`, and `ci-status` live under
-`.devin/skills/`. Additional agent tooling (lifecycle hooks, permission
+Two batches are **implemented** (2026-12-11): process skills (`verify`,
+`audit`, `decision`, `research`, `report`, `handoff`, `pr`, `ci-status`) and
+engineering-discipline skills (`debug`, `review`, `tdd`, `retro`,
+`security-review`, `frontend`) live under `.devin/skills/`. Design choices
+follow [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md). Additional agent tooling (lifecycle hooks, permission
 presets, subagent profiles, snapshot blueprint) is documented under
 [Agent configuration beyond skills](#agent-configuration-beyond-skills).
 Further skills are added incrementally as workflows prove themselves repeated.
@@ -70,13 +72,28 @@ directory names under `.devin/skills/`.
 | `verify` | Implemented | Run the standard verification suite (build, test, clippy, fmt) and report | `docs/development/testing.md`, CONTRIBUTING.md | Encodes the exact CI commands |
 | `ci-status` | Implemented | Check CI run status and summarize failures | `docs/research/git-github-integration.md` | Read-only; never retries runs |
 
-### Phase 1 — vertical slice workflows (add as components land)
+### Phase 1 — vertical slice workflows
 
-| Skill | Purpose | Canonical docs | Notes |
-|---|---|---|---|
-| `frontend` | Scaffold a new language frontend at a given tier (directory, crate wiring, test skeleton) | `docs/architecture/frontend-model.md`, `docs/development/implementation-planning.md` | Highest-value repeat candidate once frontends multiply |
-| `concept` | Draft an executable concept definition with evidence requirements and tests | `docs/architecture/concepts.md` | Depends on concept representation decisions |
-| `analysis` | Add a new typed analysis pass following the pass/orchestration conventions | `docs/architecture/analysis-engines.md` | Depends on analysis language design |
+| Skill | Status | Purpose | Canonical docs | Notes |
+|---|---|---|---|---|
+| `frontend` | Implemented | Scaffold or extend a language frontend at the correct tier | `docs/architecture/frontend-model.md`, `docs/development/implementation-planning.md` | Precondition arrived: 8 frontends exist; added 2026-12-11 |
+| `concept` | Planned | Draft an executable concept definition with evidence requirements and tests | `docs/architecture/concepts.md` | Add when concept-file edits repeat |
+| `analysis` | Planned | Add a new typed analysis pass following the pass/orchestration conventions | `docs/architecture/analysis-engines.md` | Add when analysis additions repeat |
+
+### Engineering-discipline skills (implemented 2026-12-11)
+
+Adapted from open-source skill patterns (mattpocock/skills, obra/superpowers,
+trailofbits/skills) per the ecosystem research — see
+[`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md).
+
+| Skill | Purpose | Notes |
+|---|---|---|
+| `debug` | Systematic root-cause debugging: reproduce → evidence → hypothesis → minimal fix → regression test | Model-invoked discipline skill |
+| `review` | Two-axis diff review (repo standards + originating spec) via the `reviewer` subagent | `agent: reviewer`; run before `/pr` |
+| `tdd` | Red-green-refactor loop tied to `docs/development/testing.md` conventions | Exceptions require asking first |
+| `retro` | Post-session review proposing agent-environment improvements (skills/hooks/docs) | Closes the loop on this very document |
+| `security-review` | Focused security checklist: unsafe, untrusted parsing, plugin trust boundary, secrets, DoS | Domain-appropriate subset of Trail of Bits patterns |
+| `frontend` | (listed above) | |
 
 ### Phase 2+ — evaluate later
 
@@ -93,12 +110,33 @@ added the following under `.devin/`:
 | File | Purpose |
 |---|---|
 | `config.json` | Permission presets: auto-approve read-only inspection and the `cargo build/test/clippy/fmt/check/metadata/tree/doc` verification commands plus `gh`/`git` read operations; deny `sudo`, force-push, `git reset --hard`, `git clean -f`, `git branch -D`, `git tag -d`, and writes to `.env*` files |
-| `hooks.v1.json` + `hooks/` | Lifecycle hooks: `PreToolUse` on `exec`/`write_to_process` runs `hooks/block_destructive.py` (blocks force-push, hard resets, `rm -rf` outside `target/`+`/tmp`, `sudo`, device writes — fails open); `SessionStart` runs `hooks/session_context.py` injecting branch/dirty-count/last-commit context |
+| `hooks.v1.json` + `hooks/` | Lifecycle hooks: `PreToolUse` on `exec`/`write_to_process` runs `hooks/block_destructive.py` (blocks force-push, hard resets, `rm -rf` outside `target/`+`/tmp`, `sudo`, device writes — fails open); `PostToolUse` on `edit`/`write` runs `hooks/remind_verify.py` (once-per-turn fmt/test reminder after `.rs` edits); `SessionStart` runs `hooks/session_context.py` injecting branch/dirty-count/last-commit context |
 | `agents/researcher.md`, `agents/reviewer.md` | Custom subagent profiles: read-only codebase research and read-only code review (the `agent:` frontmatter field can bind skills to them) |
 | `../environment.yaml` | Devin snapshot-setup blueprint (Rust toolchain + clippy/rustfmt + `cargo fetch`); **not yet verified** via `devin cloud drs build` |
+| `evals/` | Trigger-eval CSVs per skill (`<skill>.csv`: query, should_trigger, split, notes) — 8 rows each covering explicit/implicit/negative cases; unexecuted, expand on observed misfires |
 
 Deferred per the research note: nested per-crate `AGENTS.md` files, dogfooding
 `strata` facts as agent context, and MCP exposure of Strata query surfaces.
+
+## Design principles adopted (2026-12-11)
+
+From [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md):
+
+- **Descriptions carry all triggering weight** — third person, "Use when…"
+  phrasing, concrete triggers; rewritten on all skills 2026-12-11.
+- **Degrees of freedom match fragility** — exact commands for fragile ops
+  (`verify`), heuristics + canonical docs for judgment tasks (`audit`,
+  `debug`, `review`).
+- **One coherent capability per skill** — no mega-skills; orchestrators
+  reference other skills rather than duplicating them.
+- **Docs stay canonical** — skill bodies point at `docs/` instead of copying
+  procedures (progressive disclosure: body loads only on selection).
+- **Eval before trusting** — `.devin/evals/<skill>.csv` starter sets per
+  OpenAI's eval guidance; grow them when a skill misfires in practice.
+- **Enforcement stays deterministic** — "always/never" rules live in hooks
+  and `config.json` denies, not in skill prose.
+- **User vs model triggers** — side-effecting flows the agent shouldn't
+  self-start can use `triggers: [user]`; disciplines stay model-reachable.
 
 ## Conventions for writing skills
 

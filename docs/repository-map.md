@@ -253,8 +253,9 @@ strata/
 ├── .devin/                # Agent tooling config (Devin CLI)
 │   ├── config.json        #   Permission presets (allow reads/verify cmds, deny destructive)
 │   ├── hooks.v1.json      #   Lifecycle hooks (destructive-command block, session context)
-│   ├── hooks/             #   Hook scripts (Python)
-│   ├── skills/            #   Agent skills (SKILL.md workflows: verify, audit, decision, research, report, handoff, pr, ci-status)
+│   ├── hooks/             #   Hook scripts (Python: destructive block, session ctx, verify reminder)
+│   ├── evals/              #   Skill trigger-eval CSVs
+│   ├── skills/            #   Agent skills (14 SKILL.md workflows across process + engineering disciplines)
 │   └── agents/            #   Custom subagent profiles (researcher, reviewer)
 ├── docs/                  # Documentation (this directory)
 │   ├── project-status.md  # Current state and maturity

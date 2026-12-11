@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+is CI green on this branch,true,train,explicit
+why did the build fail on GitHub,true,train,implicit
+check the PR checks,true,train,explicit
+what does gh run view show for the latest run,true,train,contextual
+run the tests locally,false,train,belongs to verify
+re-run the failed workflow,false,train,"mutation, skill is read-only"
+create a PR,false,train,belongs to pr
+explain what cargo clippy does,false,validation,question

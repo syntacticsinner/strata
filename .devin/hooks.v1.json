@@ -11,6 +11,18 @@
       ]
     }
   ],
+  "PostToolUse": [
+    {
+      "matcher": "^(edit|write)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 .devin/hooks/remind_verify.py",
+          "timeout": 5
+        }
+      ]
+    }
+  ],
   "SessionStart": [
     {
       "hooks": [

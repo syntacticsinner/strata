@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+write a handoff for the next agent,true,train,explicit
+I am done — leave notes for whoever continues,true,train,implicit
+"session is ending, produce the summary doc",true,train,contextual
+create handoff-2026-12-11-foo.md,true,train,explicit filename
+write a full milestone report,false,train,belongs to report
+commit these changes,false,train,git task
+explain the handoff template,false,train,doc question
+review the handoff I wrote,false,validation,"review, not create"

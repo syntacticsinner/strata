@@ -1,0 +1,8 @@
+query,should_trigger,split,notes
+record a decision on the storage backend,true,train,explicit
+we need to choose between SQLite and Postgres — draft the ADR,true,train,implicit decision
+should we adopt Glean indexes? write it up as a decision,true,train,contextual
+explain the evidence-first decision,false,train,reading existing record
+implement the fact store migration,false,train,implementation
+what decisions are still proposed,false,train,index query
+update project-status.md,false,validation,routine doc edit

@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+run the verification suite,true,train,explicit workflow request
+check that everything still builds and passes clippy,true,train,implicit verify intent
+did my changes break fmt? run the checks,true,train,contextual pre-commit check
+run cargo test for the workspace,true,train,subset of suite
+explain what the fact store schema version does,false,train,"question, not a verify request"
+add a new analysis pass,false,train,implementation task
+why did CI fail on the last PR,false,train,belongs to ci-status
+write tests for the new frontend,false,validation,"implementation, not suite run"

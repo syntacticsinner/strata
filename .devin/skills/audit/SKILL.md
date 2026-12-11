@@ -1,6 +1,6 @@
 ---
 name: audit
-description: Run a scoped Strata audit (choose scale, apply template, record findings, update index)
+description: Run a scoped audit of the Strata repo or a subsystem using the docs/audits program (scale, template, findings, index). Use when asked to audit code, docs, architecture, security, or process.
 argument-hint: "[scale] [focus]"
 allowed-tools:
   - read

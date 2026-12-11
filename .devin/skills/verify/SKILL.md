@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Run the standard Strata verification suite (build, test, clippy, fmt) and report results
+description: Run Strata's CI-equivalent verification suite (cargo build, test, clippy -D warnings, fmt --check). Use when asked to verify, check, build, test, lint, or before committing or opening a PR.
 argument-hint: "[package]"
 allowed-tools:
   - exec

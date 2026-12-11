@@ -1,6 +1,6 @@
 ---
 name: research
-description: Run the Strata research protocol and produce a research note in docs/research
+description: Run the Strata research protocol and write a research note in docs/research. Use when investigating an external question (APIs, protocols, prior art, ecosystem facts) that informs a decision — not for codebase questions.
 argument-hint: "<question>"
 allowed-tools:
   - read

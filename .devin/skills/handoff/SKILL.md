@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: Produce the end-of-task handoff summary and save it to docs/reports
+description: Write the end-of-task handoff summary per docs/development/handoff-template.md and save it to docs/reports. Use when finishing a task or session that the next agent or contributor must continue.
 argument-hint: "[slug]"
 allowed-tools:
   - read
