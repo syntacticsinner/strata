@@ -124,11 +124,11 @@ Before implementation enters each horizon, these decisions should be resolved or
 
 ### Before more Phase 2 breadth
 
-- Whether the canonical semantic model needs a schema-version field now
-- Whether entity IDs need a durable identity layer beyond `file::symbol`
-- Whether analysis facts should move to normalized tables instead of JSON-only payloads
-- Which build systems deserve the next parser after Cargo/CMake/Meson/package.json
-- Whether plugins need persistent sessions before richer integrations
+- ~~Whether the canonical semantic model needs a schema-version field now~~ — resolved: `SEMANTIC_SCHEMA_VERSION` (now 2) plus `extensions`/`diagnostics` on `SemanticFile` (decision `canonical-semantic-model.md`)
+- ~~Whether entity IDs need a durable identity layer beyond `file::symbol`~~ — resolved: snapshot-local `EntityKey`s now; durable UIDs deferred (decision `entity-identity.md`)
+- ~~Whether analysis facts should move to normalized tables instead of JSON-only payloads~~ — partially resolved: normalized lookup columns + indexes landed (caller/callee, function, name, concept, module, ecosystem, diag_kind); full table normalization remains open
+- Which build systems deserve the next parser after Cargo/CMake/Meson/package.json — Maven/Gradle landed (`strata maven`/`strata gradle`); next candidates still open
+- Whether plugins need persistent sessions before richer integrations — still open (protocol v1 is one-request/one-response)
 
 ### Before Phase 3 UI work
 
@@ -183,4 +183,4 @@ Based on repository documentation and source inspection on 2026-12-08. Planned a
 
 ## Last updated
 
-2026-12-09
+2026-12-11

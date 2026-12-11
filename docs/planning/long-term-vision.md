@@ -61,7 +61,7 @@ The differentiator is not raw parser coverage. It is the combination of:
 
 Current state:
 
-- Rust, Python, Go, C, and JavaScript have tree-sitter-based Tier 1–3-lite frontends.
+- Rust, Python, Go, C, C++, JavaScript, TypeScript, and Java have tree-sitter-based Tier 1–3-lite frontends.
 - Canonical `SemanticFile` exists, but types, references, overloads, macros, templates, and compiler-backed semantics are mostly unmodeled.
 - [`../research/compiler-backed-semantic-extraction.md`](../research/compiler-backed-semantic-extraction.md) recommends tiered compiler-backed producers rather than mandatory compiler dependencies.
 - [`../research/code-intelligence-interchange-schemas.md`](../research/code-intelligence-interchange-schemas.md) recommends optional SCIP/Glean/Kythe-inspired boundaries, not external schemas as canonical models.
@@ -230,16 +230,16 @@ Risks:
 
 Current state:
 
-- Implemented analyses are intraprocedural CFG/data-flow analyses over documented subsets.
-- The roadmap already plans richer analyses: unused variables, unreachable code, taint-style tracking, optional/null reasoning, resource/effect summaries, and bounded symbolic execution.
-- Abstract interpretation, model checking, theorem proving, and statistical ranking remain proposed in [`../architecture/analysis-engines.md`](../architecture/analysis-engines.md).
+- Implemented analyses are intraprocedural CFG/data-flow analyses over documented subsets — thirteen engines including unused-variable/unreachable-block detection, branch pruning, interval analysis, and a documented-subset taint analysis.
+- Remaining planned richer analyses: bounded interprocedural summaries, optional/null reasoning, resource/effect summaries, and bounded symbolic execution.
+- Abstract interpretation beyond intervals, model checking, theorem proving, and statistical ranking remain proposed in [`../architecture/analysis-engines.md`](../architecture/analysis-engines.md).
 
 Proposed direction:
 
 Add deeper engines only after the evidence substrate can explain their results. Recommended order:
 
-1. **Unused/unreachable diagnostics** from existing CFG facts.
-2. **Taint-like source-to-sink tracking** over a documented subset.
+1. ~~**Unused/unreachable diagnostics** from existing CFG facts.~~ — landed (`unused-variables`, `unreachable-blocks` analyses).
+2. ~~**Taint-like source-to-sink tracking** over a documented subset.~~ — landed (`taint-analysis`, `call_context` sink attribution on Rust `CallRecord`s only).
 3. **Bounded interprocedural summaries** for constants, effects, and value provenance.
 4. **Abstract interpretation** with named domains and explicit widening/precision reports.
 5. **Bounded symbolic execution** for user-selected questions or high-value findings.
@@ -531,7 +531,7 @@ Current state:
 - CLI is the only user-facing interface.
 - LSP and graph explorer are planned but not implemented.
 - Plugin protocol v1 exists for trusted-local plugins.
-- Structured query contracts are planned but not yet the universal API.
+- `strata-result/1`/`strata-error/1` structured envelopes cover every `--json` command, but they are not yet the universal query API (no general entity lookup, diagnostics, or change-impact result models).
 - [`../research/agent-facing-semantic-interfaces.md`](../research/agent-facing-semantic-interfaces.md) identifies MCP, repo maps, code-graph context engines, and budgeted agent tools as the relevant external pattern space.
 - [`../research/automated-refactoring-and-change-planning.md`](../research/automated-refactoring-and-change-planning.md) recommends that Strata plan, evidence, and verify changes while specialized codemod/language tools perform syntax-directed edits.
 
@@ -751,9 +751,9 @@ Risks:
 
 Current state:
 
-- `FactStore` is SQLite-backed with typed facts, provenance, variants, export/import, content-addressed command caches, and selected indexes.
+- `FactStore` is SQLite-backed with typed facts, provenance, variants, export/import, content-addressed command caches, normalized lookup columns/indexes, an FTS5 `search_fts` index (`strata search`), and bounded recursive-CTE call-graph reachability (`strata reach`).
 - Architecture docs propose immutable content-addressed artifacts, normalized relational storage, graph indexes, search indexes, analytics storage, object storage, and a logical fact-store routing layer.
-- SQLite FTS5 and recursive CTEs are plausible near-term substrates, but corpus benchmarks do not yet prove where they stop being sufficient.
+- SQLite FTS5 and recursive CTEs are implemented for search/reach; corpus baselines exist for nine pilots but do not yet prove where they stop being sufficient at larger scale.
 
 Proposed direction:
 
@@ -1028,4 +1028,4 @@ Created 2026-12-08 from the existing planning documents, architecture docs, impl
 
 ## Last updated
 
-2026-12-09
+2026-12-11

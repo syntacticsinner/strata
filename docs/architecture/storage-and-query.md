@@ -148,7 +148,7 @@ The user should see one coherent project model, not a collection of unrelated ba
 - Consistency guarantees across storage layers
 - Schema management and evolution
 
-**Current implementation (partial):** `core::fact_store::FactStore` provides a SQLite-backed store for typed facts with provenance and variant tags, plus insertion, type queries, exact/configuration-aware variant queries, `fact_types`, and lossless JSON export/import. It does not yet provide the full logical-store routing, graph indexes, content-addressed artifacts, search index, or schema-evolution machinery described below.
+**Current implementation (partial):** `core::fact_store::FactStore` provides a SQLite-backed store for typed facts with provenance and variant tags, plus insertion, type queries, structured `query_exported` filters (`strata facts`), exact/configuration-aware variant queries, `fact_types`, keyset/offset cursor pagination, lossless JSON export/import, scoped invalidation (`delete_for_source*` + replace-on-rerun), `PRAGMA user_version`-tracked schema migrations (2E/E1), normalized endpoint/lookup columns and indexes (caller/callee, function, name, concept, module, ecosystem, diag_kind, producer/configuration/created_at), an FTS5 `search_fts` index (`strata search`), and bounded recursive-CTE reachability over `call_edge` facts (`strata reach`). It does not yet provide the full logical-store routing, materialized graph projections, or content-addressed artifact store for large outputs described below.
 
 ## Query APIs
 
@@ -310,4 +310,4 @@ This document is based on the accompanying technical blueprint plus the current 
 
 ## Last updated
 
-2026-12-08
+2026-12-11

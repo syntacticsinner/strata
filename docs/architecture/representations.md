@@ -67,8 +67,8 @@ Strata uses multiple connected representations rather than a single universal in
 - Compiler integrations should emit normalized facts into this model
 - Different languages may have different semantic depth
 
-**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, and derived documentation.
-All four frontends (Rust, Python, Go, C) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md).
+**Current implementation (partial):** `strata_core::semantic_model` defines the canonical schema — `SemanticFile` aggregates symbols, normalized `Import`s, call sites, comments, derived documentation, structured `diagnostics`, namespaced `extensions` payloads, and a `schema_version`.
+All eight frontends (Rust, Python, Go, C, C++, JavaScript, TypeScript, Java) lower into it via `semantic_model()`; see [`decisions/canonical-semantic-model.md`](../decisions/canonical-semantic-model.md).
 Types, visibility, overloads, macros, and generics remain unmodeled.
 
 ### Control-flow model
@@ -96,7 +96,7 @@ Types, visibility, overloads, macros, and generics remain unmodeled.
 - Used by concept model for workflow understanding
 - Annotated with source locations from source model
 
-**Current implementation (partial):** `core::dataflow::FunctionGraph` is a language-agnostic per-function CFG; `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg` (shared with `frontends::cpp::cfg`), and `frontends::js::cfg` (shared with `frontends::ts::cfg`) lower documented function-body subsets into it. Interprocedural flow, exceptions as first-class edges, and richer control-flow queries remain proposed.
+**Current implementation (partial):** `core::dataflow::FunctionGraph` is a language-agnostic per-function CFG; `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg` (shared with `frontends::cpp::cfg`), `frontends::js::cfg` (shared with `frontends::ts::cfg`), and `frontends::java::cfg` lower documented function-body subsets into it. Interprocedural flow, exceptions as first-class edges, and richer control-flow queries remain proposed.
 
 **Implementation notes:**
 - May use SSA (Static Single Assignment) internally for analysis
@@ -126,7 +126,7 @@ Types, visibility, overloads, macros, and generics remain unmodeled.
 - Used by concept model for data-centric concepts
 - Supports analysis engines like abstract interpretation
 
-**Current implementation (partial):** `core::dataflow` implements reaching definitions, may-liveness, dead-store detection, use-def chains, available variables, available definitions, and constant propagation over the shared CFG for documented Rust, Python, Go, C/C++, JavaScript/TypeScript, and C++ subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
+**Current implementation (partial):** `core::dataflow` implements thirteen analyses over the shared CFG — reaching definitions, may-liveness, dead-store detection, use-def chains, available variables, available definitions, available expressions, constant propagation, unused variables, unreachable blocks, branch pruning, interval analysis, and taint analysis (documented subset) — for documented Rust, Python, Go, C/C++, JavaScript/TypeScript, and Java subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
 
 **Implementation notes:**
 - Precision varies by analysis (flow-insensitive vs. flow-sensitive)
@@ -246,7 +246,7 @@ Other build systems and configure-time evaluation remain proposed.
 - Provides human-meaningful labels over technical structures
 - Can be manually curated or automatically inferred
 
-**Current implementation (partial):** `core::concepts` provides executable definitions, explainable classifications, one built-in `data-transformer` concept, and concept-to-code query; `strata concepts`/`strata query` persist and navigate `concept_classification` facts. Concept relationships, discovery, and human confirmation remain proposed.
+**Current implementation (partial):** `core::concepts` provides executable definitions, explainable classifications, one built-in `data-transformer` concept, concept relations v1 (downgrade-only), TOML concept files and per-concept test suites, human `concept_override` facts applied by `strata concepts --db`/`strata query --db`, and concept-to-code query; `strata concepts`/`strata query` persist and navigate `concept_classification` facts. Concept discovery, builtin override/disable, and richer relationship semantics remain proposed.
 
 **Implementation notes:**
 - Concept definitions should be executable and testable
@@ -330,4 +330,4 @@ This document is based on the accompanying technical blueprint plus the current 
 
 ## Last updated
 
-2026-12-09
+2026-12-11
