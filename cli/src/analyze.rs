@@ -117,6 +117,23 @@ const DATAFLOW_EXTENSIONS: &[&str] = &[
     "ts", "tsx", "mts", "cts", "java",
 ];
 
+/// `true` when `engine` is enabled by the project config (or no
+/// config applies). Prints the same one-line notice `engine_disabled`
+/// uses so `analyze` respects `[analysis] enabled` like the
+/// individual commands do.
+fn engine_disabled(config: Option<&ProjectConfig>, engine: &str) -> bool {
+    match config {
+        Some(c) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Run the repository-level analysis suite against `root`, storing all
 /// produced facts in `store`. `opts` carries the variant, concept
 /// definition paths, project config, and the opt-in expensive passes.
@@ -125,49 +142,63 @@ const DATAFLOW_EXTENSIONS: &[&str] = &[
 /// facts are replaced per file, classifications per repository scope,
 /// version/dependency facts per variant, call edges per seed, and
 /// dataflow facts per file per analysis.
+///
+/// Each pass honors the `[analysis] enabled` engine whitelist from
+/// `opts.config`, matching the gating of the standalone commands
+/// (`entities`, `versions`, `deps`, `concepts`, `callgraph`,
+/// `dataflow.<name>`).
 pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<AnalyzeSummary> {
     let mut summary = AnalyzeSummary::default();
     let variant = opts.variant.cloned().unwrap_or_default();
     let config = opts.config;
 
     // Semantic entities: files, symbols, imports, parse diagnostics.
-    let es = entities::extract_entities(root, Some(store), &variant, config, None)?;
-    summary.files = es.files;
-    summary.entities = es.entities;
-    summary.symbols = es.symbols;
-    summary.imports = es.imports;
-    summary.call_sites = es.calls;
+    if !engine_disabled(config, "entities") {
+        let es = entities::extract_entities(root, Some(store), &variant, config, None)?;
+        summary.files = es.files;
+        summary.entities = es.entities;
+        summary.symbols = es.symbols;
+        summary.imports = es.imports;
+        summary.call_sites = es.calls;
+    }
 
     // Language/tool version declarations.
-    let found_versions = versions::detect_versions(root)?;
-    summary.language_versions = found_versions.len();
-    summary.language_capabilities = store_versions(store, root, &found_versions, &variant, config)?;
+    if !engine_disabled(config, "versions") {
+        let found_versions = versions::detect_versions(root)?;
+        summary.language_versions = found_versions.len();
+        summary.language_capabilities =
+            store_versions(store, root, &found_versions, &variant, config)?;
+    }
 
     // Dependency versions from lockfiles/requirements files.
-    let found_deps = deps::detect_dependencies(root)?;
-    store_dependencies(store, root, &found_deps, &variant, config)?;
-    summary.dependency_versions = found_deps.len();
+    if !engine_disabled(config, "deps") {
+        let found_deps = deps::detect_dependencies(root)?;
+        store_dependencies(store, root, &found_deps, &variant, config)?;
+        summary.dependency_versions = found_deps.len();
+    }
 
     // Concept classification (builtin + config + --definitions).
-    let mut definition_paths = opts.extra_definitions.to_vec();
-    if let Some(c) = config {
-        definition_paths.extend(c.concept_definition_paths());
+    if !engine_disabled(config, "concepts") {
+        let mut definition_paths = opts.extra_definitions.to_vec();
+        if let Some(c) = config {
+            definition_paths.extend(c.concept_definition_paths());
+        }
+        let definitions = concepts::load_definitions(&definition_paths)?;
+        let (classifications, entity_variants) = concepts::classify_repository(root, &definitions)?;
+        concepts::store_classifications(
+            store,
+            &classifications,
+            &variant,
+            &entity_variants,
+            config,
+            root,
+        )
+        .map_err(io::Error::other)?;
+        summary.classifications = classifications.len();
     }
-    let definitions = concepts::load_definitions(&definition_paths)?;
-    let (classifications, entity_variants) = concepts::classify_repository(root, &definitions)?;
-    concepts::store_classifications(
-        store,
-        &classifications,
-        &variant,
-        &entity_variants,
-        config,
-        root,
-    )
-    .map_err(io::Error::other)?;
-    summary.classifications = classifications.len();
 
     // Opt-in expensive passes.
-    if opts.with_callgraph {
+    if opts.with_callgraph && !engine_disabled(config, "callgraph") {
         run_callgraph(root, store, &variant, config, &mut summary)?;
     }
     if opts.with_dataflow {
@@ -188,6 +219,10 @@ fn run_callgraph(
     config: Option<&ProjectConfig>,
     summary: &mut AnalyzeSummary,
 ) -> io::Result<()> {
+    // Entity ids are relativized against the (canonicalized) analyze
+    // root so `call_edge` endpoints match the repo-relative ids
+    // `entities`/`concepts` store for the same run.
+    let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let repo = strata_core::scan::scan_repository(root)?;
     for seed in crate::corpus::callgraph_seeds(&repo.files) {
         let graph = match crate::calls::build_call_graph(&seed) {
@@ -203,6 +238,7 @@ fn run_callgraph(
         crate::calls::store_call_edges(
             store,
             &seed,
+            &rel_base,
             &graph,
             producer,
             assumptions,
@@ -224,6 +260,20 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
         Ok(r) => r,
         Err(_) => return,
     };
+    // Honor per-analysis `dataflow.<name>` engine gates, matching
+    // `strata dataflow --analysis <name>`.
+    let analyses: Vec<&str> = DATAFLOW_ANALYSES
+        .iter()
+        .copied()
+        .filter(|a| {
+            opts.config
+                .map(|c| c.engine_enabled(&format!("dataflow.{a}")))
+                .unwrap_or(true)
+        })
+        .collect();
+    if analyses.is_empty() {
+        return;
+    }
     let db_path = opts.dataflow_db.map(str::to_string);
     for file in &repo.files {
         let supported = file
@@ -234,7 +284,7 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
         if !supported {
             continue;
         }
-        for analysis in DATAFLOW_ANALYSES {
+        for analysis in &analyses {
             let code = crate::dataflow::run(
                 &file.absolute_path.display().to_string(),
                 crate::dataflow::DataflowOptions {

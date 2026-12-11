@@ -246,6 +246,31 @@ pub fn function_entity_id(file: impl AsRef<Path>, qualifier: &str) -> String {
     EntityKey::function(file, qualifier).to_canonical_string()
 }
 
+/// Rewrite the file portion of a canonical entity id relative to
+/// `base` when the file lies under it, producing `/`-separated
+/// relative paths. Returns the id unchanged when it does not parse
+/// or its file is not under `base`.
+///
+/// Project loaders (`RustProject`, `PythonProject`, ...) canonicalize
+/// file paths, so call-graph entity ids embed absolute paths while
+/// [`EntityKey`]-based producers (`strata entities`, `strata
+/// concepts`) emit paths relative to the analysis root. Relativizing
+/// at store time keeps `call_edge` endpoints joinable with the other
+/// fact families and makes fact stores portable across machines.
+pub fn relativize_entity_id(id: &str, base: &Path) -> String {
+    let Some(mut key) = EntityKey::parse(id) else {
+        return id.to_string();
+    };
+    let Ok(rel) = Path::new(&key.file).strip_prefix(base) else {
+        return id.to_string();
+    };
+    if rel.as_os_str().is_empty() {
+        return id.to_string();
+    }
+    key.file = normalize_file(&path_as_string(rel));
+    key.to_canonical_string()
+}
+
 /// The entity-qualifier portion (`Container::name`) of a canonical
 /// entity id located in `file`, or `None` when `id` is not a
 /// `function:`/`module:`/`class:` id for that file. Tolerates
@@ -353,6 +378,39 @@ mod tests {
         let a = EntityKey::function("src/a.rs", "helper");
         let b = EntityKey::function("src/b.rs", "helper");
         assert_ne!(a.to_canonical_string(), b.to_canonical_string());
+    }
+
+    #[test]
+    fn relativize_entity_id_rewrites_file_portion() {
+        let base = Path::new("/repo");
+        assert_eq!(
+            relativize_entity_id("function:/repo/app/src/lib.rs::f", base),
+            "function:app/src/lib.rs::f"
+        );
+        assert_eq!(
+            relativize_entity_id("function:/repo/app/src/lib.rs::Foo::bar#3", base),
+            "function:app/src/lib.rs::Foo::bar#3"
+        );
+        assert_eq!(
+            relativize_entity_id("file:/repo/app/src/lib.rs", base),
+            "file:app/src/lib.rs"
+        );
+        // Outside the base, unparseable, or already-relative ids pass
+        // through unchanged.
+        assert_eq!(
+            relativize_entity_id("function:/other/x.rs::f", base),
+            "function:/other/x.rs::f"
+        );
+        assert_eq!(
+            relativize_entity_id("function:app/src/lib.rs::f", base),
+            "function:app/src/lib.rs::f"
+        );
+        assert_eq!(relativize_entity_id("not-an-id", base), "not-an-id");
+        // A file exactly at the base stays absolute (empty rel path).
+        assert_eq!(
+            relativize_entity_id("function:/repo::f", base),
+            "function:/repo::f"
+        );
     }
 
     #[test]

@@ -54,15 +54,15 @@ fn usage() -> ! {
         "                           detect dependency versions in lockfiles/requirements files"
     );
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
-    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.js|file.ts> [--json]  parse a source file and print its symbols");
+    eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.jsx|file.ts|file.tsx|file.java> [--json]  parse a source file and print its symbols");
     eprintln!(
         "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning|interval-analysis|taint-analysis] [--variant JSON] [--cache <dir>] [--json]"
     );
     eprintln!(
-        "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
+        "                           run a data-flow analysis on a Rust, Python, Go, C, C++, JavaScript, TypeScript, or Java file"
     );
     eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
-    eprintln!("                           build the call graph and print call edges");
+    eprintln!("                           build the call graph and print call edges (--db stores call_edge facts with entity ids relative to the working directory when possible)");
     eprintln!("  callers <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!(
@@ -80,9 +80,8 @@ fn usage() -> ! {
     eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
     eprintln!("  entities <dir> [--db <path>] [--cache <dir>] [--variant JSON] [--json]");
     eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
-    eprintln!("                           (--export writes profiles+classifications as strata-entities/1 JSON)");
-    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--definitions <path>]...");
-    eprintln!("                           navigate from a concept classification to source code");
+    eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--db <facts.db>] [--definitions <path>]...");
+    eprintln!("                           navigate from a concept classification to source code (--db applies recorded concept overrides)");
     eprintln!("  diff <dir-a> <dir-b> [--json] [--definitions <path>]...   semantic diff between two project revisions");
     eprintln!("  export <facts.db>       print all stored facts as JSON");
     eprintln!("  import <facts.db> <file.json>");
@@ -1823,7 +1822,7 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
-            if engine_disabled(&cfg, "versions") {
+            if engine_disabled(&cfg, "deps") {
                 return ExitCode::SUCCESS;
             }
             match deps::detect_dependencies(Path::new(&path)) {
@@ -2212,9 +2211,23 @@ fn main() -> ExitCode {
                             Some("java") => ("java-call-graph", calls::JAVA_CALL_GRAPH_ASSUMPTIONS),
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
+                        // Entity ids are stored relative to the
+                        // working directory when the project files
+                        // live under it (matching `strata entities .`
+                        // run from the same directory); otherwise they
+                        // keep loader-canonicalized absolute paths.
+                        let rel_base = std::env::current_dir()
+                            .ok()
+                            .and_then(|d| d.canonicalize().ok())
+                            .or_else(|| {
+                                path.parent()
+                                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+                            })
+                            .unwrap_or_else(|| path.to_path_buf());
                         if let Err(e) = calls::store_call_edges(
                             &store,
                             path,
+                            &rel_base,
                             &graph,
                             producer,
                             assumptions,
@@ -2805,7 +2818,7 @@ fn main() -> ExitCode {
             if engine_disabled(&cfg, "concepts") {
                 return ExitCode::SUCCESS;
             }
-            let (classifications, entity_variants) =
+            let (mut classifications, entity_variants) =
                 match concepts::classify_repository(Path::new(&path), &definitions) {
                     Ok(c) => c,
                     Err(e) => {
@@ -2817,6 +2830,7 @@ fn main() -> ExitCode {
                         );
                     }
                 };
+            let mut overrides_applied = 0usize;
             if let Some(p) = &db_path {
                 match FactStore::open(Path::new(p)) {
                     Ok(store) => {
@@ -2834,6 +2848,30 @@ fn main() -> ExitCode {
                                 ErrorClass::Internal,
                                 format!("error storing facts: {e}"),
                             );
+                        }
+                        // Recorded human overrides are applied to the
+                        // in-memory classifications for display only —
+                        // stored `concept_classification` facts remain
+                        // the inferred verdicts (2F/F5).
+                        match concepts::load_overrides(&store) {
+                            Ok(overrides) => {
+                                let before: Vec<strata_core::concepts::Verdict> =
+                                    classifications.iter().map(|c| c.verdict).collect();
+                                concepts::apply_overrides(&mut classifications, &overrides);
+                                overrides_applied = classifications
+                                    .iter()
+                                    .zip(before.iter())
+                                    .filter(|(c, v)| c.verdict != **v)
+                                    .count();
+                            }
+                            Err(e) => {
+                                return cli_error(
+                                    json,
+                                    "store_error",
+                                    ErrorClass::Internal,
+                                    format!("error reading overrides from {p}: {e}"),
+                                );
+                            }
                         }
                         eprintln!("facts stored in {p}");
                     }
@@ -2908,6 +2946,11 @@ fn main() -> ExitCode {
                     }
                 }
             } else {
+                if overrides_applied > 0 {
+                    eprintln!(
+                        "note: {overrides_applied} classification(s) show recorded human overrides"
+                    );
+                }
                 concepts::print_classifications(&classifications);
             }
             ExitCode::SUCCESS
@@ -2919,6 +2962,7 @@ fn main() -> ExitCode {
             let mut filter = strata_core::concepts::QueryFilter::default();
             let mut show_source = false;
             let mut json = false;
+            let mut db_path: Option<String> = None;
             let mut definition_paths: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -2944,6 +2988,10 @@ fn main() -> ExitCode {
                     },
                     "--show-source" => show_source = true,
                     "--json" => json = true,
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
                     "--definitions" => match args.next() {
                         Some(p) => definition_paths.push(PathBuf::from(p)),
                         None => usage(),
@@ -2968,7 +3016,39 @@ fn main() -> ExitCode {
             if engine_disabled_quiet(Path::new(&path), "concepts") {
                 return ExitCode::SUCCESS;
             }
-            match concepts::query_repository(Path::new(&path), &filter, &definitions) {
+            // `--db` supplies recorded `concept_override` facts whose
+            // human verdicts are applied to the live classifications
+            // before filtering (2F/F5).
+            let overrides = match &db_path {
+                Some(p) => match FactStore::open(Path::new(p)) {
+                    Ok(store) => match concepts::load_overrides(&store) {
+                        Ok(o) => Some(o),
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error reading overrides from {p}: {e}"),
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening fact store {p}: {e}"),
+                        );
+                    }
+                },
+                None => None,
+            };
+            match concepts::query_repository(
+                Path::new(&path),
+                &filter,
+                &definitions,
+                overrides.as_ref(),
+            ) {
                 Ok(results) => {
                     if json {
                         let values: Vec<serde_json::Value> = results
@@ -2987,9 +3067,10 @@ fn main() -> ExitCode {
                             serde_json::json!({
                                 "path": path,
                                 "concept": filter.concept,
-                                "verdict": filter.verdict,
+                                "verdict": filter.verdict.map(|v| v.as_str()),
                                 "kind": filter.entity_kind,
                                 "show_source": show_source,
+                                "db": db_path,
                             }),
                             doc,
                         )
@@ -3992,15 +4073,14 @@ fn main() -> ExitCode {
             let root = Path::new(&path);
             let cfg = discover_config(root);
             // Default store: <root>/.strata/facts.db (created on demand).
-            let (db, created_default) = match &db_path {
-                Some(p) => (p.clone(), false),
-                None => (
-                    root.join(".strata").join("facts.db").display().to_string(),
-                    true,
-                ),
+            let db = match &db_path {
+                Some(p) => p.clone(),
+                None => root.join(".strata").join("facts.db").display().to_string(),
             };
-            if created_default {
-                if let Some(parent) = Path::new(&db).parent() {
+            // Create parent dirs for both the default
+            // `<root>/.strata/facts.db` and explicit `--db` paths.
+            if let Some(parent) = Path::new(&db).parent() {
+                if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);
                 }
             }

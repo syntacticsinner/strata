@@ -321,9 +321,22 @@ pub fn call_graph_producer(path: &Path) -> (&'static str, &'static [&'static str
 /// prior `call_edge` facts for the same producer and root are deleted
 /// first, so re-running `strata calls --db` does not accumulate
 /// duplicates.
+///
+/// `rel_base` is the directory entity ids are relativized against
+/// before storage: project loaders canonicalize file paths, so raw
+/// edge endpoints embed absolute paths, while `strata entities` /
+/// `strata concepts` emit ids relative to the analysis root.
+/// Relativizing keeps `call_edge` endpoints joinable with the other
+/// fact families (`callers`/`callees`/`reach`, `facts --function`,
+/// future query consumers) and keeps fact stores portable. Pass the
+/// canonicalized analysis root (for `strata analyze`) or the
+/// canonicalized working directory (for `strata calls`); endpoints
+/// outside the base keep their absolute ids.
+#[allow(clippy::too_many_arguments)]
 pub fn store_call_edges(
     store: &FactStore,
     root: &Path,
+    rel_base: &Path,
     graph: &CallGraph,
     producer: &str,
     assumptions: &[&str],
@@ -347,11 +360,13 @@ pub fn store_call_edges(
         let Some(edge_variant) = variant.merge(&edge.variant) else {
             continue;
         };
+        let rel = |id: &str| strata_core::entity::relativize_entity_id(id, rel_base);
+        let callee = edge.callee.as_deref().map(rel);
         store.insert_with_variant(
             &Fact::CallEdge {
-                caller: edge.caller.clone(),
+                caller: rel(&edge.caller),
                 callee_text: edge.callee_text.clone(),
-                callee: edge.callee.clone(),
+                callee,
                 row: edge.row,
                 col: edge.col,
                 provenance: provenance.clone(),
@@ -365,9 +380,9 @@ pub fn store_call_edges(
         for candidate in &edge.candidates {
             store.insert_with_variant(
                 &Fact::CallCandidate {
-                    caller: edge.caller.clone(),
+                    caller: rel(&edge.caller),
                     callee_text: edge.callee_text.clone(),
-                    candidate: candidate.clone(),
+                    candidate: rel(candidate),
                     row: edge.row,
                     col: edge.col,
                     provenance: provenance.clone(),

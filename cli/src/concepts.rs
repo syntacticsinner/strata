@@ -24,7 +24,7 @@ use strata_core::concept_file;
 use strata_core::concept_suite::{self, SuiteReport};
 use strata_core::concepts::{
     self, Classification, ConceptDefinition, EntityKind, EntityLocation, EntityProfile, EntityRef,
-    QueryFilter, SourceRange, Verdict,
+    EvidenceItem, QueryFilter, SourceRange, Verdict,
 };
 use strata_core::config::ProjectConfig;
 use strata_core::entity::EntityKey;
@@ -1162,14 +1162,21 @@ pub struct QueryResult {
 }
 
 /// Run the full pipeline and return query hits matching `filter`.
+/// When `overrides` is provided, recorded human verdict overrides are
+/// applied to the live classifications before filtering, so
+/// `--verdict`/`--concept` see the effective verdicts (2F/F5).
 pub fn query_repository(
     root: &Path,
     filter: &QueryFilter,
     definitions: &[ConceptDefinition],
+    overrides: Option<&OverrideMap>,
 ) -> io::Result<Vec<QueryResult>> {
     let ctx = load_context(root)?;
     let profiles = build_profiles(&ctx);
-    let classifications = concepts::classify(definitions, &profiles);
+    let mut classifications = concepts::classify(definitions, &profiles);
+    if let Some(o) = overrides {
+        apply_overrides(&mut classifications, o);
+    }
     Ok(concepts::query(&classifications, &profiles, filter)
         .into_iter()
         .map(|h| QueryResult {
@@ -1279,6 +1286,68 @@ pub fn store_classifications(
     Ok(())
 }
 
+/// Human verdict overrides loaded from `concept_override` facts,
+/// keyed by `(entity_id, concept)`. When several overrides exist for
+/// the same pair the last one in store order wins (i.e. the most
+/// recently recorded `strata confirm`).
+pub type OverrideMap = BTreeMap<(String, String), (Verdict, Option<String>)>;
+
+/// Collect `concept_override` facts into an [`OverrideMap`].
+pub fn overrides_from_facts(facts: &[Fact]) -> OverrideMap {
+    let mut out = OverrideMap::new();
+    for fact in facts {
+        if let Fact::ConceptOverride {
+            concept,
+            entity_id,
+            verdict,
+            note,
+            ..
+        } = fact
+        {
+            let v = match verdict.as_str() {
+                "match" => Verdict::Match,
+                "candidate" => Verdict::Candidate,
+                "rejected" => Verdict::Rejected,
+                _ => continue,
+            };
+            out.insert((entity_id.clone(), concept.clone()), (v, note.clone()));
+        }
+    }
+    out
+}
+
+/// Load all recorded `concept_override` facts from `store`.
+pub fn load_overrides(store: &FactStore) -> io::Result<OverrideMap> {
+    let facts = store
+        .query_by_type("concept_override")
+        .map_err(io::Error::other)?;
+    Ok(overrides_from_facts(&facts))
+}
+
+/// Apply recorded human overrides to live classifications: a
+/// classification whose `(entity.id, concept)` has an override gets
+/// the asserted verdict plus an evidence note recording the override
+/// (and its optional rationale). This affects display/query results
+/// only — inferred `concept_classification` facts are never mutated;
+/// overrides stay a separate fact family (2F/F5).
+pub fn apply_overrides(classifications: &mut [Classification], overrides: &OverrideMap) {
+    for c in classifications.iter_mut() {
+        let key = (c.entity.id.clone(), c.concept.clone());
+        let Some((verdict, note)) = overrides.get(&key) else {
+            continue;
+        };
+        c.verdict = *verdict;
+        let mut description = "human override".to_string();
+        if let Some(n) = note {
+            description.push_str(&format!(": {n}"));
+        }
+        c.supporting.push(EvidenceItem {
+            description,
+            matched: true,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,7 +1440,7 @@ mod tests {
             entity_kind: None,
         };
         let results =
-            query_repository(&fixture(), &filter, &concepts::builtin_definitions()).unwrap();
+            query_repository(&fixture(), &filter, &concepts::builtin_definitions(), None).unwrap();
         assert_eq!(results.len(), 4);
 
         let transform = results
@@ -1393,7 +1462,7 @@ mod tests {
             entity_kind: Some("function".to_string()),
         };
         let results =
-            query_repository(&fixture(), &filter, &concepts::builtin_definitions()).unwrap();
+            query_repository(&fixture(), &filter, &concepts::builtin_definitions(), None).unwrap();
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
