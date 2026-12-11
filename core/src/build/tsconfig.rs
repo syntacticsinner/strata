@@ -34,7 +34,11 @@
 //!   ignored; unknown `compilerOptions` keys participate in the merge
 //!   but are not surfaced on [`CompilerOptions`].
 //! - **`files`/`include`/`exclude`/`references`** keep their glob
-//!   strings verbatim — no filesystem expansion.
+//!   strings verbatim — no filesystem expansion. Per tsc semantics,
+//!   relative paths in an inherited config resolve against the config
+//!   file they originated in; [`TsConfig::field_sources`] records
+//!   that origin per effective field so consumers can resolve
+//!   correctly (AUDIT-BUILD-002).
 //! - **jsconfig.json** parses identically; JS-only option differences
 //!   are not distinguished.
 
@@ -69,6 +73,18 @@ pub struct TsConfig {
     pub references: Vec<ProjectReference>,
     /// Effective `compileOnSave` flag, when set.
     pub compile_on_save: Option<bool>,
+    /// Per-field provenance: maps each effective field to the config
+    /// file it was inherited from (AUDIT-BUILD-002). Keys are
+    /// `"include"`, `"exclude"`, `"files"`, `"references"`,
+    /// `"compileOnSave"`, and `"compilerOptions.<key>"` for each
+    /// effective `compilerOptions` entry (key spelling as written).
+    /// tsc resolves relative paths in an inherited config against the
+    /// config file they originated in — consumers resolving
+    /// `include`/`files`/path-valued options should join them to
+    /// `field_sources[field].parent()`, not to [`TsConfig::file`]'s
+    /// directory. Paths are as resolved during extends resolution
+    /// (not necessarily canonicalized).
+    pub field_sources: BTreeMap<String, PathBuf>,
 }
 
 /// One `extends` entry with its resolution outcome.
@@ -186,6 +202,8 @@ struct RawReference {
 }
 
 /// Intermediate merged state: raw option map plus resolved lists.
+/// `sources` records which config file contributed each effective
+/// field (see [`TsConfig::field_sources`]).
 #[derive(Default)]
 struct Merged {
     compiler_options: serde_json::Map<String, serde_json::Value>,
@@ -194,32 +212,45 @@ struct Merged {
     files: Option<Vec<String>>,
     references: Option<Vec<RawReference>>,
     compile_on_save: Option<bool>,
+    sources: BTreeMap<String, PathBuf>,
+}
+
+/// Source-map key for a `compilerOptions` entry (key spelling as
+/// written in the config file).
+fn option_source_key(key: &str) -> String {
+    format!("compilerOptions.{key}")
 }
 
 impl Merged {
     /// Overlay `other` onto `self`: `other` wins on conflicts
     /// (tsc's later-wins rule). List fields replace wholesale —
     /// matching tsc's overwrite-not-concat semantics for
-    /// include/exclude/files/references.
+    /// include/exclude/files/references. Provenance follows the same
+    /// rule: a field taken from `other` keeps `other`'s recorded
+    /// origin file.
     fn absorb(&mut self, other: Merged) {
         for (k, v) in other.compiler_options {
+            let sk = option_source_key(&k);
+            if let Some(src) = other.sources.get(&sk) {
+                self.sources.insert(sk, src.clone());
+            }
             self.compiler_options.insert(k, v);
         }
-        if other.include.is_some() {
-            self.include = other.include;
+        macro_rules! take_field {
+            ($field:ident, $key:literal) => {
+                if other.$field.is_some() {
+                    if let Some(src) = other.sources.get($key) {
+                        self.sources.insert($key.to_string(), src.clone());
+                    }
+                    self.$field = other.$field;
+                }
+            };
         }
-        if other.exclude.is_some() {
-            self.exclude = other.exclude;
-        }
-        if other.files.is_some() {
-            self.files = other.files;
-        }
-        if other.references.is_some() {
-            self.references = other.references;
-        }
-        if other.compile_on_save.is_some() {
-            self.compile_on_save = other.compile_on_save;
-        }
+        take_field!(include, "include");
+        take_field!(exclude, "exclude");
+        take_field!(files, "files");
+        take_field!(references, "references");
+        take_field!(compile_on_save, "compileOnSave");
     }
 }
 
@@ -261,6 +292,7 @@ pub fn parse_tsconfig(path: &Path) -> io::Result<TsConfig> {
             .map(|r| ProjectReference { path: r.path })
             .collect(),
         compile_on_save: merged.compile_on_save,
+        field_sources: merged.sources,
     })
 }
 
@@ -318,15 +350,34 @@ fn load_merged(
             merged.absorb(base_merged);
         }
     }
-    // Child settings overlay every base.
-    merged.absorb(Merged {
+    // Child settings overlay every base; fields this file sets record
+    // it as their provenance origin.
+    let mut own = Merged {
         compiler_options: raw.compiler_options,
         include: raw.include,
         exclude: raw.exclude,
         files: raw.files,
         references: raw.references,
         compile_on_save: raw.compile_on_save,
-    });
+        sources: BTreeMap::new(),
+    };
+    let option_keys: Vec<String> = own.compiler_options.keys().cloned().collect();
+    for key in option_keys {
+        own.sources
+            .insert(option_source_key(&key), path.to_path_buf());
+    }
+    for (is_set, key) in [
+        (own.include.is_some(), "include"),
+        (own.exclude.is_some(), "exclude"),
+        (own.files.is_some(), "files"),
+        (own.references.is_some(), "references"),
+        (own.compile_on_save.is_some(), "compileOnSave"),
+    ] {
+        if is_set {
+            own.sources.insert(key.to_string(), path.to_path_buf());
+        }
+    }
+    merged.absorb(own);
     visited.remove(&canonical);
     Ok(merged)
 }
@@ -638,6 +689,55 @@ mod tests {
         assert_eq!(cfg.base_files.len(), 2);
         assert!(cfg.base_files[0].ends_with("base.json"));
         assert!(cfg.base_files[1].ends_with("mid.json"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_sources_track_origin_files() {
+        // AUDIT-BUILD-002: inherited relative paths resolve against
+        // the config file they came from — field_sources records
+        // which file contributed each effective field.
+        let dir = fixture_dir("provenance");
+        let base = dir.join("tsconfig.base.json");
+        fs::write(
+            &base,
+            r#"{"compilerOptions": {"target": "ES2019", "outDir": "dist"},
+                "include": ["src/**/*"], "exclude": ["node_modules"]}"#,
+        )
+        .unwrap();
+        let app = dir.join("packages/app");
+        fs::create_dir_all(&app).unwrap();
+        let path = app.join("tsconfig.json");
+        fs::write(
+            &path,
+            r#"{"extends": "../../tsconfig.base.json",
+                "compilerOptions": {"target": "ES2022"},
+                "files": ["index.ts"]}"#,
+        )
+        .unwrap();
+        let cfg = parse_tsconfig(&path).unwrap();
+        let canon = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+        // Base-contributed fields point at the base file.
+        for key in ["include", "exclude", "compilerOptions.outDir"] {
+            if let Some(src) = cfg.field_sources.get(key) {
+                assert_eq!(
+                    canon(src),
+                    canon(&base),
+                    "field {key} should originate from the base config"
+                );
+            }
+        }
+        assert!(cfg.field_sources.contains_key("include"));
+        assert!(cfg.field_sources.contains_key("exclude"));
+        assert!(cfg.field_sources.contains_key("compilerOptions.outDir"));
+        // Child-contributed fields point at the leaf config.
+        for key in ["files", "compilerOptions.target"] {
+            let src = cfg
+                .field_sources
+                .get(key)
+                .unwrap_or_else(|| panic!("missing source for {key}"));
+            assert_eq!(canon(src), canon(&path), "field {key}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

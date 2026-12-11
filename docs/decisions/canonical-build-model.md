@@ -1,6 +1,6 @@
 # Decision: Canonical build-project model above the per-system parsers
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -219,6 +219,14 @@ Based on inspection of `core/src/build/{mod,cargo,cmake,cmake_presets,
 meson,package_json,compile_commands}.rs` on 2026-12-09. This record
 proposes the canonical layer; no `core::build::project` module exists yet.
 
+**Implemented 2026-12-11:** `core::build::project` (`BuildProject`/
+`BuildUnit`/`CanonicalTarget`/`BuildEdge`/`CanonicalPackage`/
+`BuildCommand`/`VariantSource`, `BUILD_MODEL_SCHEMA_VERSION`) with
+`lower_*` projections for all seven surfaces and `BuildProject::merge`;
+exposed via `strata build-model <path> [--json]`. Maven/Gradle parsers are
+outside this record's surface list and have no lowering yet; fact-family
+persistence (decision §4) remains deferred.
+
 ## Last updated
 
-2026-12-09
+2026-12-11

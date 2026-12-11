@@ -60,6 +60,7 @@ pub mod gradle;
 pub mod maven;
 pub mod meson;
 pub mod package_json;
+pub mod project;
 pub mod tsconfig;
 
 use std::collections::BTreeMap;

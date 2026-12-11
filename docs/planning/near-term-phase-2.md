@@ -132,7 +132,8 @@ Known gaps:
 - CMake does not evaluate configure-time generator expressions or full cache semantics (three-valued `if`, cache vars, subdirectory scopes, and the statically-decidable genex subset are modeled).
 - Meson conditionals/loops are over-approximate.
 - package.json lacks lockfile, exports-map, lifecycle, and workspace-script semantics (exports/imports conditional maps, workspaces, spec-kind classification, and `pre`/`post` script sequences are modeled; semver resolution needs a registry — out of scope).
-- There is no unified `BuildProject` model across these parsers (decision `canonical-build-model` still Proposed).
+- The unified `BuildProject` model now exists: `core::build::project` lowers all seven decision-scoped surfaces (Makefile, Cargo.toml, CMakeLists.txt, CMakePresets.json, meson.build, package.json, compile_commands.json) into `BuildProject`/`CanonicalTarget`/`BuildEdge`/`CanonicalPackage`/`BuildCommand`/`VariantSource` per `decisions/canonical-build-model.md` (now Accepted), with `BuildProject::merge` and `strata build-model <path> [--json]`; Maven/Gradle lowerings are not yet implemented, and fact-family persistence remains deferred.
+- tsconfig `extends`-merged path fields now carry per-field `field_sources` provenance so consumers can resolve inherited relative paths against the originating config's directory (AUDIT-BUILD-002 resolved).
 
 ### Planned work
 
