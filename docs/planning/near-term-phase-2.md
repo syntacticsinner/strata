@@ -597,6 +597,9 @@ Implemented:
 - `strata-result/1` structured result envelope on every `--json` command
   (`core::result`; schema/command/request/snapshot/status/results/
   limitations/coverage/page — decision `structured-query-results.md`)
+- `strata-error/1` structured errors on stderr for `--json` command
+  failures (`core::error::ErrorEnvelope`; schema/code/class/message/
+  context — same decision)
 - `PluginTrust` levels, `PluginContext`, `SUPPORTED_PAYLOADS` incl.
   `strata-result/1`
 
@@ -607,7 +610,7 @@ Missing:
   `strata-build-model/1`, deferred `strata-change-plan/1`)
 - plugin-fact provenance write path (contract defined in
   `plugin-payload-catalog.md`, no producer yet)
-- `--format` alias, `strata-error/1` structured errors
+- `--format` alias
 - cursor pagination / snapshot revision + config fingerprint
 - unified analysis command
 - watch/incremental mode

@@ -1376,3 +1376,16 @@ fn summaries_propagate_constants_through_calls() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_error_returns_failure_for_text_and_json_modes() {
+    use strata_core::error::ErrorClass;
+    assert_eq!(
+        strata_cli::cli_error(false, "usage", ErrorClass::Usage, "boom"),
+        std::process::ExitCode::FAILURE
+    );
+    assert_eq!(
+        strata_cli::cli_error(true, "not_found", ErrorClass::NotFound, "boom"),
+        std::process::ExitCode::FAILURE
+    );
+}
