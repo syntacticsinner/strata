@@ -1,6 +1,6 @@
 # Decision: Structured query/result envelope for CLI, plugins, LSP, and UI
 
-**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output, `strata-error/1` structured errors implemented for `--json` command failures, and the `--format json|text` alias implemented (2026-12-11); cursor pagination, snapshot revision/config fingerprint, and per-command payload normalization remain deferred (see Consequences).
+**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output, `strata-error/1` structured errors implemented for `--json` command failures, the `--format json|text` alias, and populated `snapshot.revision`/`config_fingerprint` implemented (2026-12-11); cursor pagination and per-command payload normalization remain deferred (see Consequences).
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -71,8 +71,11 @@ payload shapes are versioned separately under the payload catalog
 (`plugin-payload-catalog.md`); normalization to typed item arrays is a
 follow-on once consumers exist. `page.truncated` is conservative
 (`returned >= limit`) until keyset cursors land; `cursor` is always null.
-`snapshot.revision`/`config_fingerprint` are null for now; `root` and
-`variant` are populated where the command has them. `limitations` is
+`snapshot.revision` is populated from the enclosing git worktree
+(`core::vcs`, `.git` metadata reads — omitted outside worktrees) and
+`config_fingerprint` carries the hex `ProjectConfig::fingerprint` on
+commands that discovered a `strata.toml`; `root` and `variant` are
+populated where the command has them. `limitations` is
 populated for `dataflow` (CFG assumptions + config/compile-command
 provenance assumptions) and empty elsewhere. `export`, `import`,
 `concepts --export`, and corpus baseline files intentionally bypass the
@@ -223,8 +226,13 @@ Implemented 2026-12-11 (same day): `core::error::ErrorEnvelope`
 (`strata-error/1`) on stderr for `--json` command failures via the
 `cli_error` helper in `cli/src/main.rs`, and the `--format json|text`
 alias via `normalize_format_args`.
-Deferred per the table above: cursor pagination, snapshot
-revision/config fingerprint, and per-command payload normalization.
+Implemented 2026-12-11 (same day, continued): `snapshot.revision`
+is populated from the enclosing git worktree via `core::vcs`
+(`.git` metadata reads, no subprocess) and `snapshot.config_fingerprint`
+carries the hex `ProjectConfig::fingerprint` on commands that discovered
+a `strata.toml`.
+Deferred per the table above: cursor pagination and per-command payload
+normalization.
 
 ## Last updated
 

@@ -296,7 +296,11 @@ fn concept_suites_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             serde_json::json!({ "path": path }),
             serde_json::to_value(&reports).unwrap_or_default(),
         )
-        .snapshot(SnapshotInfo::for_path(&path, None));
+        .snapshot(SnapshotInfo::for_path_with_config(
+            &path,
+            None,
+            cfg.as_ref(),
+        ));
         println!("{}", env.to_json_string_pretty());
     } else {
         for r in &reports {
@@ -451,7 +455,11 @@ fn main() -> ExitCode {
                         });
                         let env =
                             ResultEnvelope::new("scan", serde_json::json!({"path": path}), doc)
-                                .snapshot(SnapshotInfo::for_path(&path, None))
+                                .snapshot(SnapshotInfo::for_path_with_config(
+                                    &path,
+                                    None,
+                                    cfg.as_ref(),
+                                ))
                                 .status(if partial {
                                     ResultStatus::Partial
                                 } else {
@@ -1700,7 +1708,7 @@ fn main() -> ExitCode {
                             serde_json::json!({"path": path, "db": db_path, "variant": variant.to_canonical_string()}),
                             serde_json::Value::Array(doc),
                         )
-                        .snapshot(SnapshotInfo::for_path(&path, Some(&variant)));
+                        .snapshot(SnapshotInfo::for_path_with_config(&path, Some(&variant), cfg.as_ref()));
                         println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("{} version declarations", found.len());
@@ -1832,7 +1840,7 @@ fn main() -> ExitCode {
                             serde_json::json!({"path": path, "db": db_path, "variant": variant.to_canonical_string()}),
                             serde_json::Value::Array(doc),
                         )
-                        .snapshot(SnapshotInfo::for_path(&path, Some(&variant)));
+                        .snapshot(SnapshotInfo::for_path_with_config(&path, Some(&variant), cfg.as_ref()));
                         println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("{} dependency versions", found.len());
@@ -3413,9 +3421,10 @@ fn main() -> ExitCode {
                     }),
                     doc,
                 )
-                .snapshot(SnapshotInfo::for_path(
+                .snapshot(SnapshotInfo::for_path_with_config(
                     &path.display().to_string(),
                     Some(&variant),
+                    cfg.as_ref(),
                 ));
                 println!("{}", env.to_json_string_pretty());
             } else {
@@ -3854,9 +3863,10 @@ fn main() -> ExitCode {
                             }),
                             doc,
                         )
-                        .snapshot(SnapshotInfo::for_path(
+                        .snapshot(SnapshotInfo::for_path_with_config(
                             &path.display().to_string(),
                             Some(&variant),
+                            cfg.as_ref(),
                         ));
                         println!("{}", env.to_json_string_pretty());
                     } else {
@@ -4018,7 +4028,11 @@ fn main() -> ExitCode {
                             }),
                             serde_json::to_value(&doc).unwrap_or_default(),
                         )
-                        .snapshot(SnapshotInfo::for_path(&path, Some(&variant)));
+                        .snapshot(SnapshotInfo::for_path_with_config(
+                            &path,
+                            Some(&variant),
+                            cfg.as_ref(),
+                        ));
                         println!("{}", env.to_json_string_pretty());
                     }
                     Err(e) => {

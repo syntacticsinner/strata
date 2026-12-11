@@ -612,7 +612,8 @@ Missing:
   `strata-build-model/1`, deferred `strata-change-plan/1`)
 - plugin-fact provenance write path (contract defined in
   `plugin-payload-catalog.md`, no producer yet)
-- cursor pagination / snapshot revision + config fingerprint
+- cursor pagination
+- per-command payload normalization inside `strata-result/1` `results`
 - unified analysis command
 - watch/incremental mode
 

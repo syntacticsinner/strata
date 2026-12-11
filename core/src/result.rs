@@ -51,15 +51,38 @@ pub struct SnapshotInfo {
 
 impl SnapshotInfo {
     /// Snapshot for a command scoped to `path`, tagged with `variant`.
+    /// Populates `revision` from the enclosing git worktree when one
+    /// exists (best-effort `.git` metadata read, no subprocess).
     pub fn for_path(path: &str, variant: Option<&Variant>) -> Self {
         SnapshotInfo {
             root: Some(path.to_string()),
-            revision: None,
+            revision: crate::vcs::head_revision(std::path::Path::new(path)),
             config_fingerprint: None,
             variant: variant
                 .filter(|v| !v.is_agnostic())
                 .map(|v| v.to_canonical_string()),
         }
+    }
+
+    /// Snapshot for a command scoped to `path` that discovered `config`
+    /// (`strata.toml`); attaches its fingerprint when present.
+    pub fn for_path_with_config(
+        path: &str,
+        variant: Option<&Variant>,
+        config: Option<&crate::config::ProjectConfig>,
+    ) -> Self {
+        let mut s = Self::for_path(path, variant);
+        if let Some(c) = config {
+            s.config_fingerprint = Some(format!("{:016x}", c.fingerprint()));
+        }
+        s
+    }
+
+    /// Attach the fingerprint of the `strata.toml` that applied to the
+    /// command (`ProjectConfig::fingerprint`, hex-encoded).
+    pub fn with_config_fingerprint(mut self, fingerprint: u64) -> Self {
+        self.config_fingerprint = Some(format!("{fingerprint:016x}"));
+        self
     }
 }
 
