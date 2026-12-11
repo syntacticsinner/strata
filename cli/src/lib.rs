@@ -8,14 +8,17 @@ pub mod analyze;
 pub mod calls;
 pub mod concepts;
 pub mod corpus;
+pub mod dataflow;
 pub mod diagnostics;
 pub mod diff;
 pub mod entities;
 pub mod facts;
 pub mod summaries;
 
+use std::path::Path;
 use std::process::ExitCode;
 
+use strata_core::config;
 use strata_core::error::{ErrorClass, ErrorEnvelope};
 
 /// Report a command failure. When `json` output was requested, emits a
@@ -36,4 +39,56 @@ pub fn cli_error(
         eprintln!("{message}");
     }
     ExitCode::FAILURE
+}
+
+/// Discover the project config for `path`, printing its warnings. Returns
+/// `None` (with a warning) when the config is unreadable or invalid —
+/// callers then proceed unfiltered rather than failing.
+pub fn discover_config(path: &Path) -> Option<config::ProjectConfig> {
+    match config::ProjectConfig::discover(path) {
+        Ok(c) => {
+            if let Some(c) = &c {
+                for w in &c.warnings {
+                    eprintln!("warning: {}: {w}", c.path.display());
+                }
+            }
+            c
+        }
+        Err(e) => {
+            eprintln!("warning: ignoring unreadable project config: {e}");
+            None
+        }
+    }
+}
+
+/// Whether `engine` is disabled by the project config's
+/// `[analysis] enabled` list. Prints a notice and returns `true` when
+/// disabled so callers can skip the engine.
+pub fn engine_disabled(cfg: &Option<config::ProjectConfig>, engine: &str) -> bool {
+    match cfg {
+        Some(c) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `engine_disabled` variant that discovers the config itself, for
+/// commands whose callees perform their own config discovery (and would
+/// otherwise warn twice).
+pub fn engine_disabled_quiet(path: &Path, engine: &str) -> bool {
+    match config::ProjectConfig::discover(path) {
+        Ok(Some(c)) if !c.engine_enabled(engine) => {
+            eprintln!(
+                "engine '{engine}' disabled by {} ([analysis] enabled)",
+                c.path.display()
+            );
+            true
+        }
+        _ => false,
+    }
 }

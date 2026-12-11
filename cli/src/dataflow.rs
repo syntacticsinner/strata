@@ -1,0 +1,1284 @@
+//! `strata dataflow`: per-file data-flow analyses over frontend CFGs.
+//!
+//! Extracted from `cli/src/main.rs` (roadmap 2G/G5) so `strata analyze`
+//! and integration tests can drive the same pipeline in-process. The
+//! binary arm only parses arguments and delegates to [`run`].
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use strata_core::build::compile_commands;
+use strata_core::cache::ContentCache;
+use strata_core::dataflow::{
+    available_definitions, available_expressions, available_variables, branch_pruning,
+    constant_propagation, dead_stores, interval_analysis, liveness, reaching_definitions,
+    taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
+};
+use strata_core::error::ErrorClass;
+use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
+use strata_core::result::{ResultEnvelope, ResultStatus, SnapshotInfo};
+use strata_core::variant::Variant;
+use strata_frontends::c::cfg::{
+    function_graphs_with_defines as c_graphs_with_defines,
+    function_graphs_with_variants as c_graphs_with_variants, C_CFG_ASSUMPTIONS,
+};
+use strata_frontends::c::CFile;
+use strata_frontends::cpp::cfg::{
+    function_graphs_with_defines as cpp_graphs_with_defines,
+    function_graphs_with_variants as cpp_graphs_with_variants, CPP_CFG_ASSUMPTIONS,
+};
+use strata_frontends::cpp::CppFile;
+use strata_frontends::go::cfg::{
+    function_graphs_with_variants as go_graphs_with_variants, GO_CFG_ASSUMPTIONS,
+};
+use strata_frontends::go::GoFile;
+use strata_frontends::java::cfg::{
+    function_graphs_with_variants as java_graphs_with_variants, JAVA_CFG_ASSUMPTIONS,
+};
+use strata_frontends::java::JavaFile;
+use strata_frontends::js::cfg::{
+    function_graphs_with_variants as js_graphs_with_variants, JS_CFG_ASSUMPTIONS,
+};
+use strata_frontends::js::JsFile;
+use strata_frontends::python::cfg::{
+    function_graphs as python_function_graphs, PYTHON_CFG_ASSUMPTIONS,
+};
+use strata_frontends::rust::cfg::{function_graphs_with_variants, CFG_ASSUMPTIONS};
+use strata_frontends::ts::cfg::{
+    function_graphs_with_variants as ts_graphs_with_variants, TS_CFG_ASSUMPTIONS,
+};
+use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
+
+use crate::{cli_error, discover_config, engine_disabled};
+
+/// Parsed `strata dataflow` options, produced by the binary's argument
+/// parser and consumed by [`run`].
+#[derive(Debug)]
+pub struct DataflowOptions {
+    /// Optional fact-store path (`--db`); facts are stored when set.
+    pub db_path: Option<String>,
+    /// Optional content-addressed CFG cache dir (`--cache`).
+    pub cache_dir: Option<String>,
+    /// Analysis name (`--analysis`, default `reaching-definitions`).
+    pub analysis: String,
+    /// Variant tagging stored facts (`--variant`/config default).
+    pub variant: Variant,
+    /// Emit the `strata-result/1` envelope instead of text.
+    pub json: bool,
+}
+
+/// Run one data-flow analysis over `path`, writing human-readable
+/// results to `out` and optionally storing facts. Mirrors the
+/// historical inline command arm; `strata analyze` passes a sink to
+/// run the same pipeline without emitting per-file output.
+pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
+    let DataflowOptions {
+        db_path,
+        cache_dir,
+        analysis,
+        variant,
+        json,
+    } = opts;
+    let path = Path::new(&path);
+    let cfg = discover_config(path);
+    let engine = format!("dataflow.{analysis}");
+    if engine_disabled(&cfg, &engine) {
+        return ExitCode::SUCCESS;
+    }
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    // Compile-command-driven preprocessor variants (C/C++):
+    // discover the file's compile_commands.json entry and
+    // evaluate #ifdef/defined() conditions against its -D/-U
+    // defines (decision: docs/decisions/compile-command-variants.md).
+    let compile_defines: Option<(std::collections::BTreeSet<String>, PathBuf)> = if matches!(
+        ext,
+        Some("c")
+            | Some("h")
+            | Some("cpp")
+            | Some("cc")
+            | Some("cxx")
+            | Some("hpp")
+            | Some("hh")
+            | Some("hxx")
+    ) {
+        compile_commands::find_for_file(path).map(|(db, entry)| (entry.defined_macros(), db))
+    } else {
+        None
+    };
+    let assumptions: Vec<String> = match ext {
+        Some("rs") => CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+        Some("py") => PYTHON_CFG_ASSUMPTIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        Some("go") => GO_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+        Some("c") | Some("h") => C_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+        Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+            CPP_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
+        }
+        Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+            JS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
+        }
+        Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+            TS_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect()
+        }
+        Some("java") => JAVA_CFG_ASSUMPTIONS.iter().map(|s| s.to_string()).collect(),
+        _ => {
+            eprintln!(
+                    "error: dataflow supports .rs, .py, .go, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, .js, .ts, and .java files only"
+                );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Optional content-addressed CFG cache (`--cache <dir>`):
+    // the key covers language tag, file name, and source
+    // bytes; cached entries skip parse + CFG lowering but
+    // analyses still run fresh on every invocation.
+    let cache = match &cache_dir {
+        Some(d) => match ContentCache::open(d) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening cache dir {}: {e}", d),
+                );
+            }
+        },
+        None => None,
+    };
+    let cache_key = cache.as_ref().and_then(|_| {
+        fs::read(path).ok().map(|bytes| {
+            // Compile-command defines change the lowered
+            // variants, so they are part of the cache identity.
+            let mut name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some((defines, _)) = &compile_defines {
+                name.push_str("|defines=");
+                name.push_str(&defines.iter().cloned().collect::<Vec<_>>().join(","));
+            }
+            ContentCache::graphs_key(ext.unwrap_or(""), &name, &bytes)
+        })
+    });
+    let cached = cache_key
+        .as_ref()
+        .and_then(|k| cache.as_ref().unwrap().get_graphs(k));
+
+    let warn_syntax = |had_error: bool| {
+        if had_error {
+            eprintln!("warning: {} contains syntax errors", path.display());
+        }
+    };
+    // `parse_diags` holds structured syntax diagnostics
+    // (roadmap 2E/E3). Cache hits skip re-parsing, so they
+    // yield no diagnostics — a known limitation of `--cache`.
+    let (graphs, parse_diags): (
+        Vec<(strata_core::dataflow::FunctionGraph, Variant)>,
+        Vec<strata_core::diagnostics::Diagnostic>,
+    ) = match cached {
+        Some((had_error, graphs)) => {
+            warn_syntax(had_error);
+            (graphs, Vec::new())
+        }
+        None => {
+            let (graphs, had_error, diags) = match ext {
+                Some("rs") => {
+                    let file = match RustFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    (function_graphs_with_variants(&file), he, diags)
+                }
+                Some("py") => {
+                    let file = match PythonFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    (
+                        python_function_graphs(&file)
+                            .into_iter()
+                            .map(|graph| (graph, Variant::agnostic()))
+                            .collect(),
+                        he,
+                        diags,
+                    )
+                }
+                Some("go") => {
+                    let file = match GoFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    (go_graphs_with_variants(&file), he, diags)
+                }
+                Some("c") | Some("h") => {
+                    let file = match CFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    let graphs = match &compile_defines {
+                        Some((defines, _)) => c_graphs_with_defines(&file, defines),
+                        None => c_graphs_with_variants(&file),
+                    };
+                    (graphs, he, diags)
+                }
+                Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+                    let file = match CppFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    let graphs = match &compile_defines {
+                        Some((defines, _)) => cpp_graphs_with_defines(&file, defines),
+                        None => cpp_graphs_with_variants(&file),
+                    };
+                    (graphs, he, diags)
+                }
+                Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+                    let file = match JsFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    (js_graphs_with_variants(&file), he, diags)
+                }
+                Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+                    let file = match TsFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    (ts_graphs_with_variants(&file), he, diags)
+                }
+                Some("java") => {
+                    let file = match JavaFile::parse(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "io_error",
+                                ErrorClass::Internal,
+                                format!("error reading {}: {e}", path.display()),
+                            );
+                        }
+                    };
+                    let he = file.has_error();
+                    let diags = file.diagnostics();
+                    (java_graphs_with_variants(&file), he, diags)
+                }
+                _ => unreachable!("extension checked above"),
+            };
+            warn_syntax(had_error);
+            if let (Some(c), Some(k)) = (&cache, &cache_key) {
+                // Best-effort: a failed write must not fail
+                // the analysis.
+                let _ = c.put_graphs(k, had_error, &graphs);
+            }
+            (graphs, diags)
+        }
+    };
+
+    let store = match &db_path {
+        Some(p) => match FactStore::open(Path::new(p)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {}: {e}", p),
+                );
+            }
+        },
+        None => None,
+    };
+    let mut provenance = Provenance {
+        source: path.display().to_string(),
+        producer: analysis.clone(),
+        configuration: None,
+        assumptions,
+        certainty: Certainty::Likely,
+        ..Default::default()
+    };
+    if let Some(c) = &cfg {
+        provenance.assumptions.push(c.provenance_assumption());
+    }
+    if let Some((_, db)) = &compile_defines {
+        provenance.assumptions.push(format!(
+            "compile-command defines applied from {} (first matching entry)",
+            db.display()
+        ));
+    }
+    // Replace-on-rerun: drop this analysis's prior facts for the
+    // file before inserting fresh ones (roadmap 2.3).
+    if let Some(s) = &store {
+        if let Err(e) = s.delete_for_source(&provenance.producer, &provenance.source) {
+            return cli_error(
+                json,
+                "parse_failed",
+                ErrorClass::AnalysisFailed,
+                format!("error invalidating prior facts: {e}"),
+            );
+        }
+        // Parse diagnostics are file-level facts under a
+        // dedicated producer so any dataflow run replaces the
+        // previous set regardless of --analysis (2E/E3).
+        const DIAG_PRODUCER: &str = "dataflow.parse";
+        if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &provenance.source) {
+            return cli_error(
+                json,
+                "parse_failed",
+                ErrorClass::AnalysisFailed,
+                format!("error invalidating prior diagnostics: {e}"),
+            );
+        }
+        for d in &parse_diags {
+            let fact = Fact::Diagnostic {
+                diagnostic: d.clone(),
+                provenance: Provenance {
+                    producer: DIAG_PRODUCER.to_string(),
+                    certainty: Certainty::Certain,
+                    ..provenance.clone()
+                },
+            };
+            if let Err(e) = s.insert_with_variant(&fact, &variant) {
+                return cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error storing diagnostic: {e}"),
+                );
+            }
+        }
+    }
+
+    // `--json`: collect per-function result payloads instead of
+    // printing text; emitted as one document after all facts
+    // are stored.
+    let mut json_functions: Vec<serde_json::Value> = Vec::new();
+    let mut json_total = 0usize;
+
+    if analysis == "use-def-chains" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let chains = use_def_chains(graph);
+            if chains.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": chains,
+                }));
+                json_total += chains.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for c in &chains {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  def '{}' at {}:{} -> {} use(s)",
+                        c.definition.variable,
+                        c.definition.pos.row + 1,
+                        c.definition.pos.col,
+                        c.uses.len()
+                    );
+                    for u in &c.uses {
+                        let _ = writeln!(
+                            out,
+                            "    <- use '{}' at {}:{}",
+                            u.variable,
+                            u.pos.row + 1,
+                            u.pos.col
+                        );
+                    }
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::UseDefChain {
+                        analysis: analysis.clone(),
+                        function: c.function.clone(),
+                        variable: c.definition.variable.clone(),
+                        def_row: c.definition.pos.row,
+                        def_col: c.definition.pos.col,
+                        uses: c
+                            .uses
+                            .iter()
+                            .map(|u| DefSite {
+                                variable: u.variable.clone(),
+                                row: u.pos.row,
+                                col: u.pos.col,
+                            })
+                            .collect(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} use-def chains", total);
+        }
+    } else if analysis == "dead-stores" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let stores = dead_stores(graph);
+            if stores.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": stores,
+                }));
+                json_total += stores.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for d in &stores {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  dead store '{}' at {}:{}",
+                        d.variable,
+                        d.pos.row + 1,
+                        d.pos.col
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::DeadStore {
+                        analysis: analysis.clone(),
+                        function: d.function.clone(),
+                        variable: d.variable.clone(),
+                        row: d.pos.row,
+                        col: d.pos.col,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} dead stores", total);
+        }
+    } else if analysis == "liveness" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let live_blocks: Vec<_> = liveness(graph)
+                .into_iter()
+                .filter(|b| !b.live_in.is_empty() || !b.live_out.is_empty())
+                .collect();
+            if live_blocks.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": live_blocks,
+                }));
+                json_total += live_blocks.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for b in &live_blocks {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  block {}: in {{{}}} out {{{}}}",
+                        b.block,
+                        b.live_in.iter().cloned().collect::<Vec<_>>().join(", "),
+                        b.live_out.iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    let fmt_set = |set: &std::collections::BTreeSet<String>| {
+                        set.iter().cloned().collect::<Vec<_>>().join(", ")
+                    };
+                    for s in &b.stmts {
+                        let _ = writeln!(
+                            out,
+                            "    stmt {}: in {{{}}} out {{{}}}",
+                            s.stmt,
+                            fmt_set(&s.live_in),
+                            fmt_set(&s.live_out)
+                        );
+                    }
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::Liveness {
+                        analysis: analysis.clone(),
+                        function: graph.name.clone(),
+                        block: b.block,
+                        live_in: b.live_in.iter().cloned().collect(),
+                        live_out: b.live_out.iter().cloned().collect(),
+                        stmts: b
+                            .stmts
+                            .iter()
+                            .map(|s| strata_core::fact_store::StmtLive {
+                                stmt: s.stmt,
+                                live_in: s.live_in.iter().cloned().collect(),
+                                live_out: s.live_out.iter().cloned().collect(),
+                            })
+                            .collect(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} blocks with live variables", total);
+        }
+    } else if analysis == "available-variables" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let avail_blocks: Vec<_> = available_variables(graph)
+                .into_iter()
+                .filter(|b| !b.available_in.is_empty() || !b.available_out.is_empty())
+                .collect();
+            if avail_blocks.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": avail_blocks,
+                }));
+                json_total += avail_blocks.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for b in &avail_blocks {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  block {}: avail-in {{{}}} avail-out {{{}}}",
+                        b.block,
+                        b.available_in
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        b.available_out
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::AvailableVariables {
+                        analysis: analysis.clone(),
+                        function: graph.name.clone(),
+                        block: b.block,
+                        available_in: b.available_in.iter().cloned().collect(),
+                        available_out: b.available_out.iter().cloned().collect(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} blocks with available variables", total);
+        }
+    } else if analysis == "available-definitions" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let avail_blocks: Vec<_> = available_definitions(graph)
+                .into_iter()
+                .filter(|b| !b.available_in.is_empty() || !b.available_out.is_empty())
+                .collect();
+            if avail_blocks.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": avail_blocks,
+                }));
+                json_total += avail_blocks.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for b in &avail_blocks {
+                total += 1;
+                let fmt = |sites: &[DefSite]| {
+                    sites
+                        .iter()
+                        .map(|s| format!("{}@{}:{}", s.variable, s.row + 1, s.col))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  block {}: avail-defs-in {{{}}} avail-defs-out {{{}}}",
+                        b.block,
+                        fmt(&b.available_in),
+                        fmt(&b.available_out)
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::AvailableDefinitions {
+                        analysis: analysis.clone(),
+                        function: graph.name.clone(),
+                        block: b.block,
+                        available_in: b.available_in.clone(),
+                        available_out: b.available_out.clone(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} blocks with available definitions", total);
+        }
+    } else if analysis == "available-expressions" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let avail_blocks: Vec<_> = available_expressions(graph)
+                .into_iter()
+                .filter(|b| {
+                    !b.available_in.is_empty()
+                        || !b.available_out.is_empty()
+                        || !b.recomputed.is_empty()
+                        || !b.expr_uses.is_empty()
+                })
+                .collect();
+            if avail_blocks.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": avail_blocks,
+                }));
+                json_total += avail_blocks.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for b in &avail_blocks {
+                total += 1;
+                let fmt = |exprs: &[strata_core::dataflow::Expr]| {
+                    exprs
+                        .iter()
+                        .map(|e| e.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  block {}: avail-expr-in {{{}}} avail-expr-out {{{}}}",
+                        b.block,
+                        fmt(&b.available_in),
+                        fmt(&b.available_out)
+                    );
+                    for r in &b.recomputed {
+                        let _ = writeln!(
+                            out,
+                            "    recomputed '{}' at {}:{}",
+                            r.expr,
+                            r.row + 1,
+                            r.col
+                        );
+                    }
+                    for u in &b.expr_uses {
+                        let _ = writeln!(
+                            out,
+                            "    expr-use '{}' at {}:{} {}",
+                            u.expr,
+                            u.row + 1,
+                            u.col,
+                            if u.available {
+                                "(available)"
+                            } else {
+                                "(not available)"
+                            }
+                        );
+                    }
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::AvailableExpressions {
+                        analysis: analysis.clone(),
+                        function: graph.name.clone(),
+                        block: b.block,
+                        available_in: b.available_in.clone(),
+                        available_out: b.available_out.clone(),
+                        recomputed: b.recomputed.clone(),
+                        expr_uses: b.expr_uses.clone(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} blocks with available expressions", total);
+        }
+    } else if analysis == "constant-propagation" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let facts = constant_propagation(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{} = {}",
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                        f.value
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::ConstantPropagation {
+                        analysis: analysis.clone(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        value: f.value.to_string(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} constant uses", total);
+        }
+    } else if analysis == "unused-variables" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let unused = unused_variables(graph);
+            if unused.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": unused,
+                }));
+                json_total += unused.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for u in &unused {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  unused '{}' at {}:{}",
+                        u.variable,
+                        u.pos.row + 1,
+                        u.pos.col
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::UnusedVariable {
+                        analysis: analysis.clone(),
+                        function: u.function.clone(),
+                        variable: u.variable.clone(),
+                        row: u.pos.row,
+                        col: u.pos.col,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} unused variables", total);
+        }
+    } else if analysis == "unreachable-blocks" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let unreachable = unreachable_blocks(graph);
+            if unreachable.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": unreachable,
+                }));
+                json_total += unreachable.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for u in &unreachable {
+                total += 1;
+                if !json {
+                    let _ = writeln!(out, "  unreachable block {}", u.block);
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::UnreachableBlock {
+                        analysis: analysis.clone(),
+                        function: u.function.clone(),
+                        block: u.block,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} unreachable blocks", total);
+        }
+    } else if analysis == "branch-pruning" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let dead = branch_pruning(graph);
+            if dead.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": dead,
+                }));
+                json_total += dead.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for d in &dead {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  dead branch {} -> {} (guard {:?} is false)",
+                        d.from, d.to, d.guard
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::DeadBranch {
+                        analysis: analysis.clone(),
+                        function: d.function.clone(),
+                        from: d.from,
+                        to: d.to,
+                        guard: d.guard.clone(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} dead branches", total);
+        }
+    } else if analysis == "interval-analysis" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let facts = interval_analysis(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{} in [{}, {}]",
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                        f.lo.map_or("-inf".to_string(), |v| v.to_string()),
+                        f.hi.map_or("+inf".to_string(), |v| v.to_string()),
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::IntervalBound {
+                        analysis: analysis.clone(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        lo: f.lo,
+                        hi: f.hi,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} bounded interval uses", total);
+        }
+    } else if analysis == "taint-analysis" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let facts = taint_analysis(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let src_desc: Vec<String> = f
+                        .sources
+                        .iter()
+                        .map(|s| format!("'{}'@{}:{}", s.variable, s.pos.row + 1, s.pos.col))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{} tainted by [{}]{}",
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                        src_desc.join(", "),
+                        if f.truncated { ", ..." } else { "" },
+                    );
+                    if !f.call_context.is_empty() {
+                        let _ = writeln!(out, "    call context: {}", f.call_context.join(", "));
+                    }
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::TaintedUse {
+                        analysis: analysis.clone(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        sources: f.sources.clone(),
+                        truncated: f.truncated,
+                        call_context: f.call_context.clone(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} tainted uses", total);
+        }
+    } else {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let results = reaching_definitions(graph);
+            if results.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": results,
+                }));
+                json_total += results.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for r in &results {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{}",
+                        r.variable,
+                        r.use_pos.row + 1,
+                        r.use_pos.col
+                    );
+                    if r.reaching.is_empty() {
+                        let _ = writeln!(out, "    <- no reaching definition");
+                    }
+                    for d in &r.reaching {
+                        let _ = writeln!(
+                            out,
+                            "    <- def '{}' at {}:{}",
+                            d.variable,
+                            d.pos.row + 1,
+                            d.pos.col
+                        );
+                    }
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::ReachingDefinition {
+                        analysis: analysis.clone(),
+                        function: r.function.clone(),
+                        variable: r.variable.clone(),
+                        use_row: r.use_pos.row,
+                        use_col: r.use_pos.col,
+                        reaching: r
+                            .reaching
+                            .iter()
+                            .map(|d| DefSite {
+                                variable: d.variable.clone(),
+                                row: d.pos.row,
+                                col: d.pos.col,
+                            })
+                            .collect(),
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} reaching-definition results", total);
+        }
+    }
+    if json {
+        let doc = serde_json::json!({
+            "file": path.display().to_string(),
+            "analysis": analysis,
+            "total": json_total,
+            "functions": json_functions,
+            "diagnostics": parse_diags,
+        });
+        let env = ResultEnvelope::new(
+            "dataflow",
+            serde_json::json!({
+                "file": path.display().to_string(),
+                "analysis": analysis,
+                "variant": variant.to_canonical_string(),
+            }),
+            doc,
+        )
+        .snapshot(SnapshotInfo::for_path(
+            &path.display().to_string(),
+            Some(&variant),
+        ))
+        .limitations(provenance.assumptions.iter().cloned())
+        .status(if parse_diags.is_empty() {
+            ResultStatus::Ok
+        } else {
+            ResultStatus::Partial
+        });
+        let _ = writeln!(out, "{}", env.to_json_string_pretty());
+    } else if store.is_some() {
+        let _ = writeln!(out, "facts stored in {}", db_path.unwrap());
+    }
+    ExitCode::SUCCESS
+}
