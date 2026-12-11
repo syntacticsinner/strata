@@ -117,7 +117,11 @@ and the build-model commands
 (`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`cmake-presets`/`generated --json`) emit
 structured JSON but carry **no `schema` marker yet**. Shapes:
 
-- `versions`: `[{name, version, kind, source}]`
+- `versions`: `[{name, version, kind, source, capabilities?}]` —
+  `capabilities` (with `--capabilities`) is
+  `[{feature, since, availability, note}]` from the
+  `core::capabilities` knowledge base (audit F3): `available` /
+  `unavailable` / `unknown` against the declared version string
 - `deps`: `[{name, version, ecosystem, source}]` — dependency
   versions from lockfiles/requirements files (2B/B3)
 - `passes`: `[AnalysisPass]` — the serialized pass-metadata registry
