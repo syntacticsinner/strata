@@ -85,11 +85,19 @@ use std::path::{Path, PathBuf};
 pub struct CMakeTarget {
     pub name: String,
     pub kind: TargetKind,
-    /// Source files and other arguments as written.
+    /// Source files and other arguments as written (relative to
+    /// [`CMakeTarget::dir`]).
     pub sources: Vec<String>,
     pub link_libraries: Vec<String>,
     pub include_directories: Vec<String>,
     pub compile_definitions: Vec<String>,
+    /// Directory scope the target was declared in, relative to the
+    /// manifest's directory (empty = the manifest directory itself;
+    /// absolute when the declaring file sits outside the manifest
+    /// tree). `include()`d files record the *includer's* scope —
+    /// CMake executes included commands in the includer's directory
+    /// scope.
+    pub dir: PathBuf,
 }
 
 /// Kind of CMake target.
@@ -113,12 +121,16 @@ impl TargetKind {
 /// A file produced by `add_custom_command`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CMakeGenerated {
-    /// Declared OUTPUT path(s), first entry is the primary output.
+    /// Declared OUTPUT path(s), first entry is the primary output
+    /// (relative to [`CMakeGenerated::dir`]).
     pub outputs: Vec<String>,
     /// COMMAND arguments as written (unexpanded `${VAR}` resolved).
     pub command: Vec<String>,
-    /// DEPENDS paths.
+    /// DEPENDS paths (relative to [`CMakeGenerated::dir`]).
     pub depends_on: Vec<String>,
+    /// Directory scope the command was declared in — same semantics
+    /// as [`CMakeTarget::dir`].
+    pub dir: PathBuf,
 }
 
 /// A parsed CMake project model.
@@ -329,6 +341,12 @@ pub fn parse_cmake_with_platform(
 struct Processor<'a> {
     model: &'a mut CMakeModel,
     dir: PathBuf,
+    /// Directory scope for recorded path fields, relative to the
+    /// manifest's directory (see [`CMakeTarget::dir`]). `dir` resolves
+    /// `EXISTS`-style tests; `scope_dir` is the CMake directory scope
+    /// — `include()`d files inherit the includer's scope while
+    /// `add_subdirectory()` files get their own.
+    scope_dir: PathBuf,
     visited: &'a mut HashSet<PathBuf>,
     parent_writes: Option<&'a mut Vec<(String, String)>>,
     /// Whether `include()`/`add_subdirectory()` references are
@@ -366,10 +384,23 @@ fn process_file_scoped(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    // Directory scope for recorded paths: this file's directory
+    // relative to the manifest's directory when expressible
+    // (absolute fallback for files outside the manifest tree).
+    let manifest_dir = model
+        .manifest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let scope_dir = dir
+        .strip_prefix(&manifest_dir)
+        .map(|r| r.to_path_buf())
+        .unwrap_or_else(|_| dir.clone());
     let cmds = commands(&text)?;
     let mut proc = Processor {
         model,
         dir,
+        scope_dir,
         visited,
         parent_writes,
         follow_files: true,
@@ -530,6 +561,9 @@ impl Processor<'_> {
                 let mut sub = Processor {
                     model: &mut *self.model,
                     dir,
+                    // `include()` does not create a directory scope —
+                    // recorded paths stay relative to the includer.
+                    scope_dir: self.scope_dir.clone(),
                     visited: &mut *self.visited,
                     parent_writes: self.parent_writes.as_deref_mut(),
                     follow_files: self.follow_files,
@@ -556,6 +590,7 @@ impl Processor<'_> {
                         let mut sub = Processor {
                             model: &mut *self.model,
                             dir,
+                            scope_dir: self.scope_dir.clone(),
                             visited: &mut *self.visited,
                             parent_writes: self.parent_writes.as_deref_mut(),
                             follow_files: self.follow_files,
@@ -607,6 +642,7 @@ pub fn parse_cmake_str(path: PathBuf, text: &str) -> Result<CMakeModel, CMakeErr
     let mut proc = Processor {
         model: &mut model,
         dir,
+        scope_dir: PathBuf::new(),
         visited: &mut visited,
         parent_writes: None,
         follow_files: false,
@@ -818,7 +854,7 @@ impl Processor<'_> {
                 }
             }
             "add_executable" | "add_library" | "add_custom_target" => {
-                if let Some(t) = make_target(name, args) {
+                if let Some(t) = make_target(name, args, &self.scope_dir) {
                     self.model.targets.push(t);
                 }
             }
@@ -839,7 +875,7 @@ impl Processor<'_> {
                 }
             }
             "add_custom_command" => {
-                if let Some(g) = parse_custom_command(self.model, args) {
+                if let Some(g) = parse_custom_command(self.model, args, &self.scope_dir) {
                     self.model.generated.push(g);
                 }
             }
@@ -880,7 +916,7 @@ impl Processor<'_> {
     }
 }
 
-fn make_target(cmd: &str, args: &[String]) -> Option<CMakeTarget> {
+fn make_target(cmd: &str, args: &[String], dir: &Path) -> Option<CMakeTarget> {
     let name = args.first()?.clone();
     let (kind, rest_start) = match cmd {
         "add_executable" => (TargetKind::Executable, 1),
@@ -907,12 +943,13 @@ fn make_target(cmd: &str, args: &[String]) -> Option<CMakeTarget> {
         link_libraries: Vec::new(),
         include_directories: Vec::new(),
         compile_definitions: Vec::new(),
+        dir: dir.to_path_buf(),
     })
 }
 
 /// Parse `add_custom_command(OUTPUT ... COMMAND ... DEPENDS ...)`.
 /// Keyword sections split the argument list.
-fn parse_custom_command(model: &CMakeModel, args: &[String]) -> Option<CMakeGenerated> {
+fn parse_custom_command(model: &CMakeModel, args: &[String], dir: &Path) -> Option<CMakeGenerated> {
     let mut outputs = Vec::new();
     let mut command = Vec::new();
     let mut depends = Vec::new();
@@ -944,6 +981,7 @@ fn parse_custom_command(model: &CMakeModel, args: &[String]) -> Option<CMakeGene
         outputs,
         command,
         depends_on: depends,
+        dir: dir.to_path_buf(),
     })
 }
 
@@ -1966,6 +2004,7 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         Processor {
             model: &mut win,
             dir: PathBuf::from("."),
+            scope_dir: PathBuf::new(),
             visited: &mut visited,
             parent_writes: None,
             follow_files: false,
@@ -1981,6 +2020,7 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         Processor {
             model: &mut lin,
             dir: PathBuf::from("."),
+            scope_dir: PathBuf::new(),
             visited: &mut visited,
             parent_writes: None,
             follow_files: false,
