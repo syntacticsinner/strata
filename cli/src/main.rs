@@ -77,7 +77,7 @@ fn usage() -> ! {
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, or JavaScript file"
     );
-    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
+    eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity> [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
@@ -2685,6 +2685,7 @@ fn main() -> ExitCode {
                             Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
                                 ("ts-call-graph", calls::TS_CALL_GRAPH_ASSUMPTIONS)
                             }
+                            Some("java") => ("java-call-graph", calls::JAVA_CALL_GRAPH_ASSUMPTIONS),
                             _ => ("rust-call-graph", calls::CALL_GRAPH_ASSUMPTIONS),
                         };
                         if let Err(e) = calls::store_call_edges(

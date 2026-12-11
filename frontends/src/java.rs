@@ -28,7 +28,7 @@
 //! - Calls: `method_invocation` (`f()`, `recv.f()`, `this.f()`,
 //!   `super.f()`, `Type.f()` — receiver text recorded verbatim),
 //!   `object_creation_expression` (`new Foo(...)`/`new a.b.Foo(...)`
-//!   recorded as a path callee with the simple type name), and
+//!   recorded as a path callee with the type path as written), and
 //!   `explicit_constructor_invocation` (`this(...)`/`super(...)`
 //!   recorded as `this`/`super` path callees). Calls inside lambda
 //!   bodies and local classes are attributed to the enclosing
@@ -167,11 +167,23 @@ impl JavaFile {
     /// 2), lowered to the canonical [`Import`] form. See the module
     /// docs for the normalization rules.
     pub fn imports(&self) -> Vec<Import> {
+        self.detailed_imports()
+            .into_iter()
+            .map(|d| d.import)
+            .collect()
+    }
+
+    /// All `import` declarations with their `static` modifier flag.
+    /// The canonical [`Import`] form does not record `static`; the
+    /// project layer needs it to distinguish `import a.b.C` (type `C`
+    /// in package `a.b`) from `import static a.b.C.m` (member `m` of
+    /// type `a.b.C`).
+    pub fn detailed_imports(&self) -> Vec<DetailedImport> {
         let mut out = Vec::new();
         let mut stack = vec![self.tree.root_node()];
         while let Some(node) = stack.pop() {
             if node.kind() == "import_declaration" {
-                out.push(java_import(&node, &self.source));
+                out.push(java_import_detailed(&node, &self.source));
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -672,12 +684,11 @@ fn invocation_callee(call: &Node, source: &str) -> Option<Callee> {
 }
 
 /// Callee of an `object_creation_expression` (`new T(...)`): the
-/// simple type name as a [`Callee::Path`]. Array creations
-/// (`new int[3]`) and anonymous-class creations with unresolvable
-/// type text produce no callee.
+/// type path as written (`Foo`, `Outer.Inner`, `a.b.C`) as a
+/// [`Callee::Path`]. Array creations (`new int[3]`) produce no callee.
 fn creation_callee(node: &Node, source: &str) -> Option<Callee> {
     let ty = node.child_by_field_name("type")?;
-    let name = simple_type_name(&ty, source);
+    let name = type_path_text(&ty, source);
     if name.is_empty() {
         None
     } else {
@@ -685,36 +696,53 @@ fn creation_callee(node: &Node, source: &str) -> Option<Callee> {
     }
 }
 
-/// The simple (last-segment) name of a `_simple_type` node:
-/// `type_identifier` text, the identifier inside `generic_type`, or
-/// the last segment of `scoped_type_identifier`/`annotated_type`.
-fn simple_type_name(node: &Node, source: &str) -> String {
+/// The dotted type path of a `_simple_type` node: `type_identifier`
+/// text, the scoped name inside `scoped_type_identifier`, the name
+/// child of `generic_type`/`annotated_type` (type arguments and
+/// annotations stripped). Array types yield an empty string.
+fn type_path_text(node: &Node, source: &str) -> String {
     match node.kind() {
-        "type_identifier" | "identifier" | "scoped_identifier" => {
-            node_text(node, source).trim().to_string()
+        "array_type" | "void_type" | "dimensions" => return String::new(),
+        "type_identifier" | "identifier" | "scoped_identifier" | "scoped_type_identifier" => {
+            return node_text(node, source).trim().to_string();
         }
-        "generic_type" | "annotated_type" | "scoped_type_identifier" => {
-            // Take the rightmost identifier-ish descendant that is a
-            // direct naming position: prefer the `name` field, then
-            // the last type_identifier descendant.
-            if let Some(name) = node.child_by_field_name("name") {
-                return node_text(&name, source).trim().to_string();
-            }
-            let mut last = String::new();
-            let mut stack = vec![*node];
-            while let Some(n) = stack.pop() {
-                if matches!(n.kind(), "type_identifier" | "identifier") {
-                    last = node_text(&n, source).trim().to_string();
-                }
-                let mut cursor = n.walk();
-                for child in n.children(&mut cursor) {
-                    stack.push(child);
-                }
-            }
-            // scoped_type_identifier names are dotted; keep the leaf.
-            last.rsplit('.').next().unwrap_or(&last).to_string()
+        _ => {}
+    }
+    for child in named_children(node) {
+        match child.kind() {
+            "annotation" | "marker_annotation" | "type_arguments" | "dimensions"
+            | "dimensions_expr" => continue,
+            _ => return type_path_text(&child, source),
         }
-        _ => String::new(),
+    }
+    String::new()
+}
+
+/// An [`Import`] plus the `static` modifier flag from its
+/// `import_declaration` (not representable in the canonical form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedImport {
+    pub import: Import,
+    /// `import static ...` — imports static members of a type rather
+    /// than a type from a package.
+    pub is_static: bool,
+}
+
+/// Extract a [`DetailedImport`] from an `import_declaration`.
+///
+/// `import a.b.C` → module `a.b`, names `[C]`; `import a.b.*` →
+/// module `a.b`, wildcard; `import static a.b.C.m` keeps the same
+/// [`Import`] shape (module `a.b.C`, names `[m]`) with `is_static`.
+fn java_import_detailed(node: &Node, source: &str) -> DetailedImport {
+    // `static` is an anonymous token child, so scan all children.
+    let is_static = {
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).any(|c| c.kind() == "static");
+        found
+    };
+    DetailedImport {
+        import: java_import(node, source),
+        is_static,
     }
 }
 
