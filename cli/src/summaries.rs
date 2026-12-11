@@ -75,8 +75,12 @@ pub fn run(path: &Path, json: bool) -> ExitCode {
     let reports = match compute(path) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error loading {}: {e}", path.display());
-            return ExitCode::FAILURE;
+            return crate::cli_error(
+                json,
+                "io_error",
+                strata_core::error::ErrorClass::Internal,
+                format!("error loading {}: {e}", path.display()),
+            );
         }
     };
 

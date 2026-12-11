@@ -1,6 +1,6 @@
 # Decision: Structured query/result envelope for CLI, plugins, LSP, and UI
 
-**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output (2026-12-11); `--format` alias, `strata-error/1`, cursor pagination, and per-command payload normalization remain deferred (see Consequences).
+**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output and `strata-error/1` structured errors implemented for `--json` command failures (2026-12-11); `--format` alias, cursor pagination, and per-command payload normalization remain deferred (see Consequences).
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -103,7 +103,15 @@ envelope — they are file/payload formats, not command results.
 - Errors become structured objects: `{ "schema": "strata-error/1",
   "code": "<stable-snake-case>", "message": "…", "context": {…} }` with
   documented exit-code classes (usage / not-found / analysis-failed /
-  internal).
+  internal). **Implemented 2026-12-11:** `core::error::ErrorEnvelope`
+  (`ERROR_SCHEMA`, `ErrorClass` serialized kebab-case) is emitted on
+  stderr by the `cli_error` helper for every `--json` command failure;
+  `code` is a stable snake-case identifier assigned per failure site
+  (`not_found`, `usage`, `parse_failed`, `analysis_failed`,
+  `store_error`, `io_error`, `serialization_failed`, `internal_error`).
+  Failures raised before `--json` is parsed (e.g. a malformed `--variant`
+  value) and on commands without `--json` (`export`, `import`,
+  `plugin run`) keep plain-text errors.
 
 ### 4. In-process query library
 
@@ -206,9 +214,12 @@ Based on inspection of `cli/src/*.rs` `--json` output paths and
 payload in `cli/src/main.rs` and `cli/src/summaries.rs`; `strata-result/1`
 is advertised in `plugin::SUPPORTED_PAYLOADS` (realizing the catalog's
 `strata-query-result/1` row under the envelope's own schema name).
-Deferred per the table above: `--format` alias, `strata-error/1`,
-cursor pagination, snapshot revision/config fingerprint, and
-per-command payload normalization.
+Implemented 2026-12-11 (same day): `core::error::ErrorEnvelope`
+(`strata-error/1`) on stderr for `--json` command failures via the
+`cli_error` helper in `cli/src/main.rs`.
+Deferred per the table above: `--format` alias, cursor pagination,
+snapshot revision/config fingerprint, and per-command payload
+normalization.
 
 ## Last updated
 

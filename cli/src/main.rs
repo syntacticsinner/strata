@@ -13,6 +13,7 @@ use strata_core::dataflow::{
     constant_propagation, dead_stores, interval_analysis, liveness, reaching_definitions,
     taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
 };
+use strata_core::error::{ErrorClass, ErrorEnvelope};
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Provenance};
 use strata_core::result::{PageInfo, ResultEnvelope, ResultStatus, SnapshotInfo};
 use strata_core::variant::Variant;
@@ -49,7 +50,7 @@ use strata_frontends::ts::cfg::{
 };
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
-use strata_cli::{calls, concepts, corpus, diff, entities, facts, summaries};
+use strata_cli::{calls, cli_error, concepts, corpus, diff, entities, facts, summaries};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -146,9 +147,13 @@ fn parse_variant_arg(value: Option<String>) -> Result<Variant, ()> {
         .ok_or(())
 }
 
-fn variant_arg_error() -> ExitCode {
-    eprintln!("error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'");
-    ExitCode::FAILURE
+fn variant_arg_error(json: bool) -> ExitCode {
+    cli_error(
+        json,
+        "usage",
+        ErrorClass::Usage,
+        "error: --variant expects canonical variant JSON, e.g. '{\"platform\":\"linux\"}'",
+    )
 }
 
 /// Print a parsed build model wrapped in a `strata-result/1` envelope
@@ -162,7 +167,15 @@ fn print_model_json<T: serde::Serialize>(
     let payload = match serde_json::to_value(model) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("error serializing model: {e}");
+            eprintln!(
+                "{}",
+                ErrorEnvelope::new(
+                    "serialization_failed",
+                    ErrorClass::Internal,
+                    format!("error serializing model: {e}"),
+                )
+                .to_json_string()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -263,8 +276,12 @@ fn concept_suites_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let reports = match concepts::run_suites(Path::new(&path), &definition_paths) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error running concept suites for {path}: {e}");
-            return ExitCode::FAILURE;
+            return cli_error(
+                json,
+                "analysis_failed",
+                ErrorClass::AnalysisFailed,
+                format!("error running concept suites for {path}: {e}"),
+            );
         }
     };
     if engine_disabled(&cfg, "concepts") {
@@ -418,10 +435,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error scanning {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error scanning {}: {e}", path),
+                ),
             }
         }
         Some("config") => {
@@ -486,10 +505,12 @@ fn main() -> ExitCode {
                     println!("no {} found at or above {}", config::CONFIG_FILE_NAME, path);
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "internal_error",
+                    ErrorClass::Internal,
+                    format!("error: {e}"),
+                ),
             }
         }
         Some("build") => {
@@ -565,10 +586,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("cargo") => {
@@ -726,10 +749,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("cmake") => {
@@ -823,10 +848,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("meson") => {
@@ -955,10 +982,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("maven") => {
@@ -1115,10 +1144,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("gradle") => {
@@ -1228,10 +1259,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("package") => {
@@ -1409,10 +1442,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("compile-commands") => {
@@ -1433,8 +1468,12 @@ fn main() -> ExitCode {
             let db_path = match compile_commands::find_compile_commands(Path::new(&path)) {
                 Some(p) => p,
                 None => {
-                    eprintln!("error: no compile_commands.json found at {}", path);
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "not_found",
+                        ErrorClass::NotFound,
+                        format!("error: no compile_commands.json found at {}", path),
+                    );
                 }
             };
             match compile_commands::parse_compile_commands(&db_path) {
@@ -1470,10 +1509,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", db_path.display());
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", db_path.display()),
+                ),
             }
         }
         Some("cmake-presets") => {
@@ -1494,8 +1535,12 @@ fn main() -> ExitCode {
             let presets_path = match cmake_presets::find_cmake_presets(Path::new(&path)) {
                 Some(p) => p,
                 None => {
-                    eprintln!("error: no CMakePresets.json found at {}", path);
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "not_found",
+                        ErrorClass::NotFound,
+                        format!("error: no CMakePresets.json found at {}", path),
+                    );
                 }
             };
             match cmake_presets::parse_cmake_presets(&presets_path) {
@@ -1565,10 +1610,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", presets_path.display());
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", presets_path.display()),
+                ),
             }
         }
         Some("versions") => {
@@ -1587,7 +1634,7 @@ fn main() -> ExitCode {
                     "--json" => json = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
-                        Err(()) => return variant_arg_error(),
+                        Err(()) => return variant_arg_error(json),
                     },
                     _ => usage(),
                 }
@@ -1645,8 +1692,12 @@ fn main() -> ExitCode {
                                     &path,
                                     &variant,
                                 ) {
-                                    eprintln!("error invalidating prior facts: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "parse_failed",
+                                        ErrorClass::AnalysisFailed,
+                                        format!("error invalidating prior facts: {e}"),
+                                    );
                                 }
                                 for v in &found {
                                     let mut assumptions =
@@ -1669,24 +1720,34 @@ fn main() -> ExitCode {
                                         },
                                     };
                                     if let Err(e) = store.insert_with_variant(&fact, &variant) {
-                                        eprintln!("error storing fact: {e}");
-                                        return ExitCode::FAILURE;
+                                        return cli_error(
+                                            json,
+                                            "store_error",
+                                            ErrorClass::Internal,
+                                            format!("error storing fact: {e}"),
+                                        );
                                     }
                                 }
                                 eprintln!("facts stored in {p}");
                             }
                             Err(e) => {
-                                eprintln!("error opening fact store {p}: {e}");
-                                return ExitCode::FAILURE;
+                                return cli_error(
+                                    json,
+                                    "store_error",
+                                    ErrorClass::Internal,
+                                    format!("error opening fact store {p}: {e}"),
+                                );
                             }
                         }
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error scanning {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error scanning {}: {e}", path),
+                ),
             }
         }
         Some("deps") => {
@@ -1705,7 +1766,7 @@ fn main() -> ExitCode {
                     "--json" => json = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
-                        Err(()) => return variant_arg_error(),
+                        Err(()) => return variant_arg_error(json),
                     },
                     _ => usage(),
                 }
@@ -1758,8 +1819,12 @@ fn main() -> ExitCode {
                                     &path,
                                     &variant,
                                 ) {
-                                    eprintln!("error invalidating prior facts: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "parse_failed",
+                                        ErrorClass::AnalysisFailed,
+                                        format!("error invalidating prior facts: {e}"),
+                                    );
                                 }
                                 for d in &found {
                                     let mut assumptions =
@@ -1782,24 +1847,34 @@ fn main() -> ExitCode {
                                         },
                                     };
                                     if let Err(e) = store.insert_with_variant(&fact, &variant) {
-                                        eprintln!("error storing fact: {e}");
-                                        return ExitCode::FAILURE;
+                                        return cli_error(
+                                            json,
+                                            "store_error",
+                                            ErrorClass::Internal,
+                                            format!("error storing fact: {e}"),
+                                        );
                                     }
                                 }
                                 eprintln!("facts stored in {p}");
                             }
                             Err(e) => {
-                                eprintln!("error opening fact store {p}: {e}");
-                                return ExitCode::FAILURE;
+                                return cli_error(
+                                    json,
+                                    "store_error",
+                                    ErrorClass::Internal,
+                                    format!("error opening fact store {p}: {e}"),
+                                );
                             }
                         }
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error scanning {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error scanning {}: {e}", path),
+                ),
             }
         }
         Some("generated") => {
@@ -1853,10 +1928,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error parsing {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", path),
+                ),
             }
         }
         Some("symbols") => {
@@ -1926,10 +2003,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error reading {}: {e}", path.display());
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "io_error",
+                    ErrorClass::Internal,
+                    format!("error reading {}: {e}", path.display()),
+                ),
             }
         }
         Some("dataflow") => {
@@ -1954,7 +2033,7 @@ fn main() -> ExitCode {
                     },
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
-                        Err(()) => return variant_arg_error(),
+                        Err(()) => return variant_arg_error(json),
                     },
                     "--analysis" => match args.next().as_deref() {
                         Some("reaching-definitions") => {
@@ -2045,8 +2124,12 @@ fn main() -> ExitCode {
                 Some(d) => match ContentCache::open(d) {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        eprintln!("error opening cache dir {}: {e}", d);
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening cache dir {}: {e}", d),
+                        );
                     }
                 },
                 None => None,
@@ -2093,8 +2176,12 @@ fn main() -> ExitCode {
                             let file = match RustFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2105,8 +2192,12 @@ fn main() -> ExitCode {
                             let file = match PythonFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2124,8 +2215,12 @@ fn main() -> ExitCode {
                             let file = match GoFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2136,8 +2231,12 @@ fn main() -> ExitCode {
                             let file = match CFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2153,8 +2252,12 @@ fn main() -> ExitCode {
                             let file = match CppFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2169,8 +2272,12 @@ fn main() -> ExitCode {
                             let file = match JsFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2181,8 +2288,12 @@ fn main() -> ExitCode {
                             let file = match TsFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2193,8 +2304,12 @@ fn main() -> ExitCode {
                             let file = match JavaFile::parse(path) {
                                 Ok(f) => f,
                                 Err(e) => {
-                                    eprintln!("error reading {}: {e}", path.display());
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "io_error",
+                                        ErrorClass::Internal,
+                                        format!("error reading {}: {e}", path.display()),
+                                    );
                                 }
                             };
                             let he = file.has_error();
@@ -2217,8 +2332,12 @@ fn main() -> ExitCode {
                 Some(p) => match FactStore::open(Path::new(p)) {
                     Ok(s) => Some(s),
                     Err(e) => {
-                        eprintln!("error opening fact store {}: {e}", p);
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening fact store {}: {e}", p),
+                        );
                     }
                 },
                 None => None,
@@ -2244,16 +2363,24 @@ fn main() -> ExitCode {
             // file before inserting fresh ones (roadmap 2.3).
             if let Some(s) = &store {
                 if let Err(e) = s.delete_for_source(&provenance.producer, &provenance.source) {
-                    eprintln!("error invalidating prior facts: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "parse_failed",
+                        ErrorClass::AnalysisFailed,
+                        format!("error invalidating prior facts: {e}"),
+                    );
                 }
                 // Parse diagnostics are file-level facts under a
                 // dedicated producer so any dataflow run replaces the
                 // previous set regardless of --analysis (2E/E3).
                 const DIAG_PRODUCER: &str = "dataflow.parse";
                 if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &provenance.source) {
-                    eprintln!("error invalidating prior diagnostics: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "parse_failed",
+                        ErrorClass::AnalysisFailed,
+                        format!("error invalidating prior diagnostics: {e}"),
+                    );
                 }
                 for d in &parse_diags {
                     let fact = Fact::Diagnostic {
@@ -2265,8 +2392,12 @@ fn main() -> ExitCode {
                         },
                     };
                     if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                        eprintln!("error storing diagnostic: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error storing diagnostic: {e}"),
+                        );
                     }
                 }
             }
@@ -2333,8 +2464,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2381,8 +2516,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2452,8 +2591,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2511,8 +2654,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2569,8 +2716,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2650,8 +2801,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2700,8 +2855,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2748,8 +2907,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2789,8 +2952,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2835,8 +3002,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2887,8 +3058,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -2950,8 +3125,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -3018,8 +3197,12 @@ fn main() -> ExitCode {
                             };
                             if let Some(fact_variant) = &stored_variant {
                                 if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                                    eprintln!("error storing fact: {e}");
-                                    return ExitCode::FAILURE;
+                                    return cli_error(
+                                        json,
+                                        "store_error",
+                                        ErrorClass::Internal,
+                                        format!("error storing fact: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -3088,7 +3271,7 @@ fn main() -> ExitCode {
                     },
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
-                        Err(()) => return variant_arg_error(),
+                        Err(()) => return variant_arg_error(json),
                     },
                     _ => usage(),
                 }
@@ -3103,8 +3286,12 @@ fn main() -> ExitCode {
                 Some(d) => match ContentCache::open(d) {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        eprintln!("error opening cache dir {d}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening cache dir {d}: {e}"),
+                        );
                     }
                 },
                 None => None,
@@ -3115,8 +3302,12 @@ fn main() -> ExitCode {
             } {
                 Ok(g) => g,
                 Err(e) => {
-                    eprintln!("error loading {}: {e}", path.display());
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "io_error",
+                        ErrorClass::Internal,
+                        format!("error loading {}: {e}", path.display()),
+                    );
                 }
             };
             if let Some(p) = &db_path {
@@ -3150,14 +3341,22 @@ fn main() -> ExitCode {
                             &variant,
                             cfg.as_ref(),
                         ) {
-                            eprintln!("error storing facts: {e}");
-                            return ExitCode::FAILURE;
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing facts: {e}"),
+                            );
                         }
                         eprintln!("facts stored in {p}");
                     }
                     Err(e) => {
-                        eprintln!("error opening fact store {p}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening fact store {p}: {e}"),
+                        );
                     }
                 }
             }
@@ -3204,8 +3403,12 @@ fn main() -> ExitCode {
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening fact store {db}: {e}"),
+                    );
                 }
             };
             let edges = match if callers {
@@ -3215,8 +3418,12 @@ fn main() -> ExitCode {
             } {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("error querying fact store {db}: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "analysis_failed",
+                        ErrorClass::AnalysisFailed,
+                        format!("error querying fact store {db}: {e}"),
+                    );
                 }
             };
             if json {
@@ -3293,8 +3500,12 @@ fn main() -> ExitCode {
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening fact store {db}: {e}"),
+                    );
                 }
             };
             match store.reachable(&entity, callers, depth, limit) {
@@ -3341,10 +3552,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error querying fact store {db}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error querying fact store {db}: {e}"),
+                ),
             }
         }
         Some("confirm") => {
@@ -3376,14 +3589,22 @@ fn main() -> ExitCode {
                 }
             }
             let Some(verdict) = verdict else {
-                eprintln!("error: --verdict match|candidate|rejected is required");
-                return ExitCode::FAILURE;
+                return cli_error(
+                    json,
+                    "usage",
+                    ErrorClass::Usage,
+                    "error: --verdict match|candidate|rejected is required",
+                );
             };
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening fact store {db}: {e}"),
+                    );
                 }
             };
             let fact = Fact::ConceptOverride {
@@ -3427,10 +3648,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error storing override: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error storing override: {e}"),
+                ),
             }
         }
         Some("overrides") => {
@@ -3447,8 +3670,12 @@ fn main() -> ExitCode {
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening fact store {db}: {e}"),
+                    );
                 }
             };
             match store.query_by_type("concept_override") {
@@ -3495,10 +3722,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error querying fact store {db}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error querying fact store {db}: {e}"),
+                ),
             }
         }
         Some("entities") => {
@@ -3522,7 +3751,7 @@ fn main() -> ExitCode {
                     "--json" => json = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
-                        Err(()) => return variant_arg_error(),
+                        Err(()) => return variant_arg_error(json),
                     },
                     _ => usage(),
                 }
@@ -3536,8 +3765,12 @@ fn main() -> ExitCode {
                 Some(d) => match ContentCache::open(d) {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        eprintln!("error opening cache dir {d}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening cache dir {d}: {e}"),
+                        );
                     }
                 },
                 None => None,
@@ -3546,8 +3779,12 @@ fn main() -> ExitCode {
                 Some(p) => match FactStore::open(Path::new(p)) {
                     Ok(s) => Some(s),
                     Err(e) => {
-                        eprintln!("error opening fact store {p}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening fact store {p}: {e}"),
+                        );
                     }
                 },
                 None => None,
@@ -3596,10 +3833,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error extracting entities for {}: {e}", path.display());
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error extracting entities for {}: {e}", path.display()),
+                ),
             }
         }
         Some("concepts") => {
@@ -3623,7 +3862,7 @@ fn main() -> ExitCode {
                     },
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
-                        Err(()) => return variant_arg_error(),
+                        Err(()) => return variant_arg_error(json),
                     },
                     "--definitions" => match args.next() {
                         Some(p) => definition_paths.push(PathBuf::from(p)),
@@ -3644,8 +3883,12 @@ fn main() -> ExitCode {
             let definitions = match concepts::load_definitions(&definition_paths) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("error loading concept definitions: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "io_error",
+                        ErrorClass::Internal,
+                        format!("error loading concept definitions: {e}"),
+                    );
                 }
             };
             if engine_disabled(&cfg, "concepts") {
@@ -3655,8 +3898,12 @@ fn main() -> ExitCode {
                 match concepts::classify_repository(Path::new(&path), &definitions) {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("error classifying {}: {e}", path);
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "analysis_failed",
+                            ErrorClass::AnalysisFailed,
+                            format!("error classifying {}: {e}", path),
+                        );
                     }
                 };
             if let Some(p) = &db_path {
@@ -3670,35 +3917,55 @@ fn main() -> ExitCode {
                             cfg.as_ref(),
                             Path::new(&path),
                         ) {
-                            eprintln!("error storing facts: {e}");
-                            return ExitCode::FAILURE;
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing facts: {e}"),
+                            );
                         }
                         eprintln!("facts stored in {p}");
                     }
                     Err(e) => {
-                        eprintln!("error opening fact store {p}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening fact store {p}: {e}"),
+                        );
                     }
                 }
             }
             if let Some(p) = &export_path {
                 match concepts::export_entities(Path::new(&path), &definitions) {
                     Ok(doc) => match serde_json::to_string_pretty(&doc) {
-                        Ok(json) => {
-                            if let Err(e) = fs::write(p, format!("{json}\n")) {
-                                eprintln!("error writing {p}: {e}");
-                                return ExitCode::FAILURE;
+                        Ok(out) => {
+                            if let Err(e) = fs::write(p, format!("{out}\n")) {
+                                return cli_error(
+                                    json,
+                                    "io_error",
+                                    ErrorClass::Internal,
+                                    format!("error writing {p}: {e}"),
+                                );
                             }
                             eprintln!("entities exported to {p}");
                         }
                         Err(e) => {
-                            eprintln!("error serializing entities: {e}");
-                            return ExitCode::FAILURE;
+                            return cli_error(
+                                json,
+                                "serialization_failed",
+                                ErrorClass::Internal,
+                                format!("error serializing entities: {e}"),
+                            );
                         }
                     },
                     Err(e) => {
-                        eprintln!("error exporting entities for {path}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "io_error",
+                            ErrorClass::Internal,
+                            format!("error exporting entities for {path}: {e}"),
+                        );
                     }
                 }
             }
@@ -3717,8 +3984,12 @@ fn main() -> ExitCode {
                         println!("{}", env.to_json_string_pretty());
                     }
                     Err(e) => {
-                        eprintln!("error exporting entities for {path}: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "io_error",
+                            ErrorClass::Internal,
+                            format!("error exporting entities for {path}: {e}"),
+                        );
                     }
                 }
             } else {
@@ -3771,8 +4042,12 @@ fn main() -> ExitCode {
             let definitions = match concepts::load_definitions(&definition_paths) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("error loading concept definitions: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "io_error",
+                        ErrorClass::Internal,
+                        format!("error loading concept definitions: {e}"),
+                    );
                 }
             };
             if engine_disabled_quiet(Path::new(&path), "concepts") {
@@ -3810,10 +4085,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error querying {}: {e}", path);
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error querying {}: {e}", path),
+                ),
             }
         }
         Some("diff") => {
@@ -3861,10 +4138,12 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error diffing {a} -> {b}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "analysis_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error diffing {a} -> {b}: {e}"),
+                ),
             }
         }
         Some("export") => {
@@ -3880,15 +4159,19 @@ fn main() -> ExitCode {
                         println!("{json}");
                         ExitCode::SUCCESS
                     }
-                    Err(e) => {
-                        eprintln!("error exporting facts: {e}");
-                        ExitCode::FAILURE
-                    }
+                    Err(e) => cli_error(
+                        false,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error exporting facts: {e}"),
+                    ),
                 },
-                Err(e) => {
-                    eprintln!("error opening fact store {path}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    false,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {path}: {e}"),
+                ),
             }
         }
         Some("import") => {
@@ -3901,8 +4184,12 @@ fn main() -> ExitCode {
             let text = match std::fs::read_to_string(&file) {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!("error reading {file}: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        false,
+                        "io_error",
+                        ErrorClass::Internal,
+                        format!("error reading {file}: {e}"),
+                    );
                 }
             };
             match FactStore::open(Path::new(&db)) {
@@ -3911,15 +4198,19 @@ fn main() -> ExitCode {
                         println!("imported {n} facts into {db}");
                         ExitCode::SUCCESS
                     }
-                    Err(e) => {
-                        eprintln!("error importing facts: {e}");
-                        ExitCode::FAILURE
-                    }
+                    Err(e) => cli_error(
+                        false,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error importing facts: {e}"),
+                    ),
                 },
-                Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    false,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {db}: {e}"),
+                ),
             }
         }
         Some("search") => {
@@ -3976,15 +4267,19 @@ fn main() -> ExitCode {
                         }
                         ExitCode::SUCCESS
                     }
-                    Err(e) => {
-                        eprintln!("error searching fact store {db}: {e}");
-                        ExitCode::FAILURE
-                    }
+                    Err(e) => cli_error(
+                        json,
+                        "analysis_failed",
+                        ErrorClass::AnalysisFailed,
+                        format!("error searching fact store {db}: {e}"),
+                    ),
                 },
-                Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {db}: {e}"),
+                ),
             }
         }
         Some("facts") => {
@@ -4038,7 +4333,7 @@ fn main() -> ExitCode {
                                 eprintln!(
                                 "error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'"
                             );
-                                return variant_arg_error();
+                                return variant_arg_error(json);
                             }
                         }
                     }
@@ -4107,15 +4402,19 @@ fn main() -> ExitCode {
                         }
                         ExitCode::SUCCESS
                     }
-                    Err(e) => {
-                        eprintln!("error querying fact store {db}: {e}");
-                        ExitCode::FAILURE
-                    }
+                    Err(e) => cli_error(
+                        json,
+                        "analysis_failed",
+                        ErrorClass::AnalysisFailed,
+                        format!("error querying fact store {db}: {e}"),
+                    ),
                 },
-                Err(e) => {
-                    eprintln!("error opening fact store {db}: {e}");
-                    ExitCode::FAILURE
-                }
+                Err(e) => cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {db}: {e}"),
+                ),
             }
         }
         Some("plugin") => {
@@ -4201,10 +4500,12 @@ fn main() -> ExitCode {
                             }
                             ExitCode::SUCCESS
                         }
-                        Err(e) => {
-                            eprintln!("error scanning {dir}: {e}");
-                            ExitCode::FAILURE
-                        }
+                        Err(e) => cli_error(
+                            json,
+                            "analysis_failed",
+                            ErrorClass::AnalysisFailed,
+                            format!("error scanning {dir}: {e}"),
+                        ),
                     }
                 }
                 "run" => {
@@ -4222,15 +4523,23 @@ fn main() -> ExitCode {
                                 let text = match std::fs::read_to_string(&file) {
                                     Ok(t) => t,
                                     Err(e) => {
-                                        eprintln!("error reading {file}: {e}");
-                                        return ExitCode::FAILURE;
+                                        return cli_error(
+                                            false,
+                                            "io_error",
+                                            ErrorClass::Internal,
+                                            format!("error reading {file}: {e}"),
+                                        );
                                     }
                                 };
                                 match serde_json::from_str(&text) {
                                     Ok(v) => input = v,
                                     Err(e) => {
-                                        eprintln!("error parsing {file} as JSON: {e}");
-                                        return ExitCode::FAILURE;
+                                        return cli_error(
+                                            false,
+                                            "parse_failed",
+                                            ErrorClass::AnalysisFailed,
+                                            format!("error parsing {file} as JSON: {e}"),
+                                        );
                                     }
                                 }
                             }
@@ -4241,8 +4550,12 @@ fn main() -> ExitCode {
                                 match secs.parse::<u64>() {
                                     Ok(s) => timeout = std::time::Duration::from_secs(s),
                                     Err(_) => {
-                                        eprintln!("error: --timeout expects integer seconds");
-                                        return ExitCode::FAILURE;
+                                        return cli_error(
+                                            false,
+                                            "usage",
+                                            ErrorClass::Usage,
+                                            "error: --timeout expects integer seconds",
+                                        );
                                     }
                                 }
                             }
@@ -4282,10 +4595,12 @@ fn main() -> ExitCode {
                             println!("{}", env.to_json_string_pretty());
                             ExitCode::SUCCESS
                         }
-                        Err(e) => {
-                            eprintln!("plugin '{command}' failed: {e}");
-                            ExitCode::FAILURE
-                        }
+                        Err(e) => cli_error(
+                            false,
+                            "internal_error",
+                            ErrorClass::Internal,
+                            format!("plugin '{command}' failed: {e}"),
+                        ),
                     }
                 }
                 _ => usage(),
@@ -4304,8 +4619,12 @@ fn main() -> ExitCode {
             }
             let path = Path::new(&path);
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                eprintln!("error: summaries supports .rs crate roots only");
-                return ExitCode::FAILURE;
+                return cli_error(
+                    json,
+                    "usage",
+                    ErrorClass::Usage,
+                    "error: summaries supports .rs crate roots only",
+                );
             }
             summaries::run(path, json)
         }
@@ -4374,8 +4693,12 @@ fn main() -> ExitCode {
                 let report = match corpus::run(path, &opts) {
                     Ok(r) => r,
                     Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
+                        return cli_error(
+                            json,
+                            "internal_error",
+                            ErrorClass::Internal,
+                            format!("error: {e}"),
+                        );
                     }
                 };
                 let errors = report
@@ -4470,8 +4793,12 @@ fn main() -> ExitCode {
             let (manifest, problems) = match corpus::load_manifest(path) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
+                    return cli_error(
+                        json,
+                        "internal_error",
+                        ErrorClass::Internal,
+                        format!("error: {e}"),
+                    );
                 }
             };
             if json {

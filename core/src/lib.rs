@@ -17,6 +17,7 @@ pub mod deps;
 pub mod diagnostics;
 pub mod diff;
 pub mod entity;
+pub mod error;
 pub mod fact_store;
 pub mod graph;
 pub mod passes;

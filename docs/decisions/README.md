@@ -61,7 +61,7 @@ Each decision record should contain:
 | [`compile-command-variants.md`](compile-command-variants.md) | Accepted | 2026-12-09 | `strata dataflow` evaluates C/C++ `#if` conditions against compile_commands.json `-D`/`-U` defines |
 | [`corpus-manifest.md`](corpus-manifest.md) | Proposed | 2026-12-09 | Corpus manifest format (`corpus/manifest.toml`) and six-project pilot selection |
 | [`plugin-payload-catalog.md`](plugin-payload-catalog.md) | Proposed | 2026-12-09 | Plugin payload catalog, trust taxonomy, and plugin-fact provenance |
-| [`structured-query-results.md`](structured-query-results.md) | Proposed | 2026-12-09 | `strata-result/1` envelope, `--format` CLI surface, error model |
+| [`structured-query-results.md`](structured-query-results.md) | Accepted | 2026-12-09 | `strata-result/1` envelope, `strata-error/1` errors, `--format` CLI surface |
 | [`analysis-orchestration.md`](analysis-orchestration.md) | Proposed | 2026-12-09 | In-process pass scheduler contract; first interprocedural value summaries |
 | [`diagnostics-model.md`](diagnostics-model.md) | Proposed | 2026-12-09 | Diagnostic payload v2: rule IDs, evidence refs, coverage/known-unknowns |
 | [`product-direction.md`](product-direction.md) | Accepted | 2026-12-09 | Wedge sequence, read-only-now/write-later boundary, temporal-identity posture, surface order |
