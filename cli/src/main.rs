@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use strata_core::build::{cargo, cmake, cmake_presets, compile_commands, meson, package_json};
+use strata_core::build::{
+    cargo, cmake, cmake_presets, compile_commands, gradle, maven, meson, package_json,
+};
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
@@ -61,6 +63,9 @@ fn usage() -> ! {
         "  cmake <CMakeLists.txt> [--json]  parse a CMakeLists.txt and print the build model"
     );
     eprintln!("  meson <meson.build> [--json]  parse a meson.build and print the build model");
+    eprintln!("  maven <pom.xml> [--json]     parse a Maven pom.xml and print the build model");
+    eprintln!("  gradle <build.gradle|build.gradle.kts> [--json]");
+    eprintln!("                           parse a Gradle build script and print the build model");
     eprintln!("  package <package.json|dir> [--json] [--node <version>] [--run <script>]  parse an npm package.json and print the build model (--node sets the runtime version for versioned exports/imports conditions; --run prints the pre/script/post sequence)");
     eprintln!("  compile-commands <compile_commands.json|dir> [--json]");
     eprintln!("                           parse a compile_commands.json database and print the build model");
@@ -831,6 +836,269 @@ fn main() -> ExitCode {
                         println!("{} default_options", model.default_options.len());
                         for (k, v) in &model.default_options {
                             println!("  {k} = {v}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("maven") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            match maven::parse_maven_pom(Path::new(&path)) {
+                Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
+                    println!("manifest {}", model.manifest.display());
+                    let coords = [
+                        model.group_id.as_deref(),
+                        model.artifact_id.as_deref(),
+                        model.version.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(":");
+                    if !coords.is_empty() {
+                        println!("coordinates {coords}");
+                    }
+                    println!("packaging {}", model.packaging);
+                    if let Some(n) = &model.name {
+                        println!("name {n}");
+                    }
+                    if let Some(d) = &model.description {
+                        println!("description {d}");
+                    }
+                    if let Some(p) = &model.parent {
+                        let pc = [
+                            p.group_id.as_deref(),
+                            p.artifact_id.as_deref(),
+                            p.version.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(":");
+                        println!("parent {pc}");
+                    }
+                    if !model.modules.is_empty() {
+                        println!("{} modules", model.modules.len());
+                        for m in &model.modules {
+                            println!("  {m}");
+                        }
+                        for d in &model.module_dirs {
+                            println!("  resolved {}", d.display());
+                        }
+                        for m in &model.unmatched_modules {
+                            println!("  unmatched {m}");
+                        }
+                    }
+                    println!("{} dependencies", model.dependencies.len());
+                    for d in &model.dependencies {
+                        let mut line = format!(
+                            "  [{:<28}] {}:{}",
+                            d.section.name(),
+                            d.group_id,
+                            d.artifact_id
+                        );
+                        if let Some(v) = &d.version {
+                            line.push_str(&format!(":{v}"));
+                        }
+                        if d.scope != "compile" {
+                            line.push_str(&format!(" scope={}", d.scope));
+                        }
+                        if d.optional {
+                            line.push_str(" optional");
+                        }
+                        if d.dep_type != "jar" {
+                            line.push_str(&format!(" type={}", d.dep_type));
+                        }
+                        if let Some(c) = &d.classifier {
+                            line.push_str(&format!(" classifier={c}"));
+                        }
+                        if !d.exclusions.is_empty() {
+                            line.push_str(&format!(" excl={}", d.exclusions.join(",")));
+                        }
+                        println!("{line}");
+                    }
+                    if !model.properties.is_empty() {
+                        println!("{} properties", model.properties.len());
+                        for (k, v) in &model.properties {
+                            println!("  {k} = {v}");
+                        }
+                    }
+                    if !model.profiles.is_empty() {
+                        println!("{} profiles", model.profiles.len());
+                        for p in &model.profiles {
+                            println!(
+                                "  {} ({} deps, {} dm, {} props)",
+                                p.id,
+                                p.dependencies.len(),
+                                p.dependency_management.len(),
+                                p.properties.len()
+                            );
+                            for a in &p.activation {
+                                println!("      activation: {a}");
+                            }
+                        }
+                    }
+                    if !model.build_plugins.is_empty() {
+                        println!("{} build plugins", model.build_plugins.len());
+                        for p in &model.build_plugins {
+                            println!(
+                                "  {}:{}{}",
+                                p.group_id,
+                                p.artifact_id,
+                                p.version
+                                    .as_deref()
+                                    .map(|v| format!(":{v}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                    if !model.repositories.is_empty() {
+                        println!("{} repositories", model.repositories.len());
+                        for r in &model.repositories {
+                            println!(
+                                "  {} {}",
+                                r.id.as_deref().unwrap_or("-"),
+                                r.url.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                    if !model.plugin_repositories.is_empty() {
+                        println!("{} plugin repositories", model.plugin_repositories.len());
+                        for r in &model.plugin_repositories {
+                            println!(
+                                "  {} {}",
+                                r.id.as_deref().unwrap_or("-"),
+                                r.url.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error parsing {}: {e}", path);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("gradle") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            match gradle::parse_gradle(Path::new(&path)) {
+                Ok(model) => {
+                    if json {
+                        return print_model_json(&model);
+                    }
+                    println!("manifest {}", model.manifest.display());
+                    if model.kotlin_dsl {
+                        println!("kotlin-dsl true");
+                    }
+                    if let Some(g) = &model.group {
+                        println!("group {g}");
+                    }
+                    if let Some(v) = &model.version {
+                        println!("version {v}");
+                    }
+                    if let Some(a) = &model.archives_name {
+                        println!("archivesName {a}");
+                    }
+                    if let Some(j) = &model.java_version {
+                        println!("javaVersion {j}");
+                    }
+                    if !model.plugins.is_empty() {
+                        println!("{} plugins", model.plugins.len());
+                        for p in &model.plugins {
+                            println!(
+                                "  {}{}{}{}",
+                                p.id,
+                                p.version
+                                    .as_deref()
+                                    .map(|v| format!(" version {v}"))
+                                    .unwrap_or_default(),
+                                if p.apply { "" } else { "  [apply false]" },
+                                if p.legacy_apply {
+                                    "  [apply plugin]"
+                                } else {
+                                    ""
+                                },
+                            );
+                        }
+                    }
+                    if !model.repositories.is_empty() {
+                        println!("{} repositories", model.repositories.len());
+                        for r in &model.repositories {
+                            println!("  {r}");
+                        }
+                    }
+                    println!("{} dependencies", model.dependencies.len());
+                    for d in &model.dependencies {
+                        let coords = if d.group.is_empty() && d.name.is_empty() {
+                            d.notation.clone()
+                        } else {
+                            format!(
+                                "{}:{}{}",
+                                d.group,
+                                d.name,
+                                d.version
+                                    .as_deref()
+                                    .map(|v| format!(":{v}"))
+                                    .unwrap_or_default()
+                            )
+                        };
+                        println!(
+                            "  {:<10} {:<28} {:<6} {}",
+                            d.kind.name(),
+                            d.configuration,
+                            coords,
+                            if d.notation_kind == gradle::GradleNotation::String {
+                                String::new()
+                            } else {
+                                format!("({:?})", d.notation_kind)
+                            }
+                        );
+                    }
+                    if !model.source_dirs.is_empty() {
+                        println!("{} source dirs", model.source_dirs.len());
+                        for s in &model.source_dirs {
+                            println!("  {} {}: {}", s.source_set, s.kind, s.dirs.join(", "));
+                        }
+                    }
+                    if !model.tasks.is_empty() {
+                        println!("{} tasks", model.tasks.len());
+                        for t in &model.tasks {
+                            println!("  {t}");
                         }
                     }
                     ExitCode::SUCCESS
