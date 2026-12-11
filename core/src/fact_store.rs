@@ -2216,6 +2216,31 @@ impl FactStore {
         self.call_edges_on_column("caller", entity)
     }
 
+    /// Paginated [`FactStore::callers_of`]: rows after insertion id
+    /// `after_id`, capped at `limit` (`None` = unbounded). Returns the
+    /// page plus the keyset cursor for the next page — the last row's
+    /// id when the page came back full, else `None` (same convention
+    /// as [`FactStore::query_page`], roadmap 2G).
+    pub fn callers_of_page(
+        &self,
+        entity: &str,
+        after_id: Option<i64>,
+        limit: Option<usize>,
+    ) -> SqliteResult<(Vec<Fact>, Option<i64>)> {
+        self.call_edges_page("callee", entity, after_id, limit)
+    }
+
+    /// Paginated [`FactStore::callees_of`]; see
+    /// [`FactStore::callers_of_page`].
+    pub fn callees_of_page(
+        &self,
+        entity: &str,
+        after_id: Option<i64>,
+        limit: Option<usize>,
+    ) -> SqliteResult<(Vec<Fact>, Option<i64>)> {
+        self.call_edges_page("caller", entity, after_id, limit)
+    }
+
     /// Facts of `fact_type` produced for `function` (the normalized
     /// `function` column populated for analysis facts), across all
     /// variants. Uses the `idx_function` index; returns an empty vec
@@ -2302,6 +2327,82 @@ impl FactStore {
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
             })
             .collect()
+    }
+
+    /// Paginated variant of [`FactStore::call_edges_on_column`]: same
+    /// endpoint matching plus `id > after_id` keyset and `LIMIT`,
+    /// ordered by insertion id. Returns the page and next-page cursor.
+    fn call_edges_page(
+        &self,
+        column: &str,
+        entity: &str,
+        after_id: Option<i64>,
+        limit: Option<usize>,
+    ) -> SqliteResult<(Vec<Fact>, Option<i64>)> {
+        let mut pattern = String::with_capacity(entity.len() + 3);
+        pattern.push_str("%::");
+        for ch in entity.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        let condition = format!("{column} = ?1 OR {column} LIKE ?2 ESCAPE '\\'");
+        let mut sql = format!(
+            "SELECT id, data, source, producer, configuration, assumptions, variant,
+                    certainty, producer_version, revision, source_kind, derived_from
+             FROM facts
+             WHERE fact_type = 'call_edge' AND ({condition})"
+        );
+        let mut sql_params: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(entity.to_string()), Box::new(pattern)];
+        if let Some(after) = after_id {
+            sql.push_str(" AND id > ?");
+            sql_params.push(Box::new(after));
+        }
+        sql.push_str(" ORDER BY id");
+        if let Some(limit) = limit {
+            // `usize::MAX` pages are effectively unbounded for any
+            // real store; clamp to i64 range for the binding.
+            sql.push_str(" LIMIT ?");
+            sql_params.push(Box::new(limit.min(i64::MAX as usize) as i64));
+        }
+        let param_refs: Vec<&dyn rusqlite::ToSql> = sql_params.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(param_refs.as_slice(), |row| {
+                let id: i64 = row.get(0)?;
+                let data: String = row.get(1)?;
+                let derived_from: Option<String> = row.get(11)?;
+                Ok((
+                    id,
+                    data,
+                    Provenance::from_columns(
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        &row.get::<_, String>(5)?,
+                        row.get(10)?,
+                        row.get(9)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        derived_from.as_deref(),
+                    ),
+                ))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let cursor = match (limit, rows.len()) {
+            (Some(l), n) if n == l && n > 0 => rows.last().map(|(id, _, _)| *id),
+            _ => None,
+        };
+        let facts = rows
+            .into_iter()
+            .map(|(_, data, provenance)| {
+                Self::deserialize_fact("call_edge", &data, provenance)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+            })
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok((facts, cursor))
     }
 
     fn query_facts(&self, fact_type: &str, variant: Option<&str>) -> SqliteResult<Vec<Fact>> {
@@ -4065,6 +4166,83 @@ mod tests {
             .callers_of("app/src/lib.rs::external")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn call_edge_pages_paginate_by_keyset() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "app/src/lib.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        for caller in [
+            "app/src/lib.rs::a",
+            "app/src/lib.rs::b",
+            "app/src/lib.rs::c",
+        ] {
+            store
+                .insert(&Fact::CallEdge {
+                    caller: caller.to_string(),
+                    callee_text: "g".to_string(),
+                    callee: Some("app/src/lib.rs::g".to_string()),
+                    row: 1,
+                    col: 2,
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+
+        // Unbounded page returns everything, no cursor.
+        let (all, cursor) = store
+            .callers_of_page("app/src/lib.rs::g", None, None)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(cursor, None);
+
+        // First limited page returns one row + cursor; following the
+        // cursor walks the remaining rows in insertion order.
+        let (page1, c1) = store
+            .callers_of_page("app/src/lib.rs::g", None, Some(1))
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        let c1 = c1.expect("full page emits cursor");
+        let (page2, c2) = store
+            .callers_of_page("app/src/lib.rs::g", Some(c1), Some(1))
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        let c2 = c2.expect("full page emits cursor");
+        let (page3, c3) = store
+            .callers_of_page("app/src/lib.rs::g", Some(c2), Some(1))
+            .unwrap();
+        assert_eq!(page3.len(), 1);
+        // The third page is also full (3 rows, limit 1), so it emits
+        // a cursor; a fourth page is empty.
+        let c3 = c3.expect("full page emits cursor");
+        let (page4, _) = store
+            .callers_of_page("app/src/lib.rs::g", Some(c3), Some(1))
+            .unwrap();
+        assert!(page4.is_empty());
+
+        // Distinct callers across pages preserve insertion order.
+        let names: Vec<String> = [page1, page2, page3]
+            .into_iter()
+            .flatten()
+            .map(|f| match f {
+                Fact::CallEdge { caller, .. } => caller,
+                _ => panic!("expected call_edge"),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "app/src/lib.rs::a".to_string(),
+                "app/src/lib.rs::b".to_string(),
+                "app/src/lib.rs::c".to_string()
+            ]
+        );
     }
 
     #[test]

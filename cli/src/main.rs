@@ -91,8 +91,8 @@ fn usage() -> ! {
     );
     eprintln!("  calls <crate-root.rs|script.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--callers-of NAME] [--variant JSON] [--json]");
     eprintln!("                           build the call graph and print call edges");
-    eprintln!("  callers <facts.db> <entity> [--json]   print stored callers of an entity (canonical id or ::suffix)");
-    eprintln!("  callees <facts.db> <entity> [--json]   print stored callees of an entity (canonical id or ::suffix)");
+    eprintln!("  callers <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callers of an entity (canonical id or ::suffix)");
+    eprintln!("  callees <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!("  reach <facts.db> <entity> [--callees] [--depth N] [--limit N] [--json]");
     eprintln!("                           bounded transitive call-graph reachability (2E/E5)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
@@ -3453,9 +3453,19 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut json = false;
-            for arg in args.by_ref() {
+            let mut limit: Option<usize> = None;
+            let mut cursor: Option<i64> = None;
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--json" => json = true,
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<i64>().ok()) {
+                        Some(n) => cursor = Some(n),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -3470,12 +3480,12 @@ fn main() -> ExitCode {
                     );
                 }
             };
-            let edges = match if callers {
-                store.callers_of(&entity)
+            let (edges, next_cursor) = match if callers {
+                store.callers_of_page(&entity, cursor, limit)
             } else {
-                store.callees_of(&entity)
+                store.callees_of_page(&entity, cursor, limit)
             } {
-                Ok(e) => e,
+                Ok(p) => p,
                 Err(e) => {
                     return cli_error(
                         json,
@@ -3523,10 +3533,18 @@ fn main() -> ExitCode {
                         "db": db,
                         "entity": entity,
                         "direction": if callers { "callers" } else { "callees" },
+                        "limit": limit,
+                        "cursor": cursor,
                     }),
                     doc,
                 )
-                .snapshot(SnapshotInfo::for_path(&db, None));
+                .snapshot(SnapshotInfo::for_path(&db, None))
+                .page(PageInfo {
+                    limit,
+                    returned: edges.len(),
+                    truncated: limit.is_some_and(|l| edges.len() >= l),
+                    cursor: next_cursor.map(|c| c.to_string()),
+                });
                 println!("{}", env.to_json_string_pretty());
             } else {
                 calls::print_stored_call_edges(&entity, &edges, callers);
