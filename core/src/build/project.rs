@@ -45,6 +45,8 @@ use super::cargo::{CargoModel, DepKind as CargoDepKind, DepSource, TargetKind as
 use super::cmake::{CMakeModel, TargetKind as CMakeTargetKind};
 use super::cmake_presets::CMakePresets;
 use super::compile_commands::CompileDatabase;
+use super::gradle::{GradleDepKind, GradleModel, GradleNotation};
+use super::maven::{DepSection as MavenDepSection, MavenModel};
 use super::meson::{MesonModel, MesonTargetKind};
 use super::package_json::{DepKind as NpmDepKind, PackageModel};
 use super::BuildModel;
@@ -74,9 +76,9 @@ pub enum BuildProjectKind {
     CompileDb,
     /// CMakePresets.json file.
     CMakePresets,
-    /// Maven pom.xml (native model only — no lowering yet).
+    /// Maven pom.xml.
     Maven,
-    /// Gradle build file (native model only — no lowering yet).
+    /// Gradle build file.
     Gradle,
     /// Anything else.
     Unknown,
@@ -466,6 +468,9 @@ pub const MANIFEST_FILE_NAMES: &[&str] = &[
     "compile_commands.json",
     "CMakePresets.json",
     "CMakeUserPresets.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
 ];
 
 /// Parse `path` as a recognized build manifest and lower it into a
@@ -502,6 +507,12 @@ pub fn lower_manifest(path: &Path) -> Result<Option<BuildProject>, String> {
                 .map(|m| lower_cmake_presets(&m))
                 .map_err(|e| e.to_string())
         }
+        "pom.xml" => super::maven::parse_maven_pom(path)
+            .map(|m| lower_maven(&m))
+            .map_err(|e| e.to_string()),
+        "build.gradle" | "build.gradle.kts" => super::gradle::parse_gradle(path)
+            .map(|m| lower_gradle(&m))
+            .map_err(|e| e.to_string()),
         _ => return Ok(None),
     };
     result
@@ -1442,6 +1453,252 @@ pub fn lower_cmake_presets(model: &CMakePresets) -> BuildProject {
     project
 }
 
+/// Lower a parsed Maven POM into a [`BuildProject`].
+///
+/// `<modules>` become members; real dependency sections
+/// (`<dependencies>` and profile `<dependencies>` —
+/// `dependencyManagement` entries stay under `maven.dependencies`)
+/// become [`CanonicalPackage`]s named `groupId:artifactId` with
+/// `pkg:maven/` purls (scope `test` → dev, `optional` → optional);
+/// profile dependencies are read from `MavenProfile.dependencies`
+/// (the native model keeps them out of `MavenModel.dependencies`);
+/// each `<profile>` becomes a [`VariantSource`] (activation hints
+/// are recorded verbatim, never evaluated); the packaged module
+/// becomes one `lib` target. Plugins, repositories, properties,
+/// parent, packaging, and unmatched modules stay under `maven.*`
+/// extensions — Maven has no canonical command/target-source model
+/// yet (conventional `src/main/java` layout is not assumed).
+pub fn lower_maven(model: &MavenModel) -> BuildProject {
+    let root = manifest_dir(&model.manifest);
+    let proj = kind_id(BuildProjectKind::Maven, &root);
+    let mut project = BuildProject::new(
+        BuildProjectKind::Maven,
+        proj.clone(),
+        root.clone(),
+        model.artifact_id.clone(),
+        model.version.clone(),
+    );
+    project.set_extension("maven.group_id", &model.group_id);
+    project.set_extension("maven.packaging", &model.packaging);
+    project.set_extension("maven.parent", &model.parent);
+    project.set_extension("maven.properties", &model.properties);
+    project.set_extension("maven.dependencies", &model.dependencies);
+    project.set_extension("maven.profiles", &model.profiles);
+    project.set_extension("maven.plugins", &model.build_plugins);
+    project.set_extension("maven.repositories", &model.repositories);
+    project.set_extension("maven.plugin_repositories", &model.plugin_repositories);
+    project.set_extension("maven.modules", &model.modules);
+    project.set_extension("maven.unmatched_modules", &model.unmatched_modules);
+
+    for dir in &model.module_dirs {
+        project.members.push(BuildUnit {
+            id: format!("build-unit:{proj}:module:{}", dir.display()),
+            name: dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| dir.display().to_string()),
+            kind: "module".to_string(),
+            root: dir.clone(),
+        });
+    }
+    for m in &model.unmatched_modules {
+        project.push_diagnostic(
+            format!("module entry resolved to no pom.xml: {m}"),
+            &model.manifest,
+        );
+    }
+
+    let origin = model.manifest.display().to_string();
+    for p in &model.profiles {
+        project.variants.push(VariantSource {
+            dimension: VariantDimension::Custom,
+            expression: format!("profile {}", p.id),
+            variant: Variant::agnostic().with_feature(format!("profile:{}", p.id)),
+            origin: origin.clone(),
+        });
+    }
+
+    if let Some(artifact) = &model.artifact_id {
+        project.targets.push(CanonicalTarget {
+            id: project.target_id(CanonicalTargetKind::Lib, artifact),
+            name: artifact.clone(),
+            kind: CanonicalTargetKind::Lib,
+            sources: Vec::new(),
+            outputs: Vec::new(),
+            required_features: Vec::new(),
+            conditions: None,
+            commands: Vec::new(),
+        });
+    }
+
+    let profile_deps = model.profiles.iter().flat_map(|p| p.dependencies.iter());
+    for dep in model.dependencies.iter().chain(profile_deps) {
+        if !matches!(
+            dep.section,
+            MavenDepSection::Dependencies | MavenDepSection::ProfileDependencies
+        ) {
+            continue;
+        }
+        let kind = if dep.optional {
+            PackageKind::Optional
+        } else if dep.scope == "test" {
+            PackageKind::Dev
+        } else {
+            PackageKind::Normal
+        };
+        let (spec, spec_kind) = match &dep.version {
+            Some(v) => (v.clone(), "version".to_string()),
+            None => (String::new(), "managed".to_string()),
+        };
+        let purl = match &dep.version {
+            Some(v) => Some(format!(
+                "pkg:maven/{}/{}@{v}",
+                dep.group_id, dep.artifact_id
+            )),
+            None => Some(format!("pkg:maven/{}/{}", dep.group_id, dep.artifact_id)),
+        };
+        project.packages.push(CanonicalPackage {
+            name: format!("{}:{}", dep.group_id, dep.artifact_id),
+            package: None,
+            kind,
+            spec,
+            spec_kind,
+            source: PackageSource::Registry,
+            resolved_version: None,
+            purl,
+        });
+    }
+    project
+}
+
+/// Lower a parsed Gradle build script into a [`BuildProject`].
+///
+/// Declared tasks become `gradle <task>` [`BuildCommand`]s; declared
+/// `sourceSets` directories aggregate into one `lib` target's
+/// `sources`; dependencies become [`CanonicalPackage`]s
+/// (`group:name` coordinates, `pkg:maven/` purls when the group is
+/// known — `platform(...)`/`libs.*` opaque notations get
+/// `source: unknown` plus a summary diagnostic); the Java
+/// toolchain/`sourceCompatibility` becomes a [`VariantSource`].
+/// Plugins, repositories, and source-set detail stay under
+/// `gradle.*` extensions.
+pub fn lower_gradle(model: &GradleModel) -> BuildProject {
+    let root = manifest_dir(&model.manifest);
+    let proj = kind_id(BuildProjectKind::Gradle, &root);
+    let name = model
+        .archives_name
+        .clone()
+        .or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()));
+    let mut project = BuildProject::new(
+        BuildProjectKind::Gradle,
+        proj.clone(),
+        root.clone(),
+        name.clone(),
+        model.version.clone(),
+    );
+    project.set_extension("gradle.group", &model.group);
+    project.set_extension("gradle.kotlin_dsl", &model.kotlin_dsl);
+    project.set_extension("gradle.java_version", &model.java_version);
+    project.set_extension("gradle.plugins", &model.plugins);
+    project.set_extension("gradle.apply_plugins", &model.apply_plugins);
+    project.set_extension("gradle.repositories", &model.repositories);
+    project.set_extension("gradle.source_dirs", &model.source_dirs);
+
+    let origin = model.manifest.display().to_string();
+    if let Some(v) = &model.java_version {
+        project.variants.push(VariantSource {
+            dimension: VariantDimension::Versions,
+            expression: format!("java toolchain {v}"),
+            variant: Variant::agnostic().with_version("java".to_string(), v.clone()),
+            origin: origin.clone(),
+        });
+    }
+
+    for task in &model.tasks {
+        project.commands.push(BuildCommand {
+            id: format!("build-command:{proj}:task:{task}"),
+            tool: "gradle".to_string(),
+            argv: vec!["gradle".to_string(), task.clone()],
+            working_dir: Some(root.display().to_string()),
+            produces: Vec::new(),
+            consumes: Vec::new(),
+            conditions: None,
+        });
+    }
+
+    let mut sources: Vec<String> = model
+        .source_dirs
+        .iter()
+        .flat_map(|s| s.dirs.iter().map(|d| join_slash(&root, d)))
+        .collect();
+    sources.sort();
+    sources.dedup();
+    if !sources.is_empty() {
+        let tname = name.unwrap_or_else(|| "project".to_string());
+        project.targets.push(CanonicalTarget {
+            id: project.target_id(CanonicalTargetKind::Lib, &tname),
+            name: tname,
+            kind: CanonicalTargetKind::Lib,
+            sources,
+            outputs: Vec::new(),
+            required_features: Vec::new(),
+            conditions: None,
+            commands: Vec::new(),
+        });
+    }
+
+    let mut opaque = 0usize;
+    for dep in &model.dependencies {
+        if dep.notation_kind == GradleNotation::Opaque {
+            opaque += 1;
+        }
+        let kind = match dep.kind {
+            GradleDepKind::Normal | GradleDepKind::Other => PackageKind::Normal,
+            GradleDepKind::Test => PackageKind::Dev,
+            GradleDepKind::Build => PackageKind::Build,
+        };
+        let (spec, spec_kind) = match &dep.version {
+            Some(v) => (v.clone(), "version".to_string()),
+            None if dep.notation_kind == GradleNotation::Opaque => {
+                (dep.notation.clone(), "opaque".to_string())
+            }
+            None => (dep.notation.clone(), "unversioned".to_string()),
+        };
+        let coord = if dep.group.is_empty() {
+            dep.name.clone()
+        } else {
+            format!("{}:{}", dep.group, dep.name)
+        };
+        let (source, purl) = if dep.group.is_empty() {
+            (PackageSource::Unknown, None)
+        } else {
+            (
+                PackageSource::Registry,
+                Some(format!("pkg:maven/{}/{}", dep.group, dep.name)),
+            )
+        };
+        project.packages.push(CanonicalPackage {
+            name: coord,
+            package: None,
+            kind,
+            spec,
+            spec_kind,
+            source,
+            resolved_version: None,
+            purl,
+        });
+    }
+    if opaque > 0 {
+        project.push_diagnostic(
+            format!(
+                "{opaque} dependencies use opaque notation (version catalog/platform) — coordinates unresolved"
+            ),
+            &model.manifest,
+        );
+    }
+    project
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1614,6 +1871,133 @@ required-features = ["serde"]
             .find(|t| t.name == "util")
             .expect("util target");
         assert!(util.outputs.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_lowers_modules_packages_profiles() {
+        let dir = tmpdir("maven");
+        fs::create_dir_all(dir.join("app")).unwrap();
+        fs::write(dir.join("app/pom.xml"), "<project/>").unwrap();
+        let manifest = dir.join("pom.xml");
+        fs::write(
+            &manifest,
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>demo</artifactId>
+                <version>1.0.0</version>
+                <packaging>jar</packaging>
+                <modules><module>app</module><module>missing</module></modules>
+                <dependencies>
+                    <dependency><groupId>junit</groupId><artifactId>junit</artifactId>
+                        <version>4.13.2</version><scope>test</scope></dependency>
+                    <dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>
+                        <version>33.0.0</version><optional>true</optional></dependency>
+                </dependencies>
+                <profiles><profile><id>ci</id>
+                    <dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies>
+                </profile></profiles>
+            </project>"#,
+        )
+        .unwrap();
+        let model = super::super::maven::parse_maven_pom(&manifest).unwrap();
+        let proj = lower_maven(&model);
+        assert_eq!(proj.kind, BuildProjectKind::Maven);
+        assert_eq!(proj.name.as_deref(), Some("demo"));
+        assert_eq!(proj.version.as_deref(), Some("1.0.0"));
+        // Resolved module → member; unresolved → diagnostic.
+        assert!(proj.members.iter().any(|m| m.kind == "module"));
+        assert!(proj
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("missing")));
+        // test scope → dev; optional → optional; managed version.
+        let junit = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "junit:junit")
+            .unwrap();
+        assert_eq!(junit.kind, PackageKind::Dev);
+        assert_eq!(junit.purl.as_deref(), Some("pkg:maven/junit/junit@4.13.2"));
+        let guava = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "com.google.guava:guava")
+            .unwrap();
+        assert_eq!(guava.kind, PackageKind::Optional);
+        // Profile dependency (no version) → managed spec; profile → variant.
+        let a = proj.packages.iter().find(|p| p.name == "g:a").unwrap();
+        assert_eq!(a.spec_kind, "managed");
+        assert!(proj.variants.iter().any(|v| v.expression == "profile ci"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradle_lowers_tasks_sources_deps_variants() {
+        let dir = tmpdir("gradle");
+        let manifest = dir.join("build.gradle");
+        fs::write(
+            &manifest,
+            r#"plugins { id 'java' }
+group = 'com.example'
+version = '1.0.0'
+java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }
+dependencies {
+    implementation 'com.google.guava:guava:33.0.0-jre'
+    testImplementation 'junit:junit:4.13.2'
+    implementation libs.netty.core
+}
+sourceSets { main { java { srcDirs 'src/main/java' } } }
+tasks.register('shadowJar')
+"#,
+        )
+        .unwrap();
+        let model = super::super::gradle::parse_gradle(&manifest).unwrap();
+        let proj = lower_gradle(&model);
+        assert_eq!(proj.kind, BuildProjectKind::Gradle);
+        // archives_name unset → falls back to the manifest dir name.
+        let expected = dir.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(proj.name.as_deref(), Some(expected.as_str()));
+        assert!(proj
+            .commands
+            .iter()
+            .any(|c| c.id.ends_with(":task:shadowJar")));
+        let lib = proj
+            .targets
+            .iter()
+            .find(|t| t.kind == CanonicalTargetKind::Lib)
+            .unwrap();
+        assert!(lib.sources.iter().any(|s| s.ends_with("src/main/java")));
+        let guava = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "com.google.guava:guava")
+            .unwrap();
+        assert_eq!(
+            guava.purl.as_deref(),
+            Some("pkg:maven/com.google.guava/guava")
+        );
+        assert_eq!(guava.spec_kind, "version");
+        let junit = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "junit:junit")
+            .unwrap();
+        assert_eq!(junit.kind, PackageKind::Dev);
+        // Opaque libs.* notation → unknown source + diagnostic.
+        assert!(proj
+            .packages
+            .iter()
+            .any(|p| p.spec_kind == "opaque" && p.source == PackageSource::Unknown));
+        assert!(proj
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("opaque")));
+        assert!(proj
+            .variants
+            .iter()
+            .any(|v| v.dimension == VariantDimension::Versions));
         let _ = fs::remove_dir_all(&dir);
     }
 
