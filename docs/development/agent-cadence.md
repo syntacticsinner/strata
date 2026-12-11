@@ -70,13 +70,18 @@ If a doc update is deferred, record it like any other deferral.
 
 Autonomous sessions declare an effort level (see the `kickoff` skill). Effort is
 described by **scope, never duration** — agents cannot estimate time reliably.
+Levels are **minimum scope, not ceilings**: agents consistently underestimate
+how much work a session requires, so when in doubt take the larger reading —
+a `night` session is scoped like a week of work, not an overnight run. A
+session that finishes below its tier's scope must say so explicitly in the
+handoff; silently undershooting is a failure mode, not efficiency.
 
 | Level | Scope |
 |---|---|
 | `small` | One increment within a roadmap item; verify; local commit; stop and report |
-| `medium` | One complete roadmap item or coherent batch; verify per increment; one PR at the boundary |
-| `large` | Multiple roadmap items or a phase chunk; batched PRs; milestone report at end |
-| `night` | All actionable items through the current phase; cadence checkpoints enforced every 3–5 items; full handoff + report at end |
+| `medium` | One complete roadmap item **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the boundary |
+| `large` | A phase chunk — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs; milestone report at end |
+| `night` | Everything actionable through the current phase **and** the start of the next phase where dependencies allow — a week of work, not a night; cadence checkpoints enforced every 3–5 items; full handoff + report at end |
 | `auto` | Agent selects tasks itself by value/risk judgment and records the selection rationale in the handoff |
 
 Larger effort levels make cadence triggers *more* binding, not less: a `night`

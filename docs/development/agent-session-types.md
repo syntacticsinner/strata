@@ -14,6 +14,13 @@ of work* an autonomous session does; an effort level determines *how much*.
 - **focus** — optional hint (question, phase, subsystem, doc) narrowing the
   selection within the type
 
+Effort levels describe **minimum scope, not ceilings**. Agents consistently
+overestimate how much they can accomplish per session — when in doubt, take
+the larger reading of the scope table and expect to hit cadence checkpoints
+rather than finish early. A session that completes less than its tier's scope
+should say so explicitly in the handoff; silently undershooting is a failure
+mode, not efficiency.
+
 Audits are deliberately **not** a session type: `/audit <scale> [focus]` is a
 single-purpose skill that already covers them. A `work` session may still *owe*
 an audit via the cadence rules — that is a checkpoint inside the session, not
@@ -50,9 +57,9 @@ per-task loop, and stop conditions.
 | Effort | Scope |
 |---|---|
 | `small` | One increment within a roadmap item; verify; local commit; stop and report |
-| `medium` | One complete roadmap item or coherent batch; verify per increment; one PR at the boundary |
-| `large` | Multiple roadmap items or a phase chunk; batched PRs; milestone report at end |
-| `night` | All actionable items through the current phase; cadence checkpoints every 3–5 completed items; full handoff + report at end |
+| `medium` | One complete roadmap item **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the boundary |
+| `large` | A phase chunk — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs; milestone report at end |
+| `night` | Everything actionable through the current phase **and** the start of the next phase where dependencies allow — scope this like a week of work, not an overnight run; cadence checkpoints enforced every 3–5 completed items; full handoff + report at end |
 | `auto` | Agent selects tasks by value/risk judgment; records selection rationale in the handoff |
 
 ## `research` — external-evidence sessions
@@ -80,9 +87,9 @@ decision, draft the record as `Proposed` (don't silently accept it).
 | Effort | Scope |
 |---|---|
 | `small` | One question |
-| `medium` | A coherent cluster of 2–4 related questions (e.g., one backlog section) |
-| `large` | All open near-term backlog questions in scope |
-| `night` | Near-term plus mid-term backlog; may also resolve `Unknown`s in `risks-and-unknowns.md` that are externally answerable |
+| `medium` | A coherent cluster of 3–8 related questions (e.g., one full backlog section) |
+| `large` | All open near-term backlog questions in scope, plus mid-term questions that gate them |
+| `night` | Near-term, mid-term, and externally-answerable long-term backlog; may also resolve `Unknown`s in `risks-and-unknowns.md` — expect a week of research, not an evening |
 | `auto` | Agent picks questions by decision-impact; records prioritization rationale in the handoff |
 
 **Session output:** research notes, updated `research-backlog.md` statuses,
@@ -135,9 +142,9 @@ decision candidates, and known-unknowns. This is the session type for the
 | Effort | Scope |
 |---|---|
 | `small` | One planning doc or one roadmap section reconciled |
-| `medium` | One phase or subsystem end-to-end (status + planning docs + report) |
+| `medium` | One phase or subsystem end-to-end, including adjacent stale docs it touches (status + planning docs + report) |
 | `large` | Full planning refresh: roadmap, project-status, repository-map, all horizon docs, findings index |
-| `night` | `large` plus restructuring proposals for phases whose assumptions failed evidence — as `Proposed` decision records, not silent rewrites |
+| `night` | `large` plus restructuring proposals for **every** phase whose assumptions failed evidence — as `Proposed` decision records, not silent rewrites |
 | `auto` | Agent decides which planning surface is most stale or most decision-relevant |
 
 **Stop conditions:** planning docs are consistent with verified code state for
