@@ -741,8 +741,7 @@ Start with 5–10 projects, not flagship Linux/Firefox yet:
 - VS Code or a smaller TypeScript app once TS frontend exists
 - CPython/Django subset for Python (pytest pilot landed)
 - Proton WebClients only after TS/package support is meaningful
-- fmt (C++), axios (JavaScript), and gson (Java — call-graph metrics
-  only; no CFG/dataflow lowering yet) landed 2026-12-11
+- fmt (C++), axios (JavaScript), and gson (Java) landed 2026-12-11
 
 #### H3. Metrics
 

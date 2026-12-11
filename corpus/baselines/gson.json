@@ -1,7 +1,7 @@
 {
   "project": "gson",
   "revision": "686fad782d969d8f15c7581a5435a208b810caa7",
-  "recorded_at": "2026-12-11T13:58:39.207456234Z",
+  "recorded_at": "2026-12-11T14:04:43.344693356Z",
   "metrics": {
     "root": ".",
     "files_total": 158,
@@ -28,27 +28,40 @@
       "unresolved_edges": 2329
     },
     "dataflow": {
-      "graphs": 0,
-      "facts_by_analysis": {},
-      "facts_total": 0
+      "graphs": 1100,
+      "facts_by_analysis": {
+        "available-definitions": 3870,
+        "available-expressions": 3870,
+        "available-variables": 3870,
+        "branch-pruning": 11,
+        "constant-propagation": 13,
+        "dead-stores": 783,
+        "interval-analysis": 38,
+        "liveness": 3870,
+        "reaching-definitions": 5144,
+        "unreachable-blocks": 0,
+        "unused-variables": 668,
+        "use-def-chains": 1835
+      },
+      "facts_total": 23972
     },
     "stages_ms": {
-      "callgraph": 1013,
-      "dataflow": 0,
-      "entities": 1133,
-      "scan": 93
+      "callgraph": 1009,
+      "dataflow": 2360,
+      "entities": 185,
+      "scan": 108
     },
-    "runtime_ms": 2241,
-    "memory_bytes": 32780288
+    "runtime_ms": 3664,
+    "memory_bytes": 32862208
   },
   "baseline": {
     "files": 158,
     "symbols": 2650,
     "call_edges": 3359,
     "resolved_call_edges": 1030,
-    "facts": 0,
-    "runtime_ms": 2241,
-    "memory_bytes": 32780288,
-    "recorded_at": "2026-12-11T13:58:39.207456234Z"
+    "facts": 23972,
+    "runtime_ms": 3664,
+    "memory_bytes": 32862208,
+    "recorded_at": "2026-12-11T14:04:43.344693356Z"
   }
 }
