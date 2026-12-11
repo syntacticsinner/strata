@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use strata_core::build::{compile_commands, BuildModel};
 use strata_core::concept_file;
+use strata_core::concept_suite::{self, SuiteReport};
 use strata_core::concepts::{
     self, Classification, ConceptDefinition, EntityKind, EntityLocation, EntityProfile, EntityRef,
     QueryFilter, SourceRange, Verdict,
@@ -824,6 +825,30 @@ pub fn load_definitions(paths: &[PathBuf]) -> io::Result<Vec<ConceptDefinition>>
     }
     defs.extend(file_defs);
     Ok(defs)
+}
+
+/// Run per-concept test suites (roadmap 2F/F3) against the builtin
+/// catalog plus `definition_paths` file definitions. When `suite_path`
+/// is a directory, a sibling `concepts/` subdirectory of `*.toml`
+/// definitions is loaded too — the same convention
+/// [`concept_suite::run_builtin_suites`] uses for self-contained suite
+/// fixtures. Concept names must be unique across the combined set
+/// (enforced by [`load_definitions`]).
+pub fn run_suites(suite_path: &Path, definition_paths: &[PathBuf]) -> io::Result<Vec<SuiteReport>> {
+    let mut paths = definition_paths.to_vec();
+    if suite_path.is_dir() {
+        let sub = suite_path.join("concepts");
+        if sub.is_dir() {
+            paths.push(sub);
+        }
+    }
+    let defs = load_definitions(&paths)?;
+    let suites = concept_suite::load_suites(suite_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(suites
+        .iter()
+        .map(|s| concept_suite::run_suite(s, &defs))
+        .collect())
 }
 
 /// Run classification over `root` and return all classifications plus

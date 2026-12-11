@@ -39,7 +39,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::concept_file::ConceptFileError;
 use crate::concepts::{
@@ -76,7 +76,7 @@ impl From<ConceptFileError> for SuiteError {
 }
 
 /// The verdict a case expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Expect {
     /// `Verdict::Match`.
@@ -235,7 +235,7 @@ pub fn load_suites(path: &Path) -> Result<Vec<ConceptSuite>, SuiteError> {
 }
 
 /// The outcome of one case.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CaseResult {
     pub case: String,
     pub expected: Expect,
@@ -245,7 +245,7 @@ pub struct CaseResult {
 }
 
 /// The outcome of one suite.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct SuiteReport {
     pub concept: String,
     /// Definition version the suite ran against, if found.

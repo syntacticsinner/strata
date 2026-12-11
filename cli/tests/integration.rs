@@ -1017,6 +1017,27 @@ fn concept_suites_pass_for_builtin_and_file_defined_concepts() {
 }
 
 #[test]
+fn concept_suites_run_via_cli_helper() {
+    // `strata concepts suites` runs per-concept test suites (2F/F3)
+    // against builtins plus the suite dir's concepts/ subdir.
+    let reports = concepts::run_suites(&fixture("concept-suites"), &[]).unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|r| r.passed()));
+
+    // A suite expecting the wrong verdict reports failure.
+    let dir = std::env::temp_dir().join(format!("strata-suite-fail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("bad.toml"),
+        "concept = \"data-transformer\"\n\n[[cases]]\nname = \"wrong\"\nexpect = \"match\"\nentity_name = \"unrelated_fn\"\nsource = \"let x = 1;\"\nsymbol_kinds = [\"function\"]\n",
+    )
+    .unwrap();
+    let reports = concepts::run_suites(&dir, &[]).unwrap();
+    assert!(!reports[0].passed());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn compile_commands_fixture_parses_both_entry_forms() {
     // `strata compile-commands` parses a compile_commands.json
     // database (roadmap 2B/B2): `command` and `arguments` entry
