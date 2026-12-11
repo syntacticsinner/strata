@@ -354,6 +354,8 @@ pub enum PluginTrust {
 /// (`strata plugin run --input` documents). Advertised in every
 /// request context so plugins can negotiate (roadmap 2G/G3).
 pub const SUPPORTED_PAYLOADS: &[&str] = &[
+    "strata-build-model/1",
+    "strata-diagnostics/1",
     "strata-entities/1",
     "strata-facts/1",
     "strata-semantic-file/1",

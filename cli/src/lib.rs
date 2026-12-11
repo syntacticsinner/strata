@@ -5,6 +5,7 @@
 //! tests in `tests/`.
 
 pub mod analyze;
+pub mod buildmodel;
 pub mod calls;
 pub mod concepts;
 pub mod corpus;

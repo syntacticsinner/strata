@@ -771,8 +771,10 @@ pub fn builtin_definitions() -> Vec<ConceptDefinition> {
              call-graph edges from Rust and Python frontends \
              (syntax-directed); unresolved calls provide no call evidence"
                 .to_string(),
-            "Pipeline stages come from Makefile recipe/prerequisite mentions; \
-             other build systems are not yet modeled"
+            "Pipeline stages come from Makefile recipe/prerequisite mentions \
+             plus canonical BuildProject target mentions (sources, outputs, \
+             command consumes/produces) across lowered manifests; Maven/Gradle \
+             have no canonical lowering yet"
                 .to_string(),
             "Function entities inherit their containing file's build-stage \
              evidence"

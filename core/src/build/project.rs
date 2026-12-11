@@ -453,6 +453,62 @@ impl BuildProject {
     }
 }
 
+/// Build-manifest file names [`lower_manifest`] recognizes, in
+/// directory-probe order (first existing manifest wins).
+pub const MANIFEST_FILE_NAMES: &[&str] = &[
+    "Cargo.toml",
+    "CMakeLists.txt",
+    "meson.build",
+    "package.json",
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "compile_commands.json",
+    "CMakePresets.json",
+    "CMakeUserPresets.json",
+];
+
+/// Parse `path` as a recognized build manifest and lower it into a
+/// [`BuildProject`]. Returns `Ok(None)` when the file name is not a
+/// supported manifest; parse failures return `Err` with the manifest
+/// path in the message. This is the single dispatch point shared by
+/// `strata build-model` and repository-wide discovery (concept
+/// stage evidence, `strata analyze` build diagnostics).
+pub fn lower_manifest(path: &Path) -> Result<Option<BuildProject>, String> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let result = match name {
+        "Cargo.toml" => super::cargo::parse_cargo_toml(path)
+            .map(|m| lower_cargo(&m))
+            .map_err(|e| e.to_string()),
+        "CMakeLists.txt" => super::cmake::parse_cmake(path)
+            .map(|m| lower_cmake(&m))
+            .map_err(|e| e.to_string()),
+        "meson.build" => super::meson::parse_meson(path)
+            .map(|m| lower_meson(&m))
+            .map_err(|e| e.to_string()),
+        "package.json" => super::package_json::parse_package_json(path)
+            .map(|m| lower_package_json(&m))
+            .map_err(|e| e.to_string()),
+        "Makefile" | "makefile" | "GNUmakefile" => super::parse_makefile(path)
+            .map(|m| lower_makefile(&m))
+            .map_err(|e| e.to_string()),
+        "compile_commands.json" => super::compile_commands::parse_compile_commands(path)
+            .map(|m| lower_compile_commands(&m))
+            .map_err(|e| e.to_string()),
+        "CMakePresets.json" | "CMakeUserPresets.json" => {
+            super::cmake_presets::parse_cmake_presets(path)
+                .map(|m| lower_cmake_presets(&m))
+                .map_err(|e| e.to_string())
+        }
+        _ => return Ok(None),
+    };
+    result
+        .map(Some)
+        .map_err(|e| format!("error parsing {}: {e}", path.display()))
+}
+
 /// `/`-joined path string for `base.join(rel)` without touching the
 /// filesystem (lexical only).
 fn join_slash(base: &Path, rel: &str) -> String {
@@ -1162,9 +1218,13 @@ pub fn lower_package_json(model: &PackageModel) -> BuildProject {
 ///
 /// Each entry becomes a [`BuildCommand`] (tool = argv[0], argv
 /// verbatim, `directory` as working dir, resolved file/output as
-/// consumes/produces). `-D` defines become per-entry
-/// [`VariantSource`]s under the `features` dimension (define names
-/// only — values unmodeled, matching `CompileEntry::defined_macros`).
+/// consumes/produces) plus an [`CanonicalTargetKind::Artifact`]
+/// target for the compile action — the source file in `sources`, the
+/// resolved output (when present) in `outputs`, and the entry's
+/// command id in `commands` — so consumers asking "which build step
+/// compiles this file?" get a canonical answer. `-D` defines become
+/// per-entry [`VariantSource`]s under the `features` dimension (define
+/// names only — values unmodeled, matching `CompileEntry::defined_macros`).
 /// Entries skipped by the parser are surfaced as diagnostics.
 pub fn lower_compile_commands(db: &CompileDatabase) -> BuildProject {
     let root = manifest_dir(&db.database);
@@ -1186,6 +1246,37 @@ pub fn lower_compile_commands(db: &CompileDatabase) -> BuildProject {
         if let Some(out) = entry.resolved_output() {
             produces.push(out.display().to_string().replace('\\', "/"));
         }
+        let file = entry
+            .resolved_file()
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cmd_id = format!("build-command:{}:compile:{i}", project.id);
+        // Stage-friendly name: the output file name when known,
+        // otherwise the source file stem.
+        let name = produces
+            .first()
+            .and_then(|o| {
+                Path::new(o)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .or_else(|| {
+                Path::new(&file)
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| format!("compile-{i}"));
+        project.targets.push(CanonicalTarget {
+            id: project.target_id(CanonicalTargetKind::Artifact, &name),
+            name,
+            kind: CanonicalTargetKind::Artifact,
+            sources: vec![file.clone()],
+            outputs: produces.clone(),
+            required_features: Vec::new(),
+            conditions: None,
+            commands: vec![cmd_id.clone()],
+        });
         let defines: Vec<String> = entry.defined_macros().into_iter().collect();
         if !defines.is_empty() {
             let mut v = Variant::agnostic();
@@ -1200,16 +1291,12 @@ pub fn lower_compile_commands(db: &CompileDatabase) -> BuildProject {
             });
         }
         project.commands.push(BuildCommand {
-            id: format!("build-command:{}:compile:{i}", project.id),
+            id: cmd_id,
             tool,
             argv: entry.arguments.clone(),
             working_dir: Some(entry.directory.display().to_string()),
             produces,
-            consumes: vec![entry
-                .resolved_file()
-                .display()
-                .to_string()
-                .replace('\\', "/")],
+            consumes: vec![file],
             conditions: None,
         });
     }
@@ -1467,6 +1554,54 @@ required-features = ["serde"]
             .variants
             .iter()
             .any(|v| v.dimension == VariantDimension::Versions));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_commands_entries_become_commands_and_targets() {
+        let dir = tmpdir("compile-db");
+        let db = dir.join("compile_commands.json");
+        fs::write(
+            &db,
+            r#"[{"directory": ".", "file": "src/main.c", "output": "build/main.o",
+                 "arguments": ["cc", "-DLINUX", "-c", "src/main.c", "-o", "build/main.o"]},
+                {"directory": ".", "file": "src/util.c",
+                 "arguments": ["cc", "-c", "src/util.c"]}]"#,
+        )
+        .unwrap();
+        let model = super::super::compile_commands::parse_compile_commands(&db).unwrap();
+        let proj = lower_compile_commands(&model);
+        assert_eq!(proj.kind, BuildProjectKind::CompileDb);
+        assert_eq!(proj.commands.len(), 2);
+        // Each entry also yields an Artifact target naming the compile
+        // action, with the source file and resolved output attached.
+        assert_eq!(proj.targets.len(), 2);
+        let main = proj
+            .targets
+            .iter()
+            .find(|t| t.name == "main.o")
+            .expect("main.o target");
+        assert_eq!(main.kind, CanonicalTargetKind::Artifact);
+        assert!(main.sources.iter().any(|s| s.ends_with("src/main.c")));
+        assert!(main.outputs.iter().any(|s| s.ends_with("build/main.o")));
+        assert_eq!(main.commands.len(), 1);
+        let util = proj
+            .targets
+            .iter()
+            .find(|t| t.name == "util")
+            .expect("util target");
+        assert!(util.outputs.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lower_manifest_dispatches_by_filename() {
+        let dir = tmpdir("manifest");
+        let mk = dir.join("Makefile");
+        fs::write(&mk, "all:\n\t@echo hi\n").unwrap();
+        let proj = lower_manifest(&mk).unwrap().expect("makefile lowers");
+        assert_eq!(proj.kind, BuildProjectKind::Make);
+        assert!(lower_manifest(&dir.join("README.md")).unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

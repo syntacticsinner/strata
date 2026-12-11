@@ -2,13 +2,18 @@
 //! them against the built-in concept definitions.
 //!
 //! This is the composition layer for roadmap item 1.8: it combines the
-//! repository scanner, language frontends, and Makefile build model into
+//! repository scanner, language frontends, the Makefile build model,
+//! and the canonical [`BuildProject`] layer (every recognized build
+//! manifest lowered via `core::build::project`) into
 //! [`EntityProfile`]s for `strata_core::concepts`.
 //!
 //! Known limitations (recorded as provenance assumptions):
-//! - Build-stage evidence comes only from Makefile recipe/prerequisite text;
-//!   files compiled indirectly (e.g. Rust sources under `cargo build`) get no
-//!   stage evidence until build-system frontends improve.
+//! - Build-stage evidence comes from Makefile recipe/prerequisite text
+//!   plus canonical `BuildProject` target mentions (sources, outputs,
+//!   and referenced command consumes/produces) across all lowered
+//!   manifest kinds; files compiled indirectly with no manifest
+//!   mention still get no stage evidence, and Maven/Gradle manifests
+//!   have no canonical lowering yet.
 //! - Python module docstrings are extracted with a small heuristic; other
 //!   docstring forms are not yet modeled.
 //! - File, function, module, and type-container entities are produced;
@@ -19,6 +24,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::build::project::{self, BuildProject};
 use strata_core::build::{compile_commands, BuildModel};
 use strata_core::concept_file;
 use strata_core::concept_suite::{self, SuiteReport};
@@ -47,11 +53,24 @@ use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
+/// repo-relative path -> canonical `(project index, target id)`
+/// mentions, for stage evidence.
+type CanonicalMentions = BTreeMap<String, BTreeSet<(usize, String)>>;
+/// target id -> names of transitively reachable targets.
+type TargetClosures = BTreeMap<String, BTreeSet<String>>;
+
 /// Parsed inputs shared by profile construction.
 pub struct ProjectContext {
     pub repo: Repository,
     /// Build model, if a parseable Makefile was found.
     pub build: Option<BuildModel>,
+    /// Canonical [`BuildProject`]s lowered from every recognized build
+    /// manifest in the repo (Makefile, Cargo.toml, CMakeLists.txt,
+    /// meson.build, package.json, compile_commands.json,
+    /// CMakePresets.json — 2B). The root Makefile appears here too;
+    /// `build` remains the authoritative native model for generated-
+    /// artifact detection and recipe-text stage evidence.
+    pub canonical: Vec<BuildProject>,
     /// The discovered `strata.toml`, if any; its exclusions were applied
     /// to `repo`.
     pub config: Option<ProjectConfig>,
@@ -59,6 +78,15 @@ pub struct ProjectContext {
     depends_on: BTreeMap<String, BTreeSet<String>>,
     /// target -> transitive dependents (excluding itself)
     required_by: BTreeMap<String, BTreeSet<String>>,
+    /// repo-relative path -> canonical `(project index, target id)`
+    /// mentions, for stage evidence.
+    canonical_mentions: CanonicalMentions,
+    /// Per canonical project: target id -> names of targets it
+    /// transitively `depends_on` (excluding itself).
+    canonical_deps: Vec<TargetClosures>,
+    /// Per canonical project: target id -> names of targets that
+    /// transitively depend on it (excluding itself).
+    canonical_dependents: Vec<TargetClosures>,
 }
 
 /// Build the project context: scan the repo and parse the Makefile if present.
@@ -120,13 +148,150 @@ pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
         None => (BTreeMap::new(), BTreeMap::new()),
     };
 
+    let canonical = crate::buildmodel::discover(&repo.files);
+    let (canonical_mentions, canonical_deps, canonical_dependents) =
+        canonical_indexes(&canonical, &repo.root);
+
     Ok(ProjectContext {
         repo,
         build,
+        canonical,
         config,
         depends_on,
         required_by,
+        canonical_mentions,
+        canonical_deps,
+        canonical_dependents,
     })
+}
+
+/// Lexically normalize `.`/`..`/duplicate separators in `path`
+/// without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Repo-relative `/`-joined form of the path string `s` resolved
+/// against `base` (a manifest directory), or `None` when the result
+/// escapes `scope` (the repository root) or is not a plain path.
+fn canonical_rel_path(scope: &Path, base: &Path, s: &str) -> Option<String> {
+    let p = Path::new(s);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    };
+    let normalized = normalize_lexical(&joined);
+    normalized
+        .strip_prefix(scope)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Build the canonical-evidence indexes for [`stage_evidence`]:
+///
+/// - `mentions`: repo-relative path -> `(project index, target id)` for
+///   every path a canonical target claims — its name (Makefile-style
+///   path targets), `sources`, `outputs`, and the `consumes`/`produces`
+///   of its [`project::BuildCommand`]s.
+/// - `deps`/`dependents`: per project, target id -> names of targets
+///   reachable over `depends_on` edges in each direction.
+fn canonical_indexes(
+    projects: &[BuildProject],
+    scope: &Path,
+) -> (CanonicalMentions, Vec<TargetClosures>, Vec<TargetClosures>) {
+    let mut mentions: CanonicalMentions = BTreeMap::new();
+    let mut deps = Vec::with_capacity(projects.len());
+    let mut dependents = Vec::with_capacity(projects.len());
+    for (pidx, proj) in projects.iter().enumerate() {
+        let commands: BTreeMap<&str, &project::BuildCommand> =
+            proj.commands.iter().map(|c| (c.id.as_str(), c)).collect();
+        for target in &proj.targets {
+            let mut candidates: Vec<String> = Vec::new();
+            candidates.push(target.name.clone());
+            candidates.extend(target.sources.iter().cloned());
+            candidates.extend(target.outputs.iter().cloned());
+            for cmd_id in &target.commands {
+                if let Some(cmd) = commands.get(cmd_id.as_str()) {
+                    candidates.extend(cmd.consumes.iter().cloned());
+                    candidates.extend(cmd.produces.iter().cloned());
+                }
+            }
+            for c in candidates {
+                // The target name doubles as a path for Makefile-style
+                // targets (`app/src/gen.rs`); non-path names simply
+                // never match a repo file.
+                if let Some(rel) = canonical_rel_path(scope, &proj.root, &c) {
+                    mentions
+                        .entry(rel)
+                        .or_default()
+                        .insert((pidx, target.id.clone()));
+                }
+            }
+        }
+        let (d, r) = canonical_closures(proj);
+        deps.push(d);
+        dependents.push(r);
+    }
+    (mentions, deps, dependents)
+}
+
+/// Per-project `depends_on` closures over [`project::BuildEdge`]s,
+/// returned as (forward deps, reverse dependents) maps from target id
+/// to the *names* of reachable targets (self excluded).
+fn canonical_closures(proj: &BuildProject) -> (TargetClosures, TargetClosures) {
+    use project::EdgeKind;
+    let names: BTreeMap<&str, &str> = proj
+        .targets
+        .iter()
+        .map(|t| (t.id.as_str(), t.name.as_str()))
+        .collect();
+    let mut fwd: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for e in &proj.edges {
+        if e.kind != EdgeKind::DependsOn {
+            continue;
+        }
+        // Only target→target edges participate; `to` may also be a
+        // package or path id.
+        if names.contains_key(e.from.as_str()) && names.contains_key(e.to.as_str()) {
+            fwd.entry(e.from.as_str()).or_default().push(e.to.as_str());
+            rev.entry(e.to.as_str()).or_default().push(e.from.as_str());
+        }
+    }
+    let close = |adj: &BTreeMap<&str, Vec<&str>>, start: &str| -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            for next in adj.get(id).into_iter().flatten() {
+                if seen.insert(*next) {
+                    stack.push(next);
+                }
+            }
+        }
+        seen.remove(start);
+        seen.into_iter()
+            .filter_map(|id| names.get(id).map(|n| n.to_string()))
+            .collect()
+    };
+    let mut deps = BTreeMap::new();
+    let mut dependents = BTreeMap::new();
+    for t in &proj.targets {
+        deps.insert(t.id.clone(), close(&fwd, &t.id));
+        dependents.insert(t.id.clone(), close(&rev, &t.id));
+    }
+    (deps, dependents)
 }
 
 /// Call-graph evidence for one function entity: resolved callees and
@@ -642,23 +807,26 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
 }
 
 /// Stage evidence for a repo-relative file path: which build targets
-/// mention it (in expanded recipe or prerequisites, or as the target name
-/// itself), plus transitive dependency/dependent closures.
+/// mention it — Makefile recipe/prerequisite text (native model), or
+/// canonical [`BuildProject`] target mentions (name, sources, outputs,
+/// and referenced command consumes/produces across every lowered
+/// manifest kind) — plus transitive dependency/dependent closures
+/// from both the Makefile dependency graph and canonical `depends_on`
+/// edges.
 fn stage_evidence(ctx: &ProjectContext, rel_path: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let Some(model) = &ctx.build else {
-        return (Vec::new(), Vec::new(), Vec::new());
-    };
     let mut stages = BTreeSet::new();
-    for target in model.targets.values() {
-        let mut text = model
-            .expanded_prerequisites(&target.name, &BTreeMap::new())
-            .join(" ");
-        for line in &target.recipe {
-            text.push(' ');
-            text.push_str(&model.expand(line));
-        }
-        if target.name == rel_path || text.contains(rel_path) {
-            stages.insert(target.name.clone());
+    if let Some(model) = &ctx.build {
+        for target in model.targets.values() {
+            let mut text = model
+                .expanded_prerequisites(&target.name, &BTreeMap::new())
+                .join(" ");
+            for line in &target.recipe {
+                text.push(' ');
+                text.push_str(&model.expand(line));
+            }
+            if target.name == rel_path || text.contains(rel_path) {
+                stages.insert(target.name.clone());
+            }
         }
     }
     let mut depends_on = BTreeSet::new();
@@ -669,6 +837,25 @@ fn stage_evidence(ctx: &ProjectContext, rel_path: &str) -> (Vec<String>, Vec<Str
         }
         if let Some(reqs) = ctx.required_by.get(stage) {
             required_by.extend(reqs.iter().cloned());
+        }
+    }
+
+    // Canonical build-target evidence (2B): the file's repo-relative
+    // path indexes the targets that claim it; each match contributes
+    // the target name as a stage plus its transitive `depends_on`
+    // closures.
+    if let Some(ids) = ctx.canonical_mentions.get(rel_path) {
+        for (pidx, tid) in ids {
+            let proj = &ctx.canonical[*pidx];
+            if let Some(t) = proj.targets.iter().find(|t| &t.id == tid) {
+                stages.insert(t.name.clone());
+            }
+            if let Some(deps) = ctx.canonical_deps.get(*pidx).and_then(|m| m.get(tid)) {
+                depends_on.extend(deps.iter().cloned());
+            }
+            if let Some(reqs) = ctx.canonical_dependents.get(*pidx).and_then(|m| m.get(tid)) {
+                required_by.extend(reqs.iter().cloned());
+            }
         }
     }
     depends_on.retain(|d| !stages.contains(d));
@@ -1614,13 +1801,14 @@ mod tests {
         assert!(report.stages.iter().any(|s| s == "report"));
         assert!(report.depends_on.iter().any(|s| s == "transform"));
 
-        // Rust sources are not literally mentioned in recipes — documented
-        // limitation, so they have no stage evidence.
+        // Rust sources get stage evidence from the canonical Cargo
+        // lowering of app/Cargo.toml (2B) even though no Makefile
+        // recipe mentions them literally.
         let lib = profiles
             .iter()
             .find(|p| p.entity.id == "file:app/src/lib.rs")
             .unwrap();
-        assert!(lib.stages.is_empty());
+        assert!(lib.stages.iter().any(|s| s == "vertical_slice"));
     }
 
     #[test]

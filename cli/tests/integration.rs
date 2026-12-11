@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use strata_cli::{concepts, diff};
+use strata_cli::{analyze, concepts, diff};
 use strata_core::build;
 use strata_core::concepts::{QueryFilter, Verdict};
 use strata_core::dataflow::{available_definitions, reaching_definitions};
@@ -1742,4 +1742,86 @@ fn build_model_canonical_lowering_covers_fixtures() {
     let mut merged = make.clone();
     merged.merge(make);
     assert_eq!(merged.targets.len(), target_count);
+}
+
+#[test]
+fn concept_profiles_consume_canonical_build_targets() {
+    // 2B acceptance: stage evidence is not Makefile-only — a Cargo
+    // manifest lowers into canonical targets whose `sources` give
+    // repo files stage evidence with no Makefile present.
+    let root = fixture("cargo-sample");
+    let ctx = concepts::load_context(&root).unwrap();
+    assert!(!ctx.canonical.is_empty());
+    let profiles = concepts::build_profiles(&ctx);
+    let stages_of = |id: &str| {
+        profiles
+            .iter()
+            .find(|p| p.entity.id == id)
+            .unwrap_or_else(|| panic!("missing profile {id}"))
+            .stages
+            .clone()
+    };
+    assert!(stages_of("file:src/lib.rs").contains(&"cargo_sample".to_string()));
+    assert!(stages_of("file:src/bin/tool.rs").contains(&"tool".to_string()));
+    assert!(stages_of("file:examples/demo.rs").contains(&"demo".to_string()));
+
+    // The vertical slice still gets Makefile evidence: recipe-text
+    // mentions and canonical target sources union into the same
+    // stage names as before.
+    let vs_ctx = concepts::load_context(&vs()).unwrap();
+    let vs_profiles = concepts::build_profiles(&vs_ctx);
+    let report = vs_profiles
+        .iter()
+        .find(|p| p.entity.id == "file:scripts/report.py")
+        .expect("report.py profile");
+    assert!(report.stages.contains(&"report".to_string()));
+}
+
+#[test]
+fn compile_commands_targets_feed_stage_evidence() {
+    // compile_commands.json entries lower to Artifact targets whose
+    // `sources` give C files stage evidence (2B/B2 consumer).
+    let dir = std::env::temp_dir().join(format!("strata-cc-stages-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    std::fs::write(
+        dir.join("compile_commands.json"),
+        r#"[{"directory": ".", "file": "src/main.c",
+             "arguments": ["cc", "-c", "src/main.c"]}]"#,
+    )
+    .unwrap();
+
+    let ctx = concepts::load_context(&dir).unwrap();
+    let profiles = concepts::build_profiles(&ctx);
+    let main = profiles
+        .iter()
+        .find(|p| p.entity.id == "file:src/main.c")
+        .expect("main.c profile");
+    assert!(main.stages.contains(&"main".to_string()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyze_stores_build_diagnostics_facts() {
+    // 2B/B5: `strata analyze` persists BuildProject diagnostics as
+    // `diagnostic` facts under the `build-model` producer. The
+    // compile-commands fixture has one skipped entry → one diagnostic.
+    let root = fixture("compile-commands-sample");
+    let store = FactStore::open(Path::new(":memory:")).unwrap();
+    let summary = analyze::run(&root, &store, &analyze::AnalyzeOptions::default()).unwrap();
+    assert_eq!(summary.build_diagnostics, 1);
+    let facts = store.query_by_type("diagnostic").unwrap();
+    assert!(facts.iter().any(|f| matches!(
+        f,
+        Fact::Diagnostic { diagnostic, .. }
+            if diagnostic.producer == "build-project"
+                && diagnostic.message.contains("skipped")
+    )));
+
+    // Rerun replaces rather than accumulates.
+    let summary = analyze::run(&root, &store, &analyze::AnalyzeOptions::default()).unwrap();
+    assert_eq!(summary.build_diagnostics, 1);
+    assert_eq!(store.query_by_type("diagnostic").unwrap().len(), 1);
 }

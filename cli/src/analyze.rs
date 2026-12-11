@@ -4,7 +4,8 @@
 //! v1 covers the repository-scoped passes that already have reusable
 //! pipelines: semantic entity extraction (`entities`), language/tool
 //! version detection (`versions`), dependency-version detection
-//! (`deps`), and concept classification (`concepts`). `--with-callgraph`
+//! (`deps`), build-manifest diagnostics (`build-model`, 2B/B5), and
+//! concept classification (`concepts`). `--with-callgraph`
 //! adds project call graphs over corpus-style entry seeds
 //! (`calls::build_call_graph` + `store_call_edges`) and
 //! `--with-dataflow` runs every `strata dataflow` analysis over every
@@ -44,6 +45,9 @@ pub struct AnalyzeSummary {
     pub language_capabilities: usize,
     /// `dependency_version` facts stored.
     pub dependency_versions: usize,
+    /// `diagnostic` facts stored from build-manifest lowerings
+    /// (`build-model` producer, roadmap 2B/B5).
+    pub build_diagnostics: usize,
     /// Call-graph seeds successfully built (`--with-callgraph`).
     pub call_graphs: usize,
     /// Call edges across built call graphs (`--with-callgraph`; edges
@@ -164,6 +168,19 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         let found_deps = deps::detect_dependencies(root)?;
         store_dependencies(store, root, &found_deps, &variant, config)?;
         summary.dependency_versions = found_deps.len();
+    }
+
+    // Build-manifest diagnostics (2B/B5): every recognized manifest
+    // under the repo is parsed and lowered into the canonical
+    // `BuildProject`; unsupported/over-approximated constructs the
+    // lowerings surface are stored as `diagnostic` facts under the
+    // `build-model` producer.
+    if !engine_disabled(config, "build-model") {
+        let scan_opts = config.map(|c| c.scan_options()).unwrap_or_default();
+        let repo = strata_core::scan::scan_repository_opts(root, &scan_opts)?;
+        let projects = crate::buildmodel::discover(&repo.files);
+        summary.build_diagnostics =
+            crate::buildmodel::store_diagnostics(store, root, &projects, &variant, config)?;
     }
 
     // Concept classification (builtin + config + --definitions).
