@@ -107,7 +107,12 @@ pub fn snapshot_repository_with_definitions(
     if let Some(cfg) = &ctx.config {
         definition_paths.extend(cfg.concept_definition_paths());
     }
-    let definitions = crate::concepts::load_definitions(&definition_paths)
+    let disabled: &[String] = ctx
+        .config
+        .as_ref()
+        .map(|c| c.concept_disable.as_slice())
+        .unwrap_or(&[]);
+    let definitions = crate::concepts::load_definitions_filtered(&definition_paths, disabled)
         .unwrap_or_else(|_| strata_core::concepts::builtin_definitions());
     for c in strata_core::concepts::classify(&definitions, &profiles) {
         snap.classifications.push(ClassificationRecord {

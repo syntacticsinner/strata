@@ -180,10 +180,11 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     // Concept classification (builtin + config + --definitions).
     if !engine_disabled(config, "concepts") {
         let mut definition_paths = opts.extra_definitions.to_vec();
+        let disabled: &[String] = config.map(|c| c.concept_disable.as_slice()).unwrap_or(&[]);
         if let Some(c) = config {
             definition_paths.extend(c.concept_definition_paths());
         }
-        let definitions = concepts::load_definitions(&definition_paths)?;
+        let definitions = concepts::load_definitions_filtered(&definition_paths, disabled)?;
         let (classifications, entity_variants) = concepts::classify_repository(root, &definitions)?;
         concepts::store_classifications(
             store,

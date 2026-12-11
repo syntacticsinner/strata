@@ -808,7 +808,24 @@ fn path_to_string(path: &Path) -> String {
 /// must be unique across the combined set — a file redefining a builtin
 /// or another file's concept is an error rather than a silent override.
 pub fn load_definitions(paths: &[PathBuf]) -> io::Result<Vec<ConceptDefinition>> {
-    let mut defs = concepts::builtin_definitions();
+    load_definitions_filtered(paths, &[])
+}
+
+/// [`load_definitions`] with `disabled_builtins` — names of built-in
+/// concepts to exclude before file definitions merge (roadmap 2F/F5,
+/// `[concepts] disable` in `strata.toml`). Disabling happens *before*
+/// the duplicate-name check, so a project-local definition may redefine
+/// a disabled builtin's name — the builtin-override path. Names that
+/// match no builtin are ignored; file-defined concepts are never
+/// disabled by this list.
+pub fn load_definitions_filtered(
+    paths: &[PathBuf],
+    disabled_builtins: &[String],
+) -> io::Result<Vec<ConceptDefinition>> {
+    let mut defs: Vec<ConceptDefinition> = concepts::builtin_definitions()
+        .into_iter()
+        .filter(|d| !disabled_builtins.iter().any(|n| n == &d.name))
+        .collect();
     if paths.is_empty() {
         return Ok(defs);
     }
@@ -1336,8 +1353,17 @@ pub fn apply_overrides(classifications: &mut [Classification], overrides: &Overr
         let Some((verdict, note)) = overrides.get(&key) else {
             continue;
         };
+        // Disputes are surfaced: when the asserted verdict differs
+        // from the inferred one, the evidence note records both so a
+        // reader can see the disagreement rather than a silent swap
+        // (2F/F5 dispute/reconciliation surfacing).
+        let inferred = c.verdict;
         c.verdict = *verdict;
-        let mut description = "human override".to_string();
+        let mut description = if inferred != *verdict {
+            format!("human override (inferred: {})", inferred.as_str())
+        } else {
+            "human override".to_string()
+        };
         if let Some(n) = note {
             description.push_str(&format!(": {n}"));
         }
@@ -1361,6 +1387,108 @@ mod tests {
         cs.iter()
             .find(|c| c.entity.id == entity_id)
             .unwrap_or_else(|| panic!("no classification for {entity_id}"))
+    }
+
+    #[test]
+    fn disable_removes_builtin_and_frees_name_for_override() {
+        // 2F/F5: `[concepts] disable` drops builtin definitions before
+        // file definitions merge — a file may then redefine the name.
+        let defs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/concept-defs");
+        let all = load_definitions(std::slice::from_ref(&defs_dir)).unwrap();
+        assert!(all.iter().any(|d| d.name == "data-transformer"));
+
+        // Disabled builtin is gone; unrelated names (builtin or file)
+        // are untouched.
+        let disabled = vec!["data-transformer".to_string()];
+        let defs = load_definitions_filtered(std::slice::from_ref(&defs_dir), &disabled).unwrap();
+        assert!(!defs.iter().any(|d| d.name == "data-transformer"));
+        assert!(defs.iter().any(|d| d.name == "pipeline-entry"));
+
+        // Disabling a name no definition uses is a no-op.
+        let defs = load_definitions_filtered(
+            std::slice::from_ref(&defs_dir),
+            &["no-such-concept".to_string()],
+        )
+        .unwrap();
+        assert!(defs.iter().any(|d| d.name == "data-transformer"));
+    }
+
+    #[test]
+    fn disabled_builtin_name_can_be_redefined_by_file() {
+        // The override path: disable the builtin, then a file-defined
+        // concept with the same name loads without a duplicate error.
+        let dir = std::env::temp_dir().join(format!(
+            "strata-concepts-override-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("data-transformer.toml"),
+            "name = \"data-transformer\"\nversion = 1\napplies_to = [\"file\"]\nmin_supporting = 0\n",
+        )
+        .unwrap();
+        // Without disable: duplicate-name error.
+        assert!(load_definitions_filtered(std::slice::from_ref(&dir), &[]).is_err());
+        // With disable: the file definition wins.
+        let defs = load_definitions_filtered(
+            std::slice::from_ref(&dir),
+            &["data-transformer".to_string()],
+        )
+        .unwrap();
+        let dt: Vec<_> = defs
+            .iter()
+            .filter(|d| d.name == "data-transformer")
+            .collect();
+        assert_eq!(dt.len(), 1);
+        assert_eq!(dt[0].version, 1);
+        assert_eq!(dt[0].applies_to, vec!["file".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn override_dispute_records_inferred_verdict() {
+        // 2F/F5 dispute surfacing: an override disagreeing with the
+        // inferred verdict names both in the evidence note.
+        let mut cs = vec![Classification {
+            entity: EntityRef {
+                kind: EntityKind::Function,
+                id: "function:x.rs::f".to_string(),
+                name: "f".to_string(),
+            },
+            concept: "data-transformer".to_string(),
+            concept_version: 3,
+            verdict: Verdict::Candidate,
+            supporting_hits: 0,
+            min_supporting: 0,
+            supporting: Vec::new(),
+            absent_supporting: Vec::new(),
+            counterevidence: Vec::new(),
+            absent_required: Vec::new(),
+            required: Vec::new(),
+            alternatives: Vec::new(),
+            relation_notes: Vec::new(),
+            provenance: strata_core::fact_store::Provenance::default(),
+        }];
+        let mut overrides = OverrideMap::new();
+        overrides.insert(
+            (
+                "function:x.rs::f".to_string(),
+                "data-transformer".to_string(),
+            ),
+            (Verdict::Match, Some("reviewed".to_string())),
+        );
+        apply_overrides(&mut cs, &overrides);
+        assert_eq!(cs[0].verdict, Verdict::Match);
+        let note = cs[0]
+            .supporting
+            .iter()
+            .find(|e| e.description.contains("human override"))
+            .expect("override evidence note");
+        assert!(note.description.contains("inferred: candidate"));
+        assert!(note.description.contains("reviewed"));
     }
 
     #[test]

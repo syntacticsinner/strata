@@ -488,6 +488,12 @@ fn main() -> ExitCode {
                             println!("    {p}");
                         }
                     }
+                    if !c.concept_paths.is_empty() {
+                        println!("  concepts.paths: {}", c.concept_paths.join(", "));
+                    }
+                    if !c.concept_disable.is_empty() {
+                        println!("  concepts.disable: {}", c.concept_disable.join(", "));
+                    }
                     if let Some(v) = &c.analysis_default_variant {
                         println!("  analysis.default_variant: {}", v.to_canonical_string());
                     }
@@ -2929,10 +2935,15 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
+            let disabled: &[String] = cfg
+                .as_ref()
+                .map(|c| c.concept_disable.as_slice())
+                .unwrap_or(&[]);
             if let Some(cfg) = &cfg {
                 definition_paths.extend(cfg.concept_definition_paths());
             }
-            let definitions = match concepts::load_definitions(&definition_paths) {
+            let definitions = match concepts::load_definitions_filtered(&definition_paths, disabled)
+            {
                 Ok(d) => d,
                 Err(e) => {
                     return cli_error(
@@ -3127,10 +3138,16 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
-            if let Some(cfg) = discover_config(Path::new(&path)) {
+            let cfg = discover_config(Path::new(&path));
+            let disabled: &[String] = cfg
+                .as_ref()
+                .map(|c| c.concept_disable.as_slice())
+                .unwrap_or(&[]);
+            if let Some(cfg) = &cfg {
                 definition_paths.extend(cfg.concept_definition_paths());
             }
-            let definitions = match concepts::load_definitions(&definition_paths) {
+            let definitions = match concepts::load_definitions_filtered(&definition_paths, disabled)
+            {
                 Ok(d) => d,
                 Err(e) => {
                     return cli_error(
