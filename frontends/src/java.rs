@@ -1,0 +1,921 @@
+//! Java language frontend (roadmap 2C, Java slice).
+//!
+//! Tier 1 (syntax parsing via tree-sitter-java) and Tier 2 (local
+//! semantics: package/import/type/method/constructor/field
+//! declarations, comments) are implemented. Cross-file/package
+//! resolution is not yet implemented; results declare their tier per
+//! `docs/architecture/frontend-model.md`.
+//!
+//! Covers `.java` files (the scanner maps them to
+//! [`Language::Java`]).
+//!
+//! # Documented subset
+//!
+//! - Symbols: `package` clause (as a `Module` symbol plus
+//!   [`JavaFile::package_name`]), `import` declarations (as `Use`
+//!   symbols and canonical [`Import`]s), top-level and member
+//!   `class`/`interface`/`enum`/`record`/`@interface` declarations
+//!   (nested types carry `::`-joined [`Symbol::container`] scopes),
+//!   `method_declaration`s and `constructor_declaration`s/
+//!   `compact_constructor_declaration`s (as `Function`), `field_declaration`s
+//!   and `constant_declaration`s (one symbol per declarator), and
+//!   `enum_constant`s (as `Const`). JPMS `module` declarations are
+//!   recorded as `Module` symbols.
+//! - Imports: single-type (`import a.b.C` → module `a.b`, name `C`),
+//!   wildcard (`import a.b.*`), and `import static` forms. Static
+//!   imports are recorded identically to member imports — the `static`
+//!   modifier itself is not modeled.
+//! - Calls: `method_invocation` (`f()`, `recv.f()`, `this.f()`,
+//!   `super.f()`, `Type.f()` — receiver text recorded verbatim),
+//!   `object_creation_expression` (`new Foo(...)`/`new a.b.Foo(...)`
+//!   recorded as a path callee with the type path as written), and
+//!   `explicit_constructor_invocation` (`this(...)`/`super(...)`
+//!   recorded as `this`/`super` path callees). Calls inside lambda
+//!   bodies and local classes are attributed to the enclosing
+//!   function-like; calls in field initializers, static/instance
+//!   initializer blocks, annotation defaults, and module directives
+//!   are not recorded. `method_reference`s (`x::y`) are not modeled.
+//! - Generics, annotations, and type parameters are parsed
+//!   syntactically; type arguments/annotations are not part of symbol
+//!   identity.
+//! - Local variables, parameters, and record components produce no
+//!   symbols.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use strata_core::scan::Language;
+use strata_core::semantic_model::{attached_docs, file_doc_text, SEMANTIC_SCHEMA_VERSION};
+use tree_sitter::{Node, Parser, Tree};
+
+use crate::model::{
+    range_of, CallSite, Callee, Comment, FunctionCalls, Import, ImportedName, SemanticFile, Symbol,
+    SymbolKind, Tier,
+};
+
+/// Highest frontend tier this module currently supports.
+pub mod cfg;
+
+pub const SUPPORTED_TIER: Tier = Tier::Two;
+
+/// A parsed Java source file. Owns the tree-sitter tree and source text.
+pub struct JavaFile {
+    path: PathBuf,
+    source: String,
+    tree: Tree,
+}
+
+impl JavaFile {
+    /// Parse a Java source file from disk.
+    pub fn parse(path: &Path) -> io::Result<Self> {
+        let source = fs::read_to_string(path)?;
+        Ok(Self::parse_str(path.to_path_buf(), source))
+    }
+
+    /// Parse in-memory source.
+    pub fn parse_str(path: PathBuf, source: String) -> Self {
+        let mut parser = Parser::new();
+        let language: tree_sitter::Language = tree_sitter_java::LANGUAGE.into();
+        parser
+            .set_language(&language)
+            .expect("java grammar must load");
+        let tree = parser.parse(&source, None).expect("parse must succeed");
+        JavaFile { path, source, tree }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the parse tree contains syntax errors.
+    pub fn has_error(&self) -> bool {
+        self.tree.root_node().has_error()
+    }
+
+    /// Structured parse diagnostics (roadmap 2E/E3): `ERROR` nodes and
+    /// missing tokens with source locations.
+    pub fn diagnostics(&self) -> Vec<strata_core::diagnostics::Diagnostic> {
+        crate::diagnostics::tree_diagnostics(&self.tree, &self.path, &self.source, "java")
+    }
+
+    /// The syntax tree's root node kind (`program` for Java).
+    pub fn root_kind(&self) -> &'static str {
+        self.tree.root_node().kind()
+    }
+
+    /// S-expression rendering of the syntax tree, for debugging and
+    /// tests that assert on parse shape.
+    pub fn to_sexp(&self) -> String {
+        self.tree.root_node().to_sexp()
+    }
+
+    /// All symbol declarations in the file, in source order (Tier 2).
+    ///
+    /// `Symbol::container` carries the `::`-joined enclosing type
+    /// qualifier (`Outer` for a member of `Outer`, `Outer::Inner` for
+    /// a member of a nested type), matching
+    /// [`FunctionCalls::container`].
+    pub fn symbols(&self) -> Vec<Symbol> {
+        let mut out = Vec::new();
+        let mut scopes: Vec<String> = Vec::new();
+        collect_symbols(&self.tree.root_node(), &self.source, &mut scopes, &mut out);
+        out
+    }
+
+    /// The declared package name from the `package` clause, if present
+    /// (dotted form, e.g. `com.example.app`).
+    pub fn package_name(&self) -> Option<String> {
+        let root = self.tree.root_node();
+        let mut cursor = root.walk();
+        let clause = root
+            .children(&mut cursor)
+            .find(|c| c.kind() == "package_declaration")?;
+        let text = node_text(&clause, &self.source);
+        let name = text
+            .trim()
+            .trim_start_matches("package")
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
+    /// All comments in the file, in source order (Tier 1).
+    pub fn comments(&self) -> Vec<Comment> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "line_comment" | "block_comment") {
+                out.push(Comment {
+                    range: range_of(&node),
+                    text: node_text(&node, &self.source).to_string(),
+                });
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// All `import` declarations in the file, in source order (Tier
+    /// 2), lowered to the canonical [`Import`] form. See the module
+    /// docs for the normalization rules.
+    pub fn imports(&self) -> Vec<Import> {
+        self.detailed_imports()
+            .into_iter()
+            .map(|d| d.import)
+            .collect()
+    }
+
+    /// All `import` declarations with their `static` modifier flag.
+    /// The canonical [`Import`] form does not record `static`; the
+    /// project layer needs it to distinguish `import a.b.C` (type `C`
+    /// in package `a.b`) from `import static a.b.C.m` (member `m` of
+    /// type `a.b.C`).
+    pub fn detailed_imports(&self) -> Vec<DetailedImport> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "import_declaration" {
+                out.push(java_import_detailed(&node, &self.source));
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Lower this file into the canonical [`SemanticFile`] semantic
+    /// model: symbols, imports, call sites, comments, and derived
+    /// documentation.
+    pub fn semantic_model(&self) -> SemanticFile {
+        let symbols = self.symbols();
+        let comments = self.comments();
+        let symbol_docs = attached_docs(&symbols, &comments);
+        let file_doc = file_doc_text(&comments, is_doc_comment);
+        let mut extensions = std::collections::BTreeMap::new();
+        extensions.insert(
+            "java.parse_error".to_string(),
+            serde_json::json!(self.has_error()),
+        );
+        SemanticFile {
+            schema_version: SEMANTIC_SCHEMA_VERSION,
+            language: Language::Java,
+            symbols,
+            imports: self.imports(),
+            calls: self.call_sites(),
+            comments,
+            file_doc,
+            symbol_docs,
+            extensions,
+            diagnostics: self.diagnostics(),
+        }
+    }
+
+    /// Call expressions grouped by enclosing function-like node
+    /// (`method_declaration`, `constructor_declaration`,
+    /// `compact_constructor_declaration`). Calls inside lambdas and
+    /// local classes are attributed to the enclosing function-like.
+    pub fn call_sites(&self) -> Vec<FunctionCalls> {
+        let mut out = Vec::new();
+        let mut scopes: Vec<String> = Vec::new();
+        collect_function_calls(&self.tree.root_node(), &self.source, &mut scopes, &mut out);
+        out
+    }
+}
+
+/// Whether a comment counts as Java documentation. All comments count
+/// (same convention as the other frontends).
+fn is_doc_comment(_text: &str) -> bool {
+    true
+}
+
+fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
+    node.utf8_text(source.as_bytes()).unwrap_or("")
+}
+
+/// Collapse all whitespace runs to single spaces for stable comparison.
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Type-declaration node kinds that open a `::`-joined container
+/// scope for their members.
+fn is_type_decl(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+    )
+}
+
+/// Function-like node kinds that get their own [`FunctionCalls`]
+/// entry (and `Function` symbols where named).
+fn is_function_like(kind: &str) -> bool {
+    matches!(
+        kind,
+        "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+    )
+}
+
+/// The declared name of a type-declaration node (`name` field).
+fn type_decl_name(node: &Node, source: &str) -> String {
+    node.child_by_field_name("name")
+        .map(|n| node_text(&n, source).to_string())
+        .unwrap_or_default()
+}
+
+/// The `::`-joined container qualifier for the current scope, or
+/// `None` at file scope.
+fn container_of(scopes: &[String]) -> Option<String> {
+    if scopes.is_empty() {
+        None
+    } else {
+        Some(scopes.join("::"))
+    }
+}
+
+/// Depth-first symbol collection carrying the enclosing type scopes.
+/// Type declarations push their qualified name for their subtree;
+/// every other declaration emits at most one symbol (per declarator
+/// for `field`/`constant` declarations).
+fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    match node.kind() {
+        "package_declaration" => {
+            let name = node_text(node, source)
+                .trim()
+                .trim_start_matches("package")
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                out.push(Symbol {
+                    name,
+                    kind: SymbolKind::Module,
+                    range: range_of(node),
+                    detail: String::new(),
+                    container: None,
+                    signature: String::new(),
+                });
+            }
+            return;
+        }
+        "module_declaration" => {
+            // JPMS `module com.foo { ... }` — name may be an identifier
+            // or scoped_identifier.
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(&n, source).to_string())
+                .unwrap_or_else(|| {
+                    node_text(node, source)
+                        .trim()
+                        .trim_start_matches("module")
+                        .trim()
+                        .trim_end_matches('{')
+                        .trim()
+                        .to_string()
+                });
+            if !name.is_empty() {
+                out.push(Symbol {
+                    name,
+                    kind: SymbolKind::Module,
+                    range: range_of(node),
+                    detail: String::new(),
+                    container: None,
+                    signature: String::new(),
+                });
+            }
+            return;
+        }
+        "import_declaration" => {
+            let text = node_text(node, source)
+                .trim()
+                .trim_end_matches(';')
+                .to_string();
+            if !text.is_empty() {
+                out.push(Symbol {
+                    name: text.clone(),
+                    kind: SymbolKind::Use,
+                    range: range_of(node),
+                    detail: text,
+                    container: None,
+                    signature: String::new(),
+                });
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    if is_type_decl(node.kind()) {
+        let name = type_decl_name(node, source);
+        if name.is_empty() {
+            return;
+        }
+        let kind = if node.kind() == "enum_declaration" {
+            SymbolKind::Enum
+        } else {
+            SymbolKind::Class
+        };
+        let container = container_of(scopes);
+        out.push(Symbol {
+            name: name.clone(),
+            kind,
+            range: range_of(node),
+            detail: String::new(),
+            container,
+            signature: String::new(),
+        });
+        scopes.push(name.clone());
+        for_each_named_child(node, |child| {
+            collect_symbols(child, source, scopes, out);
+        });
+        scopes.pop();
+        return;
+    }
+
+    match node.kind() {
+        "method_declaration" => {
+            if let Some(sym) = method_symbol(node, source, scopes) {
+                out.push(sym);
+            }
+        }
+        "constructor_declaration" | "compact_constructor_declaration" => {
+            if let Some(sym) = constructor_symbol(node, source, scopes) {
+                out.push(sym);
+            }
+        }
+        "annotation_type_element_declaration" => {
+            if let Some(sym) = annotation_element_symbol(node, source, scopes) {
+                out.push(sym);
+            }
+        }
+        "field_declaration" | "constant_declaration" => {
+            let kind = if node.kind() == "field_declaration" {
+                SymbolKind::Variable
+            } else {
+                SymbolKind::Const
+            };
+            let signature = node
+                .child_by_field_name("type")
+                .map(|n| normalize_ws(node_text(&n, source)))
+                .unwrap_or_default();
+            let container = container_of(scopes);
+            for child in named_children(node) {
+                if child.kind() != "variable_declarator" {
+                    continue;
+                }
+                let name = child
+                    .child_by_field_name("name")
+                    .map(|n| node_text(&n, source).to_string())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                out.push(Symbol {
+                    name,
+                    kind,
+                    range: range_of(&child),
+                    detail: String::new(),
+                    container: container.clone(),
+                    signature: signature.clone(),
+                });
+            }
+            // Field initializers can contain anonymous class declarations;
+            // descend so nested types still produce symbols.
+            for_each_named_child(node, |child| {
+                if is_type_decl(child.kind()) {
+                    collect_symbols(child, source, scopes, out);
+                }
+            });
+            return;
+        }
+        "enum_constant" => {
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(&n, source).to_string())
+                .unwrap_or_default();
+            if !name.is_empty() {
+                out.push(Symbol {
+                    name,
+                    kind: SymbolKind::Const,
+                    range: range_of(node),
+                    detail: String::new(),
+                    container: container_of(scopes),
+                    signature: String::new(),
+                });
+            }
+            // An enum constant may carry an anonymous class body.
+            for_each_named_child(node, |child| {
+                if is_type_decl(child.kind()) {
+                    collect_symbols(child, source, scopes, out);
+                }
+            });
+            return;
+        }
+        _ => {}
+    }
+
+    for_each_named_child(node, |child| collect_symbols(child, source, scopes, out));
+}
+
+fn method_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Symbol> {
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(&n, source).to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let ret = node
+        .child_by_field_name("type")
+        .map(|n| normalize_ws(node_text(&n, source)))
+        .unwrap_or_default();
+    let params = node
+        .child_by_field_name("parameters")
+        .map(|n| normalize_ws(node_text(&n, source)))
+        .unwrap_or_default();
+    let signature = if ret.is_empty() {
+        params
+    } else {
+        normalize_ws(&format!("{ret} {params}"))
+    };
+    Some(Symbol {
+        name,
+        kind: SymbolKind::Function,
+        range: range_of(node),
+        detail: String::new(),
+        container: container_of(scopes),
+        signature,
+    })
+}
+
+fn constructor_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Symbol> {
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(&n, source).to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let params = node
+        .child_by_field_name("parameters")
+        .or_else(|| {
+            // compact_constructor_declaration uses `parameters` too in
+            // the current grammar; fall back to scanning children.
+            named_children(node)
+                .into_iter()
+                .find(|c| c.kind() == "formal_parameters")
+        })
+        .map(|n| normalize_ws(node_text(&n, source)))
+        .unwrap_or_default();
+    Some(Symbol {
+        name,
+        kind: SymbolKind::Function,
+        range: range_of(node),
+        detail: "constructor".to_string(),
+        container: container_of(scopes),
+        signature: params,
+    })
+}
+
+fn annotation_element_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Symbol> {
+    // `@interface` elements look like `String value() default "";` —
+    // method-shaped declarations without a body.
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(&n, source).to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let ty = node
+        .child_by_field_name("type")
+        .map(|n| normalize_ws(node_text(&n, source)))
+        .unwrap_or_default();
+    Some(Symbol {
+        name,
+        kind: SymbolKind::Function,
+        range: range_of(node),
+        detail: "annotation-element".to_string(),
+        container: container_of(scopes),
+        signature: ty,
+    })
+}
+
+/// Depth-first collection of [`FunctionCalls`] entries. Type scopes
+/// are tracked so method containers match [`collect_symbols`].
+/// Function-like bodies are not descended into while collecting calls
+/// for an outer function-like (each gets its own entry); lambda bodies
+/// and local classes are descended into.
+fn collect_function_calls(
+    node: &Node,
+    source: &str,
+    scopes: &mut Vec<String>,
+    out: &mut Vec<FunctionCalls>,
+) {
+    if is_type_decl(node.kind()) {
+        let name = type_decl_name(node, source);
+        if name.is_empty() {
+            return;
+        }
+        scopes.push(name.clone());
+        for_each_named_child(node, |child| {
+            collect_function_calls(child, source, scopes, out);
+        });
+        scopes.pop();
+        return;
+    }
+
+    if is_function_like(node.kind()) {
+        let (name, detail_ctor) = function_like_name(node, source);
+        if name.is_empty() {
+            return;
+        }
+        let container = container_of(scopes);
+        let mut calls = Vec::new();
+        for_each_named_child(node, |child| {
+            collect_java_calls(child, source, &mut calls);
+        });
+        out.push(FunctionCalls {
+            name,
+            container,
+            range: range_of(node),
+            calls,
+        });
+        let _ = detail_ctor;
+        return;
+    }
+
+    for_each_named_child(node, |child| {
+        collect_function_calls(child, source, scopes, out);
+    });
+}
+
+/// Name for a function-like node: the `name` field for methods and
+/// constructors (compact constructors included).
+fn function_like_name(node: &Node, source: &str) -> (String, bool) {
+    (
+        node.child_by_field_name("name")
+            .map(|n| node_text(&n, source).to_string())
+            .unwrap_or_default(),
+        node.kind() != "method_declaration",
+    )
+}
+
+/// Depth-first collection of call expressions within one
+/// function-like body. Nested function-likes are not descended into
+/// (they get their own [`FunctionCalls`] entry); everything else —
+/// including lambda bodies and local classes — is.
+fn collect_java_calls(node: &Node, source: &str, out: &mut Vec<CallSite>) {
+    match node.kind() {
+        "method_invocation" => {
+            if let Some(callee) = invocation_callee(node, source) {
+                out.push(CallSite {
+                    callee,
+                    range: range_of(node),
+                });
+            }
+        }
+        "object_creation_expression" => {
+            if let Some(callee) = creation_callee(node, source) {
+                out.push(CallSite {
+                    callee,
+                    range: range_of(node),
+                });
+            }
+        }
+        "explicit_constructor_invocation" => {
+            // `this(...)` / `super(...)` constructor delegation.
+            let target = node
+                .child_by_field_name("constructor")
+                .map(|n| node_text(&n, source).to_string())
+                .unwrap_or_default();
+            if !target.is_empty() {
+                out.push(CallSite {
+                    callee: Callee::Path(target),
+                    range: range_of(node),
+                });
+            }
+        }
+        _ => {}
+    }
+    if is_function_like(node.kind()) || is_type_decl(node.kind()) {
+        return;
+    }
+    for_each_named_child(node, |child| collect_java_calls(child, source, out));
+}
+
+/// Callee of a `method_invocation`: `name(...)` → [`Callee::Path`],
+/// `<object>.name(...)` → [`Callee::Method`] with the receiver text
+/// verbatim (`this`, `super`, `Type`, `a.b.c`, ...).
+fn invocation_callee(call: &Node, source: &str) -> Option<Callee> {
+    let name = call
+        .child_by_field_name("name")
+        .map(|n| node_text(&n, source).to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    match call.child_by_field_name("object") {
+        Some(object) => {
+            let receiver = node_text(&object, source).trim().to_string();
+            if receiver.is_empty() {
+                Some(Callee::Path(name))
+            } else {
+                Some(Callee::Method { receiver, name })
+            }
+        }
+        None => Some(Callee::Path(name)),
+    }
+}
+
+/// Callee of an `object_creation_expression` (`new T(...)`): the
+/// type path as written (`Foo`, `Outer.Inner`, `a.b.C`) as a
+/// [`Callee::Path`]. Array creations (`new int[3]`) produce no callee.
+fn creation_callee(node: &Node, source: &str) -> Option<Callee> {
+    let ty = node.child_by_field_name("type")?;
+    let name = type_path_text(&ty, source);
+    if name.is_empty() {
+        None
+    } else {
+        Some(Callee::Path(name))
+    }
+}
+
+/// The dotted type path of a `_simple_type` node: `type_identifier`
+/// text, the scoped name inside `scoped_type_identifier`, the name
+/// child of `generic_type`/`annotated_type` (type arguments and
+/// annotations stripped). Array types yield an empty string.
+fn type_path_text(node: &Node, source: &str) -> String {
+    match node.kind() {
+        "array_type" | "void_type" | "dimensions" => return String::new(),
+        "type_identifier" | "identifier" | "scoped_identifier" | "scoped_type_identifier" => {
+            return node_text(node, source).trim().to_string();
+        }
+        _ => {}
+    }
+    for child in named_children(node) {
+        match child.kind() {
+            "annotation" | "marker_annotation" | "type_arguments" | "dimensions"
+            | "dimensions_expr" => continue,
+            _ => return type_path_text(&child, source),
+        }
+    }
+    String::new()
+}
+
+/// An [`Import`] plus the `static` modifier flag from its
+/// `import_declaration` (not representable in the canonical form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedImport {
+    pub import: Import,
+    /// `import static ...` — imports static members of a type rather
+    /// than a type from a package.
+    pub is_static: bool,
+}
+
+/// Extract a [`DetailedImport`] from an `import_declaration`.
+///
+/// `import a.b.C` → module `a.b`, names `[C]`; `import a.b.*` →
+/// module `a.b`, wildcard; `import static a.b.C.m` keeps the same
+/// [`Import`] shape (module `a.b.C`, names `[m]`) with `is_static`.
+fn java_import_detailed(node: &Node, source: &str) -> DetailedImport {
+    // `static` is an anonymous token child, so scan all children.
+    let is_static = {
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).any(|c| c.kind() == "static");
+        found
+    };
+    DetailedImport {
+        import: java_import(node, source),
+        is_static,
+    }
+}
+
+/// Extract a canonical [`Import`] from an `import_declaration`.
+///
+/// `import a.b.C` → module `a.b`, names `[C]`; `import a.b.*` →
+/// module `a.b`, wildcard; `import static a.b.C.m` is recorded the
+/// same way (the `static` modifier is not modeled).
+fn java_import(node: &Node, source: &str) -> Import {
+    // The path is the text between `import`/`static` and `;`.
+    let text = node_text(node, source).trim();
+    let mut body = text.trim_start_matches("import").trim();
+    if let Some(rest) = body.strip_prefix("static") {
+        body = rest.trim();
+    }
+    let body = body.trim_end_matches(';').trim();
+    let (module, names, wildcard) = if let Some(prefix) = body.strip_suffix(".*") {
+        (prefix.trim_end_matches('.').to_string(), Vec::new(), true)
+    } else {
+        match body.rfind('.') {
+            Some(idx) => (
+                body[..idx].to_string(),
+                vec![ImportedName {
+                    name: body[idx + 1..].to_string(),
+                    alias: None,
+                }],
+                false,
+            ),
+            None => (
+                String::new(),
+                vec![ImportedName {
+                    name: body.to_string(),
+                    alias: None,
+                }],
+                false,
+            ),
+        }
+    };
+    Import {
+        module,
+        alias: None,
+        names,
+        level: 0,
+        wildcard,
+        range: range_of(node),
+    }
+}
+
+fn named_children<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+fn for_each_named_child<'a>(node: &Node<'a>, mut f: impl FnMut(&Node<'a>)) {
+    for child in named_children(node) {
+        f(&child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn parse(source: &str) -> JavaFile {
+        JavaFile::parse_str(PathBuf::from("Sample.java"), source.to_string())
+    }
+
+    #[test]
+    fn parses_package_and_imports() {
+        let f = parse(
+            "package com.example.app;\n\
+             import java.util.List;\n\
+             import java.util.*;\n\
+             import static java.lang.Math.max;\n\
+             public class Sample {}\n",
+        );
+        assert_eq!(f.package_name().as_deref(), Some("com.example.app"));
+        let imports = f.imports();
+        assert_eq!(imports.len(), 3);
+        assert_eq!(imports[0].module, "java.util");
+        assert_eq!(imports[0].names[0].name, "List");
+        assert!(imports[1].wildcard);
+        assert_eq!(imports[1].module, "java.util");
+        assert_eq!(imports[2].module, "java.lang.Math");
+        assert_eq!(imports[2].names[0].name, "max");
+    }
+
+    #[test]
+    fn collects_type_and_member_symbols() {
+        let f = parse(
+            "package p;\n\
+             public class Outer {\n\
+             \x20   private int count;\n\
+             \x20   public Outer() {}\n\
+             \x20   public int size(String prefix, int n) { return n; }\n\
+             \x20   static class Inner { void run() {} }\n\
+             }\n\
+             interface Iface { int value() default 0; }\n\
+             enum Color { RED, GREEN(1); }\n\
+             record Point(int x, int y) {}\n",
+        );
+        let syms = f.symbols();
+        let names: Vec<(&str, &str, Option<&str>)> = syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.name(), s.container.as_deref()))
+            .collect();
+        assert!(names.contains(&("p", "module", None)));
+        assert!(names.contains(&("Outer", "class", None)));
+        assert!(names.contains(&("count", "variable", Some("Outer"))));
+        assert!(names.contains(&("Outer", "function", Some("Outer"))));
+        assert!(names.contains(&("size", "function", Some("Outer"))));
+        assert!(names.contains(&("Inner", "class", Some("Outer"))));
+        assert!(names.contains(&("run", "function", Some("Outer::Inner"))));
+        assert!(names.contains(&("Iface", "class", None)));
+        assert!(names.contains(&("value", "function", Some("Iface"))));
+        assert!(names.contains(&("Color", "enum", None)));
+        assert!(names.contains(&("RED", "const", Some("Color"))));
+        assert!(names.contains(&("Point", "class", None)));
+    }
+
+    #[test]
+    fn collects_call_sites() {
+        let f = parse(
+            "class A {\n\
+             \x20   void m() {\n\
+             \x20       helper();\n\
+             \x20       this.field.call();\n\
+             \x20       new B().go();\n\
+             \x20       Runnable r = () -> go();\n\
+             \x20   }\n\
+             \x20   A() { super(); }\n\
+             }\n",
+        );
+        let calls = f.call_sites();
+        assert_eq!(calls.len(), 2);
+        let m = calls.iter().find(|c| c.name == "m").unwrap();
+        let texts: Vec<String> = m
+            .calls
+            .iter()
+            .map(|c| match &c.callee {
+                Callee::Path(p) => format!("path:{p}"),
+                Callee::Method { receiver, name } => format!("{receiver}.{name}"),
+            })
+            .collect();
+        assert!(texts.contains(&"path:helper".to_string()));
+        assert!(texts.contains(&"this.field.call".to_string()));
+        assert!(texts.contains(&"path:B".to_string()));
+        assert!(texts.contains(&"path:go".to_string())); // lambda body attributed to m
+        let ctor = calls.iter().find(|c| c.name == "A").unwrap();
+        assert!(ctor
+            .calls
+            .iter()
+            .any(|c| matches!(&c.callee, Callee::Path(p) if p == "super")));
+    }
+
+    #[test]
+    fn semantic_model_is_lowered() {
+        let f = parse("package p;\nclass A { void m() { n(); } }\n");
+        let sf = f.semantic_model();
+        assert_eq!(sf.language, Language::Java);
+        assert_eq!(sf.schema_version, SEMANTIC_SCHEMA_VERSION);
+        assert!(sf.symbols.iter().any(|s| s.name == "A"));
+        assert!(sf.calls.iter().any(|c| c.name == "m"));
+        assert!(sf.extensions.contains_key("java.parse_error"));
+    }
+
+    #[test]
+    fn reports_parse_diagnostics() {
+        let f = parse("class A { void m( { }\n");
+        assert!(f.has_error());
+        assert!(!f.diagnostics().is_empty());
+    }
+}

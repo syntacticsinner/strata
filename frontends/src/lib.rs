@@ -12,6 +12,8 @@ pub mod cpp_project;
 pub mod diagnostics;
 pub mod go;
 pub mod go_project;
+pub mod java;
+pub mod java_project;
 pub mod js;
 pub mod js_project;
 pub mod model;

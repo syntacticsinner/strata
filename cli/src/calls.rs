@@ -9,7 +9,10 @@
 //! the link cluster and include closure via
 //! `strata_frontends::c_project::CProject`. For C++ paths, loads the
 //! link cluster and include closure via
-//! `strata_frontends::cpp_project::CppProject`. For `.js`/`.jsx`/`.mjs`/`.cjs`
+//! `strata_frontends::cpp_project::CppProject`. For `.java` paths, loads
+//! the package source root via
+//! `strata_frontends::java_project::JavaProject`. For
+//! `.js`/`.jsx`/`.mjs`/`.cjs`
 //! paths, loads the module tree via `strata_frontends::js_project::JsProject`.
 //! Prints edges,
 //! optionally stores them as `call_edge` facts, and supports
@@ -27,6 +30,7 @@ use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::cpp_project::CppProject;
 use strata_frontends::go_project::GoProject;
+use strata_frontends::java_project::JavaProject;
 use strata_frontends::js_project::{JsProject, TsProject};
 use strata_frontends::project::RustProject;
 use strata_frontends::python_project::PythonProject;
@@ -85,6 +89,17 @@ pub const CPP_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "compile-command -D/-U defines are applied per file where a compile_commands.json entry exists",
 ];
 
+/// Assumptions attached to stored Java call-edge facts.
+pub const JAVA_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
+    "syntax-directed resolution, not type-checked",
+    "the source root is derived from the entry file's package declaration (Maven/Gradle src layouts)",
+    "stdlib/JDK and external (Maven/Gradle) types are not resolved",
+    "inheritance, interfaces, and super calls are not modeled",
+    "method calls on variables/expressions (list.add(), getX().run()) are unresolved",
+    "implicit default constructors and method references (x::y) are unresolved",
+    "overloaded methods and constructors share one entity id",
+];
+
 /// Assumptions attached to stored TypeScript call-edge facts.
 pub const TS_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
     "syntax-directed resolution, not type-checked",
@@ -141,6 +156,10 @@ pub fn call_graph_cache_key(path: &Path) -> String {
         ),
         "js" | "jsx" | "mjs" | "cjs" => (vec![parent], &["js", "jsx", "mjs", "cjs"]),
         "ts" | "tsx" | "mts" | "cts" => (vec![parent], &["ts", "tsx", "mts", "cts"]),
+        // Java source roots are derived from package declarations and
+        // can sit several levels above the entry file; fingerprint the
+        // entry directory plus ancestors up to `.git` (bounded), like C.
+        "java" => (c_project_roots(&parent), &["java"]),
         _ => {
             let root = path
                 .ancestors()
@@ -249,6 +268,7 @@ pub fn build_call_graph(root: &Path) -> std::io::Result<CallGraph> {
         Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
             TsProject::load(root).map(|p| p.call_graph())
         }
+        Some("java") => JavaProject::load(root).map(|p| p.call_graph()),
         _ => RustProject::load(root).map(|p| p.call_graph()),
     }
 }

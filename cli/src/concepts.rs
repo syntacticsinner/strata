@@ -38,6 +38,8 @@ use strata_frontends::cpp::CppFile;
 use strata_frontends::cpp_project::CppProject;
 use strata_frontends::go::GoFile;
 use strata_frontends::go_project::GoProject;
+use strata_frontends::java::JavaFile;
+use strata_frontends::java_project::JavaProject;
 use strata_frontends::js::JsFile;
 use strata_frontends::js_project::{ModuleFile, ModuleProject};
 use strata_frontends::project::RustProject;
@@ -364,6 +366,49 @@ fn cpp_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvi
     out
 }
 
+/// Build call-graph evidence for Java files. Each directory containing
+/// `.java` files seeds one [`JavaProject`] from a member file; the
+/// project loader derives the source root from package declarations,
+/// so directories already covered by a seen source root are skipped.
+fn java_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
+    let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
+    let Ok(repo_root) = ctx.repo.root.canonicalize() else {
+        return out;
+    };
+    let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
+    let fn_name = |entity: &str| entity_fn_name(entity);
+
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in &ctx.repo.files {
+        if file.language == Language::Java {
+            if let Some(parent) = file.absolute_path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for dir in dirs {
+        if seen_roots.iter().any(|r| dir.starts_with(r)) {
+            continue;
+        }
+        let entry = ctx
+            .repo
+            .files
+            .iter()
+            .filter(|f| f.language == Language::Java)
+            .map(|f| f.absolute_path.clone())
+            .find(|p| p.parent() == Some(dir.as_path()));
+        let Some(entry) = entry else { continue };
+        let Ok(project) = JavaProject::load(&entry) else {
+            continue;
+        };
+        seen_roots.insert(project.src_root.clone());
+        let graph = project.call_graph();
+        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+    }
+    out
+}
+
 /// Build call-graph evidence for JavaScript/TypeScript files. Each
 /// directory containing files of `language` seeds one
 /// [`ModuleProject`] from a member file; nested directories get their
@@ -457,6 +502,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, cpp_call_evidence(ctx));
+    merge_call_evidence(&mut call_evidence, java_call_evidence(ctx));
     merge_call_evidence(
         &mut call_evidence,
         js_family_call_evidence::<JsFile>(ctx, Language::JavaScript),
@@ -669,6 +715,9 @@ pub(crate) fn semantic_file_and_diagnostics_for(
         Language::TypeScript => TsFile::parse(abs)
             .ok()
             .map(|f| (f.semantic_model(), f.diagnostics())),
+        Language::Java => JavaFile::parse(abs)
+            .ok()
+            .map(|f| (f.semantic_model(), f.diagnostics())),
         _ => None,
     }
 }
@@ -739,6 +788,11 @@ fn is_entry_point(language: Language, symbols: &[Symbol], source: &str) -> bool 
             .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         // CommonJS entry-point marker.
         Language::JavaScript => source.contains("require.main === module"),
+        // `public static void main(String[])` approximated by a
+        // function named `main` (same looseness as C/C++).
+        Language::Java => symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Function && s.name == "main"),
         _ => false,
     }
 }
