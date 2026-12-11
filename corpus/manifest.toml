@@ -95,6 +95,35 @@ known_limitations = [
     "heavy preprocessor conditionals; compile_commands.json not generated",
 ]
 
+[[entries]]
+project = "fmt"
+repo = "https://github.com/fmtlib/fmt"
+revision = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"  # 12.1.0
+license = "MIT"
+languages = ["cpp"]
+build_systems = ["cmake"]
+exclusions = ["test/", "support/", "doc/"]
+expected_capabilities = ["entities", "callgraph.cpp", "dataflow.*", "versions", "deps"]
+known_limitations = [
+    "header-only usage patterns under-resolved",
+    "C++20 modules and heavy template metaprogramming approximated",
+    "tree-sitter C++ emits many error-recovery diagnostics on real code (see baseline parse_errors)",
+]
+
+[[entries]]
+project = "axios"
+repo = "https://github.com/axios/axios"
+revision = "ab06109b40e129e43096f9c75aaa21bc74ef9fc8"  # v1.13.3
+license = "MIT"
+languages = ["javascript"]
+build_systems = ["npm"]
+exclusions = ["test/", "sandbox/", "examples/", "docs/", "ecosystem/"]
+expected_capabilities = ["entities", "callgraph.js", "dataflow.*", "versions", "deps"]
+known_limitations = [
+    "CommonJS/ESM dual packaging; lib/ is the analyzed surface",
+    "promise chains and dynamic require under-resolved",
+]
+
 # --- Candidates: declared for screening, not part of pilot runs ---
 
 [[entries]]
