@@ -66,7 +66,7 @@ impl RustFile {
     }
 
     /// The syntax tree's root node kind (e.g. `source_file`).
-    pub fn root_kind(&self) -> &'static str {
+    pub fn root_kind(&self) -> &str {
         self.tree.root_node().kind()
     }
 
