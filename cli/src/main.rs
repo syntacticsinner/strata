@@ -120,9 +120,9 @@ fn usage() -> ! {
         "  facts <facts.db> [--type T] [--producer P] [--function F] [--name N] [--concept C]"
     );
     eprintln!(
-        "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--json]"
+        "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
-    eprintln!("                           structured fact query over stored facts (2E)");
+    eprintln!("                           structured fact query over stored facts (2E); --cursor continues a --limit page");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
     eprintln!(
@@ -4393,13 +4393,17 @@ fn main() -> ExitCode {
                         Some(n) => query.limit = Some(n),
                         None => usage(),
                     },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<i64>().ok()) {
+                        Some(n) => query.after_id = Some(n),
+                        None => usage(),
+                    },
                     "--json" => json = true,
                     _ => usage(),
                 }
             }
             match FactStore::open(Path::new(&db)) {
-                Ok(store) => match store.query_exported(&query) {
-                    Ok(rows) => {
+                Ok(store) => match store.query_page(&query) {
+                    Ok((rows, cursor)) => {
                         if json {
                             let values: Vec<serde_json::Value> =
                                 rows.iter().map(facts::exported_to_json).collect();
@@ -4426,11 +4430,17 @@ fn main() -> ExitCode {
                                         .as_ref()
                                         .map(|v| v.to_canonical_string()),
                                     "limit": query.limit,
+                                    "cursor": query.after_id,
                                 }),
                                 doc,
                             )
                             .snapshot(SnapshotInfo::for_path(&db, query.variant.as_ref()))
-                            .page(PageInfo::bounded(query.limit, rows.len()));
+                            .page(PageInfo {
+                                limit: query.limit,
+                                returned: rows.len(),
+                                truncated: query.limit.is_some_and(|l| rows.len() >= l),
+                                cursor: cursor.map(|c| c.to_string()),
+                            });
                             println!("{}", env.to_json_string_pretty());
                         } else {
                             println!("{} fact(s)", rows.len());
