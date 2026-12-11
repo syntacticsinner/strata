@@ -48,6 +48,22 @@ pub struct AnalyzeSummary {
     /// `diagnostic` facts stored from build-manifest lowerings
     /// (`build-model` producer, roadmap 2B/B5).
     pub build_diagnostics: usize,
+    /// Canonical `BuildProject` facts stored (`build_project`/
+    /// `build_unit`/`build_target`/`build_edge`/`package_dependency`/
+    /// `build_command`/`variant_source`, roadmap 2B).
+    pub build_projects: usize,
+    /// Canonical `build_unit` facts stored.
+    pub build_units: usize,
+    /// Canonical `build_target` facts stored.
+    pub build_targets: usize,
+    /// Canonical `build_edge` facts stored.
+    pub build_edges: usize,
+    /// Canonical `package_dependency` facts stored.
+    pub build_packages: usize,
+    /// Canonical `build_command` facts stored.
+    pub build_commands: usize,
+    /// Canonical `variant_source` facts stored.
+    pub build_variant_sources: usize,
     /// Call-graph seeds successfully built (`--with-callgraph`).
     pub call_graphs: usize,
     /// Call edges across built call graphs (`--with-callgraph`; edges
@@ -170,17 +186,26 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.dependency_versions = found_deps.len();
     }
 
-    // Build-manifest diagnostics (2B/B5): every recognized manifest
-    // under the repo is parsed and lowered into the canonical
-    // `BuildProject`; unsupported/over-approximated constructs the
-    // lowerings surface are stored as `diagnostic` facts under the
-    // `build-model` producer.
+    // Build-manifest facts (2B/B5 + fact-family persistence): every
+    // recognized manifest under the repo is parsed and lowered into
+    // the canonical `BuildProject`; unsupported/over-approximated
+    // constructs surface as `diagnostic` facts and the canonical
+    // project/target/edge/package fragments persist as `build_project`/
+    // `build_target`/`build_edge`/`package_dependency` facts — all
+    // under the `build-model` producer with one scoped replace.
     if !engine_disabled(config, "build-model") {
         let scan_opts = config.map(|c| c.scan_options()).unwrap_or_default();
         let repo = strata_core::scan::scan_repository_opts(root, &scan_opts)?;
-        let projects = crate::buildmodel::discover(&repo.files);
-        summary.build_diagnostics =
-            crate::buildmodel::store_diagnostics(store, root, &projects, &variant, config)?;
+        let entries = crate::buildmodel::discover_entries(&repo.files);
+        let counts = crate::buildmodel::store_projects(store, root, &entries, &variant, config)?;
+        summary.build_diagnostics = counts.diagnostics;
+        summary.build_projects = counts.projects;
+        summary.build_units = counts.units;
+        summary.build_targets = counts.targets;
+        summary.build_edges = counts.edges;
+        summary.build_packages = counts.packages;
+        summary.build_commands = counts.commands;
+        summary.build_variant_sources = counts.variant_sources;
     }
 
     // Concept classification (builtin + config + --definitions).

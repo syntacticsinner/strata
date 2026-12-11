@@ -14,6 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::build::project::{BuildEdge, CanonicalPackage, CanonicalTarget};
 use crate::dataflow::{Expr, ExprRecompute, ExprUseResult, TaintSource};
 use crate::variant::Variant;
 
@@ -281,6 +282,77 @@ pub enum Fact {
     BuildTarget {
         name: String,
         makefile: String,
+        provenance: Provenance,
+    },
+    /// A canonical build project lowered from a recognized manifest
+    /// (roadmap 2B fact persistence). Carries summary counts only —
+    /// the full [`crate::build::project::BuildProject`] is available
+    /// via `strata build-model`.
+    BuildProject {
+        /// Canonical project id (`<kind>:<root>`).
+        id: String,
+        /// Build system kind (`cargo-workspace`, `make`, ...).
+        kind: String,
+        /// Manifest file the project was lowered from.
+        manifest: String,
+        /// Project root directory as provided.
+        root: String,
+        name: Option<String>,
+        version: Option<String>,
+        /// Lowered collection sizes.
+        members: usize,
+        targets: usize,
+        edges: usize,
+        packages: usize,
+        commands: usize,
+        variants: usize,
+        diagnostics: usize,
+        provenance: Provenance,
+    },
+    /// A canonical build target (roadmap 2B). Shares the
+    /// `build_target` fact type with the legacy [`Fact::BuildTarget`]
+    /// payload — canonical rows carry `id`/`kind` and are told apart
+    /// on deserialize.
+    CanonicalTarget {
+        /// Canonical project id this target belongs to.
+        project: String,
+        target: CanonicalTarget,
+        provenance: Provenance,
+    },
+    /// A canonical build-graph edge (roadmap 2B).
+    BuildEdge {
+        /// Canonical project id this edge belongs to.
+        project: String,
+        edge: BuildEdge,
+        provenance: Provenance,
+    },
+    /// A canonical declared package dependency (roadmap 2B).
+    PackageDependency {
+        /// Canonical project id this package belongs to.
+        project: String,
+        package: CanonicalPackage,
+        provenance: Provenance,
+    },
+    /// A workspace member/subdirectory/nested package (roadmap 2B).
+    BuildUnit {
+        /// Canonical project id this unit belongs to.
+        project: String,
+        unit: crate::build::project::BuildUnit,
+        provenance: Provenance,
+    },
+    /// A recorded tool invocation (roadmap 2B).
+    BuildCommand {
+        /// Canonical project id this command belongs to.
+        project: String,
+        command: crate::build::project::BuildCommand,
+        provenance: Provenance,
+    },
+    /// A configuration condition and the variant constraint it
+    /// contributes (roadmap 2B).
+    VariantSourceFact {
+        /// Canonical project id this source belongs to.
+        project: String,
+        source: crate::build::project::VariantSource,
         provenance: Provenance,
     },
     /// A generated artifact.
@@ -650,7 +722,8 @@ pub struct FactQuery {
     /// equals this value.
     pub function: Option<String>,
     /// Restrict to named-entity facts (`symbol`, `build_target`,
-    /// `language_version`, `dependency_version`) whose normalized
+    /// `build_project`, `package_dependency`, `language_version`,
+    /// `dependency_version`, `language_capability`) whose normalized
     /// `name` column equals this value (roadmap 2.3).
     pub name: Option<String>,
     /// Restrict to `concept_classification`/`concept_override` facts
@@ -712,6 +785,17 @@ fn call_edge_columns(data: &str) -> (Option<String>, Option<String>) {
     (caller, callee)
 }
 
+/// Serialize a canonical build-model value (target/edge/package)
+/// flat, injecting the owning `project` id as an extra key.
+/// Deserialization reads the typed value and ignores `project`.
+fn canonical_payload<T: Serialize>(project: &str, value: &T) -> String {
+    let mut v = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("project".to_string(), serde_json::json!(project));
+    }
+    v.to_string()
+}
+
 /// Extract the normalized `function` column from a fact's JSON
 /// payload. Analysis facts (`reaching_definition`, `liveness`,
 /// `use_def_chain`, `available_variables`, `available_definitions`,
@@ -748,6 +832,9 @@ fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
     let name = match fact_type {
         "symbol"
         | "build_target"
+        | "build_project"
+        | "build_unit"
+        | "package_dependency"
         | "language_version"
         | "dependency_version"
         | "language_capability" => str_field("name"),
@@ -1178,6 +1265,87 @@ impl FactStore {
             } => (
                 "build_target",
                 serde_json::json!({ "name": name, "makefile": makefile }).to_string(),
+                provenance,
+            ),
+            Fact::BuildProject {
+                id,
+                kind,
+                manifest,
+                root,
+                name,
+                version,
+                members,
+                targets,
+                edges,
+                packages,
+                commands,
+                variants,
+                diagnostics,
+                provenance,
+            } => (
+                "build_project",
+                serde_json::json!({
+                    "id": id,
+                    "kind": kind,
+                    "manifest": manifest,
+                    "root": root,
+                    "name": name,
+                    "version": version,
+                    "members": members,
+                    "targets": targets,
+                    "edges": edges,
+                    "packages": packages,
+                    "commands": commands,
+                    "variants": variants,
+                    "diagnostics": diagnostics
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::CanonicalTarget {
+                project,
+                target,
+                provenance,
+            } => (
+                "build_target",
+                canonical_payload(project, target),
+                provenance,
+            ),
+            Fact::BuildEdge {
+                project,
+                edge,
+                provenance,
+            } => ("build_edge", canonical_payload(project, edge), provenance),
+            Fact::PackageDependency {
+                project,
+                package,
+                provenance,
+            } => (
+                "package_dependency",
+                canonical_payload(project, package),
+                provenance,
+            ),
+            Fact::BuildUnit {
+                project,
+                unit,
+                provenance,
+            } => ("build_unit", canonical_payload(project, unit), provenance),
+            Fact::BuildCommand {
+                project,
+                command,
+                provenance,
+            } => (
+                "build_command",
+                canonical_payload(project, command),
+                provenance,
+            ),
+            Fact::VariantSourceFact {
+                project,
+                source,
+                provenance,
+            } => (
+                "variant_source",
+                canonical_payload(project, source),
                 provenance,
             ),
             Fact::GeneratedArtifact {
@@ -2644,12 +2812,134 @@ impl FactStore {
             "build_target" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse build_target fact: {}", e))?;
-                Ok(Fact::BuildTarget {
-                    name: value["name"].as_str().ok_or("missing name")?.to_string(),
-                    makefile: value["makefile"]
+                // Canonical build-model targets carry `id`/`kind`;
+                // the legacy Phase-1 payload is `{name, makefile}`.
+                if value.get("id").is_some() {
+                    let project = value["project"]
                         .as_str()
-                        .ok_or("missing makefile")?
+                        .ok_or("missing project")?
+                        .to_string();
+                    let target: CanonicalTarget = serde_json::from_value(value.clone())
+                        .map_err(|e| format!("failed to parse canonical target: {}", e))?;
+                    Ok(Fact::CanonicalTarget {
+                        project,
+                        target,
+                        provenance,
+                    })
+                } else {
+                    Ok(Fact::BuildTarget {
+                        name: value["name"].as_str().ok_or("missing name")?.to_string(),
+                        makefile: value["makefile"]
+                            .as_str()
+                            .ok_or("missing makefile")?
+                            .to_string(),
+                        provenance,
+                    })
+                }
+            }
+            "build_project" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_project fact: {}", e))?;
+                let count = |key: &str| {
+                    value[key]
+                        .as_u64()
+                        .ok_or_else(|| format!("missing {key}"))
+                        .map(|n| n as usize)
+                };
+                Ok(Fact::BuildProject {
+                    id: value["id"].as_str().ok_or("missing id")?.to_string(),
+                    kind: value["kind"].as_str().ok_or("missing kind")?.to_string(),
+                    manifest: value["manifest"]
+                        .as_str()
+                        .ok_or("missing manifest")?
                         .to_string(),
+                    root: value["root"].as_str().ok_or("missing root")?.to_string(),
+                    name: value["name"].as_str().map(str::to_string),
+                    version: value["version"].as_str().map(str::to_string),
+                    members: count("members")?,
+                    targets: count("targets")?,
+                    edges: count("edges")?,
+                    packages: count("packages")?,
+                    commands: count("commands")?,
+                    variants: count("variants")?,
+                    diagnostics: count("diagnostics")?,
+                    provenance,
+                })
+            }
+            "build_edge" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_edge fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let edge: BuildEdge = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("failed to parse build edge: {}", e))?;
+                Ok(Fact::BuildEdge {
+                    project,
+                    edge,
+                    provenance,
+                })
+            }
+            "package_dependency" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse package_dependency fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let package: CanonicalPackage = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("failed to parse package dependency: {}", e))?;
+                Ok(Fact::PackageDependency {
+                    project,
+                    package,
+                    provenance,
+                })
+            }
+            "build_unit" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_unit fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let unit: crate::build::project::BuildUnit = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("failed to parse build unit: {}", e))?;
+                Ok(Fact::BuildUnit {
+                    project,
+                    unit,
+                    provenance,
+                })
+            }
+            "build_command" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_command fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let command: crate::build::project::BuildCommand =
+                    serde_json::from_value(value.clone())
+                        .map_err(|e| format!("failed to parse build command: {}", e))?;
+                Ok(Fact::BuildCommand {
+                    project,
+                    command,
+                    provenance,
+                })
+            }
+            "variant_source" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse variant_source fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let source: crate::build::project::VariantSource =
+                    serde_json::from_value(value.clone())
+                        .map_err(|e| format!("failed to parse variant source: {}", e))?;
+                Ok(Fact::VariantSourceFact {
+                    project,
+                    source,
                     provenance,
                 })
             }

@@ -160,8 +160,9 @@ pub struct MavenModel {
     pub module_dirs: Vec<PathBuf>,
     /// Module entries that resolved to no POM directory.
     pub unmatched_modules: Vec<String>,
-    /// `<dependencies>` plus profile dependencies
-    /// (`section` distinguishes them).
+    /// `<dependencies>` and `<dependencyManagement>` entries
+    /// (`section` distinguishes them); profile-scoped dependencies
+    /// live on [`MavenProfile`] instead.
     pub dependencies: Vec<MavenDependency>,
     /// `<properties>` entries, verbatim (values may themselves
     /// contain `${...}` references — not recursively expanded).
