@@ -793,7 +793,7 @@ fn collect_dataflow(files: &[scan::FileEntry]) -> DataflowMetrics {
 /// Compile-command defines are not applied (metrics measure coverage,
 /// not per-variant precision).
 fn cfg_graphs(abs: &Path, language: Language) -> Vec<FunctionGraph> {
-    use strata_frontends::{c, cpp, go, js, python, rust, ts};
+    use strata_frontends::{c, cpp, go, java, js, python, rust, ts};
     match language {
         Language::Rust => rust::RustFile::parse(abs)
             .map(|f| rust::cfg::function_graphs(&f))
@@ -812,6 +812,9 @@ fn cfg_graphs(abs: &Path, language: Language) -> Vec<FunctionGraph> {
             .unwrap_or_default(),
         Language::JavaScript => js::JsFile::parse(abs)
             .map(|f| js::cfg::function_graphs(&f))
+            .unwrap_or_default(),
+        Language::Java => java::JavaFile::parse(abs)
+            .map(|f| java::cfg::function_graphs(&f))
             .unwrap_or_default(),
         Language::TypeScript => ts::TsFile::parse(abs)
             .map(|f| ts::cfg::function_graphs(&f))
@@ -886,6 +889,7 @@ mod tests {
             &manifest_path,
             &RunOptions {
                 with_callgraph: true,
+                with_dataflow: true,
                 ..Default::default()
             },
         )
@@ -896,6 +900,9 @@ mod tests {
         let cg = m.callgraph.as_ref().expect("callgraph metrics");
         assert!(cg.seeds > 0, "expected Java call-graph seeds");
         assert!(cg.edges > 0, "expected Java call edges");
+        let df = m.dataflow.as_ref().expect("dataflow metrics");
+        assert!(df.graphs > 0, "expected Java CFG graphs");
+        assert!(df.facts_total > 0, "expected Java data-flow facts");
     }
 
     #[test]
