@@ -10,14 +10,18 @@
 //!
 //! # Known limitations (recorded as analysis assumptions)
 //!
-//! - `try`/`catch` lowers as a straight-line sequence: the try body
-//!   and each catch clause's statements run in order; exception edges
-//!   are not modeled and `throw` does not kill the fallthrough path
+//! - `try`/`catch` approximates exception edges: every try-body
+//!   block reaches each catch entry (any statement may throw and
+//!   catch types are unmatched), catch parameters bind definitions,
+//!   and `throw` kills the fallthrough path; uncaught propagation to
+//!   the caller is not modeled
 //! - `for (x : range)` evaluates the iterable once, binds the loop
 //!   variable once per iteration, and treats the has-next condition
 //!   as unknown (both loop-body and exit edges are taken)
-//! - `if (init; cond)` conditions lower only the condition; the init
-//!   statement is not modeled — see [`CPP_CFG_ASSUMPTIONS`]
+//! - `if (init; cond)` lowers the init statement before the
+//!   condition; a condition declaration (`if (T x = e)`) binds the
+//!   declared names and takes both condition edges (the
+//!   contextual-bool test is unmodeled)
 //! - Lambda bodies contribute their identifiers as uses of the
 //!   enclosing function; captures and parameter binding are not
 //!   modeled
@@ -45,11 +49,11 @@ pub const CPP_CFG_ASSUMPTIONS: &[&str] = &[
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
     "variable identity is by name only",
-    "try/catch lowers as a straight-line sequence; exception edges are not modeled, catch parameters are not bound, and throw does not kill the fallthrough path",
+    "try/catch approximates exception edges: every try-body block reaches each catch entry (any statement may throw; catch types are unmatched), catch parameters bind definitions, and throw kills the fallthrough path; uncaught propagation to the caller is not modeled",
     "for-range loops evaluate the iterable once, bind the loop variable once per iteration, and treat the has-next condition as unknown (both edges taken)",
     "structured bindings (auto [a, b] = ...) bind every pattern identifier",
     "lambda bodies contribute their identifiers as uses of the enclosing function; captures and parameter binding are not modeled",
-    "if-init statements (if (init; cond)) are not modeled; only the condition is lowered",
+    "if/while/for/switch init statements (if (init; cond)) lower before the condition; condition declarations (if (T x = e)) bind the declared names and take both condition edges",
     "co_await/co_yield are flat expressions; co_return exits the function like return",
 ];
 
@@ -231,6 +235,66 @@ int main() { W w(1); return w.compute(0.5) + id<int>(2); }
         let g = graph_for(&graphs, "f");
         let uses = all_uses(g);
         for v in ["g", "h", "e"] {
+            assert!(uses.contains(&v), "missing use {v}: {uses:?}");
+        }
+        // The catch parameter binds a definition.
+        let defs = all_defs(g);
+        assert!(defs.contains(&"e"), "catch param def missing: {defs:?}");
+        // Exception approximation: the try-body block holding `g()`
+        // reaches both the normal continuation and the catch entry.
+        let try_block = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.uses.iter().any(|u| u.variable == "g"))
+            })
+            .expect("try body block");
+        assert!(
+            try_block.successors.len() >= 2,
+            "try body block should reach catch + continuation: {:?}",
+            try_block.successors
+        );
+    }
+
+    #[test]
+    fn throw_kills_fallthrough_path() {
+        let f = parse_str("int f() {\n\tg();\n\tthrow x;\n\tint y = 1;\n\treturn y;\n}\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let uses = all_uses(g);
+        assert!(uses.contains(&"g") && uses.contains(&"x"), "uses: {uses:?}");
+        // Statements after `throw` are dead: `y` is never defined or used.
+        let defs = all_defs(g);
+        assert!(!defs.contains(&"y"), "dead def leaked: {defs:?}");
+        assert!(!uses.contains(&"y"), "dead use leaked: {uses:?}");
+    }
+
+    #[test]
+    fn if_init_statement_lowered() {
+        let f = parse_str("int f() {\n\tif (int x = g(); x > 0) { h(x); }\n\treturn 0;\n}\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        assert!(defs.contains(&"x"), "init def missing: {defs:?}");
+        let uses = all_uses(g);
+        for v in ["g", "x", "h"] {
+            assert!(uses.contains(&v), "missing use {v}: {uses:?}");
+        }
+    }
+
+    #[test]
+    fn condition_declaration_binds_name() {
+        // `while (T x = e)` is a condition declaration: `it` binds and
+        // both loop edges are taken (the truthiness test is unmodeled).
+        let f = parse_str("int f() {\n\twhile (auto it = next()) { use(it); }\n\treturn 0;\n}\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let defs = all_defs(g);
+        assert!(defs.contains(&"it"), "condition decl def missing: {defs:?}");
+        let uses = all_uses(g);
+        for v in ["next", "it", "use"] {
             assert!(uses.contains(&v), "missing use {v}: {uses:?}");
         }
     }
