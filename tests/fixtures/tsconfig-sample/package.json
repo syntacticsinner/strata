@@ -1,0 +1,8 @@
+{
+  "name": "tsconfig-sample",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "devDependencies": {
+    "typescript": "^5.5.0"
+  }
+}

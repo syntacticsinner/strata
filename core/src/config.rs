@@ -131,6 +131,12 @@ pub struct ProjectConfig {
     /// containing project-local concept definition files, relative to
     /// the config's directory unless absolute. Project configs only.
     pub concept_paths: Vec<String>,
+    /// `[concepts] disable` entries, verbatim: names of built-in
+    /// concept definitions to exclude from classification. Disabling a
+    /// builtin also frees its name — a project-local definition file
+    /// may then redefine it (the "builtin override" path). Project
+    /// configs only.
+    pub concept_disable: Vec<String>,
     /// `[analysis] default_variant`, already validated.
     pub analysis_default_variant: Option<Variant>,
     /// `[analysis] enabled` engine whitelist, verbatim. `None` means all
@@ -231,7 +237,7 @@ impl ProjectConfig {
         for key in table.keys() {
             if !matches!(
                 key.as_str(),
-                "schema_version" | "root" | "scan" | "analysis"
+                "schema_version" | "root" | "scan" | "analysis" | "concepts"
             ) {
                 warnings.push(format!("unknown key '{key}' (ignored)"));
             }
@@ -312,12 +318,13 @@ impl ProjectConfig {
         }
 
         let mut concept_paths = Vec::new();
+        let mut concept_disable = Vec::new();
         if let Some(concepts) = table.get("concepts") {
             let concepts = concepts
                 .as_table()
                 .ok_or_else(|| ConfigError::Parse("[concepts] must be a table".into()))?;
             for key in concepts.keys() {
-                if key != "paths" {
+                if key != "paths" && key != "disable" {
                     warnings.push(format!("unknown [concepts] key '{key}' (ignored)"));
                 }
             }
@@ -330,6 +337,22 @@ impl ProjectConfig {
                         item.as_str()
                             .ok_or_else(|| {
                                 ConfigError::Parse("concepts.paths entries must be strings".into())
+                            })?
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(v) = concepts.get("disable") {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Parse("concepts.disable must be an array".into())
+                })?;
+                for item in arr {
+                    concept_disable.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                ConfigError::Parse(
+                                    "concepts.disable entries must be strings".into(),
+                                )
                             })?
                             .to_string(),
                     );
@@ -406,6 +429,7 @@ impl ProjectConfig {
             scan_include_generated_set,
             scan_generated_dirs,
             concept_paths,
+            concept_disable,
             analysis_default_variant,
             analysis_enabled,
             warnings,
@@ -545,6 +569,7 @@ impl ProjectConfig {
             scan_include_generated_set: false,
             scan_generated_dirs: Vec::new(),
             concept_paths: Vec::new(),
+            concept_disable: Vec::new(),
             analysis_default_variant: self.analysis_default_variant.clone(),
             analysis_enabled: self.analysis_enabled.clone(),
             warnings,
@@ -606,6 +631,11 @@ fn global_scope_warnings(g: &ProjectConfig, label: &str) -> Vec<String> {
     if !g.concept_paths.is_empty() {
         out.push(format!(
             "{label}: [concepts] paths applies only to project configs (ignored)"
+        ));
+    }
+    if !g.concept_disable.is_empty() {
+        out.push(format!(
+            "{label}: [concepts] disable applies only to project configs (ignored)"
         ));
     }
     out
@@ -868,6 +898,41 @@ default_variant = { platform = "linux", build_type = "debug", features = ["serde
     fn rejects_bad_concepts_paths_type() {
         let root = temp_dir("concepts-bad");
         write_config(&root, "[concepts]\npaths = \"defs/\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_concepts_disable() {
+        let root = temp_dir("concepts-disable");
+        write_config(
+            &root,
+            "schema_version = 1\n\n[concepts]\npaths = [\"defs/\"]\ndisable = [\"data-transformer\", \"custom-x\"]\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(cfg.concept_paths, vec!["defs/".to_string()]);
+        assert_eq!(
+            cfg.concept_disable,
+            vec!["data-transformer".to_string(), "custom-x".to_string()]
+        );
+        // `[concepts]` is a known top-level section — no unknown-key
+        // warning for it or its recognized keys.
+        assert!(
+            !cfg.warnings
+                .iter()
+                .any(|w| w.contains("concepts") || w.contains("unknown key")),
+            "unexpected warnings: {:?}",
+            cfg.warnings
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_concepts_disable_type() {
+        let root = temp_dir("concepts-disable-bad");
+        write_config(&root, "[concepts]\ndisable = \"data-transformer\"\n");
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        write_config(&root, "[concepts]\ndisable = [1]\n");
         assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
         fs::remove_dir_all(&root).unwrap();
     }

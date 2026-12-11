@@ -1098,6 +1098,68 @@ fn cmake_presets_fixture_parses_all_sections() {
 }
 
 #[test]
+fn tsconfig_fixture_merges_extends_chain() {
+    // `strata tsconfig` parses tsconfig/jsconfig with extends
+    // resolution (roadmap 2C remaining): JSONC comments/trailing
+    // commas, relative extends, child-wins compilerOptions merge,
+    // and list-field inheritance.
+    let app = fixture("tsconfig-sample/packages/app");
+    let found = strata_core::build::tsconfig::find_tsconfig(&app).unwrap();
+    assert_eq!(found.file_name().unwrap(), "tsconfig.json");
+
+    let cfg = strata_core::build::tsconfig::parse_tsconfig(&found).unwrap();
+    let o = &cfg.compiler_options;
+    // Child target wins over the base's ES2020.
+    assert_eq!(o.target.as_deref(), Some("ES2022"));
+    // Base options inherited: module/moduleResolution/strict/lib/types.
+    assert_eq!(o.module.as_deref(), Some("NodeNext"));
+    assert_eq!(o.module_resolution.as_deref(), Some("NodeNext"));
+    assert_eq!(o.strict, Some(true));
+    assert_eq!(o.lib, vec!["es2020", "dom"]);
+    assert_eq!(o.types, vec!["node"]);
+    // Child-only options.
+    assert_eq!(o.jsx.as_deref(), Some("react-jsx"));
+    assert_eq!(o.composite, Some(true));
+    assert_eq!(o.paths.get("@app/*"), Some(&vec!["src/*".to_string()]));
+    // List fields: include from child, exclude inherited from base.
+    assert_eq!(cfg.include, vec!["src/**/*"]);
+    assert_eq!(cfg.exclude, vec!["node_modules", "dist"]);
+    assert_eq!(cfg.references.len(), 1);
+    assert_eq!(cfg.references[0].path, "../lib");
+    // Extends provenance: one resolved relative entry; base recorded.
+    assert_eq!(cfg.extends.len(), 1);
+    assert!(cfg.extends[0].resolved.is_some());
+    assert_eq!(cfg.base_files.len(), 1);
+    assert!(cfg.base_files[0].ends_with("tsconfig.base.json"));
+
+    // jsconfig.json parses identically (lib fallback has no target).
+    let lib = fixture("tsconfig-sample/packages/lib");
+    let found = strata_core::build::tsconfig::find_tsconfig(&lib).unwrap();
+    assert_eq!(found.file_name().unwrap(), "jsconfig.json");
+    let cfg = strata_core::build::tsconfig::parse_tsconfig(&found).unwrap();
+    assert_eq!(cfg.compiler_options.check_js, Some(true));
+    assert_eq!(cfg.compiler_options.lib, vec!["dom", "es2021"]);
+    assert!(cfg.compiler_options.target.is_none());
+}
+
+#[test]
+fn tsconfig_fixture_feeds_version_detection() {
+    // `strata versions` reports the effective ECMAScript target as a
+    // `javascript` language declaration (extends-merged).
+    let root = fixture("tsconfig-sample");
+    let versions = strata_core::versions::detect_versions(&root).unwrap();
+    let js: Vec<&str> = versions
+        .iter()
+        .filter(|v| v.name == "javascript")
+        .map(|v| v.version.as_str())
+        .collect();
+    // app/tsconfig.json -> ES2022 -> "2022"; lib/jsconfig.json has no
+    // target -> highest lib es* entry "es2021" -> "2021". Sorted by
+    // (name, source): packages/app precedes packages/lib.
+    assert_eq!(js, ["2022", "2021"]);
+}
+
+#[test]
 fn entities_command_extracts_semantic_facts() {
     // 2E/E2: `strata entities` lowers each parseable file to the
     // canonical semantic model and stores semantic_entity/symbol/

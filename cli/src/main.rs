@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use strata_core::build::{
-    cargo, cmake, cmake_presets, compile_commands, gradle, maven, meson, package_json,
+    cargo, cmake, cmake_presets, compile_commands, gradle, maven, meson, package_json, tsconfig,
 };
 use strata_core::cache::ContentCache;
 use strata_core::error::{ErrorClass, ErrorEnvelope};
@@ -47,6 +47,8 @@ fn usage() -> ! {
     eprintln!("                           parse a compile_commands.json database and print the build model");
     eprintln!("  cmake-presets <CMakePresets.json|dir> [--json]");
     eprintln!("                           parse CMakePresets.json / CMakeUserPresets.json and print the preset model");
+    eprintln!("  tsconfig <tsconfig.json|jsconfig.json|dir> [--json]");
+    eprintln!("                           parse a tsconfig/jsconfig (extends-merged) and print the compiler model");
     eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json] [--capabilities]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  deps <dir> [--db <path>] [--variant JSON] [--json]");
@@ -485,6 +487,12 @@ fn main() -> ExitCode {
                         for p in &c.scan_generated_dirs {
                             println!("    {p}");
                         }
+                    }
+                    if !c.concept_paths.is_empty() {
+                        println!("  concepts.paths: {}", c.concept_paths.join(", "));
+                    }
+                    if !c.concept_disable.is_empty() {
+                        println!("  concepts.disable: {}", c.concept_disable.join(", "));
                     }
                     if let Some(v) = &c.analysis_default_variant {
                         println!("  analysis.default_variant: {}", v.to_canonical_string());
@@ -1611,6 +1619,132 @@ fn main() -> ExitCode {
                     "parse_failed",
                     ErrorClass::AnalysisFailed,
                     format!("error parsing {}: {e}", presets_path.display()),
+                ),
+            }
+        }
+        Some("tsconfig") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut json = false;
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let cfg = discover_config(Path::new(&path));
+            if engine_disabled(&cfg, "build-model") {
+                return ExitCode::SUCCESS;
+            }
+            let config_path = match tsconfig::find_tsconfig(Path::new(&path)) {
+                Some(p) => p,
+                None => {
+                    return cli_error(
+                        json,
+                        "not_found",
+                        ErrorClass::NotFound,
+                        format!("error: no tsconfig.json/jsconfig.json found at {}", path),
+                    );
+                }
+            };
+            match tsconfig::parse_tsconfig(&config_path) {
+                Ok(model) => {
+                    if json {
+                        let root = model.file.display().to_string();
+                        return print_model_json(
+                            "tsconfig",
+                            serde_json::json!({"path": path, "file": root}),
+                            &root,
+                            &model,
+                        );
+                    }
+                    println!("tsconfig {}", model.file.display());
+                    if !model.extends.is_empty() {
+                        let specs: Vec<String> = model
+                            .extends
+                            .iter()
+                            .map(|e| match &e.resolved {
+                                Some(p) => format!("{} ({})", e.spec, p.display()),
+                                None => format!(
+                                    "{} ({})",
+                                    e.spec,
+                                    e.note.as_deref().unwrap_or("unresolved")
+                                ),
+                            })
+                            .collect();
+                        println!("  extends {}", specs.join(", "));
+                    }
+                    if !model.base_files.is_empty() {
+                        println!(
+                            "  bases {}",
+                            model
+                                .base_files
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    let o = &model.compiler_options;
+                    let mut opts: Vec<String> = Vec::new();
+                    if let Some(t) = &o.target {
+                        opts.push(format!("target {t}"));
+                    }
+                    if let Some(m) = &o.module {
+                        opts.push(format!("module {m}"));
+                    }
+                    if let Some(m) = &o.module_resolution {
+                        opts.push(format!("moduleResolution {m}"));
+                    }
+                    if let Some(j) = &o.jsx {
+                        opts.push(format!("jsx {j}"));
+                    }
+                    if let Some(b) = &o.base_url {
+                        opts.push(format!("baseUrl {b}"));
+                    }
+                    if !o.lib.is_empty() {
+                        opts.push(format!("lib [{}]", o.lib.join(", ")));
+                    }
+                    if !o.types.is_empty() {
+                        opts.push(format!("types [{}]", o.types.join(", ")));
+                    }
+                    if !o.paths.is_empty() {
+                        opts.push(format!("paths ({} entries)", o.paths.len()));
+                    }
+                    for (name, flag) in [
+                        ("strict", o.strict),
+                        ("strictNullChecks", o.strict_null_checks),
+                        ("noImplicitAny", o.no_implicit_any),
+                        ("allowJs", o.allow_js),
+                        ("checkJs", o.check_js),
+                        ("esModuleInterop", o.es_module_interop),
+                        ("skipLibCheck", o.skip_lib_check),
+                        ("composite", o.composite),
+                    ] {
+                        if flag == Some(true) {
+                            opts.push(name.to_string());
+                        }
+                    }
+                    if opts.is_empty() {
+                        println!("  compilerOptions (defaults)");
+                    } else {
+                        println!("  {}", opts.join(", "));
+                    }
+                    println!(
+                        "  include {} pattern(s), exclude {} pattern(s), files {} entry(s), references {}",
+                        model.include.len(),
+                        model.exclude.len(),
+                        model.files.len(),
+                        model.references.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => cli_error(
+                    json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error parsing {}: {e}", config_path.display()),
                 ),
             }
         }
@@ -2801,10 +2935,15 @@ fn main() -> ExitCode {
                 }
             }
             let cfg = discover_config(Path::new(&path));
+            let disabled: &[String] = cfg
+                .as_ref()
+                .map(|c| c.concept_disable.as_slice())
+                .unwrap_or(&[]);
             if let Some(cfg) = &cfg {
                 definition_paths.extend(cfg.concept_definition_paths());
             }
-            let definitions = match concepts::load_definitions(&definition_paths) {
+            let definitions = match concepts::load_definitions_filtered(&definition_paths, disabled)
+            {
                 Ok(d) => d,
                 Err(e) => {
                     return cli_error(
@@ -2999,10 +3138,16 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
-            if let Some(cfg) = discover_config(Path::new(&path)) {
+            let cfg = discover_config(Path::new(&path));
+            let disabled: &[String] = cfg
+                .as_ref()
+                .map(|c| c.concept_disable.as_slice())
+                .unwrap_or(&[]);
+            if let Some(cfg) = &cfg {
                 definition_paths.extend(cfg.concept_definition_paths());
             }
-            let definitions = match concepts::load_definitions(&definition_paths) {
+            let definitions = match concepts::load_definitions_filtered(&definition_paths, disabled)
+            {
                 Ok(d) => d,
                 Err(e) => {
                     return cli_error(
