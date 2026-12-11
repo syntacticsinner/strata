@@ -333,6 +333,28 @@ pub enum Fact {
         package: CanonicalPackage,
         provenance: Provenance,
     },
+    /// A workspace member/subdirectory/nested package (roadmap 2B).
+    BuildUnit {
+        /// Canonical project id this unit belongs to.
+        project: String,
+        unit: crate::build::project::BuildUnit,
+        provenance: Provenance,
+    },
+    /// A recorded tool invocation (roadmap 2B).
+    BuildCommand {
+        /// Canonical project id this command belongs to.
+        project: String,
+        command: crate::build::project::BuildCommand,
+        provenance: Provenance,
+    },
+    /// A configuration condition and the variant constraint it
+    /// contributes (roadmap 2B).
+    VariantSourceFact {
+        /// Canonical project id this source belongs to.
+        project: String,
+        source: crate::build::project::VariantSource,
+        provenance: Provenance,
+    },
     /// A generated artifact.
     GeneratedArtifact {
         output_path: String,
@@ -811,6 +833,7 @@ fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
         "symbol"
         | "build_target"
         | "build_project"
+        | "build_unit"
         | "package_dependency"
         | "language_version"
         | "dependency_version"
@@ -1300,6 +1323,29 @@ impl FactStore {
             } => (
                 "package_dependency",
                 canonical_payload(project, package),
+                provenance,
+            ),
+            Fact::BuildUnit {
+                project,
+                unit,
+                provenance,
+            } => ("build_unit", canonical_payload(project, unit), provenance),
+            Fact::BuildCommand {
+                project,
+                command,
+                provenance,
+            } => (
+                "build_command",
+                canonical_payload(project, command),
+                provenance,
+            ),
+            Fact::VariantSourceFact {
+                project,
+                source,
+                provenance,
+            } => (
+                "variant_source",
+                canonical_payload(project, source),
                 provenance,
             ),
             Fact::GeneratedArtifact {
@@ -2847,6 +2893,53 @@ impl FactStore {
                 Ok(Fact::PackageDependency {
                     project,
                     package,
+                    provenance,
+                })
+            }
+            "build_unit" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_unit fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let unit: crate::build::project::BuildUnit = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("failed to parse build unit: {}", e))?;
+                Ok(Fact::BuildUnit {
+                    project,
+                    unit,
+                    provenance,
+                })
+            }
+            "build_command" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse build_command fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let command: crate::build::project::BuildCommand =
+                    serde_json::from_value(value.clone())
+                        .map_err(|e| format!("failed to parse build command: {}", e))?;
+                Ok(Fact::BuildCommand {
+                    project,
+                    command,
+                    provenance,
+                })
+            }
+            "variant_source" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse variant_source fact: {}", e))?;
+                let project = value["project"]
+                    .as_str()
+                    .ok_or("missing project")?
+                    .to_string();
+                let source: crate::build::project::VariantSource =
+                    serde_json::from_value(value.clone())
+                        .map_err(|e| format!("failed to parse variant source: {}", e))?;
+                Ok(Fact::VariantSourceFact {
+                    project,
+                    source,
                     provenance,
                 })
             }

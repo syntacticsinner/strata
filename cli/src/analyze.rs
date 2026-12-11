@@ -49,14 +49,21 @@ pub struct AnalyzeSummary {
     /// (`build-model` producer, roadmap 2B/B5).
     pub build_diagnostics: usize,
     /// Canonical `BuildProject` facts stored (`build_project`/
-    /// `build_target`/`build_edge`/`package_dependency`, roadmap 2B).
+    /// `build_unit`/`build_target`/`build_edge`/`package_dependency`/
+    /// `build_command`/`variant_source`, roadmap 2B).
     pub build_projects: usize,
+    /// Canonical `build_unit` facts stored.
+    pub build_units: usize,
     /// Canonical `build_target` facts stored.
     pub build_targets: usize,
     /// Canonical `build_edge` facts stored.
     pub build_edges: usize,
     /// Canonical `package_dependency` facts stored.
     pub build_packages: usize,
+    /// Canonical `build_command` facts stored.
+    pub build_commands: usize,
+    /// Canonical `variant_source` facts stored.
+    pub build_variant_sources: usize,
     /// Call-graph seeds successfully built (`--with-callgraph`).
     pub call_graphs: usize,
     /// Call edges across built call graphs (`--with-callgraph`; edges
@@ -193,9 +200,12 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         let counts = crate::buildmodel::store_projects(store, root, &entries, &variant, config)?;
         summary.build_diagnostics = counts.diagnostics;
         summary.build_projects = counts.projects;
+        summary.build_units = counts.units;
         summary.build_targets = counts.targets;
         summary.build_edges = counts.edges;
         summary.build_packages = counts.packages;
+        summary.build_commands = counts.commands;
+        summary.build_variant_sources = counts.variant_sources;
     }
 
     // Concept classification (builtin + config + --definitions).

@@ -254,7 +254,7 @@ pub struct CanonicalPackage {
 /// A tool invocation recorded by the build model (compile command,
 /// script, custom target, generator, preset step). `argv` is an
 /// opaque template — no shell semantics are modeled.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildCommand {
     /// Canonical command id (`build-command:<project>:<n>` or a
     /// semantic id like `npm:script:<name>`).
@@ -294,7 +294,7 @@ pub enum VariantDimension {
 /// constraint it contributes — e.g. a Cargo `cfg(target)` dependency
 /// table, a `required-features` gate, an npm `engines` range, or a
 /// CMake preset's cache variables.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariantSource {
     pub dimension: VariantDimension,
     /// The native condition text (`cfg(windows)`, `engines.node`,

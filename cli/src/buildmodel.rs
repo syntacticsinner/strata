@@ -65,12 +65,18 @@ pub fn discover_entries(files: &[FileEntry]) -> Vec<(std::path::PathBuf, BuildPr
 pub struct BuildFactCounts {
     /// `build_project` summary facts stored.
     pub projects: usize,
+    /// `build_unit` facts stored (members/subdirectories).
+    pub units: usize,
     /// `build_target` facts stored (canonical payloads).
     pub targets: usize,
     /// `build_edge` facts stored.
     pub edges: usize,
     /// `package_dependency` facts stored.
     pub packages: usize,
+    /// `build_command` facts stored.
+    pub commands: usize,
+    /// `variant_source` facts stored.
+    pub variant_sources: usize,
     /// `diagnostic` facts stored from the same lowerings.
     pub diagnostics: usize,
 }
@@ -78,14 +84,22 @@ pub struct BuildFactCounts {
 impl BuildFactCounts {
     /// Total facts stored across all families.
     pub fn total(&self) -> usize {
-        self.projects + self.targets + self.edges + self.packages + self.diagnostics
+        self.projects
+            + self.units
+            + self.targets
+            + self.edges
+            + self.packages
+            + self.commands
+            + self.variant_sources
+            + self.diagnostics
     }
 }
 
 /// Persist the canonical [`BuildProject`] fragments of `entries` as
 /// facts (roadmap 2B fact-family persistence): one `build_project`
-/// summary fact per manifest plus `build_target`/`build_edge`/
-/// `package_dependency` facts per lowered element, all under the
+/// summary fact per manifest plus `build_unit`/`build_target`/
+/// `build_edge`/`package_dependency`/`build_command`/`variant_source`
+/// facts per lowered element, all under the
 /// `build-model` producer. The scoped delete covers every `build-model`
 /// fact family — including `diagnostic` facts, which are stored here
 /// too so one replace-on-rerun pass keeps the families consistent
@@ -140,6 +154,19 @@ pub fn store_projects(
             )
             .map_err(io::Error::other)?;
         counts.projects += 1;
+        for u in &p.members {
+            store
+                .insert_with_variant(
+                    &Fact::BuildUnit {
+                        project: project_id.clone(),
+                        unit: u.clone(),
+                        provenance: provenance(),
+                    },
+                    variant,
+                )
+                .map_err(io::Error::other)?;
+            counts.units += 1;
+        }
         for t in &p.targets {
             store
                 .insert_with_variant(
@@ -178,6 +205,32 @@ pub fn store_projects(
                 )
                 .map_err(io::Error::other)?;
             counts.packages += 1;
+        }
+        for c in &p.commands {
+            store
+                .insert_with_variant(
+                    &Fact::BuildCommand {
+                        project: project_id.clone(),
+                        command: c.clone(),
+                        provenance: provenance(),
+                    },
+                    variant,
+                )
+                .map_err(io::Error::other)?;
+            counts.commands += 1;
+        }
+        for v in &p.variants {
+            store
+                .insert_with_variant(
+                    &Fact::VariantSourceFact {
+                        project: project_id.clone(),
+                        source: v.clone(),
+                        provenance: provenance(),
+                    },
+                    variant,
+                )
+                .map_err(io::Error::other)?;
+            counts.variant_sources += 1;
         }
     }
     for (_, p) in entries {

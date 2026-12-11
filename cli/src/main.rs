@@ -4341,9 +4341,12 @@ fn main() -> ExitCode {
                                     "dependency_versions": summary.dependency_versions,
                                     "build_diagnostics": summary.build_diagnostics,
                                     "build_projects": summary.build_projects,
+                                    "build_units": summary.build_units,
                                     "build_targets": summary.build_targets,
                                     "build_edges": summary.build_edges,
                                     "build_packages": summary.build_packages,
+                                    "build_commands": summary.build_commands,
+                                    "build_variant_sources": summary.build_variant_sources,
                                     "call_graphs": summary.call_graphs,
                                     "call_edges": summary.call_edges,
                                     "dataflow_runs": summary.dataflow_runs,
@@ -4376,11 +4379,14 @@ fn main() -> ExitCode {
                                 println!("  dependency versions: {}", summary.dependency_versions);
                                 println!("  build diagnostics: {}", summary.build_diagnostics);
                                 println!(
-                                    "  build model facts: {} projects, {} targets, {} edges, {} packages",
+                                    "  build model facts: {} projects, {} units, {} targets, {} edges, {} packages, {} commands, {} variant sources",
                                     summary.build_projects,
+                                    summary.build_units,
                                     summary.build_targets,
                                     summary.build_edges,
-                                    summary.build_packages
+                                    summary.build_packages,
+                                    summary.build_commands,
+                                    summary.build_variant_sources
                                 );
                                 if with_callgraph {
                                     println!(
