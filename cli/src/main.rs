@@ -94,6 +94,10 @@ fn usage() -> ! {
     eprintln!("                           bounded transitive call-graph reachability (2E/E5)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
+    eprintln!("  concepts suites <dir|file.toml> [--definitions <path>]... [--json]");
+    eprintln!(
+        "                           run per-concept test suites (2F/F3); nonzero exit on failures"
+    );
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT] [--json]");
     eprintln!("                           record a human concept verdict override (2F/F5)");
     eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
@@ -227,6 +231,86 @@ fn engine_disabled_quiet(path: &Path, engine: &str) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// `strata concepts suites <dir|file.toml>`: run per-concept test
+/// suites (roadmap 2F/F3) against the builtin catalog plus
+/// `--definitions` files and the suite directory's `concepts/`
+/// subdirectory. Exits nonzero when any suite fails or names an
+/// unknown concept; `--json` wraps the reports in a
+/// `strata-result/1` envelope.
+fn concept_suites_command(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let Some(path) = args.next() else {
+        usage();
+    };
+    let mut json = false;
+    let mut definition_paths: Vec<PathBuf> = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--definitions" => match args.next() {
+                Some(p) => definition_paths.push(PathBuf::from(p)),
+                None => usage(),
+            },
+            "--json" => json = true,
+            _ => usage(),
+        }
+    }
+    let cfg = discover_config(Path::new(&path));
+    if let Some(cfg) = &cfg {
+        definition_paths.extend(cfg.concept_definition_paths());
+    }
+    let reports = match concepts::run_suites(Path::new(&path), &definition_paths) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error running concept suites for {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if engine_disabled(&cfg, "concepts") {
+        return ExitCode::SUCCESS;
+    }
+    if json {
+        let env = ResultEnvelope::new(
+            "concepts.suites",
+            serde_json::json!({ "path": path }),
+            serde_json::to_value(&reports).unwrap_or_default(),
+        )
+        .snapshot(SnapshotInfo::for_path(&path, None));
+        println!("{}", env.to_json_string_pretty());
+    } else {
+        for r in &reports {
+            match &r.results {
+                None => println!(
+                    "{}: FAIL (no definition named \"{}\")",
+                    r.concept, r.concept
+                ),
+                Some(rs) => {
+                    println!(
+                        "{}: {} ({}/{} cases)",
+                        r.concept,
+                        if r.passed() { "PASS" } else { "FAIL" },
+                        rs.len() - r.failed(),
+                        rs.len()
+                    );
+                    for c in rs.iter().filter(|c| !c.passed) {
+                        println!(
+                            "  FAIL \"{}\": expected {:?}, got {}",
+                            c.case,
+                            c.expected,
+                            c.actual
+                                .map(|v| format!("{v:?}").to_lowercase())
+                                .unwrap_or_else(|| "unclassified".to_string())
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if reports.iter().all(|r| r.passed()) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -3519,9 +3603,13 @@ fn main() -> ExitCode {
             }
         }
         Some("concepts") => {
-            let Some(path) = args.next() else {
+            let Some(first) = args.next() else {
                 usage();
             };
+            if first == "suites" {
+                return concept_suites_command(args);
+            }
+            let path = first;
             let mut db_path: Option<String> = None;
             let mut export_path: Option<String> = None;
             let mut json = false;
