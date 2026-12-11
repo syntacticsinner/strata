@@ -43,9 +43,9 @@ This index provides a centralized view of all audit findings, their status, and 
 ## Summary statistics
 
 **Total findings:** 20
-**Open:** 1
+**Open:** 0
 **In progress:** 2
-**Resolved:** 17
+**Resolved:** 18
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3
