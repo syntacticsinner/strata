@@ -124,9 +124,11 @@ fn usage() -> ! {
     );
     eprintln!("                           structured fact query over stored facts (2E); --cursor continues a --limit page");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
-    eprintln!("  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>]");
     eprintln!(
-        "                           invoke a plugin over the protocol-v1 JSON stdio protocol"
+        "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>]"
+    );
+    eprintln!(
+        "                           invoke a plugin over the protocol-v1 JSON stdio protocol; --db stores strata-facts/1 output with plugin provenance"
     );
     eprintln!();
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
@@ -4576,6 +4578,7 @@ fn main() -> ExitCode {
                     };
                     let mut input = serde_json::json!({});
                     let mut timeout = plugin::DEFAULT_TIMEOUT;
+                    let mut db_path: Option<String> = None;
                     while let Some(flag) = args.next() {
                         match flag.as_str() {
                             "--input" => {
@@ -4604,6 +4607,12 @@ fn main() -> ExitCode {
                                         );
                                     }
                                 }
+                            }
+                            "--db" => {
+                                let Some(p) = args.next() else {
+                                    usage();
+                                };
+                                db_path = Some(p);
                             }
                             "--timeout" => {
                                 let Some(secs) = args.next() else {
@@ -4648,6 +4657,45 @@ fn main() -> ExitCode {
                     let req = plugin::request_with_context(&command, &input, context);
                     match plugin::run_plugin(&manifest, Path::new(&dir), &req, timeout) {
                         Ok(output) => {
+                            if let Some(db) = &db_path {
+                                match FactStore::open(Path::new(db)) {
+                                    Ok(store) => {
+                                        let trust = serde_json::to_value(manifest.trust)
+                                            .ok()
+                                            .and_then(|v| v.as_str().map(str::to_string))
+                                            .unwrap_or_default();
+                                        match facts::import_plugin_facts(
+                                            &store,
+                                            &manifest.name,
+                                            &manifest.version,
+                                            &trust,
+                                            &output,
+                                        ) {
+                                            Ok(n) => {
+                                                eprintln!("stored {n} plugin fact(s) into {db}")
+                                            }
+                                            Err(e) => {
+                                                return cli_error(
+                                                    false,
+                                                    "store_error",
+                                                    ErrorClass::Internal,
+                                                    format!(
+                                                        "error storing plugin facts into {db}: {e}"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        return cli_error(
+                                            false,
+                                            "store_error",
+                                            ErrorClass::Internal,
+                                            format!("error opening fact store {db}: {e}"),
+                                        );
+                                    }
+                                }
+                            }
                             let env = ResultEnvelope::new(
                                 "plugin run",
                                 serde_json::json!({"dir": dir, "command": command}),
