@@ -131,7 +131,10 @@ fn usage() -> ! {
     eprintln!();
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
     eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
-    eprintln!("  --json output           is wrapped in a strata-result/1 envelope");
+    eprintln!(
+        "  --json output           is wrapped in a strata-result/1 envelope
+  --format json|text      output format; json is an alias for --json (text is default)"
+    );
     eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
     eprintln!("  summaries <lib.rs|main.rs> [--json]");
     eprintln!("                           compute interprocedural parameter/return constant summaries (2D/D4; Rust only)");
@@ -380,9 +383,44 @@ fn print_symbol(sym: &Symbol) {
     );
 }
 
+/// Rewrite `--format json|text` (and `--format=json|text`) into the
+/// `--json` flag or nothing, per the `--format` alias in
+/// `docs/decisions/structured-query-results.md`. `text` is the default
+/// and emits no flag. Invalid or missing values pass through untouched
+/// so the command parser rejects them via `usage()`.
+fn normalize_format_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--format" {
+            match it.next().as_deref() {
+                Some("json") => out.push("--json".to_string()),
+                Some("text") => {}
+                Some(v) => {
+                    out.push("--format".to_string());
+                    out.push(v.to_string());
+                }
+                None => out.push("--format".to_string()),
+            }
+        } else if let Some(v) = arg.strip_prefix("--format=") {
+            match v {
+                "json" => out.push("--json".to_string()),
+                "text" => {}
+                _ => out.push(arg),
+            }
+        } else {
+            out.push(arg);
+        }
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
-    match args.next().as_deref() {
+    let command = args.next();
+    let rest = normalize_format_args(args.collect());
+    let mut args = rest.into_iter();
+    match command.as_deref() {
         Some("scan") => {
             let Some(path) = args.next() else {
                 usage();
@@ -4901,5 +4939,41 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_format_args;
+
+    fn norm(args: &[&str]) -> Vec<String> {
+        normalize_format_args(args.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn format_json_becomes_json_flag() {
+        assert_eq!(norm(&["--format", "json"]), vec!["--json"]);
+        assert_eq!(norm(&["--format=json"]), vec!["--json"]);
+    }
+
+    #[test]
+    fn format_text_emits_nothing() {
+        assert_eq!(norm(&["--format", "text"]), Vec::<String>::new());
+        assert_eq!(norm(&["--format=text"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn format_preserves_positionals_and_other_flags() {
+        assert_eq!(
+            norm(&["src", "--format", "json", "--limit", "5"]),
+            vec!["src", "--json", "--limit", "5"]
+        );
+    }
+
+    #[test]
+    fn invalid_format_values_pass_through_for_usage_error() {
+        assert_eq!(norm(&["--format", "xml"]), vec!["--format", "xml"]);
+        assert_eq!(norm(&["--format"]), vec!["--format"]);
+        assert_eq!(norm(&["--format=xml"]), vec!["--format=xml"]);
     }
 }

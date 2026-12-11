@@ -1,6 +1,6 @@
 # Decision: Structured query/result envelope for CLI, plugins, LSP, and UI
 
-**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output and `strata-error/1` structured errors implemented for `--json` command failures (2026-12-11); `--format` alias, cursor pagination, and per-command payload normalization remain deferred (see Consequences).
+**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output, `strata-error/1` structured errors implemented for `--json` command failures, and the `--format json|text` alias implemented (2026-12-11); cursor pagination, snapshot revision/config fingerprint, and per-command payload normalization remain deferred (see Consequences).
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -98,6 +98,11 @@ envelope — they are file/payload formats, not command results.
 
 - Standardize on `--format json|text` (default `text`); existing `--json`
   flags become aliases during a deprecation window, then removed.
+  **Implemented 2026-12-11 (alias direction):** `normalize_format_args`
+  in `cli/src/main.rs` rewrites `--format json`/`--format=json` to `--json`
+  and drops `--format text`/`--format=text` before command dispatch, so
+  every `--json` command accepts the `--format` spelling; `--json`
+  remains supported (deprecation/removal deferred).
 - Text output remains a renderer over the same structured results —
   never a separate code path (M1/Q3).
 - Errors become structured objects: `{ "schema": "strata-error/1",
@@ -216,10 +221,10 @@ is advertised in `plugin::SUPPORTED_PAYLOADS` (realizing the catalog's
 `strata-query-result/1` row under the envelope's own schema name).
 Implemented 2026-12-11 (same day): `core::error::ErrorEnvelope`
 (`strata-error/1`) on stderr for `--json` command failures via the
-`cli_error` helper in `cli/src/main.rs`.
-Deferred per the table above: `--format` alias, cursor pagination,
-snapshot revision/config fingerprint, and per-command payload
-normalization.
+`cli_error` helper in `cli/src/main.rs`, and the `--format json|text`
+alias via `normalize_format_args`.
+Deferred per the table above: cursor pagination, snapshot
+revision/config fingerprint, and per-command payload normalization.
 
 ## Last updated
 

@@ -600,6 +600,8 @@ Implemented:
 - `strata-error/1` structured errors on stderr for `--json` command
   failures (`core::error::ErrorEnvelope`; schema/code/class/message/
   context — same decision)
+- `--format json|text` alias for `--json` on every structured command
+  (`normalize_format_args` in `cli/src/main.rs`; `--json` retained)
 - `PluginTrust` levels, `PluginContext`, `SUPPORTED_PAYLOADS` incl.
   `strata-result/1`
 
@@ -610,7 +612,6 @@ Missing:
   `strata-build-model/1`, deferred `strata-change-plan/1`)
 - plugin-fact provenance write path (contract defined in
   `plugin-payload-catalog.md`, no producer yet)
-- `--format` alias
 - cursor pagination / snapshot revision + config fingerprint
 - unified analysis command
 - watch/incremental mode
