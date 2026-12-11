@@ -111,4 +111,4 @@ Decision records are based on the technical blueprint and subsequent implementat
 
 ## Last updated
 
-2026-12-09
+2026-12-10

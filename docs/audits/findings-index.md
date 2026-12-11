@@ -17,12 +17,12 @@ This index provides a centralized view of all audit findings, their status, and 
 | F1 | Variant model exists, but conditional compilation is still parsed unconditionally outside Rust CFG-derived data-flow facts; build-configuration variants remain underived | core, frontends | Risk | High | Certain (as analyses deepen) | In progress | Extend variant derivation to remaining producers and build configuration |
 | F2 | Canonical semantic-model schema implemented; language-specific resolution remains in project layers by design | frontends, cli, core::concepts | Risk | High | Certain at language #4 | Resolved | Keep new consumers on `SemanticFile`; revisit if frontend-specific shapes leak back |
 | F3 | Language/tool version detection exists; capability facts and version-gated semantic checks remain unimplemented | core, frontends | Gap | Medium | Certain | In progress | Record versions as facts (done); add capability facts under the variant model |
-| DOC-001 | Outdated "Last updated" dates across most documentation (35+ files show 2026-12-06 despite changes through 2026-12-08) | docs/ | Observed gap | Medium | Certain | Open | Update dates to 2026-12-08; establish date update process |
-| DOC-002 | Inconsistent report formats between different agents/sessions (different templates used) | docs/reports/ | Improvement opportunity | Low | High | Open | Standardize on handoff template; update reports README |
-| DOC-003 | Inconsistent section capitalization in handoff reports (title case vs sentence case) | docs/reports/handoff-*.md | Improvement opportunity | Low | High | Open | Standardize on title case; update handoff template |
-| DOC-004 | Inconsistent person perspective in handoff reports (first-person vs second-person) | docs/reports/handoff-*.md | Improvement opportunity | Low | High | Open | Standardize on second-person; update handoff template |
-| DOC-005 | Inconsistent dash usage in tier notation (en-dash vs hyphen) | docs/ | Improvement opportunity | Low | High | Open | Standardize on en-dash for ranges |
-| DOC-006 | Inconsistent terminology for Phase 2 status ("expansion underway" vs "started") | docs/ | Improvement opportunity | Low | Medium | Open | Standardize on "Phase 2 started" or "in progress" |
+| DOC-001 | Outdated "Last updated" dates across most documentation (35+ files show 2026-12-06 despite changes through 2026-12-08) | docs/ | Observed gap | Medium | Certain | Resolved | 2026-12-11: stale dates refreshed to last-content-modified dates; `AGENTS.md` already requires date updates on doc edits |
+| DOC-002 | Inconsistent report formats between different agents/sessions (different templates used) | docs/reports/ | Improvement opportunity | Low | High | Resolved | 2026-12-11: `reports/README.md` + `handoff-template.md` codify the standard; reports are immutable historical records so pre-existing reports are left as-is |
+| DOC-003 | Inconsistent section capitalization in handoff reports (title case vs sentence case) | docs/reports/handoff-*.md | Improvement opportunity | Low | High | Resolved | 2026-12-11: template specifies title case; applies to new handoffs, historical reports unchanged per README immutability rule |
+| DOC-004 | Inconsistent person perspective in handoff reports (first-person vs second-person) | docs/reports/handoff-*.md | Improvement opportunity | Low | High | Resolved | 2026-12-11: template specifies second-person; same immutability caveat as DOC-003 |
+| DOC-005 | Inconsistent dash usage in tier notation (en-dash vs hyphen) | docs/ | Improvement opportunity | Low | High | Resolved | 2026-12-11: live docs already use en-dash for tier ranges; the only remaining hyphen occurrence is inside the audit report quoting the finding itself |
+| DOC-006 | Inconsistent terminology for Phase 2 status ("expansion underway" vs "started") | docs/ | Improvement opportunity | Low | Medium | Resolved | 2026-12-11: canonical docs use "Phase 2 started"; remaining "expansion underway" occurrences are dated historical snapshots (research/report artifacts) |
 | DOC-007 | Documentation alignment with codebase is good (accurate implementation status) | docs/ | Positive observation | N/A | Certain | N/A | Maintain accuracy as development continues |
 | DOC-008 | Decision records follow consistent format (professional structure) | docs/decisions/ | Positive observation | N/A | Certain | N/A | Continue using this format |
 | AUDIT-SELF-001 | `strata calls` panicked on `use super::*`/`crate::*`/`self::*` glob imports — `resolve_single` indexed empty `segments` | frontends/src/project.rs, frontends/src/callgraph.rs | Observed defect | High | Very high | Resolved | Fixed in working tree; add `use super::*` fixture coverage for `call_graph` |
@@ -37,9 +37,9 @@ This index provides a centralized view of all audit findings, their status, and 
 ## Summary statistics
 
 **Total findings:** 17
-**Open:** 6
-**In progress:** 4
-**Resolved:** 4
+**Open:** 0
+**In progress:** 2
+**Resolved:** 12
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3
@@ -118,8 +118,8 @@ Once audits are conducted, entries will look like:
 
 ## Evidence basis
 
-Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version/capability semantics are only partially implemented. Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification. Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps. Two noise classes are now resolved — intentional `_`/`self`/variant-pattern names and empty structural unreachable blocks — and Rust closure/async captures plus path-head uses are recorded; trait-method/type-position import uses and the non-Rust closure lowerings remain open.
+Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version/capability semantics are only partially implemented. Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification; all six actionable items (DOC-001–DOC-006) were resolved on 2026-12-11 — stale "Last updated" dates refreshed, and the handoff-template/report-README conventions confirmed as the standard for new reports (historical reports remain immutable per `reports/README.md`). Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps; all are resolved — Rust closure/async captures and import-use recording (path heads, type positions, trait-method heuristic) landed earlier, the remaining non-Rust closure lowerings (Python/JS/TS/C nested function-likes, C++ lambdas) emit capture uses as of 2026-12-11.
 
 ## Last updated
 
-2026-12-10
+2026-12-11

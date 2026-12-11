@@ -165,4 +165,4 @@ This glossary is based on the technical blueprint and standard terminology in th
 
 ## Last updated
 
-2026-12-06
+2026-12-08
