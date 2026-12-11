@@ -31,8 +31,11 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-SELF-004 | `_`-prefixed names, `self` receivers, and `None`/`Some` pattern bindings flagged as unused | core::dataflow, CFG lowerings | Observed gap | Medium | Certain | Resolved | Done: intentional `_`/`self` names exempted; Rust uppercase pattern identifiers treated as variant/constant patterns |
 | AUDIT-SELF-005 | `unreachable-blocks` false positives on `loop { ... return }` constructs — phantom join blocks | CFG lowerings, core parsers | Observed gap | Low | Certain | Resolved | Done: `unreachable_blocks` reports only non-empty unreachable blocks |
 | AUDIT-SELF-006 | Clean baseline: build/clippy/test green, zero parse diagnostics self-scan, call graphs build on all crate roots | workspace | Positive observation | N/A | Certain | N/A | Re-run after use-recording fixes |
+| AUDIT-BUILD-001 | `strip_jsonc`/`strip_trailing_commas` corrupt non-ASCII UTF-8 (per-byte `b as char` pushes) in tsconfig files | core/src/build/tsconfig.rs | Observed defect | Medium | Low | Open | Iterate chars/byte-slices verbatim; add non-ASCII regression test |
+| AUDIT-BUILD-002 | Extends-merged `include`/`exclude`/`files`/`references`/path-bearing `compilerOptions` keep base-relative strings without rebasing to the originating config's directory | core/src/build/tsconfig.rs | Observed gap | Low (latent) | Certain once consumed | Open | Record per-field provenance or rebase at merge; resolve before 2B canonical model consumes it |
+| AUDIT-CONCEPT-001 | `apply_overrides` records override evidence in `supporting` even for downgrading/rejecting verdicts | cli/src/concepts.rs | Observed gap | Low | Certain | Open | Route dispute notes to `relation_notes`/`counterevidence` for downgrades |
 
-*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md)*
+*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md)*
 
 ## Summary statistics
 
@@ -100,6 +103,7 @@ Findings should be prioritized by:
 | 2026-12-06-scaling-architecture-review.md | Architecture review | Lightweight | 2026-12-06 | 3 | Devin |
 | 2026-12-08-documentation-audit.md | Documentation consistency and alignment audit | Subsystem audit | 2026-12-08 | 8 | Devin |
 | 2026-12-09-self-analysis-audit.md | Self-analysis (dogfooding) audit | Repository baseline audit | 2026-12-09 | 6 | Devin |
+| 2026-12-11-session-batch-audit.md | Change-level audit of session batch (PRs #245, #246) | Change-level audit | 2026-12-11 | 3 | Devin |
 
 ## Example entry
 
@@ -118,7 +122,7 @@ Once audits are conducted, entries will look like:
 
 ## Evidence basis
 
-Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version-gated semantic checks are only partially implemented (the `core::capabilities` knowledge base landed 2026-12-11). Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification; all six actionable items (DOC-001–DOC-006) were resolved on 2026-12-11 — stale "Last updated" dates refreshed, and the handoff-template/report-README conventions confirmed as the standard for new reports (historical reports remain immutable per `reports/README.md`). Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps; all are resolved — Rust closure/async captures and import-use recording (path heads, type positions, trait-method heuristic) landed earlier, the remaining non-Rust closure lowerings (Python/JS/TS/C nested function-likes, C++ lambdas) emit capture uses as of 2026-12-11.
+Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 is resolved by the canonical semantic-model implementation; F1 and F3 remain in progress because variant derivation and version-gated semantic checks are only partially implemented (the `core::capabilities` knowledge base landed 2026-12-11). Eight findings were recorded by the 2026-12-08 documentation audit covering stylistic inconsistencies and alignment verification; all six actionable items (DOC-001–DOC-006) were resolved on 2026-12-11 — stale "Last updated" dates refreshed, and the handoff-template/report-README conventions confirmed as the standard for new reports (historical reports remain immutable per `reports/README.md`). Six findings were recorded by the 2026-12-09 self-analysis audit: one observed defect (`strata calls` panic on `use super::*` glob imports, fixed with regression test) and four analyzer-limitation gaps; all are resolved — Rust closure/async captures and import-use recording (path heads, type positions, trait-method heuristic) landed earlier, the remaining non-Rust closure lowerings (Python/JS/TS/C nested function-likes, C++ lambdas) emit capture uses as of 2026-12-11. Three findings were recorded by the 2026-12-11 session-batch change-level audit of PRs #245/#246 (tsconfig build model, `[concepts] disable`, override dispute surfacing, pass-registry consumers): one observed defect (non-ASCII UTF-8 corruption in the tsconfig JSONC stripper, AUDIT-BUILD-001) and two latent gaps (extends path rebasing, AUDIT-BUILD-002; override evidence category, AUDIT-CONCEPT-001) — all Open.
 
 ## Last updated
 
