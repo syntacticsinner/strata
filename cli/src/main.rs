@@ -1738,6 +1738,45 @@ fn main() -> ExitCode {
                                         );
                                     }
                                 }
+                                if capabilities_flag {
+                                    for v in &found {
+                                        let mut assumptions = vec![format!(
+                                            "declared in repository {}",
+                                            root.display()
+                                        )];
+                                        if let Some(c) = &cfg {
+                                            assumptions.push(c.provenance_assumption());
+                                        }
+                                        for f in capabilities::for_language(&v.name) {
+                                            let fact = Fact::LanguageCapability {
+                                                language: v.name.clone(),
+                                                feature: f.feature.to_string(),
+                                                since: f.since.to_string(),
+                                                availability: capabilities::evaluate(f, v)
+                                                    .as_str()
+                                                    .to_string(),
+                                                source_file: v.source.display().to_string(),
+                                                provenance: Provenance {
+                                                    source: v.source.display().to_string(),
+                                                    producer: "version-detection".to_string(),
+                                                    assumptions: assumptions.clone(),
+                                                    certainty: Certainty::Certain,
+                                                    ..Default::default()
+                                                },
+                                            };
+                                            if let Err(e) =
+                                                store.insert_with_variant(&fact, &variant)
+                                            {
+                                                return cli_error(
+                                                    json,
+                                                    "store_error",
+                                                    ErrorClass::Internal,
+                                                    format!("error storing fact: {e}"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 eprintln!("facts stored in {p}");
                             }
                             Err(e) => {

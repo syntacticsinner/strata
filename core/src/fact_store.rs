@@ -564,6 +564,24 @@ pub enum Fact {
         source_file: String,
         provenance: Provenance,
     },
+    /// A language-capability verdict: whether a version-gated feature
+    /// is available under a detected version declaration (audit F3,
+    /// `core::capabilities`). `availability` is `available`,
+    /// `unavailable`, or `unknown` — ranges and non-version
+    /// declarations never guess.
+    LanguageCapability {
+        /// Language name matching `versions` detection (`rust`, ...).
+        language: String,
+        /// KB feature id (kebab-case, e.g. `let-else`).
+        feature: String,
+        /// Minimum version providing the feature.
+        since: String,
+        /// `available` | `unavailable` | `unknown`.
+        availability: String,
+        /// File the version declaration was found in.
+        source_file: String,
+        provenance: Provenance,
+    },
     /// A concept classification result for one entity.
     ConceptClassification {
         /// Concept name (e.g., "data-transformer").
@@ -728,7 +746,11 @@ fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
     };
     let str_field = |key: &str| value[key].as_str().map(str::to_string);
     let name = match fact_type {
-        "symbol" | "build_target" | "language_version" | "dependency_version" => str_field("name"),
+        "symbol"
+        | "build_target"
+        | "language_version"
+        | "dependency_version"
+        | "language_capability" => str_field("name"),
         _ => None,
     };
     let concept = if matches!(fact_type, "concept_classification" | "concept_override") {
@@ -1515,6 +1537,26 @@ impl FactStore {
                     "name": name,
                     "version": version,
                     "ecosystem": ecosystem,
+                    "source_file": source_file
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::LanguageCapability {
+                language,
+                feature,
+                since,
+                availability,
+                source_file,
+                provenance,
+            } => (
+                "language_capability",
+                serde_json::json!({
+                    "name": format!("{language}/{feature}"),
+                    "language": language,
+                    "feature": feature,
+                    "since": since,
+                    "availability": availability,
                     "source_file": source_file
                 })
                 .to_string(),
@@ -3085,6 +3127,30 @@ impl FactStore {
                     provenance,
                 })
             }
+            "language_capability" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse language_capability fact: {}", e))?;
+                Ok(Fact::LanguageCapability {
+                    language: value["language"]
+                        .as_str()
+                        .ok_or("missing language")?
+                        .to_string(),
+                    feature: value["feature"]
+                        .as_str()
+                        .ok_or("missing feature")?
+                        .to_string(),
+                    since: value["since"].as_str().ok_or("missing since")?.to_string(),
+                    availability: value["availability"]
+                        .as_str()
+                        .ok_or("missing availability")?
+                        .to_string(),
+                    source_file: value["source_file"]
+                        .as_str()
+                        .ok_or("missing source_file")?
+                        .to_string(),
+                    provenance,
+                })
+            }
             "concept_classification" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse concept_classification fact: {}", e))?;
@@ -3956,6 +4022,65 @@ mod tests {
             }
             _ => panic!("expected language_version fact"),
         }
+    }
+
+    #[test]
+    fn inserts_and_queries_language_capability_facts() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Cargo.toml".to_string(),
+            producer: "version-detection".to_string(),
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::LanguageCapability {
+                language: "rust".to_string(),
+                feature: "let-else".to_string(),
+                since: "1.65".to_string(),
+                availability: "available".to_string(),
+                source_file: "Cargo.toml".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::LanguageCapability {
+                language: "rust".to_string(),
+                feature: "gen-blocks".to_string(),
+                since: "1.88".to_string(),
+                availability: "unknown".to_string(),
+                source_file: "Cargo.toml".to_string(),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("language_capability").unwrap();
+        assert_eq!(facts.len(), 2);
+        match &facts[0] {
+            Fact::LanguageCapability {
+                language,
+                feature,
+                since,
+                availability,
+                source_file,
+                provenance: p,
+            } => {
+                assert_eq!(language, "rust");
+                assert_eq!(feature, "let-else");
+                assert_eq!(since, "1.65");
+                assert_eq!(availability, "available");
+                assert_eq!(source_file, "Cargo.toml");
+                assert_eq!(p.producer, "version-detection");
+            }
+            _ => panic!("expected language_capability fact"),
+        }
+        // `name` index column carries "<language>/<feature>".
+        let named = store
+            .query_exported(&FactQuery {
+                name: Some("rust/gen-blocks".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(named.len(), 1);
     }
 
     #[test]
