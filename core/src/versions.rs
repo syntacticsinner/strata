@@ -23,6 +23,7 @@
 //! | `pom.xml` | `maven.compiler.release`/`source`/`target`, `java.version` properties |
 //! | `build.gradle(.kts)` | `java { toolchain.languageVersion }`, `sourceCompatibility`/`targetCompatibility` |
 //! | `compile_commands.json` | `-std=` language-standard flags |
+//! | `tsconfig.json` / `jsconfig.json` | effective `compilerOptions.target` (extends-merged; `lib` es* fallback) |
 //!
 //! C and C++ standard declarations are normalized to the standard's
 //! publication year (`c11`/`gnu11`/`CMAKE_C_STANDARD 11` → `"2011"`;
@@ -120,6 +121,7 @@ fn detect_file(path: &Path, out: &mut Vec<LanguageVersion>) {
         "pom.xml" => detect_maven(path, out),
         "build.gradle" | "build.gradle.kts" => detect_gradle(path, out),
         "compile_commands.json" => detect_compile_commands(path, out),
+        "tsconfig.json" | "jsconfig.json" => detect_tsconfig(path, out),
         _ => {}
     }
 }
@@ -383,6 +385,68 @@ fn detect_compile_commands(path: &Path, out: &mut Vec<LanguageVersion>) {
     }
 }
 
+/// `tsconfig.json`/`jsconfig.json`: the effective ECMAScript target —
+/// `compilerOptions.target` after `extends` merging, falling back to
+/// the highest numeric `lib` `es*` entry when `target` is unset.
+/// Recorded as a `javascript` language declaration; `esnext` and
+/// non-numeric spellings pass through verbatim (they evaluate to
+/// `Unknown` in the capability KB).
+fn detect_tsconfig(path: &Path, out: &mut Vec<LanguageVersion>) {
+    let Ok(cfg) = crate::build::tsconfig::parse_tsconfig(path) else {
+        return;
+    };
+    let version = cfg
+        .compiler_options
+        .target
+        .as_deref()
+        .and_then(normalize_ecma_target)
+        .or_else(|| {
+            cfg.compiler_options
+                .lib
+                .iter()
+                .filter_map(|l| ecma_lib_year(l))
+                .max()
+                .map(|y| y.to_string())
+        });
+    if let Some(v) = version {
+        push(out, "javascript", v, VersionKind::Language, path);
+    }
+}
+
+/// Normalize a `compilerOptions.target` spelling (`"ES2020"`,
+/// `"es5"`, `"esnext"`) to a comparable version string. `es3`/`es5`
+/// map to `"3"`/`"5"`; `esYYYY` maps to the year; anything else
+/// (`esnext`, dialects) passes through lowercase verbatim.
+fn normalize_ecma_target(target: &str) -> Option<String> {
+    let t = target.trim().to_ascii_lowercase();
+    let digits = t.strip_prefix("es")?;
+    if digits.chars().all(|c| c.is_ascii_digit()) && !digits.is_empty() {
+        // "es5" -> "5", "es2020" -> "2020"; "es3" -> "3".
+        return Some(digits.trim_start_matches('0').to_string());
+    }
+    // "esnext" and friends: keep verbatim so the record stays
+    // faithful; capability evaluation reports Unknown.
+    Some(t)
+}
+
+/// Extract the ECMAScript year from a `lib` entry (`"es2020"`,
+/// `"lib.es2015.d.ts"`); `es3`/`es5` map to 3/5. Non-es entries
+/// (`dom`, `webworker`, ...) return `None`.
+fn ecma_lib_year(lib: &str) -> Option<u32> {
+    let mut s = lib.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("lib.") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_suffix(".d.ts") {
+        s = rest.to_string();
+    }
+    let digits = s.strip_prefix("es")?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
 /// Map a `-std=` flag value (`c11`, `gnu++17`, `c++latest`,
 /// `iso9899:2011`) to the standard's publication year. Returns `None`
 /// for dialects/editions without a fixed year (`latest`, `gnu89`
@@ -581,6 +645,45 @@ mod tests {
         assert!(versions.iter().any(|v| v.name == "cpp"
             && v.version == "2020"
             && v.source.ends_with("CMakeLists.txt")));
+    }
+
+    #[test]
+    fn detects_tsconfig_ecmascript_target() {
+        let root = fixture_dir("tsconfig");
+        fs::write(
+            root.join("tsconfig.base.json"),
+            r#"{"compilerOptions": {"target": "ES2019", "lib": ["es2019"]}}"#,
+        )
+        .unwrap();
+        // Child overrides target; lib-only sibling falls back to lib.
+        fs::write(
+            root.join("tsconfig.json"),
+            "// comment\n{\"extends\": \"./tsconfig.base.json\",\"compilerOptions\": {\"target\": \"ES2022\"}}",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(
+            root.join("pkg").join("jsconfig.json"),
+            r#"{"compilerOptions": {"lib": ["dom", "es2021"]}}"#,
+        )
+        .unwrap();
+        let versions = detect_versions(&root).unwrap();
+        let js: Vec<&str> = versions
+            .iter()
+            .filter(|v| v.name == "javascript")
+            .map(|v| v.version.as_str())
+            .collect();
+        assert_eq!(js, ["2021", "2022"]);
+        assert!(versions.iter().all(|v| v.kind == VersionKind::Language));
+        // normalize helpers
+        assert_eq!(normalize_ecma_target("ES5").as_deref(), Some("5"));
+        assert_eq!(normalize_ecma_target("es2015").as_deref(), Some("2015"));
+        assert_eq!(normalize_ecma_target("ESNext").as_deref(), Some("esnext"));
+        assert_eq!(normalize_ecma_target("amd").as_deref(), None);
+        assert_eq!(ecma_lib_year("es2020"), Some(2020));
+        assert_eq!(ecma_lib_year("lib.es2015.d.ts"), Some(2015));
+        assert_eq!(ecma_lib_year("dom"), None);
+        assert_eq!(ecma_lib_year("esnext"), None);
     }
 
     #[test]

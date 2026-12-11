@@ -1,0 +1,8 @@
+{
+  // jsconfig.json: same shape as tsconfig, JavaScript projects.
+  "compilerOptions": {
+    "checkJs": true,
+    "lib": ["dom", "es2021",],
+  },
+  "include": ["src/**/*"],
+}

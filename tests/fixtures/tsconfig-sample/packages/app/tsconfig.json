@@ -1,0 +1,17 @@
+{
+  /* Extends the shared base; JSONC comments and trailing commas
+     are part of the tsconfig format. */
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2022", // override the base target
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@app/*": ["src/*"],
+    },
+    "outDir": "dist",
+    "composite": true,
+  },
+  "include": ["src/**/*"],
+  "references": [{ "path": "../lib" }],
+}
