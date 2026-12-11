@@ -177,6 +177,19 @@ fn collect_canonical_build_entities(
     root: &Path,
     snap: &mut SemanticSnapshot,
 ) {
+    // Manifest aliases sharing a `<kind>:<root>` project id
+    // (Makefile/makefile/GNUmakefile, build.gradle(.kts),
+    // CMakePresets/CMakeUserPresets) merge into one canonical
+    // project so synthesized record ids can't collide
+    // (AUDIT-BUILD-006).
+    let mut merged: Vec<BuildProject> = Vec::new();
+    for p in projects {
+        match merged.iter_mut().find(|q| q.id == p.id) {
+            Some(q) => q.merge(p.clone()),
+            None => merged.push(p.clone()),
+        }
+    }
+    let projects = &merged[..];
     let base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     // Stable per-project key independent of checkout location.
     let keys: Vec<String> = projects

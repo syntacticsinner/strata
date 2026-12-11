@@ -95,16 +95,41 @@ impl BuildFactCounts {
     }
 }
 
+/// Group `entries` by canonical project id, merging aliases via
+/// [`BuildProject::merge`] — manifest filename variants that share a
+/// kind and directory (`Makefile`/`makefile`/`GNUmakefile`,
+/// `build.gradle`/`build.gradle.kts`,
+/// `CMakePresets.json`/`CMakeUserPresets.json`) lower to identical
+/// `<kind>:<root>` ids and would otherwise duplicate every fact
+/// family and collide on canonical target ids (AUDIT-BUILD-006).
+/// Returns `(manifests, project)` pairs in first-seen order.
+fn merge_alias_entries(
+    entries: &[(std::path::PathBuf, BuildProject)],
+) -> Vec<(Vec<std::path::PathBuf>, BuildProject)> {
+    let mut out: Vec<(Vec<std::path::PathBuf>, BuildProject)> = Vec::new();
+    for (m, p) in entries {
+        match out.iter_mut().find(|(_, q)| q.id == p.id) {
+            Some((ms, q)) => {
+                ms.push(m.clone());
+                q.merge(p.clone());
+            }
+            None => out.push((vec![m.clone()], p.clone())),
+        }
+    }
+    out
+}
+
 /// Persist the canonical [`BuildProject`] fragments of `entries` as
 /// facts (roadmap 2B fact-family persistence): one `build_project`
 /// summary fact per manifest plus `build_unit`/`build_target`/
 /// `build_edge`/`package_dependency`/`build_command`/`variant_source`
 /// facts per lowered element, all under the
-/// `build-model` producer. The scoped delete covers every `build-model`
-/// fact family — including `diagnostic` facts, which are stored here
-/// too so one replace-on-rerun pass keeps the families consistent
-/// (do not call [`store_diagnostics`] separately for the same scope).
-/// Returns per-family counts.
+/// `build-model` producer. Entries sharing a canonical project id are
+/// merged first (see [`merge_alias_entries`]). The scoped delete covers
+/// every `build-model` fact family — including `diagnostic` facts,
+/// which are stored here too so one replace-on-rerun pass keeps the
+/// families consistent (do not call [`store_diagnostics`] separately
+/// for the same scope). Returns per-family counts.
 pub fn store_projects(
     store: &FactStore,
     root: &Path,
@@ -118,8 +143,21 @@ pub fn store_projects(
         .delete_for_source(DIAGNOSTICS_PRODUCER, &scope_str)
         .map_err(io::Error::other)?;
     let mut counts = BuildFactCounts::default();
-    for (manifest, p) in entries {
+    let merged = merge_alias_entries(entries);
+    for (manifests, p) in &merged {
+        let manifest = &manifests[0];
         let mut assumptions = vec![format!("lowered from build project {}", p.id)];
+        if manifests.len() > 1 {
+            assumptions.push(format!(
+                "merged {} manifests: {}",
+                manifests.len(),
+                manifests
+                    .iter()
+                    .map(|m| relativize(&scope, &m.display().to_string()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if let Some(c) = cfg {
             assumptions.push(c.provenance_assumption());
         }
@@ -233,7 +271,7 @@ pub fn store_projects(
             counts.variant_sources += 1;
         }
     }
-    for (_, p) in entries {
+    for (_, p) in &merged {
         for d in &p.diagnostics {
             let mut diagnostic = d.clone();
             diagnostic.file = relativize(&scope, &d.file);
@@ -435,6 +473,40 @@ mod tests {
 
     fn proj_edge_count(entries: &[(std::path::PathBuf, BuildProject)]) -> usize {
         entries.iter().map(|(_, p)| p.edges.len()).sum()
+    }
+
+    #[test]
+    fn store_projects_merges_manifest_aliases() {
+        // AUDIT-BUILD-006: `Makefile` + `makefile` in one directory
+        // lower to the same `<kind>:<root>` project id; store_projects
+        // merges them so fact families don't duplicate.
+        let dir = std::env::temp_dir().join(format!("strata-buildalias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mk1 = dir.join("Makefile");
+        let mk2 = dir.join("makefile");
+        fs::write(&mk1, "all:\n\t@echo hi\n").unwrap();
+        fs::write(&mk2, "all:\n\t@echo hi\nother:\n\t@echo yo\n").unwrap();
+        let files = ["Makefile", "makefile"].map(|n| FileEntry {
+            language: strata_core::scan::Language::Unknown,
+            path: n.to_string(),
+            absolute_path: dir.join(n),
+            size_bytes: 0,
+            generated: false,
+        });
+        let entries = discover_entries(&files);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].1.id, entries[1].1.id);
+        let store = FactStore::open(Path::new(":memory:")).unwrap();
+        let counts = store_projects(&store, &dir, &entries, &Variant::agnostic(), None).unwrap();
+        assert_eq!(counts.projects, 1);
+        assert_eq!(store.query_by_type("build_project").unwrap().len(), 1);
+        // Merged targets include entries from both manifests.
+        let targets = store.query_by_type("build_target").unwrap();
+        assert!(targets
+            .iter()
+            .any(|f| matches!(f, Fact::CanonicalTarget { target, .. } if target.name == "other")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
