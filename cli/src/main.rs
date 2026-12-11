@@ -12,7 +12,7 @@ use strata_core::error::{ErrorClass, ErrorEnvelope};
 use strata_core::fact_store::{Certainty, Fact, FactQuery, FactStore, Provenance};
 use strata_core::result::{PageInfo, ResultEnvelope, ResultStatus, SnapshotInfo};
 use strata_core::variant::Variant;
-use strata_core::{build, config, deps, plugin, scan, versions};
+use strata_core::{build, capabilities, config, deps, plugin, scan, versions};
 use strata_frontends::c::CFile;
 use strata_frontends::cpp::CppFile;
 use strata_frontends::go::GoFile;
@@ -47,7 +47,7 @@ fn usage() -> ! {
     eprintln!("                           parse a compile_commands.json database and print the build model");
     eprintln!("  cmake-presets <CMakePresets.json|dir> [--json]");
     eprintln!("                           parse CMakePresets.json / CMakeUserPresets.json and print the preset model");
-    eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json]");
+    eprintln!("  versions <dir> [--db <path>] [--variant JSON] [--json] [--capabilities]");
     eprintln!("                           detect declared language/toolchain versions");
     eprintln!("  deps <dir> [--db <path>] [--variant JSON] [--json]");
     eprintln!(
@@ -140,6 +140,23 @@ fn variant_arg_error(json: bool) -> ExitCode {
         "usage",
         ErrorClass::Usage,
         "error: --variant expects canonical variant JSON, e.g. '{\"platform\":\"linux\"}'",
+    )
+}
+
+/// Capability evaluations for one detected language version —
+/// emitted under `strata versions --capabilities --json`.
+fn capabilities_json(v: &versions::LanguageVersion) -> serde_json::Value {
+    serde_json::Value::Array(
+        capabilities::for_language(&v.name)
+            .map(|f| {
+                serde_json::json!({
+                    "feature": f.feature,
+                    "since": f.since,
+                    "availability": capabilities::evaluate(f, v).as_str(),
+                    "note": f.note,
+                })
+            })
+            .collect(),
     )
 }
 
@@ -1602,6 +1619,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut json = false;
+            let mut capabilities_flag = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -1610,6 +1628,7 @@ fn main() -> ExitCode {
                         None => usage(),
                     },
                     "--json" => json = true,
+                    "--capabilities" => capabilities_flag = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
                         Err(()) => return variant_arg_error(json),
@@ -1627,12 +1646,16 @@ fn main() -> ExitCode {
                         let doc: Vec<_> = found
                             .iter()
                             .map(|v| {
-                                serde_json::json!({
+                                let mut entry = serde_json::json!({
                                     "name": v.name,
                                     "version": v.version,
                                     "kind": v.kind.name(),
                                     "source": v.source,
-                                })
+                                });
+                                if capabilities_flag {
+                                    entry["capabilities"] = capabilities_json(v);
+                                }
+                                entry
                             })
                             .collect();
                         let env = ResultEnvelope::new(
@@ -1652,6 +1675,15 @@ fn main() -> ExitCode {
                                 v.kind.name(),
                                 v.source.display()
                             );
+                            if capabilities_flag {
+                                for f in capabilities::for_language(&v.name) {
+                                    let avail = capabilities::evaluate(f, v).as_str();
+                                    println!(
+                                        "      {:<28} since {:<8} {:<12} {}",
+                                        f.feature, f.since, avail, f.note
+                                    );
+                                }
+                            }
                         }
                     }
                     if let Some(p) = &db_path {

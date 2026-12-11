@@ -6,6 +6,7 @@
 
 pub mod build;
 pub mod cache;
+pub mod capabilities;
 pub mod cfgexpr;
 pub mod concept_file;
 pub mod concept_suite;
