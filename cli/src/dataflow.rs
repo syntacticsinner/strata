@@ -83,6 +83,22 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
     } = opts;
     let path = Path::new(&path);
     let cfg = discover_config(path);
+    // Pass names are validated against `core::dataflow::ANALYSES` —
+    // the same list `core::passes::PASSES` registers as `dataflow.*`
+    // (2D/D1) — so an unknown name cannot silently fall through to
+    // the default dispatch arm.
+    if !strata_core::dataflow::ANALYSES.contains(&analysis.as_str()) {
+        return cli_error(
+            json,
+            "unknown_analysis",
+            ErrorClass::Usage,
+            format!(
+                "unknown data-flow analysis '{analysis}'; expected one of: {}",
+                strata_core::dataflow::ANALYSES.join("|")
+            ),
+        );
+    }
+    let pass_meta = strata_core::passes::pass(&format!("dataflow.{analysis}"));
     let engine = format!("dataflow.{analysis}");
     if engine_disabled(&cfg, &engine) {
         return ExitCode::SUCCESS;
@@ -1253,6 +1269,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         let doc = serde_json::json!({
             "file": path.display().to_string(),
             "analysis": analysis,
+            "pass": pass_meta,
             "total": json_total,
             "functions": json_functions,
             "diagnostics": parse_diags,

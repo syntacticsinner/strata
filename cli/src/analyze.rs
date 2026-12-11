@@ -94,22 +94,11 @@ pub fn limitations(with_dataflow: bool, with_callgraph: bool) -> Vec<&'static st
 }
 
 /// Data-flow analyses `--with-dataflow` runs per file — the full set
-/// `strata dataflow --analysis` accepts.
-const DATAFLOW_ANALYSES: &[&str] = &[
-    "reaching-definitions",
-    "liveness",
-    "dead-stores",
-    "use-def-chains",
-    "available-variables",
-    "available-definitions",
-    "available-expressions",
-    "constant-propagation",
-    "unused-variables",
-    "unreachable-blocks",
-    "branch-pruning",
-    "interval-analysis",
-    "taint-analysis",
-];
+/// `strata dataflow --analysis` accepts (`core::dataflow::ANALYSES`,
+/// mirrored by the `dataflow.*` entries in `core::passes::PASSES`).
+fn dataflow_analyses() -> &'static [&'static str] {
+    strata_core::dataflow::ANALYSES
+}
 
 /// File extensions `strata dataflow` supports.
 const DATAFLOW_EXTENSIONS: &[&str] = &[
@@ -263,7 +252,7 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
     };
     // Honor per-analysis `dataflow.<name>` engine gates, matching
     // `strata dataflow --analysis <name>`.
-    let analyses: Vec<&str> = DATAFLOW_ANALYSES
+    let analyses: Vec<&str> = dataflow_analyses()
         .iter()
         .copied()
         .filter(|a| {
