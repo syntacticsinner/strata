@@ -33,7 +33,7 @@ serde-tolerant changes stay within a version.
 | `strata-entities/1` | implemented | entity profiles + classifications (`strata concepts --export`) |
 | `strata-facts/1` | advertised | fact-store rows (export format) |
 | `strata-semantic-file/1` | advertised | one `SemanticFile` (schema_version 2) |
-| `strata-query-result/1` | proposed | structured query envelope (see query-contract decision) |
+| `strata-result/1` | implemented | `strata-result/1` envelope (`core::result::ResultEnvelope`) — the catalog's `strata-query-result/1` row realized under the envelope's own schema name; wraps every CLI `--json` payload and is advertised in `SUPPORTED_PAYLOADS` |
 | `strata-diagnostics/1` | proposed | `Diagnostic` list + coverage summary |
 | `strata-build-model/1` | proposed | canonical `BuildProject` fragment (per `canonical-build-model.md`) |
 | `strata-change-plan/1` | deferred | evidence-typed change plans (LT direction; needs trust tier first) |
@@ -174,4 +174,4 @@ today; nothing here is implemented beyond what is marked.
 
 ## Last updated
 
-2026-12-09
+2026-12-11

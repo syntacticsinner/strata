@@ -14,6 +14,7 @@ use strata_core::dataflow::{
     taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactQuery, FactStore, Provenance};
+use strata_core::result::{PageInfo, ResultEnvelope, ResultStatus, SnapshotInfo};
 use strata_core::variant::Variant;
 use strata_core::{build, config, deps, plugin, scan, versions};
 use strata_frontends::c::cfg::{
@@ -125,6 +126,7 @@ fn usage() -> ! {
     eprintln!();
     eprintln!("  --variant JSON         tag stored facts with a canonical variant");
     eprintln!("                           (e.g. '{{\"platform\":\"linux\"}}')");
+    eprintln!("  --json output           is wrapped in a strata-result/1 envelope");
     eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
     eprintln!("  summaries <lib.rs|main.rs> [--json]");
     eprintln!("                           compute interprocedural parameter/return constant summaries (2D/D4; Rust only)");
@@ -145,19 +147,25 @@ fn variant_arg_error() -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Print a parsed build model as pretty JSON (`--json` on the
-/// build-model commands).
-fn print_model_json<T: serde::Serialize>(model: &T) -> ExitCode {
-    match serde_json::to_string_pretty(model) {
-        Ok(s) => {
-            println!("{s}");
-            ExitCode::SUCCESS
-        }
+/// Print a parsed build model wrapped in a `strata-result/1` envelope
+/// (`--json` on the build-model commands).
+fn print_model_json<T: serde::Serialize>(
+    command: &str,
+    request: serde_json::Value,
+    root: &str,
+    model: &T,
+) -> ExitCode {
+    let payload = match serde_json::to_value(model) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("error serializing model: {e}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
-    }
+    };
+    let env =
+        ResultEnvelope::new(command, request, payload).snapshot(SnapshotInfo::for_path(root, None));
+    println!("{}", env.to_json_string_pretty());
+    ExitCode::SUCCESS
 }
 
 /// Variant from the nearest `strata.toml` `[analysis] default_variant`,
@@ -296,18 +304,21 @@ fn main() -> ExitCode {
                         eprintln!("warning: {w}");
                     }
                     if json {
+                        let partial = !repo.warnings.is_empty();
                         let doc = serde_json::json!({
                             "root": repo.root,
                             "files": repo.files,
                             "warnings": repo.warnings,
                         });
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing scan: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env =
+                            ResultEnvelope::new("scan", serde_json::json!({"path": path}), doc)
+                                .snapshot(SnapshotInfo::for_path(&path, None))
+                                .status(if partial {
+                                    ResultStatus::Partial
+                                } else {
+                                    ResultStatus::Ok
+                                });
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("scanned {}", repo.root.display());
                         println!("{} files", repo.files.len());
@@ -343,13 +354,13 @@ fn main() -> ExitCode {
             match config::ProjectConfig::discover(Path::new(&path)) {
                 Ok(Some(c)) => {
                     if json {
-                        match serde_json::to_string_pretty(&c) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing config: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "config",
+                            serde_json::json!({"path": path}),
+                            serde_json::to_value(&c).unwrap_or_default(),
+                        )
+                        .snapshot(SnapshotInfo::for_path(&path, None));
+                        println!("{}", env.to_json_string_pretty());
                         return ExitCode::SUCCESS;
                     }
                     println!("config {}", c.path.display());
@@ -425,7 +436,12 @@ fn main() -> ExitCode {
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "build",
+                            serde_json::json!({"makefile": path, "overrides": overrides}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("makefile {}", model.makefile.display());
                     println!(
@@ -489,7 +505,12 @@ fn main() -> ExitCode {
             match cargo::parse_cargo_toml(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "cargo",
+                            serde_json::json!({"manifest": path}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("manifest {}", model.manifest.display());
                     match (&model.package_name, &model.package_version) {
@@ -653,7 +674,12 @@ fn main() -> ExitCode {
             match cmake::parse_cmake_with_platform(Path::new(&path), platform.as_deref()) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "cmake",
+                            serde_json::json!({"manifest": path, "platform": platform}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("manifest {}", model.manifest.display());
                     if let Some(v) = &model.min_version {
@@ -737,7 +763,12 @@ fn main() -> ExitCode {
             match meson::parse_meson(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "meson",
+                            serde_json::json!({"manifest": path}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("manifest {}", model.manifest.display());
                     if let Some(p) = &model.project_name {
@@ -864,7 +895,12 @@ fn main() -> ExitCode {
             match maven::parse_maven_pom(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "maven",
+                            serde_json::json!({"manifest": path}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("manifest {}", model.manifest.display());
                     let coords = [
@@ -1019,7 +1055,12 @@ fn main() -> ExitCode {
             match gradle::parse_gradle(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "gradle",
+                            serde_json::json!({"manifest": path}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("manifest {}", model.manifest.display());
                     if model.kotlin_dsl {
@@ -1138,7 +1179,16 @@ fn main() -> ExitCode {
             match package_json::parse_package_json(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "package",
+                            serde_json::json!({
+                                "manifest": path,
+                                "node": node_version,
+                                "run": run_script,
+                            }),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("manifest {}", model.manifest.display());
                     match (&model.name, &model.version) {
@@ -1306,7 +1356,13 @@ fn main() -> ExitCode {
             match compile_commands::parse_compile_commands(&db_path) {
                 Ok(db) => {
                     if json {
-                        return print_model_json(&db);
+                        let root = db.database.display().to_string();
+                        return print_model_json(
+                            "compile-commands",
+                            serde_json::json!({"path": path, "database": root}),
+                            &root,
+                            &db,
+                        );
                     }
                     println!("database {}", db.database.display());
                     println!(
@@ -1361,7 +1417,13 @@ fn main() -> ExitCode {
             match cmake_presets::parse_cmake_presets(&presets_path) {
                 Ok(presets) => {
                     if json {
-                        return print_model_json(&presets);
+                        let root = presets.file.display().to_string();
+                        return print_model_json(
+                            "cmake-presets",
+                            serde_json::json!({"path": path, "file": root}),
+                            &root,
+                            &presets,
+                        );
                     }
                     println!("presets {}", presets.file.display());
                     if let Some(v) = presets.version {
@@ -1464,13 +1526,13 @@ fn main() -> ExitCode {
                                 })
                             })
                             .collect();
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing versions: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "versions",
+                            serde_json::json!({"path": path, "db": db_path, "variant": variant.to_canonical_string()}),
+                            serde_json::Value::Array(doc),
+                        )
+                        .snapshot(SnapshotInfo::for_path(&path, Some(&variant)));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("{} version declarations", found.len());
                         for v in &found {
@@ -1582,13 +1644,13 @@ fn main() -> ExitCode {
                                 })
                             })
                             .collect();
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing dependencies: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "deps",
+                            serde_json::json!({"path": path, "db": db_path, "variant": variant.to_canonical_string()}),
+                            serde_json::Value::Array(doc),
+                        )
+                        .snapshot(SnapshotInfo::for_path(&path, Some(&variant)));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("{} dependency versions", found.len());
                         for d in &found {
@@ -1674,7 +1736,12 @@ fn main() -> ExitCode {
             match build::parse_makefile(Path::new(&path)) {
                 Ok(model) => {
                     if json {
-                        return print_model_json(&model);
+                        return print_model_json(
+                            "generated",
+                            serde_json::json!({"makefile": path}),
+                            &path,
+                            &model,
+                        );
                     }
                     println!("makefile {}", model.makefile.display());
                     println!("{} generated artifacts", model.generated_artifacts.len());
@@ -1756,13 +1823,18 @@ fn main() -> ExitCode {
                             "has_error": has_error,
                             "symbols": symbols,
                         });
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing symbols: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "symbols",
+                            serde_json::json!({"file": path.display().to_string()}),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(&path.display().to_string(), None))
+                        .status(if has_error {
+                            ResultStatus::Partial
+                        } else {
+                            ResultStatus::Ok
+                        });
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         for sym in symbols {
                             print_symbol(&sym);
@@ -2881,13 +2953,26 @@ fn main() -> ExitCode {
                     "functions": json_functions,
                     "diagnostics": parse_diags,
                 });
-                match serde_json::to_string_pretty(&doc) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("error serializing dataflow results: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                let env = ResultEnvelope::new(
+                    "dataflow",
+                    serde_json::json!({
+                        "file": path.display().to_string(),
+                        "analysis": analysis,
+                        "variant": variant.to_canonical_string(),
+                    }),
+                    doc,
+                )
+                .snapshot(SnapshotInfo::for_path(
+                    &path.display().to_string(),
+                    Some(&variant),
+                ))
+                .limitations(provenance.assumptions.iter().cloned())
+                .status(if parse_diags.is_empty() {
+                    ResultStatus::Ok
+                } else {
+                    ResultStatus::Partial
+                });
+                println!("{}", env.to_json_string_pretty());
             } else if store.is_some() {
                 println!("facts stored in {}", db_path.unwrap());
             }
@@ -2998,13 +3083,20 @@ fn main() -> ExitCode {
                     "callers_of": callers_of,
                     "graph": graph,
                 });
-                match serde_json::to_string_pretty(&doc) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("error serializing call graph: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                let env = ResultEnvelope::new(
+                    "calls",
+                    serde_json::json!({
+                        "root": path.display().to_string(),
+                        "callers_of": callers_of,
+                        "variant": variant.to_canonical_string(),
+                    }),
+                    doc,
+                )
+                .snapshot(SnapshotInfo::for_path(
+                    &path.display().to_string(),
+                    Some(&variant),
+                ));
+                println!("{}", env.to_json_string_pretty());
             } else {
                 calls::print_call_graph(path, &graph, callers_of.as_deref());
             }
@@ -3075,13 +3167,17 @@ fn main() -> ExitCode {
                     "direction": if callers { "callers" } else { "callees" },
                     "edges": values,
                 });
-                match serde_json::to_string_pretty(&doc) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("error serializing call edges: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                let env = ResultEnvelope::new(
+                    cmd,
+                    serde_json::json!({
+                        "db": db,
+                        "entity": entity,
+                        "direction": if callers { "callers" } else { "callees" },
+                    }),
+                    doc,
+                )
+                .snapshot(SnapshotInfo::for_path(&db, None));
+                println!("{}", env.to_json_string_pretty());
             } else {
                 calls::print_stored_call_edges(&entity, &edges, callers);
             }
@@ -3124,17 +3220,27 @@ fn main() -> ExitCode {
                             .iter()
                             .map(|h| serde_json::json!({"entity": h.entity, "depth": h.depth}))
                             .collect();
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
+                        let doc = serde_json::json!({
+                            "db": db,
+                            "entity": entity,
+                            "direction": if callers { "callers" } else { "callees" },
+                            "max_depth": depth,
+                            "results": values,
+                        });
+                        let env = ResultEnvelope::new(
+                            "reach",
+                            serde_json::json!({
                                 "db": db,
                                 "entity": entity,
                                 "direction": if callers { "callers" } else { "callees" },
                                 "max_depth": depth,
-                                "results": values,
-                            }))
-                            .unwrap_or_default()
-                        );
+                                "limit": limit,
+                            }),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(&db, None))
+                        .page(PageInfo::bounded(Some(limit), hits.len()));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         println!(
                             "{} {} of {entity} (depth <= {depth})",
@@ -3212,16 +3318,26 @@ fn main() -> ExitCode {
             match store.insert(&fact) {
                 Ok(_) => {
                     if json {
-                        println!(
-                            "{}",
+                        let doc = serde_json::json!({
+                            "db": db,
+                            "concept": concept,
+                            "entity": entity,
+                            "verdict": verdict,
+                            "note": note,
+                        });
+                        let env = ResultEnvelope::new(
+                            "confirm",
                             serde_json::json!({
                                 "db": db,
                                 "concept": concept,
                                 "entity": entity,
                                 "verdict": verdict,
                                 "note": note,
-                            })
-                        );
+                            }),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(&db, None));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("override recorded in {db}");
                     }
@@ -3272,7 +3388,11 @@ fn main() -> ExitCode {
                                 _ => None,
                             })
                             .collect();
-                        println!("{}", serde_json::json!({"db": db, "overrides": overrides}));
+                        let doc = serde_json::json!({"db": db, "overrides": overrides});
+                        let env =
+                            ResultEnvelope::new("overrides", serde_json::json!({"db": db}), doc)
+                                .snapshot(SnapshotInfo::for_path(&db, None));
+                        println!("{}", env.to_json_string_pretty());
                         return ExitCode::SUCCESS;
                     }
                     println!("{} concept overrides", facts.len());
@@ -3366,13 +3486,20 @@ fn main() -> ExitCode {
                             "imports": summary.imports,
                             "calls": summary.calls,
                         });
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing summary: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "entities",
+                            serde_json::json!({
+                                "root": path.display().to_string(),
+                                "db": db_path,
+                                "variant": variant.to_canonical_string(),
+                            }),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(
+                            &path.display().to_string(),
+                            Some(&variant),
+                        ));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("{} files", summary.files);
                         println!(
@@ -3489,13 +3616,18 @@ fn main() -> ExitCode {
             }
             if json {
                 match concepts::export_entities(Path::new(&path), &definitions) {
-                    Ok(doc) => match serde_json::to_string_pretty(&doc) {
-                        Ok(s) => println!("{s}"),
-                        Err(e) => {
-                            eprintln!("error serializing entities: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    },
+                    Ok(doc) => {
+                        let env = ResultEnvelope::new(
+                            "concepts",
+                            serde_json::json!({
+                                "path": path,
+                                "variant": variant.to_canonical_string(),
+                            }),
+                            serde_json::to_value(&doc).unwrap_or_default(),
+                        )
+                        .snapshot(SnapshotInfo::for_path(&path, Some(&variant)));
+                        println!("{}", env.to_json_string_pretty());
+                    }
                     Err(e) => {
                         eprintln!("error exporting entities for {path}: {e}");
                         return ExitCode::FAILURE;
@@ -3572,13 +3704,19 @@ fn main() -> ExitCode {
                             })
                             .collect();
                         let doc = serde_json::json!({ "results": values });
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing query results: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "query",
+                            serde_json::json!({
+                                "path": path,
+                                "concept": filter.concept,
+                                "verdict": filter.verdict,
+                                "kind": filter.entity_kind,
+                                "show_source": show_source,
+                            }),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(&path, None));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         concepts::print_query_results(&results, show_source);
                     }
@@ -3623,13 +3761,13 @@ fn main() -> ExitCode {
                             "to": b,
                             "diff": d,
                         });
-                        match serde_json::to_string_pretty(&doc) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error serializing diff: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                        let env = ResultEnvelope::new(
+                            "diff",
+                            serde_json::json!({"from": a, "to": b}),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(&format!("{a} -> {b}"), None));
+                        println!("{}", env.to_json_string_pretty());
                     } else {
                         diff::print_diff(&d);
                     }
@@ -3718,15 +3856,19 @@ fn main() -> ExitCode {
                         if json {
                             let values: Vec<serde_json::Value> =
                                 hits.iter().map(facts::exported_to_json).collect();
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({
-                                    "db": db,
-                                    "query": query,
-                                    "results": values,
-                                }))
-                                .unwrap_or_default()
-                            );
+                            let doc = serde_json::json!({
+                                "db": db,
+                                "query": query,
+                                "results": values,
+                            });
+                            let env = ResultEnvelope::new(
+                                "search",
+                                serde_json::json!({"db": db, "query": query, "limit": limit}),
+                                doc,
+                            )
+                            .snapshot(SnapshotInfo::for_path(&db, None))
+                            .page(PageInfo::bounded(Some(limit), hits.len()));
+                            println!("{}", env.to_json_string_pretty());
                         } else {
                             println!("{} result(s) for \"{query}\"", hits.len());
                             for h in &hits {
@@ -3826,15 +3968,35 @@ fn main() -> ExitCode {
                         if json {
                             let values: Vec<serde_json::Value> =
                                 rows.iter().map(facts::exported_to_json).collect();
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({
+                            let doc = serde_json::json!({
+                                "db": db,
+                                "count": rows.len(),
+                                "facts": values,
+                            });
+                            let env = ResultEnvelope::new(
+                                "facts",
+                                serde_json::json!({
                                     "db": db,
-                                    "count": rows.len(),
-                                    "facts": values,
-                                }))
-                                .unwrap_or_default()
-                            );
+                                    "type": query.fact_type,
+                                    "producer": query.producer,
+                                    "function": query.function,
+                                    "name": query.name,
+                                    "concept": query.concept,
+                                    "module": query.module,
+                                    "ecosystem": query.ecosystem,
+                                    "diag_kind": query.diag_kind,
+                                    "source": query.source_prefix,
+                                    "variant": query
+                                        .variant
+                                        .as_ref()
+                                        .map(|v| v.to_canonical_string()),
+                                    "limit": query.limit,
+                                }),
+                                doc,
+                            )
+                            .snapshot(SnapshotInfo::for_path(&db, query.variant.as_ref()))
+                            .page(PageInfo::bounded(query.limit, rows.len()));
+                            println!("{}", env.to_json_string_pretty());
                         } else {
                             println!("{} fact(s)", rows.len());
                             for r in &rows {
@@ -3904,13 +4066,13 @@ fn main() -> ExitCode {
                                     "dir": dir,
                                     "plugins": values,
                                 });
-                                match serde_json::to_string_pretty(&doc) {
-                                    Ok(s) => println!("{s}"),
-                                    Err(e) => {
-                                        eprintln!("error serializing plugins: {e}");
-                                        return ExitCode::FAILURE;
-                                    }
-                                }
+                                let env = ResultEnvelope::new(
+                                    "plugin list",
+                                    serde_json::json!({"dir": dir}),
+                                    doc,
+                                )
+                                .snapshot(SnapshotInfo::for_path(&dir, None));
+                                println!("{}", env.to_json_string_pretty());
                                 return ExitCode::SUCCESS;
                             }
                             if entries.is_empty() {
@@ -4023,10 +4185,13 @@ fn main() -> ExitCode {
                     let req = plugin::request_with_context(&command, &input, context);
                     match plugin::run_plugin(&manifest, Path::new(&dir), &req, timeout) {
                         Ok(output) => {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&output).unwrap_or_default()
-                            );
+                            let env = ResultEnvelope::new(
+                                "plugin run",
+                                serde_json::json!({"dir": dir, "command": command}),
+                                output,
+                            )
+                            .snapshot(SnapshotInfo::for_path(&dir, None));
+                            println!("{}", env.to_json_string_pretty());
                             ExitCode::SUCCESS
                         }
                         Err(e) => {
@@ -4131,13 +4296,22 @@ fn main() -> ExitCode {
                     .filter(|e| e.status == "error")
                     .count();
                 if json {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(s) => println!("{s}"),
-                        Err(e) => {
-                            eprintln!("error serializing report: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+                    let env = ResultEnvelope::new(
+                        "corpus run",
+                        serde_json::json!({
+                            "manifest": path.display().to_string(),
+                            "with_callgraph": with_callgraph,
+                            "with_dataflow": with_dataflow,
+                        }),
+                        serde_json::to_value(&report).unwrap_or_default(),
+                    )
+                    .snapshot(SnapshotInfo::for_path(&path.display().to_string(), None))
+                    .status(if errors > 0 {
+                        ResultStatus::Partial
+                    } else {
+                        ResultStatus::Ok
+                    });
+                    println!("{}", env.to_json_string_pretty());
                 } else {
                     println!(
                         "corpus run: {} entries, checkout dir {}",
@@ -4217,13 +4391,18 @@ fn main() -> ExitCode {
                     "manifest": manifest,
                     "problems": problems,
                 });
-                match serde_json::to_string_pretty(&out) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("error serializing manifest: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                let env = ResultEnvelope::new(
+                    "corpus",
+                    serde_json::json!({"manifest": path.display().to_string()}),
+                    out,
+                )
+                .snapshot(SnapshotInfo::for_path(&path.display().to_string(), None))
+                .status(if problems.is_empty() {
+                    ResultStatus::Ok
+                } else {
+                    ResultStatus::Partial
+                });
+                println!("{}", env.to_json_string_pretty());
             } else {
                 println!(
                     "corpus manifest {} (schema v{})",
@@ -4277,13 +4456,12 @@ fn main() -> ExitCode {
                 }
             }
             if json {
-                match serde_json::to_string_pretty(strata_core::passes::PASSES) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("error serializing passes: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                let env = ResultEnvelope::new(
+                    "passes",
+                    serde_json::json!({}),
+                    serde_json::to_value(strata_core::passes::PASSES).unwrap_or_default(),
+                );
+                println!("{}", env.to_json_string_pretty());
             } else {
                 println!("{} analysis passes", strata_core::passes::PASSES.len());
                 for p in strata_core::passes::PASSES {

@@ -357,6 +357,7 @@ pub const SUPPORTED_PAYLOADS: &[&str] = &[
     "strata-entities/1",
     "strata-facts/1",
     "strata-semantic-file/1",
+    "strata-result/1",
 ];
 
 /// Optional host context attached to a [`PluginRequest`] (roadmap
