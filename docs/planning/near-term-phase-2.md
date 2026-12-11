@@ -329,7 +329,7 @@ Define metadata for each pass:
 - cache key
 - invalidation dependencies
 
-Start with an in-process registry; do not build a distributed scheduler yet.
+Start with an in-process registry; do not build a distributed scheduler yet. *(Landed: `core::passes` `AnalysisPass`/`PASSES` + `strata passes [--json]`; CLI consumers — `dataflow --analysis` validation/usage, `analyze --with-dataflow`, `dataflow --json` `pass` metadata — derive from `core::dataflow::ANALYSES`/`PASSES`, 2026-12-11.)*
 
 #### D2. CFG identity improvements
 
@@ -518,9 +518,10 @@ Missing:
 
 - scope/config conditioning
 - concept discovery
-- builtin override/disable
 - concept-definition version migration
 - fuller relationship semantics (relations v1 is downgrade-only; no ontology/hierarchy)
+
+(builtin override/disable landed 2026-12-11 via `[concepts] disable` + override dispute surfacing — see F5.)
 
 ### Planned work
 

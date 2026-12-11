@@ -58,7 +58,8 @@ fn usage() -> ! {
     eprintln!("  generated <makefile> [--json]  parse a Makefile and print generated artifacts");
     eprintln!("  symbols <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.jsx|file.ts|file.tsx|file.java> [--json]  parse a source file and print its symbols");
     eprintln!(
-        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--analysis reaching-definitions|liveness|dead-stores|use-def-chains|available-variables|available-definitions|available-expressions|constant-propagation|unused-variables|unreachable-blocks|branch-pruning|interval-analysis|taint-analysis] [--variant JSON] [--cache <dir>] [--json]"
+        "  dataflow <file.rs|file.py|file.go|file.c|file.h|file.cpp|file.cc|file.cxx|file.hpp|file.hh|file.hxx|file.js|file.ts|file.java> [--db <path>] [--analysis {}] [--variant JSON] [--cache <dir>] [--json]",
+        strata_core::dataflow::ANALYSES.join("|")
     );
     eprintln!(
         "                           run a data-flow analysis on a Rust, Python, Go, C, C++, JavaScript, TypeScript, or Java file"
@@ -2219,28 +2220,13 @@ fn main() -> ExitCode {
                         Ok(v) => variant = v,
                         Err(()) => return variant_arg_error(json),
                     },
-                    "--analysis" => match args.next().as_deref() {
-                        Some("reaching-definitions") => {
-                            analysis = "reaching-definitions".to_string()
+                    "--analysis" => match args.next() {
+                        // Names come from `core::dataflow::ANALYSES`,
+                        // the same list `core::passes` registers as
+                        // `dataflow.*` (2D/D1).
+                        Some(name) if strata_core::dataflow::ANALYSES.contains(&name.as_str()) => {
+                            analysis = name
                         }
-                        Some("liveness") => analysis = "liveness".to_string(),
-                        Some("dead-stores") => analysis = "dead-stores".to_string(),
-                        Some("use-def-chains") => analysis = "use-def-chains".to_string(),
-                        Some("available-variables") => analysis = "available-variables".to_string(),
-                        Some("available-definitions") => {
-                            analysis = "available-definitions".to_string()
-                        }
-                        Some("available-expressions") => {
-                            analysis = "available-expressions".to_string()
-                        }
-                        Some("constant-propagation") => {
-                            analysis = "constant-propagation".to_string()
-                        }
-                        Some("unused-variables") => analysis = "unused-variables".to_string(),
-                        Some("unreachable-blocks") => analysis = "unreachable-blocks".to_string(),
-                        Some("branch-pruning") => analysis = "branch-pruning".to_string(),
-                        Some("interval-analysis") => analysis = "interval-analysis".to_string(),
-                        Some("taint-analysis") => analysis = "taint-analysis".to_string(),
                         _ => usage(),
                     },
                     _ => usage(),
