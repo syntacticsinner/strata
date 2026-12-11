@@ -7,7 +7,9 @@ repeated tasks consistent and reduce reliance on re-explaining procedures each s
 Two batches are **implemented** (2026-12-11): process skills (`verify`,
 `audit`, `decision`, `research`, `report`, `handoff`, `pr`, `ci-status`) and
 engineering-discipline skills (`debug`, `review`, `tdd`, `retro`,
-`security-review`, `frontend`) live under `.devin/skills/`. Design choices
+`security-review`, `frontend`) live under `.devin/skills/`. A third addition,
+`kickoff` (2026-12-11), wraps `agent-kickoff-prompt.md` with effort levels and
+binds sessions to [`agent-cadence.md`](agent-cadence.md). Design choices
 follow [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md). Additional agent tooling (lifecycle hooks, permission
 presets, subagent profiles, snapshot blueprint) is documented under
 [Agent configuration beyond skills](#agent-configuration-beyond-skills).
@@ -64,6 +66,7 @@ directory names under `.devin/skills/`.
 | `report` | Implemented | Produce a milestone/mission report in `docs/reports/` | `docs/reports/README.md` | For major missions only; routine work uses handoff |
 | `handoff` | Implemented | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Saves `docs/reports/handoff-*.md`; commits only that file |
 | `pr` | Implemented | Create a PR via `gh` following repo conventions | `docs/decisions/branching-strategy.md`, `.github/PULL_REQUEST_TEMPLATE.md` | Does not merge; release-plz owns versions/tags |
+| `kickoff` | Implemented | Run an autonomous session at a chosen type (`work`/`research`/`plan`) and effort level | `docs/development/agent-session-types.md`, `agent-kickoff-prompt.md`, `agent-cadence.md` | Thin invoker — session-types doc stays canonical; added 2026-12-11 |
 
 ### Phase 0.1–0.2 — build and CI workflows (implemented 2026-12-11)
 
@@ -184,6 +187,9 @@ From [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skil
 - [`../audits/`](../audits/) — audit program the `audit` skill wraps
 - [`../decisions/README.md`](../decisions/README.md) — decision record format
 - [`../development/handoff-template.md`](../development/handoff-template.md)
+- [`../development/agent-session-types.md`](../development/agent-session-types.md) — session types (`work`/`research`/`plan`) and effort scopes; canonical doc the `kickoff` skill wraps
+- [`../development/agent-kickoff-prompt.md`](../development/agent-kickoff-prompt.md) — canonical `work`-session procedure
+- [`../development/agent-cadence.md`](../development/agent-cadence.md) — cadence rules (audits/decisions/research/reports) and docs freshness triggers
 - [`../development/research-protocol.md`](../development/research-protocol.md)
 - [`../reports/README.md`](../reports/README.md)
 - [`../research/agent-development-support.md`](../research/agent-development-support.md) — broader agent-support assessment (hooks, permissions, subagents, env setup)
@@ -193,7 +199,7 @@ From [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skil
 Based on the Devin CLI skills documentation (SKILL.md format, triggers,
 permissions, subagent execution), the Agent Skills open standard
 (agentskills.io), and the existing docs-driven workflows in this repository.
-Eight skills are implemented under `.devin/skills/`; the remaining tables are
+Fifteen skills are implemented under `.devin/skills/`; the remaining tables are
 still plans, not descriptions of implemented functionality.
 
 ## Last updated

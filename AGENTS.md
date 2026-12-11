@@ -9,7 +9,7 @@ This document provides concise, high-priority instructions for AI agents working
 3. **Check for relevant decisions:** [`docs/decisions/`](docs/decisions/) — see if architectural decisions affect your task
 4. **Identify the task type:** Is this implementation, research, documentation, or an audit?
 5. **Check for a matching skill:** Repeated workflows may have a skill in `.devin/skills/` — see [`docs/development/agent-skills.md`](docs/development/agent-skills.md)
-6. **Autonomous sessions:** If started via [`docs/development/agent-kickoff-prompt.md`](docs/development/agent-kickoff-prompt.md), follow that prompt's rules for autonomous multi-task work
+6. **Autonomous sessions:** If started via the `kickoff` skill (`/kickoff [type] [effort] [focus]`), follow [`docs/development/agent-session-types.md`](docs/development/agent-session-types.md) — types are `work` (implementation, canonical procedure in `agent-kickoff-prompt.md`), `research`, and `plan` — and apply the cadence rules in [`docs/development/agent-cadence.md`](docs/development/agent-cadence.md): audits, decisions, research, and reports are expected at their triggers or require a recorded deferral
 
 ## Task-specific guidance
 
