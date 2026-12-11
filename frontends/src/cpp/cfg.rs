@@ -22,9 +22,10 @@
 //!   condition; a condition declaration (`if (T x = e)`) binds the
 //!   declared names and takes both condition edges (the
 //!   contextual-bool test is unmodeled)
-//! - Lambda bodies contribute their identifiers as uses of the
-//!   enclosing function; captures and parameter binding are not
-//!   modeled
+//! - Lambda bodies lower to their own `<lambda@LINE:COL>` graphs;
+//!   free variables and capture-specifier reads (`[x]`, `[z = f()]`)
+//!   are uses of the enclosing function. Parameter default arguments
+//!   and `mutable`/trailing-return-type qualifiers are unmodeled
 //! - `co_await`/`co_yield` are flat expressions; `co_return` exits
 //!   like `return`
 //! - Variable identity is by name only (see `core::dataflow`)
@@ -34,7 +35,7 @@ use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{declarator_name_node, function_declarator_for, CppFile};
-use crate::c::cfg::build_function_inner;
+use crate::c::cfg::{build_function_inner, build_lambda_graph};
 use crate::c::node_text;
 
 /// Assumptions under which C++ CFGs (and therefore data-flow results)
@@ -52,7 +53,7 @@ pub const CPP_CFG_ASSUMPTIONS: &[&str] = &[
     "try/catch approximates exception edges: every try-body block reaches each catch entry (any statement may throw; catch types are unmatched), catch parameters bind definitions, and throw kills the fallthrough path; uncaught propagation to the caller is not modeled",
     "for-range loops evaluate the iterable once, bind the loop variable once per iteration, and treat the has-next condition as unknown (both edges taken)",
     "structured bindings (auto [a, b] = ...) bind every pattern identifier",
-    "lambda bodies contribute their identifiers as uses of the enclosing function; captures and parameter binding are not modeled",
+    "lambda bodies lower to separate <lambda@LINE:COL> graphs; free variables and capture-specifier reads are uses of the enclosing function; parameter default arguments are unmodeled",
     "if/while/for/switch init statements (if (init; cond)) lower before the condition; condition declarations (if (T x = e)) bind the declared names and take both condition edges",
     "co_await/co_yield are flat expressions; co_return exits the function like return",
 ];
@@ -90,8 +91,18 @@ fn graphs_with_variant_fn(
     let mut graphs = Vec::new();
     let mut stack = vec![file.tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "function_definition" {
-            graphs.push((build_function(&file.source, node), variant_for(node)));
+        match node.kind() {
+            "function_definition" => {
+                graphs.push((build_function(&file.source, node), variant_for(node)));
+            }
+            // Lambdas lower to their own `<lambda@LINE:COL>` graphs;
+            // their free variables and capture-specifier reads are
+            // recorded as uses of the enclosing function by the
+            // shared builder's expression collectors.
+            "lambda_expression" => {
+                graphs.push((build_lambda_graph(&file.source, node), variant_for(node)));
+            }
+            _ => {}
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -335,9 +346,59 @@ int main() { W w(1); return w.compute(0.5) + id<int>(2); }
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
         let uses = all_uses(g);
-        // Lambda body identifiers are uses of the enclosing function
-        // (approximation); `q` and `x` both appear.
+        // `x` is a free variable of the lambda: a capture use of the
+        // enclosing function. `q` is a lambda parameter — not an
+        // enclosing use.
         assert!(uses.contains(&"x"), "uses: {uses:?}");
+        assert!(!uses.contains(&"q"), "param leaked to enclosing: {uses:?}");
+
+        // The lambda lowers to its own `<lambda@LINE:COL>` graph with
+        // `q` bound as a parameter definition.
+        let lambda = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<lambda@"))
+            .expect("lambda graph");
+        let defs = all_defs(lambda);
+        assert!(defs.contains(&"q"), "lambda param def missing: {defs:?}");
+        let lambda_uses = all_uses(lambda);
+        for v in ["q", "x"] {
+            assert!(
+                lambda_uses.contains(&v),
+                "missing lambda use {v}: {lambda_uses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lambda_capture_specifier_reads_count() {
+        // `[z = f()]` evaluates `f()` in the enclosing scope; the
+        // bound name `z` is local to the lambda.
+        let f = parse_str(
+            "int f() {\n\tint x = 1;\n\tauto g = [z = h()](int q) { return q + z + x; };\n\treturn g(2);\n}\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let uses = all_uses(g);
+        for v in ["h", "x"] {
+            assert!(uses.contains(&v), "missing enclosing use {v}: {uses:?}");
+        }
+        assert!(!uses.contains(&"z"), "init-capture name leaked: {uses:?}");
+        let lambda = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<lambda@"))
+            .expect("lambda graph");
+        let lambda_defs = all_defs(lambda);
+        assert!(
+            lambda_defs.contains(&"z"),
+            "init-capture def missing: {lambda_defs:?}"
+        );
+        // `h()` evaluates at lambda-creation time in the enclosing
+        // scope — it is not a use inside the lambda's own graph.
+        let lambda_uses = all_uses(lambda);
+        assert!(
+            !lambda_uses.contains(&"h"),
+            "creation-time use leaked: {lambda_uses:?}"
+        );
     }
 
     #[test]
