@@ -1344,10 +1344,21 @@ pub fn load_overrides(store: &FactStore) -> io::Result<OverrideMap> {
 /// Apply recorded human overrides to live classifications: a
 /// classification whose `(entity.id, concept)` has an override gets
 /// the asserted verdict plus an evidence note recording the override
-/// (and its optional rationale). This affects display/query results
-/// only — inferred `concept_classification` facts are never mutated;
-/// overrides stay a separate fact family (2F/F5).
+/// (and its optional rationale). Confirmations and promotions record
+/// the note as `supporting` evidence; downgrades/rejections record it
+/// in [`Classification::relation_notes`] instead, since a human
+/// dispute is not evidence *for* the classification (AUDIT-CONCEPT-001).
+/// This affects display/query results only — inferred
+/// `concept_classification` facts are never mutated; overrides stay a
+/// separate fact family (2F/F5).
 pub fn apply_overrides(classifications: &mut [Classification], overrides: &OverrideMap) {
+    fn rank(v: Verdict) -> u8 {
+        match v {
+            Verdict::Match => 2,
+            Verdict::Candidate => 1,
+            Verdict::Rejected => 0,
+        }
+    }
     for c in classifications.iter_mut() {
         let key = (c.entity.id.clone(), c.concept.clone());
         let Some((verdict, note)) = overrides.get(&key) else {
@@ -1367,10 +1378,14 @@ pub fn apply_overrides(classifications: &mut [Classification], overrides: &Overr
         if let Some(n) = note {
             description.push_str(&format!(": {n}"));
         }
-        c.supporting.push(EvidenceItem {
-            description,
-            matched: true,
-        });
+        if rank(*verdict) < rank(inferred) {
+            c.relation_notes.push(description);
+        } else {
+            c.supporting.push(EvidenceItem {
+                description,
+                matched: true,
+            });
+        }
     }
 }
 
@@ -1489,6 +1504,54 @@ mod tests {
             .expect("override evidence note");
         assert!(note.description.contains("inferred: candidate"));
         assert!(note.description.contains("reviewed"));
+    }
+
+    #[test]
+    fn override_downgrade_records_relation_note_not_supporting() {
+        // AUDIT-CONCEPT-001: a downgrading override is a dispute, not
+        // evidence for the classification — it lands in
+        // `relation_notes`, never in `supporting`.
+        let mut cs = vec![Classification {
+            entity: EntityRef {
+                kind: EntityKind::Function,
+                id: "function:x.rs::f".to_string(),
+                name: "f".to_string(),
+            },
+            concept: "data-transformer".to_string(),
+            concept_version: 3,
+            verdict: Verdict::Match,
+            supporting_hits: 0,
+            min_supporting: 0,
+            supporting: Vec::new(),
+            absent_supporting: Vec::new(),
+            counterevidence: Vec::new(),
+            absent_required: Vec::new(),
+            required: Vec::new(),
+            alternatives: Vec::new(),
+            relation_notes: Vec::new(),
+            provenance: strata_core::fact_store::Provenance::default(),
+        }];
+        let mut overrides = OverrideMap::new();
+        overrides.insert(
+            (
+                "function:x.rs::f".to_string(),
+                "data-transformer".to_string(),
+            ),
+            (
+                Verdict::Rejected,
+                Some("not actually a transform".to_string()),
+            ),
+        );
+        apply_overrides(&mut cs, &overrides);
+        assert_eq!(cs[0].verdict, Verdict::Rejected);
+        assert!(cs[0].supporting.is_empty());
+        let note = cs[0]
+            .relation_notes
+            .iter()
+            .find(|n| n.contains("human override"))
+            .expect("override dispute note");
+        assert!(note.contains("inferred: match"));
+        assert!(note.contains("not actually a transform"));
     }
 
     #[test]

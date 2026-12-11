@@ -406,17 +406,19 @@ fn parse_raw(path: &Path) -> io::Result<RawConfig> {
 /// Remove `//` and `/* */` comments and trailing commas from JSONC
 /// text, preserving string contents (including `//` inside strings).
 /// This is a lexical pass, not a parser — it assumes the input is
-/// otherwise well-formed JSON.
+/// otherwise well-formed JSON. Bytes are copied verbatim: every
+/// delimiter the scan inspects is ASCII, so multi-byte UTF-8
+/// sequences pass through unchanged.
 fn strip_jsonc(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = Vec::with_capacity(text.len());
     let mut i = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_string {
-            out.push(b as char);
+            out.push(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -430,7 +432,7 @@ fn strip_jsonc(text: &str) -> String {
         match b {
             b'"' => {
                 in_string = true;
-                out.push('"');
+                out.push(b'"');
                 i += 1;
             }
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -448,26 +450,29 @@ fn strip_jsonc(text: &str) -> String {
                 i = (i + 2).min(bytes.len());
             }
             _ => {
-                out.push(b as char);
+                out.push(b);
                 i += 1;
             }
         }
     }
-    strip_trailing_commas(&out)
+    // Input was valid UTF-8 and only ASCII bytes were elided, so the
+    // stripped output is valid UTF-8.
+    strip_trailing_commas(&String::from_utf8(out).expect("utf-8 passthrough"))
 }
 
 /// Remove commas that immediately precede `}` or `]` (ignoring
-/// whitespace), which JSONC permits.
+/// whitespace), which JSONC permits. Like [`strip_jsonc`], bytes are
+/// copied verbatim so non-ASCII string contents survive.
 fn strip_trailing_commas(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = Vec::with_capacity(text.len());
     let mut in_string = false;
     let mut escaped = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if in_string {
-            out.push(b as char);
+            out.push(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -480,7 +485,7 @@ fn strip_trailing_commas(text: &str) -> String {
         }
         if b == b'"' {
             in_string = true;
-            out.push('"');
+            out.push(b'"');
             i += 1;
             continue;
         }
@@ -495,10 +500,10 @@ fn strip_trailing_commas(text: &str) -> String {
                 continue;
             }
         }
-        out.push(b as char);
+        out.push(b);
         i += 1;
     }
-    out
+    String::from_utf8(out).expect("utf-8 passthrough")
 }
 
 #[cfg(test)]
@@ -527,6 +532,16 @@ mod tests {
         assert_eq!(v["a"], 1);
         assert_eq!(v["url"], "https://example.com//x");
         assert_eq!(v["list"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn preserves_non_ascii_utf8() {
+        // Multi-byte UTF-8 sequences must survive the byte-wise
+        // comment/trailing-comma strips unchanged (AUDIT-BUILD-001).
+        let jsonc = "{\n  // café comment — é\n  \"extends\": \"../café/base.json\", /* naïve */\n  \"include\": [\"src/**/*.ts\",],\n}\n";
+        let v: serde_json::Value = serde_json::from_str(&strip_jsonc(jsonc)).unwrap();
+        assert_eq!(v["extends"], "../café/base.json");
+        assert_eq!(v["include"][0], "src/**/*.ts");
     }
 
     #[test]

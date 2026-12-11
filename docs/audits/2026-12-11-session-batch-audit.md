@@ -69,7 +69,7 @@ Session cadence — four bounded increments landed (tsconfig build model; `[conc
 - **Confidence:** High — directly observed in code.
 - **Type:** Observed defect.
 - **Recommended next action:** Iterate `char_indices` or copy byte slices verbatim (only inspect ASCII delimiters) so multi-byte sequences pass through unchanged; add a non-ASCII regression test.
-- **Status:** Open.
+- **Status:** Resolved (2026-12-11) — both passes now accumulate bytes into `Vec<u8>` and `String::from_utf8` the output; `preserves_non_ascii_utf8` regression test added.
 
 **Finding 2:**
 
@@ -93,7 +93,7 @@ Session cadence — four bounded increments landed (tsconfig build model; `[conc
 - **Confidence:** High — directly observed.
 - **Type:** Observed gap.
 - **Recommended next action:** Route dispute notes to `relation_notes` or `counterevidence` when the asserted verdict is weaker than inferred; keep `supporting` for promotions/confirmations.
-- **Status:** Open.
+- **Status:** Resolved (2026-12-11) — downgrading/rejecting overrides now append the dispute note to `relation_notes`; promotions and confirmations keep `supporting` evidence.
 
 **Positive observations:**
 - JSONC stripper is string- and escape-aware for ASCII input; extends cycle guard, diamond re-merge, and package-specifier provenance are tested.
