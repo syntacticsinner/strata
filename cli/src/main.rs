@@ -50,7 +50,9 @@ use strata_frontends::ts::cfg::{
 };
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
-use strata_cli::{analyze, calls, cli_error, concepts, corpus, diff, entities, facts, summaries};
+use strata_cli::{
+    analyze, calls, cli_error, concepts, corpus, diagnostics, diff, entities, facts, summaries,
+};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -123,6 +125,10 @@ fn usage() -> ! {
         "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
     eprintln!("                           structured fact query over stored facts (2E); --cursor continues a --limit page");
+    eprintln!(
+        "  diagnostics <facts.db> [--kind K] [--producer P] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
+    );
+    eprintln!("                           read diagnostic facts as a strata-diagnostics/1 payload (2G/G2)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>]"
@@ -4465,6 +4471,122 @@ fn main() -> ExitCode {
                                     r.provenance.source,
                                     r.provenance.producer,
                                     snippet
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => cli_error(
+                        json,
+                        "analysis_failed",
+                        ErrorClass::AnalysisFailed,
+                        format!("error querying fact store {db}: {e}"),
+                    ),
+                },
+                Err(e) => cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {db}: {e}"),
+                ),
+            }
+        }
+        Some("diagnostics") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut query = FactQuery {
+                fact_type: Some("diagnostic".to_string()),
+                ..Default::default()
+            };
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--kind" => match args.next() {
+                        Some(v) => query.diag_kind = Some(v),
+                        None => usage(),
+                    },
+                    "--producer" => match args.next() {
+                        Some(v) => query.producer = Some(v),
+                        None => usage(),
+                    },
+                    "--source" => match args.next() {
+                        Some(v) => query.source_prefix = Some(v),
+                        None => usage(),
+                    },
+                    "--variant" => {
+                        match args.next().and_then(|s| Variant::from_canonical_string(&s)) {
+                            Some(v) => query.variant = Some(v),
+                            None => {
+                                eprintln!(
+                                "error: --variant expects canonical variant JSON, e.g. '{{\"platform\":\"linux\"}}'"
+                            );
+                                return variant_arg_error(json);
+                            }
+                        }
+                    }
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => query.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<i64>().ok()) {
+                        Some(n) => query.after_id = Some(n),
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            match FactStore::open(Path::new(&db)) {
+                Ok(store) => match diagnostics::collect(&store, &query) {
+                    Ok(report) => {
+                        if json {
+                            let doc = diagnostics::payload(&report);
+                            let env = ResultEnvelope::new(
+                                "diagnostics",
+                                serde_json::json!({
+                                    "db": db,
+                                    "kind": query.diag_kind,
+                                    "producer": query.producer,
+                                    "source": query.source_prefix,
+                                    "variant": query
+                                        .variant
+                                        .as_ref()
+                                        .map(|v| v.to_canonical_string()),
+                                    "limit": query.limit,
+                                    "cursor": query.after_id,
+                                }),
+                                doc,
+                            )
+                            .snapshot(SnapshotInfo::for_path(&db, query.variant.as_ref()))
+                            .page(PageInfo {
+                                limit: query.limit,
+                                returned: report.diagnostics.len(),
+                                truncated: query
+                                    .limit
+                                    .is_some_and(|l| report.diagnostics.len() >= l),
+                                cursor: report.cursor.map(|c| c.to_string()),
+                            });
+                            if report.malformed > 0 {
+                                eprintln!(
+                                    "warning: {} diagnostic row(s) had unparseable payloads",
+                                    report.malformed
+                                );
+                            }
+                            println!("{}", env.to_json_string_pretty());
+                        } else {
+                            println!(
+                                "{} diagnostic(s) across {} file(s)",
+                                report.diagnostics.len(),
+                                report.files
+                            );
+                            for d in &report.diagnostics {
+                                println!("  {}", diagnostics::format_diagnostic(d));
+                            }
+                            if report.malformed > 0 {
+                                eprintln!(
+                                    "warning: {} diagnostic row(s) had unparseable payloads",
+                                    report.malformed
                                 );
                             }
                         }

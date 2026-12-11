@@ -1427,3 +1427,82 @@ fn analyze_stores_repository_facts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diagnostics_collects_diagnostic_facts_as_payload() {
+    use strata_cli::diagnostics;
+    use strata_core::diagnostics::{Diagnostic, DiagnosticKind, Severity};
+    use strata_core::fact_store::{Fact, FactQuery, FactStore, Provenance};
+    use strata_core::variant::Variant;
+
+    let dir = std::env::temp_dir().join(format!("strata-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("facts.db");
+    let store = FactStore::open(&db).unwrap();
+
+    let provenance = Provenance {
+        source: "src/lib.rs".to_string(),
+        producer: "entities.parse".to_string(),
+        ..Default::default()
+    };
+    store
+        .insert_with_variant(
+            &Fact::Diagnostic {
+                diagnostic: Diagnostic::new(
+                    DiagnosticKind::ParseError,
+                    Severity::Error,
+                    "unexpected token",
+                    "src/lib.rs",
+                    3,
+                    4,
+                    "test",
+                ),
+                provenance,
+            },
+            &Variant::agnostic(),
+        )
+        .unwrap();
+    // A non-diagnostic fact must not leak into the payload.
+    store
+        .insert_with_variant(
+            &Fact::File {
+                path: "src/lib.rs".to_string(),
+                language: "rust".to_string(),
+                provenance: Provenance::default(),
+            },
+            &Variant::agnostic(),
+        )
+        .unwrap();
+
+    let query = FactQuery {
+        fact_type: Some("diagnostic".to_string()),
+        ..Default::default()
+    };
+    let report = diagnostics::collect(&store, &query).unwrap();
+    assert_eq!(report.matched, 1);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].kind, DiagnosticKind::ParseError);
+    assert_eq!(report.files, 1);
+    assert_eq!(report.malformed, 0);
+
+    let payload = diagnostics::payload(&report);
+    assert_eq!(payload["schema"], "strata-diagnostics/1");
+    assert_eq!(payload["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["coverage"]["files_with_diagnostics"], 1);
+
+    // --kind filter narrows to the matching diagnostic kind.
+    let mut kind_query = query.clone();
+    kind_query.diag_kind = Some("missing_token".to_string());
+    assert_eq!(
+        diagnostics::collect(&store, &kind_query).unwrap().matched,
+        0
+    );
+    kind_query.diag_kind = Some("parse_error".to_string());
+    assert_eq!(
+        diagnostics::collect(&store, &kind_query).unwrap().matched,
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

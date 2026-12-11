@@ -8,6 +8,7 @@ pub mod analyze;
 pub mod calls;
 pub mod concepts;
 pub mod corpus;
+pub mod diagnostics;
 pub mod diff;
 pub mod entities;
 pub mod facts;
