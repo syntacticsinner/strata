@@ -288,6 +288,28 @@ fn compile_defines<'a>(
         .collect()
 }
 
+/// Producer name and assumption set for `call_edge` facts built from
+/// `path`, keyed on file extension (same mapping the `strata calls`
+/// command arm uses).
+pub fn call_graph_producer(path: &Path) -> (&'static str, &'static [&'static str]) {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("py") => ("python-call-graph", PYTHON_CALL_GRAPH_ASSUMPTIONS),
+        Some("go") => ("go-call-graph", GO_CALL_GRAPH_ASSUMPTIONS),
+        Some("c") | Some("h") => ("c-call-graph", C_CALL_GRAPH_ASSUMPTIONS),
+        Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+            ("cpp-call-graph", CPP_CALL_GRAPH_ASSUMPTIONS)
+        }
+        Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+            ("js-call-graph", JS_CALL_GRAPH_ASSUMPTIONS)
+        }
+        Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+            ("ts-call-graph", TS_CALL_GRAPH_ASSUMPTIONS)
+        }
+        Some("java") => ("java-call-graph", JAVA_CALL_GRAPH_ASSUMPTIONS),
+        _ => ("rust-call-graph", CALL_GRAPH_ASSUMPTIONS),
+    }
+}
+
 /// Store every call edge as a `call_edge` fact. Each edge's derived
 /// `variant` (e.g. merged Go file build constraints) is conjoined with
 /// the invocation `variant`; edges whose constraints conflict with the

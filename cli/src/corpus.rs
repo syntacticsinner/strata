@@ -577,7 +577,7 @@ fn collect_callgraph(files: &[scan::FileEntry]) -> CallgraphMetrics {
 /// Go projects resolve to the whole module from any seed (few seeds
 /// needed), while Python/C/JS/TS loaders cover the seed's directory
 /// subtree and Rust follows `mod` declarations from crate roots.
-fn callgraph_seeds(files: &[scan::FileEntry]) -> Vec<PathBuf> {
+pub(crate) fn callgraph_seeds(files: &[scan::FileEntry]) -> Vec<PathBuf> {
     const MAX_SEEDS: usize = 8;
     const MAX_GO_SEEDS: usize = 2;
     const PREFERRED: &[&str] = &[

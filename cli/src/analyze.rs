@@ -1,13 +1,15 @@
 //! `strata analyze`: run the repository-level analysis suite and store
-//! its facts in one pass (roadmap 2G/G5 first slice).
+//! its facts in one pass (roadmap 2G/G5).
 //!
 //! v1 covers the repository-scoped passes that already have reusable
 //! pipelines: semantic entity extraction (`entities`), language/tool
 //! version detection (`versions`), dependency-version detection
-//! (`deps`), and concept classification (`concepts`). Per-function
-//! dataflow analyses and per-entry-point call graphs remain
-//! single-file commands until their pipelines are extracted from
-//! `cli/src/main.rs`; the result envelope's `limitations` field says so.
+//! (`deps`), and concept classification (`concepts`). `--with-callgraph`
+//! adds project call graphs over corpus-style entry seeds
+//! (`calls::build_call_graph` + `store_call_edges`) and
+//! `--with-dataflow` runs every `strata dataflow` analysis over every
+//! supported source file through `cli::dataflow::run` with output
+//! suppressed — both opt-in because they are the expensive passes.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -39,34 +41,94 @@ pub struct AnalyzeSummary {
     pub language_versions: usize,
     /// `dependency_version` facts stored.
     pub dependency_versions: usize,
+    /// Call-graph seeds successfully built (`--with-callgraph`).
+    pub call_graphs: usize,
+    /// Call edges across built call graphs (`--with-callgraph`; edges
+    /// conflicting with the invocation variant are skipped at store
+    /// time, so this may over-count stored `call_edge` facts).
+    pub call_edges: usize,
+    /// `dataflow::<analysis>` runs that completed (`--with-dataflow`).
+    pub dataflow_runs: usize,
+    /// `dataflow::<analysis>` runs that failed (`--with-dataflow`).
+    pub dataflow_failures: usize,
 }
 
-/// Passes `analyze` v1 does not run, surfaced in the result envelope's
-/// `limitations` so consumers know the store is partial.
-pub const ANALYZE_LIMITATIONS: &[&str] = &[
-    "per-function dataflow analyses are not included; run `strata dataflow` per file",
-    "call graphs are not included; run `strata calls` per crate root/script",
+/// Options for [`run`], grouped to keep the signature readable.
+#[derive(Debug, Default)]
+pub struct AnalyzeOptions<'a> {
+    /// Variant tagging every stored fact.
+    pub variant: Option<&'a Variant>,
+    /// File-defined concept paths on top of builtins + config.
+    pub extra_definitions: &'a [PathBuf],
+    /// Discovered project config, when present.
+    pub config: Option<&'a ProjectConfig>,
+    /// Run project call graphs over entry seeds and store `call_edge`
+    /// facts (same pipeline as `strata calls --db`).
+    pub with_callgraph: bool,
+    /// Run every data-flow analysis over every supported source file
+    /// and store facts (same pipeline as `strata dataflow --db`).
+    pub with_dataflow: bool,
+    /// Fact-store path handed to the per-file dataflow runs so they
+    /// store into the same database `analyze` writes to.
+    pub dataflow_db: Option<&'a str>,
+}
+
+/// Limitations surfaced in the result envelope for the passes `analyze`
+/// did not run.
+pub fn limitations(with_dataflow: bool, with_callgraph: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !with_dataflow {
+        out.push(
+            "per-function dataflow analyses are not included; pass --with-dataflow or run `strata dataflow` per file",
+        );
+    }
+    if !with_callgraph {
+        out.push(
+            "call graphs are not included; pass --with-callgraph or run `strata calls` per crate root/script",
+        );
+    }
+    out
+}
+
+/// Data-flow analyses `--with-dataflow` runs per file — the full set
+/// `strata dataflow --analysis` accepts.
+const DATAFLOW_ANALYSES: &[&str] = &[
+    "reaching-definitions",
+    "liveness",
+    "dead-stores",
+    "use-def-chains",
+    "available-variables",
+    "available-definitions",
+    "available-expressions",
+    "constant-propagation",
+    "unused-variables",
+    "unreachable-blocks",
+    "branch-pruning",
+    "interval-analysis",
+    "taint-analysis",
+];
+
+/// File extensions `strata dataflow` supports.
+const DATAFLOW_EXTENSIONS: &[&str] = &[
+    "rs", "py", "go", "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "js", "jsx", "mjs", "cjs",
+    "ts", "tsx", "mts", "cts", "java",
 ];
 
 /// Run the repository-level analysis suite against `root`, storing all
-/// produced facts in `store`. `variant` tags every stored fact;
-/// `extra_definitions` adds file-defined concepts on top of the builtin
-/// catalog and the config's `concept_definition_paths`.
+/// produced facts in `store`. `opts` carries the variant, concept
+/// definition paths, project config, and the opt-in expensive passes.
 ///
 /// Fact replacement mirrors the individual commands: entity/diagnostic
 /// facts are replaced per file, classifications per repository scope,
-/// and version/dependency facts per variant.
-pub fn run(
-    root: &Path,
-    store: &FactStore,
-    variant: &Variant,
-    extra_definitions: &[PathBuf],
-    config: Option<&ProjectConfig>,
-) -> io::Result<AnalyzeSummary> {
+/// version/dependency facts per variant, call edges per seed, and
+/// dataflow facts per file per analysis.
+pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<AnalyzeSummary> {
     let mut summary = AnalyzeSummary::default();
+    let variant = opts.variant.cloned().unwrap_or_default();
+    let config = opts.config;
 
     // Semantic entities: files, symbols, imports, parse diagnostics.
-    let es = entities::extract_entities(root, Some(store), variant, config, None)?;
+    let es = entities::extract_entities(root, Some(store), &variant, config, None)?;
     summary.files = es.files;
     summary.entities = es.entities;
     summary.symbols = es.symbols;
@@ -75,16 +137,16 @@ pub fn run(
 
     // Language/tool version declarations.
     let found_versions = versions::detect_versions(root)?;
-    store_versions(store, root, &found_versions, variant, config)?;
+    store_versions(store, root, &found_versions, &variant, config)?;
     summary.language_versions = found_versions.len();
 
     // Dependency versions from lockfiles/requirements files.
     let found_deps = deps::detect_dependencies(root)?;
-    store_dependencies(store, root, &found_deps, variant, config)?;
+    store_dependencies(store, root, &found_deps, &variant, config)?;
     summary.dependency_versions = found_deps.len();
 
     // Concept classification (builtin + config + --definitions).
-    let mut definition_paths = extra_definitions.to_vec();
+    let mut definition_paths = opts.extra_definitions.to_vec();
     if let Some(c) = config {
         definition_paths.extend(c.concept_definition_paths());
     }
@@ -93,7 +155,7 @@ pub fn run(
     concepts::store_classifications(
         store,
         &classifications,
-        variant,
+        &variant,
         &entity_variants,
         config,
         root,
@@ -101,7 +163,93 @@ pub fn run(
     .map_err(io::Error::other)?;
     summary.classifications = classifications.len();
 
+    // Opt-in expensive passes.
+    if opts.with_callgraph {
+        run_callgraph(root, store, &variant, config, &mut summary)?;
+    }
+    if opts.with_dataflow {
+        run_dataflow(root, opts, &mut summary);
+    }
+
     Ok(summary)
+}
+
+/// Build project call graphs over corpus-style entry seeds and store
+/// their edges — the same `calls::build_call_graph` +
+/// `store_call_edges` pipeline `strata calls --db` uses, applied to a
+/// bounded seed set rather than one user-chosen entry point.
+fn run_callgraph(
+    root: &Path,
+    store: &FactStore,
+    variant: &Variant,
+    config: Option<&ProjectConfig>,
+    summary: &mut AnalyzeSummary,
+) -> io::Result<()> {
+    let repo = strata_core::scan::scan_repository(root)?;
+    for seed in crate::corpus::callgraph_seeds(&repo.files) {
+        let graph = match crate::calls::build_call_graph(&seed) {
+            Ok(g) => g,
+            // A seed whose loader fails (e.g. no buildable package)
+            // is skipped, not fatal — mirrors corpus metrics.
+            Err(_) => continue,
+        };
+        let (producer, assumptions) = crate::calls::call_graph_producer(&seed);
+        let edge_count = graph.edges.len();
+        // store_call_edges performs its own replace-on-rerun delete
+        // scoped to producer + seed.
+        crate::calls::store_call_edges(
+            store,
+            &seed,
+            &graph,
+            producer,
+            assumptions,
+            variant,
+            config,
+        )
+        .map_err(io::Error::other)?;
+        summary.call_graphs += 1;
+        summary.call_edges += edge_count;
+    }
+    Ok(())
+}
+
+/// Run every data-flow analysis over every supported source file via
+/// `cli::dataflow::run` with output sent to a sink. Failures are
+/// counted, not fatal — one bad file must not abort the suite.
+fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary) {
+    let repo = match strata_core::scan::scan_repository(root) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let db_path = opts.dataflow_db.map(str::to_string);
+    for file in &repo.files {
+        let supported = file
+            .absolute_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| DATAFLOW_EXTENSIONS.contains(&e));
+        if !supported {
+            continue;
+        }
+        for analysis in DATAFLOW_ANALYSES {
+            let code = crate::dataflow::run(
+                &file.absolute_path.display().to_string(),
+                crate::dataflow::DataflowOptions {
+                    db_path: db_path.clone(),
+                    cache_dir: None,
+                    analysis: (*analysis).to_string(),
+                    variant: opts.variant.cloned().unwrap_or_default(),
+                    json: false,
+                },
+                &mut std::io::sink(),
+            );
+            if code == std::process::ExitCode::SUCCESS {
+                summary.dataflow_runs += 1;
+            } else {
+                summary.dataflow_failures += 1;
+            }
+        }
+    }
 }
 
 /// Store `language_version` facts, replacing prior facts for this

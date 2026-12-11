@@ -677,13 +677,15 @@ See [`../research/plugin-and-build-sandboxing.md`](../research/plugin-and-build-
 
 #### G5. Unified analysis command
 
-`strata analyze <dir>` landed 2026-12-11 as a first slice
-(`cli::analyze::run`): it composes the repository-scoped passes that
-already have reusable pipelines — entities, versions, deps, concepts —
-into one fact store, with `ANALYZE_LIMITATIONS` documenting that
-dataflow/call-graph passes remain per-command until the scheduler
-contract stabilizes and their pipelines are extracted from
-`cli/src/main.rs`.
+`strata analyze <dir>` landed 2026-12-11 (`cli::analyze::run`): it
+composes the repository-scoped passes — entities, versions, deps,
+concepts — into one fact store, and `--with-callgraph`/`--with-dataflow`
+opt into the expensive passes: call graphs over corpus-style entry
+seeds (`calls::build_call_graph` + `store_call_edges`) and every
+data-flow analysis over every supported file via the extracted
+`cli::dataflow::run` pipeline (the `strata dataflow` arm now delegates
+to it; output goes to a sink). `analyze::limitations` reports only the
+passes not run.
 
 ### Acceptance criteria
 

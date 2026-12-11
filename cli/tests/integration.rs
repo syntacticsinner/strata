@@ -1406,9 +1406,14 @@ fn analyze_stores_repository_facts() {
     let summary = strata_cli::analyze::run(
         &dir,
         &store,
-        &strata_core::variant::Variant::agnostic(),
-        &[],
-        None,
+        &strata_cli::analyze::AnalyzeOptions {
+            variant: Some(&strata_core::variant::Variant::agnostic()),
+            extra_definitions: &[],
+            config: None,
+            with_callgraph: false,
+            with_dataflow: false,
+            dataflow_db: None,
+        },
     )
     .unwrap();
     assert_eq!(summary.files, 1);
@@ -1503,6 +1508,52 @@ fn diagnostics_collects_diagnostic_facts_as_payload() {
         diagnostics::collect(&store, &kind_query).unwrap().matched,
         1
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyze_with_callgraph_stores_call_edges() {
+    let dir = std::env::temp_dir().join(format!("strata-analyze-cg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"t\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn a() { b(); }\nfn b() {}\nfn c() { b(); }\n",
+    )
+    .unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let summary = strata_cli::analyze::run(
+        &dir,
+        &store,
+        &strata_cli::analyze::AnalyzeOptions {
+            variant: Some(&variant),
+            extra_definitions: &[],
+            config: None,
+            with_callgraph: true,
+            with_dataflow: false,
+            dataflow_db: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.call_graphs, 1);
+    assert_eq!(summary.call_edges, 2);
+
+    let edges = store
+        .query_exported(&strata_core::fact_store::FactQuery {
+            fact_type: Some("call_edge".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(edges.len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
