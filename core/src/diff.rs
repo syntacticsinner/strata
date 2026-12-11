@@ -58,6 +58,23 @@ pub struct ArtifactRecord {
     pub config_vars: Vec<String>,
 }
 
+/// A canonical build-model entity at one revision (roadmap 2B diff
+/// participation): a `BuildProject` unit/target/edge/package/command/
+/// variant-source record. `data` is the entity's canonical JSON with
+/// project ids and root paths relativized to the snapshot root, so
+/// revisions checked out at different absolute paths still compare
+/// equal when their build models match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BuildEntityRecord {
+    /// Stable id: `<family>:<project-key>:<discriminator>`.
+    pub id: String,
+    /// Entity family: `unit`, `target`, `edge`, `package`, `command`,
+    /// or `variant-source`.
+    pub family: &'static str,
+    /// Canonical JSON serialization of the entity.
+    pub data: String,
+}
+
 /// A concept classification at one revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClassificationRecord {
@@ -142,6 +159,10 @@ pub struct SemanticSnapshot {
     pub symbols: Vec<SymbolRecord>,
     pub targets: Vec<TargetRecord>,
     pub artifacts: Vec<ArtifactRecord>,
+    /// Canonical `BuildProject` entities (all lowered build systems,
+    /// not just Makefiles).
+    #[serde(default)]
+    pub build_entities: Vec<BuildEntityRecord>,
     pub classifications: Vec<ClassificationRecord>,
     /// Discovered `strata.toml`, when present.
     pub config: Option<ConfigRecord>,
@@ -270,6 +291,22 @@ pub fn diff_snapshots(before: &SemanticSnapshot, after: &SemanticSnapshot) -> Se
             }
             parts.join("; ")
         },
+        &mut changes,
+    );
+
+    diff_domain(
+        "build-model",
+        before
+            .build_entities
+            .iter()
+            .map(|e| (e.id.clone(), e.clone()))
+            .collect(),
+        after
+            .build_entities
+            .iter()
+            .map(|e| (e.id.clone(), e.clone()))
+            .collect(),
+        |b, a| build_entity_change_detail(&b.data, &a.data),
         &mut changes,
     );
 
@@ -415,6 +452,43 @@ fn diff_domain<T: PartialEq>(
                 detail: String::new(),
             });
         }
+    }
+}
+
+/// Human-readable detail for a modified canonical build entity:
+/// lists the top-level JSON fields whose values differ (e.g.
+/// `sources`, `outputs`, `spec`).
+fn build_entity_change_detail(before: &str, after: &str) -> String {
+    let (Ok(b), Ok(a)) = (
+        serde_json::from_str::<serde_json::Value>(before),
+        serde_json::from_str::<serde_json::Value>(after),
+    ) else {
+        return if before == after {
+            String::new()
+        } else {
+            "payload changed".to_string()
+        };
+    };
+    let changed_keys = |x: &serde_json::Value, y: &serde_json::Value| -> Vec<String> {
+        let mut keys: Vec<String> = x
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(o) = y.as_object() {
+            for k in o.keys() {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        keys.sort();
+        keys.into_iter().filter(|k| x.get(k) != y.get(k)).collect()
+    };
+    let keys = changed_keys(&b, &a);
+    if keys.is_empty() {
+        String::new()
+    } else {
+        format!("changed: {}", keys.join(", "))
     }
 }
 

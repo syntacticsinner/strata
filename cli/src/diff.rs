@@ -21,10 +21,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strata_core::build::project::BuildProject;
 use strata_core::build::BuildModel;
 use strata_core::diff::{
-    ArtifactRecord, ClassificationRecord, ConfigRecord, SemanticDiff, SemanticSnapshot,
-    SymbolRecord, TargetRecord,
+    ArtifactRecord, BuildEntityRecord, ClassificationRecord, ConfigRecord, SemanticDiff,
+    SemanticSnapshot, SymbolRecord, TargetRecord,
 };
 use strata_core::entity::{EntityKey, EntityKind};
 use strata_core::semantic_model::Symbol as SemanticSymbol;
@@ -98,6 +99,11 @@ pub fn snapshot_repository_with_definitions(
         collect_build_entities(model, &mut snap);
     }
 
+    // Canonical BuildProject entities from every recognized manifest
+    // (2B diff participation): units, targets, edges, packages,
+    // commands, and variant sources across all lowered build systems.
+    collect_canonical_build_entities(&ctx.canonical, &ctx.repo.root, &mut snap);
+
     // Concept classifications (entity -> verdict per concept), reusing the
     // profiles built for this snapshot's context. File-defined concepts
     // participate via the revision's own `[concepts] paths` plus any
@@ -158,6 +164,151 @@ fn collect_build_entities(model: &BuildModel, snap: &mut SemanticSnapshot) {
     }
     snap.artifacts
         .sort_by(|a, b| a.output_path.cmp(&b.output_path));
+}
+
+/// Extract canonical `BuildProject` entities into diff records.
+/// Entity ids and payloads are rewritten to snapshot-relative form so
+/// revisions checked out at different absolute paths compare equal:
+/// each project's id becomes `<kind>:<root-relative-path>` and
+/// embedded absolute roots/manifest paths are relativized against the
+/// repository root.
+fn collect_canonical_build_entities(
+    projects: &[BuildProject],
+    root: &Path,
+    snap: &mut SemanticSnapshot,
+) {
+    let base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // Stable per-project key independent of checkout location.
+    let keys: Vec<String> = projects
+        .iter()
+        .map(|p| {
+            let rel = p
+                .root
+                .strip_prefix(&base)
+                .unwrap_or(&p.root)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            format!("{}:{}", p.kind.as_str(), rel)
+        })
+        .collect();
+    // String replacements applied to every serialized entity: project
+    // ids first (they embed the root path), then absolute roots.
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    for (p, key) in projects.iter().zip(&keys) {
+        replacements.push((p.id.clone(), key.clone()));
+    }
+    for p in projects {
+        let rel = p
+            .root
+            .strip_prefix(&base)
+            .unwrap_or(&p.root)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rel = if rel.is_empty() { ".".to_string() } else { rel };
+        replacements.push((p.root.display().to_string(), rel));
+    }
+
+    let mut push = |family: &'static str, id: String, value: &serde_json::Value| {
+        let mut v = value.clone();
+        rewrite_entity_strings(&mut v, &replacements);
+        snap.build_entities.push(BuildEntityRecord {
+            id,
+            family,
+            data: serde_json::to_string(&v).unwrap_or_default(),
+        });
+    };
+
+    for (p, key) in projects.iter().zip(&keys) {
+        for u in &p.members {
+            let local =
+                u.id.strip_prefix(&format!("build-unit:{}:", p.id))
+                    .unwrap_or(&u.id)
+                    .to_string();
+            let value = serde_json::to_value(u).unwrap_or_default();
+            push("unit", format!("unit:{key}:{local}"), &value);
+        }
+        for t in &p.targets {
+            let local =
+                t.id.strip_prefix(&format!("build-target:{}:", p.id))
+                    .unwrap_or(&t.id)
+                    .to_string();
+            let value = serde_json::to_value(t).unwrap_or_default();
+            push("target", format!("target:{key}:{local}"), &value);
+        }
+        for e in &p.edges {
+            // Edges have no canonical id; synthesize a stable one from
+            // the rewritten endpoints so cross-revision comparison
+            // works. `from`/`to` may reference other projects' ids.
+            let mut ev = serde_json::to_value(e).unwrap_or_default();
+            rewrite_entity_strings(&mut ev, &replacements);
+            let kind = ev["kind"].as_str().unwrap_or("edge").to_string();
+            let from = ev["from"].as_str().unwrap_or("").to_string();
+            let to = ev["to"].as_str().unwrap_or("").to_string();
+            push("edge", format!("edge:{key}:{kind}:{from}->{to}"), &ev);
+        }
+        for pkg in &p.packages {
+            let kind = serde_json::to_value(pkg.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let value = serde_json::to_value(pkg).unwrap_or_default();
+            // Identity is name+section kind; spec/version changes
+            // surface as modifications, not remove+add pairs.
+            push(
+                "package",
+                format!("package:{key}:{}:{kind}", pkg.name),
+                &value,
+            );
+        }
+        for c in &p.commands {
+            let local =
+                c.id.strip_prefix(&format!("build-command:{}:", p.id))
+                    .unwrap_or(&c.id)
+                    .to_string();
+            let value = serde_json::to_value(c).unwrap_or_default();
+            push("command", format!("command:{key}:{local}"), &value);
+        }
+        for v in &p.variants {
+            let dim = serde_json::to_value(v.dimension)
+                .ok()
+                .and_then(|d| d.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let value = serde_json::to_value(v).unwrap_or_default();
+            push(
+                "variant-source",
+                format!("variant-source:{key}:{dim}:{}", v.expression),
+                &value,
+            );
+        }
+    }
+    snap.build_entities.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// Apply `(from, to)` string replacements to every string in a JSON
+/// value, recursively. Project ids are replaced before roots because
+/// ids embed the root path.
+fn rewrite_entity_strings(value: &mut serde_json::Value, replacements: &[(String, String)]) {
+    match value {
+        serde_json::Value::String(s) => {
+            for (from, to) in replacements {
+                if s.contains(from.as_str()) {
+                    *s = s.replace(from.as_str(), to);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_entity_strings(item, replacements);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                rewrite_entity_strings(v, replacements);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Diff two directories and return the semantic diff.
@@ -263,6 +414,58 @@ mod tests {
             .classifications
             .iter()
             .any(|c| c.concept == "data-transformer" && c.verdict == "match"));
+    }
+
+    #[test]
+    fn snapshot_includes_canonical_build_entities() {
+        // 2B diff participation: every lowered BuildProject collection
+        // becomes a build-model record, relativized to the snapshot
+        // root so revisions at different absolute paths compare equal.
+        let snap = snapshot_repository(&fixture("vertical-slice")).unwrap();
+        assert!(snap
+            .build_entities
+            .iter()
+            .any(|e| e.family == "target" && e.id.starts_with("target:")));
+        assert!(snap.build_entities.iter().any(|e| e.family == "command"));
+        // No absolute checkout paths leak into record ids/payloads.
+        let root = fixture("vertical-slice").canonicalize().unwrap();
+        for e in &snap.build_entities {
+            assert!(!e.id.contains(root.to_str().unwrap()), "{}", e.id);
+            assert!(!e.data.contains(root.to_str().unwrap()), "{}", e.id);
+        }
+    }
+
+    #[test]
+    fn diff_reports_canonical_build_model_changes() {
+        // A Cargo.toml dependency change surfaces as a modified
+        // package_dependency record under the build-model domain.
+        let base = std::env::temp_dir().join(format!("strata-diff-build-{}", std::process::id()));
+        let a = base.join("a");
+        let b = base.join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        }
+        std::fs::write(
+            a.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            b.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"2\"\n",
+        )
+        .unwrap();
+
+        let diff = diff_directories(&a, &b).unwrap();
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| { c.domain == "build-model" && c.kind == ChangeKind::Modified }),
+            "{:?}",
+            diff.changes
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

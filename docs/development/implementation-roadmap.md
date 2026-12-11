@@ -474,3 +474,5 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-11
+
+2026-12-11 (strata diff canonical build-model domain: `SemanticSnapshot.build_entities` carries `BuildEntityRecord` family-prefixed entities — units/targets/edges/packages/commands/variants/diagnostics — collected from discovered `BuildProject`s in `cli::diff` and diffed via `core::diff::diff_domain("build-model", ...)`; `strata diff` now reports canonical build changes across all nine lowered build systems, not just Makefile targets)
