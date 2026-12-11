@@ -27,4 +27,5 @@ pub mod scan;
 pub mod semantic_model;
 pub mod summaries;
 pub mod variant;
+pub mod vcs;
 pub mod versions;
