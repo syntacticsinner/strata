@@ -168,91 +168,28 @@ fn capabilities_json(v: &versions::LanguageVersion) -> serde_json::Value {
     )
 }
 
-/// Which build system a canonical [`project::BuildProject`] lowering
-/// came from (manifest auto-detection for `strata build-model`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuildManifestKind {
-    Cargo,
-    CMake,
-    Meson,
-    Npm,
-    Make,
-    CompileDb,
-    Presets,
-}
-
-/// Manifest filename → lowering kind for explicit file arguments.
-fn manifest_kind_for_file(path: &Path) -> Option<BuildManifestKind> {
-    match path.file_name()?.to_str()? {
-        "Cargo.toml" => Some(BuildManifestKind::Cargo),
-        "CMakeLists.txt" => Some(BuildManifestKind::CMake),
-        "meson.build" => Some(BuildManifestKind::Meson),
-        "package.json" => Some(BuildManifestKind::Npm),
-        "Makefile" | "makefile" | "GNUmakefile" => Some(BuildManifestKind::Make),
-        "compile_commands.json" => Some(BuildManifestKind::CompileDb),
-        "CMakePresets.json" | "CMakeUserPresets.json" => Some(BuildManifestKind::Presets),
-        _ => None,
-    }
-}
-
-/// Probe order for directory arguments: first existing manifest wins.
-const BUILD_MANIFEST_PROBE: &[(&str, BuildManifestKind)] = &[
-    ("Cargo.toml", BuildManifestKind::Cargo),
-    ("CMakeLists.txt", BuildManifestKind::CMake),
-    ("meson.build", BuildManifestKind::Meson),
-    ("package.json", BuildManifestKind::Npm),
-    ("Makefile", BuildManifestKind::Make),
-    ("makefile", BuildManifestKind::Make),
-    ("GNUmakefile", BuildManifestKind::Make),
-    ("compile_commands.json", BuildManifestKind::CompileDb),
-    ("CMakePresets.json", BuildManifestKind::Presets),
-    ("CMakeUserPresets.json", BuildManifestKind::Presets),
-];
-
 /// Detect the build manifest at `path` (a manifest file, or a
-/// directory probed in [`BUILD_MANIFEST_PROBE`] order), parse it with
-/// the native parser, and lower it into the canonical
-/// [`project::BuildProject`].
+/// directory probed in [`project::MANIFEST_FILE_NAMES`] order), parse
+/// it with the native parser, and lower it into the canonical
+/// [`project::BuildProject`] via [`project::lower_manifest`].
 fn canonical_build_project(path: &Path) -> Result<project::BuildProject, String> {
-    let (kind, manifest) = if path.is_file() {
-        let kind = manifest_kind_for_file(path).ok_or_else(|| {
-            format!(
-                "unrecognized build manifest {} (expected Cargo.toml, CMakeLists.txt, meson.build, package.json, Makefile, compile_commands.json, or CMakePresets.json)",
-                path.display()
-            )
-        })?;
-        (kind, path.to_path_buf())
+    let manifest = if path.is_file() {
+        path.to_path_buf()
     } else {
         let dir = if path.is_dir() { path } else { Path::new(".") };
-        BUILD_MANIFEST_PROBE
+        project::MANIFEST_FILE_NAMES
             .iter()
-            .map(|(name, kind)| (*kind, dir.join(name)))
-            .find(|(_, p)| p.is_file())
+            .map(|name| dir.join(name))
+            .find(|p| p.is_file())
             .ok_or_else(|| format!("no supported build manifest found under {}", dir.display()))?
     };
-    match kind {
-        BuildManifestKind::Cargo => cargo::parse_cargo_toml(&manifest)
-            .map(|m| project::lower_cargo(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-        BuildManifestKind::CMake => cmake::parse_cmake(&manifest)
-            .map(|m| project::lower_cmake(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-        BuildManifestKind::Meson => meson::parse_meson(&manifest)
-            .map(|m| project::lower_meson(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-        BuildManifestKind::Npm => package_json::parse_package_json(&manifest)
-            .map(|m| project::lower_package_json(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-        BuildManifestKind::Make => build::parse_makefile(&manifest)
-            .map(|m| project::lower_makefile(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-        BuildManifestKind::CompileDb => compile_commands::parse_compile_commands(&manifest)
-            .map(|m| project::lower_compile_commands(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-        BuildManifestKind::Presets => cmake_presets::parse_cmake_presets(&manifest)
-            .map(|m| project::lower_cmake_presets(&m))
-            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
-    }
+    project::lower_manifest(&manifest)?.ok_or_else(|| {
+        format!(
+            "unrecognized build manifest {} (expected {})",
+            manifest.display(),
+            project::MANIFEST_FILE_NAMES.join(", ")
+        )
+    })
 }
 
 /// `strata build-model <path> [--json]`: parse the detected build
@@ -4400,6 +4337,7 @@ fn main() -> ExitCode {
                                     "language_versions": summary.language_versions,
                                     "language_capabilities": summary.language_capabilities,
                                     "dependency_versions": summary.dependency_versions,
+                                    "build_diagnostics": summary.build_diagnostics,
                                     "call_graphs": summary.call_graphs,
                                     "call_edges": summary.call_edges,
                                     "dataflow_runs": summary.dataflow_runs,
@@ -4430,6 +4368,7 @@ fn main() -> ExitCode {
                                     summary.language_capabilities
                                 );
                                 println!("  dependency versions: {}", summary.dependency_versions);
+                                println!("  build diagnostics: {}", summary.build_diagnostics);
                                 if with_callgraph {
                                     println!(
                                         "  call graphs: {} ({} edges)",
