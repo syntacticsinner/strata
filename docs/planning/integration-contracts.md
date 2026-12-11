@@ -221,7 +221,7 @@ Investigate how SCIP/Glean/CodeQL represent configuration-sensitive facts before
 - `extensions` namespaced language-specific payloads
 - `schema_version` (`SEMANTIC_SCHEMA_VERSION`)
 
-All six current frontends (Rust, Python, Go, C, JavaScript, TypeScript) lower into it.
+All eight current frontends (Rust, Python, Go, C, C++, JavaScript, TypeScript, Java) lower into it.
 
 ### Proposed contract
 
@@ -267,7 +267,7 @@ form that would complete items 3–4 and 8.
 
 ### Current state
 
-`core::dataflow::FunctionGraph` is shared across Rust, Python, Go, C, JavaScript, and TypeScript CFG lowerings. It supports eight analyses but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
+`core::dataflow::FunctionGraph` is shared across all eight frontend CFG lowerings (`cpp::cfg` shares the `c::cfg` builder). It supports thirteen analyses but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
 
 ### Proposed contract
 
@@ -499,7 +499,7 @@ Define explicit profiles instead of a vague fast/slow toggle:
 
 ### Current state (updated 2026-12-09)
 
-`core::diagnostics::Diagnostic` exists: stable `DiagnosticKind` (parse_error/missing_token/unsupported_construct/analysis_finding/unknown), `Severity` (error/warning/info/unknown), message, file/row/col/end positions, display-only snippet, and producer. All six frontends extract parse diagnostics into `SemanticFile::diagnostics`; `strata dataflow --db` and `strata entities --db` persist them as `diagnostic` facts with replace-on-rerun, and they appear in `dataflow --json` output. What remains missing is the wider contract surface: stable diagnostic/rule IDs, evidence items with derivation links, certainty labels, variant applicability, related-entity references, and a presentation model shared by CLI/LSP/UI.
+`core::diagnostics::Diagnostic` exists: stable `DiagnosticKind` (parse_error/missing_token/unsupported_construct/analysis_finding/unknown), `Severity` (error/warning/info/unknown), message, file/row/col/end positions, display-only snippet, and producer. All eight frontends extract parse diagnostics into `SemanticFile::diagnostics`; `strata dataflow --db` and `strata entities --db` persist them as `diagnostic` facts with replace-on-rerun, and they appear in `dataflow --json` output. What remains missing is the wider contract surface: stable diagnostic/rule IDs, evidence items with derivation links, certainty labels, variant applicability, related-entity references, and a presentation model shared by CLI/LSP/UI.
 
 ### Proposed contract
 

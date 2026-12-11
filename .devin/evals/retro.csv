@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+how could the agent setup be improved after this session,true,train,explicit
+suggest improvements to our skills and hooks,true,train,implicit
+retro on how that went — update AGENTS.md if needed,true,train,contextual
+review the agent environment for gaps,true,train,explicit
+commit my work,false,train,git task
+fix the failing test,false,train,implementation
+write a handoff,false,train,belongs to handoff
+what skills exist,false,validation,question

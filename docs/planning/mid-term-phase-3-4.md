@@ -57,11 +57,12 @@ Make Strata's model accessible to CLI, LSP, UI, plugins, and future services thr
 
 ### Current state
 
-- CLI commands print human-readable text.
-- Facts can be exported/imported as JSON.
+- `strata-result/1` structured result envelopes wrap every `--json` command (schema/request/snapshot/status/results/limitations/coverage/page); `strata-error/1` structured errors go to stderr on `--json` failures; `--format json|text` is accepted everywhere `--json` is.
+- Facts can be exported/imported as JSON (`strata-facts/1`).
 - `strata concepts --export` emits `strata-entities/1`.
+- `strata facts`/`callers`/`callees` support keyset cursor pagination; `strata search`/`reach` support offset cursors.
 - Plugin protocol v1 has command schemas but no general query service.
-- No structured query API, pagination contract, or stable error model exists.
+- No general entity/symbol lookup API, graph-traversal query beyond `reach`/`callers`/`callees`, or unified diagnostics/change-impact result model exists.
 
 ### Planned work
 
@@ -300,7 +301,7 @@ Replace fixture-only confidence with measurable real-project coverage, performan
 
 ### Research basis
 
-See [`../research/real-world-corpus-projects.md`](../research/real-world-corpus-projects.md) and [`../research/frontend-and-search-substrate-options.md`](../research/frontend-and-search-substrate-options.md). Corpus research identifies candidate projects, but a canonical manifest and benchmark runner do not yet exist.
+See [`../research/real-world-corpus-projects.md`](../research/real-world-corpus-projects.md) and [`../research/frontend-and-search-substrate-options.md`](../research/frontend-and-search-substrate-options.md). The canonical manifest and runner now exist (landed 2026-12-10/11): `core::corpus` parses versioned TOML manifests, `strata corpus <manifest>` validates/lists entries, and `strata corpus run` executes pinned checkouts collecting scan/semantic/callgraph/dataflow metrics, timings, and peak RSS with `--baselines` persistence — `corpus/manifest.toml` pins nine enabled pilots plus three disabled candidates and `corpus/baselines/` holds first measurements (see near-term 2H).
 
 ### Planned work
 
@@ -733,4 +734,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-08
+2026-12-11

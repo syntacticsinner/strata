@@ -150,8 +150,8 @@ The following questions remain open and should be resolved during implementation
 
 ## Evidence basis
 
-This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store, graph library, Rust/Python/Go/C/JavaScript frontends); most of this document remains proposed.
+This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store with search/reachability, graph library, eight language frontends with CFG lowering, thirteen data-flow analyses, plugin runtime v1); most of this document remains proposed.
 
 ## Last updated
 
-2026-12-09
+2026-12-11

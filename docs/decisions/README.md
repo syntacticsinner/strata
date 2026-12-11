@@ -59,7 +59,7 @@ Each decision record should contain:
 | [`canonical-build-model.md`](canonical-build-model.md) | Proposed | 2026-12-09 | Canonical `BuildProject` layer above the per-system parsers |
 | [`next-frontend-depth.md`](next-frontend-depth.md) | Proposed | 2026-12-09 | C/C++ depth next; JS/TS ecosystem work folds into build-model/config |
 | [`compile-command-variants.md`](compile-command-variants.md) | Accepted | 2026-12-09 | `strata dataflow` evaluates C/C++ `#if` conditions against compile_commands.json `-D`/`-U` defines |
-| [`corpus-manifest.md`](corpus-manifest.md) | Proposed | 2026-12-09 | Corpus manifest format (`corpus/manifest.toml`) and six-project pilot selection |
+| [`corpus-manifest.md`](corpus-manifest.md) | Accepted | 2026-12-09 | Corpus manifest format (`corpus/manifest.toml`) and pilot selection (nine enabled, three disabled) |
 | [`plugin-payload-catalog.md`](plugin-payload-catalog.md) | Proposed | 2026-12-09 | Plugin payload catalog, trust taxonomy, and plugin-fact provenance |
 | [`structured-query-results.md`](structured-query-results.md) | Accepted | 2026-12-09 | `strata-result/1` envelope, `strata-error/1` errors, `--format` CLI surface |
 | [`analysis-orchestration.md`](analysis-orchestration.md) | Proposed | 2026-12-09 | In-process pass scheduler contract; first interprocedural value summaries |
@@ -69,6 +69,7 @@ Each decision record should contain:
 | [`branch-guards.md`](branch-guards.md) | Accepted | 2026-12-10 | `BranchGuard` edge annotations enable value-dependent CFG pruning (`branch-pruning` analysis) |
 | [`interval-analysis.md`](interval-analysis.md) | Accepted | 2026-12-10 | Integer-interval abstract interpretation (`interval-analysis`) feeds `interval_bound` facts and interval-guided branch pruning |
 | [`taint-analysis.md`](taint-analysis.md) | Accepted | 2026-12-10 | Documented-subset taint: unmodeled `DefValue::None` definitions as sources flowing to recorded uses (`tainted_use` facts) |
+| [`fact-entity-id-relativization.md`](fact-entity-id-relativization.md) | Proposed | 2026-12-11 | Fact-store entity ids stored analysis-root-relative via `relativize_entity_id` at write time (verification-audit F1 fix) |
 
 ## Creating a decision record
 

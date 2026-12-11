@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+add a Rust frontend for language X,true,train,explicit-ish scaffold
+scaffold support for Kotlin,true,train,implicit
+extend the Java frontend to Tier 3 call graphs,true,train,contextual
+new language frontend: put it in the right tier,true,train,explicit
+fix a bug in the Python frontend,false,train,bugfix not scaffold
+write a decision record,false,train,belongs to decision
+run cargo test,false,train,belongs to verify
+what tier is the Go frontend at,false,validation,question

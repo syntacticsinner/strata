@@ -1,6 +1,6 @@
 # Near-Term Plan: Phase 2 Completion
 
-This document expands roadmap Phase 2 into an implementation-ready plan. It assumes the current workspace state described in [`../project-status.md`](../project-status.md): Rust/Python/Go/C/JavaScript frontends, shared CFG/data-flow analyses, build-model subsets, variants, fact storage, concepts/query, semantic diff, and plugin protocol v1 exist.
+This document expands roadmap Phase 2 into an implementation-ready plan. It assumes the current workspace state described in [`../project-status.md`](../project-status.md): eight language frontends (Rust/Python/Go/C/C++/JavaScript/TypeScript/Java), shared CFG/data-flow analyses, build-model subsets, variants, fact storage, concepts/query, semantic diff, and plugin protocol v1 exist.
 
 The near-term goal is not merely "more features." It is to finish Phase 2 with contracts strong enough that Phase 3 UIs, Phase 4 scale work, and long-term semantic platforms can build on them safely.
 
@@ -48,6 +48,8 @@ Plan:
 - Migrate concept entities, call edges, and semantic diff to use entity keys where practical.
 - Add tests for duplicate names, methods, nested functions, and generated files.
 - Treat any future durable UID as a confidence-scored historical match with evidence, not a guaranteed identity; see [`../research/historical-entity-identity.md`](../research/historical-entity-identity.md).
+
+Progress note (2026-12-11): `call_edge`/`call_candidate` fact endpoints are relativized to the analysis root at store time via `core::entity::relativize_entity_id` (`strata calls --db` uses the canonicalized working directory; `strata analyze --with-callgraph` the canonicalized repo root), so call-graph ids now join with `entities`/`concepts`/`diff` fact ids — closing the absolute-vs-relative path split found in the 2026-12-11 verification audit.
 
 Decision needed: durable entity identity versus snapshot-local entity key. See [`integration-contracts.md`](integration-contracts.md) §1.
 
@@ -97,7 +99,7 @@ Do this before adding TypeScript/Java/C++ frontends or compiler backends.
 
 - New fact producers can declare schema version, entity references, variant, assumptions, and provenance consistently.
 - Old fact databases still open and query correctly.
-- Entity IDs are unambiguous for the current five languages.
+- Entity IDs are unambiguous for the current eight languages.
 - Semantic model serialization has a versioned contract.
 - No new language frontend starts before this contract exists.
 
@@ -114,17 +116,23 @@ Implemented parsers:
 - Makefile subset
 - Cargo.toml subset
 - CMakeLists.txt subset
+- CMakePresets.json subset
 - meson.build subset
 - package.json subset
+- compile_commands.json database
+- pom.xml subset (Maven)
+- build.gradle/build.gradle.kts subset (Gradle)
+
+Also implemented: lockfile/requirements dependency-version detection (`core::deps`, B3 first slice) and expanded language/toolchain version detection (`core::versions` — incl. package.json `engines`/`typescript` spec, pom.xml compiler properties, Gradle toolchain, compile_commands `-std=`, CMake `CMAKE_*_STANDARD`) with the `core::capabilities` feature KB (audit F3).
 
 Known gaps:
 
-- Makefile rejects unsupported constructs such as includes, conditionals, and pattern rules.
-- Cargo patch/profile semantics are partial.
-- CMake does not evaluate configure-time generator expressions or full cache semantics.
+- Makefile rejects unsupported constructs such as multi-`%` patterns and `$(shell)` functions (includes/conditionals/single-`%` patterns/order-only prereqs/target-specific vars are modeled).
+- Cargo patch/profile semantics are partial (patch compatibility + unused-patch reporting landed).
+- CMake does not evaluate configure-time generator expressions or full cache semantics (three-valued `if`, cache vars, subdirectory scopes, and the statically-decidable genex subset are modeled).
 - Meson conditionals/loops are over-approximate.
-- package.json lacks lockfile, exports-map, lifecycle, and workspace-script semantics.
-- There is no unified `BuildProject` model across these parsers.
+- package.json lacks lockfile, exports-map, lifecycle, and workspace-script semantics (exports/imports conditional maps, workspaces, spec-kind classification, and `pre`/`post` script sequences are modeled; semver resolution needs a registry — out of scope).
+- There is no unified `BuildProject` model across these parsers (decision `canonical-build-model` still Proposed).
 
 ### Planned work
 
@@ -207,14 +215,17 @@ Implemented frontends:
 - Python: Tier 1–3-lite, call graph, CFG/data-flow, agnostic variants by decision
 - Go: Tier 1–3-lite, call graph, CFG/data-flow, build-tag/filename variants
 - C: Tier 1–3-lite, call graph, CFG/data-flow, preprocessor variants
+- C++: Tier 1–3-lite, call graph, CFG/data-flow (shared `c::cfg` builder), preprocessor variants
 - JavaScript: Tier 1–3-lite, call graph, CFG/data-flow
+- TypeScript: Tier 1–3-lite, call graph (shared `ModuleProject`), CFG/data-flow (shared `js::cfg`)
+- Java: Tier 1–3-lite, call graph, CFG/data-flow
 
 Major gaps:
 
-- Type information is mostly absent.
-- JavaScript lacks TypeScript syntax and package/export semantics.
-- C lacks C++ and real preprocessing/type information.
-- Python lacks type hints, decorators semantics, dynamic dispatch, and import-time behavior.
+- Type information is mostly absent (declared-type signatures only; type-aware resolution unmodeled).
+- C++ templates, `new`/`delete`/operator call syntax, and ADL are unmodeled; preprocessor expansion is variant-tagging only.
+- Java generics erasure, checked-exception edges, and inner-class `this` capture are approximations.
+- Python lacks type hints, decorator semantics, dynamic dispatch, and import-time behavior.
 - Rust lacks macro expansion, trait resolution, and compiler-backed semantics.
 - Go lacks generics, interface dispatch, and cgo.
 
@@ -222,30 +233,13 @@ Major gaps:
 
 Existing research suggests the largest usage gaps are JavaScript/TypeScript, Java, and C/C++. Because a JavaScript frontend already exists, the cheapest high-value next step is probably **TypeScript/package-aware JavaScript**, not a brand-new language.
 
-Recommended order:
+Recommended order (all three landed 2026-12-11 at Tier 1–3-lite; remaining work is depth, not selection):
 
-1. **TypeScript + JavaScript ecosystem depth**
-   - Keep the existing JavaScript frontend as the syntax-level baseline.
-   - Add TypeScript/TSX syntax through `tree-sitter-typescript` or a deliberate alternative.
-   - Add an optional compiler-backed TypeScript producer later for resolved imports/exports, package semantics, type-aware call targets, and diagnostics; do not make Node/TypeScript tooling a prerequisite for syntax coverage.
-   - `tsconfig.json` version/target/lib/module-resolution detection.
-   - package.json `exports`/`imports`, lockfile versions, workspace links.
-   - CommonJS/ESM interoperability and `node_modules` boundary policy.
-   - Fixture: a small TS/JS monorepo resembling Proton WebClients at miniature scale.
+1. **TypeScript + JavaScript ecosystem depth** — *landed:* `frontends::ts` Tier 1–2 (`.ts`/`.tsx`/`.mts`/`.cts`) + `ts::cfg` + `TsProject` call graph via the shared `ModuleProject`; package.json `exports`/`imports` conditional maps, workspaces, and lockfile version detection modeled. *Remaining:* `tsconfig.json` version/target/lib/module-resolution detection, optional compiler-backed TypeScript producer for type-aware resolution (do not make Node/TypeScript tooling a prerequisite), `node_modules` boundary policy, and a TS/JS monorepo fixture.
 
-2. **C/C++ depth**
-   - Implement `compile_commands.json` import first; it is the highest-value portable build evidence for per-translation-unit flags, defines, include paths, and variants.
-   - Add C++ frontend or C frontend extension for syntax-level coverage.
-   - Evaluate an optional libclang/Clang-tooling-backed tier for compile-database-backed semantic extraction.
-   - preprocessor/macro expansion strategy.
-   - typedef/struct/enum/function-pointer improvements.
-   - Fixture: PostgreSQL/Redis-style C project subset first, not LLVM immediately.
+2. **C/C++ depth** — *landed:* `frontends::cpp` Tier 1–2 + `cpp::cfg` + `CppProject` call graph, `compile_commands.json` import driving preprocessor-variant derivation and include-dir resolution. *Remaining:* optional libclang/Clang-tooling-backed tier evaluation, preprocessor/macro expansion strategy.
 
-3. **Java**
-   - Maven/Gradle build-model support first.
-   - `tree-sitter-java` for Tier 1–2 syntax-level coverage.
-   - Evaluate JavaParser/JDT/javac-backed adapters for Tier 3 type/symbol resolution; JVM setup should remain optional.
-   - Fixture: a small Spring-free Java library before enterprise frameworks.
+3. **Java** — *landed:* `frontends::java` Tier 1–2 + `java::cfg` + `JavaProject` call graph, Maven/Gradle build-model parsers. *Remaining:* JavaParser/JDT/javac-backed adapter evaluation for Tier 3 type/symbol resolution (JVM setup stays optional), enterprise-framework fixtures deferred.
 
 4. **Long-tail languages**
    - Kotlin, Swift, C#, Rust-adjacent ecosystems, Ruby, PHP, Dart, Scala.
@@ -311,13 +305,14 @@ Current limitations:
 
 - variable identity is by name
 - analyses are intraprocedural
-- expression-use recording is incomplete
 - no path/context sensitivity
-- no interprocedural summaries
+- interprocedural coverage is constant summaries only (context-insensitive, Rust-populated `CallRecord`s)
 - taint tracking covers only the documented unmodeled-source subset
   (`call_context` sink attribution populated by the Rust lowering only)
 - no effect/resource analyses
 - no unified scheduler or analysis profiles
+
+(D3 expression-use recording landed 2026-12-11: `Statement.expr_uses` is populated by all eight CFG lowerings and `available_expressions` reports per-use-site availability.)
 
 ### Planned work
 
@@ -405,7 +400,7 @@ Make the fact store useful beyond batch CLI commands.
 
 ### Current state
 
-Implemented:
+Implemented (updated 2026-12-11):
 
 - SQLite fact store
 - typed facts with provenance and variants
@@ -414,18 +409,20 @@ Implemented:
 - function index for analysis facts
 - producer/configuration/created_at indexes
 - variant index
-- scoped invalidation
-- content-addressed caches for CFGs and call graphs
+- scoped invalidation (`delete_for_source`/`delete_for_source_and_variant` + replace-on-rerun)
+- content-addressed caches for CFGs, call graphs, and semantic files
+- versioned `PRAGMA user_version` migration registry (E1 done)
+- `semantic_entity`/`symbol`/`import`/`call_candidate` facts (E2 done)
+- `diagnostic` facts from all eight frontends (E3 done)
+- FTS5 `search_fts` index + `strata search` (E4 first slice done)
+- bounded recursive-CTE reachability (`strata reach`, E5 first slice)
 
 Remaining gaps:
 
-- no general entity/symbol table
-- no diagnostics table
-- no structured query API
-- no search index
-- no materialized graph projections
-- no schema migration framework beyond ad-hoc `ALTER TABLE`
-- no content-addressed artifact store for large outputs
+- no general normalized entity/symbol *table* (facts exist; a dedicated table is still open)
+- no materialized graph projections (query-time CTEs only)
+- finer invalidation scopes beyond file/producer
+- corpus-scale search benchmarks (tokenizer choice open)
 
 ### Planned work
 
@@ -501,7 +498,7 @@ Turn the minimal concept engine into a maintainable rule/evidence system.
 
 ### Current state
 
-Implemented:
+Implemented (updated 2026-12-11):
 
 - executable predicates
 - match/candidate/rejected verdicts
@@ -510,18 +507,20 @@ Implemented:
 - TOML concept files
 - concept-to-code query
 - classification facts
+- module/class/type-container entity profiles (F1 done)
+- per-concept TOML test suites + `strata concepts suites` (F3 done)
+- `strata.toml` `[concepts] paths` project-local definition dirs (F6 done)
+- concept relations v1 — `subconcept_of`/`mutually_exclusive_with`/`alternative_to`/`requires`, downgrade-only post-pass with `relation_notes` (F4 first slice)
+- human confirmation/override (F5): `strata confirm`/`overrides` write `concept_override` facts; `strata concepts --db` applies them to displayed verdicts and `strata query --db` applies them before filtering — inferred facts are never mutated
+- file-defined concepts participate in `strata diff` snapshots
 
 Missing:
 
-- module/class entities
-- concept relationships/hierarchy
 - scope/config conditioning
-- per-concept test suites
-- human confirmation/override
 - concept discovery
 - builtin override/disable
-- file-defined concept participation in diff
-- `strata.toml` concept paths
+- concept-definition version migration
+- fuller relationship semantics (relations v1 is downgrade-only; no ontology/hierarchy)
 
 ### Planned work
 
@@ -560,7 +559,7 @@ Do not build a full ontology yet.
 
 #### F5. Human confirmation
 
-Allow user confirmations/overrides stored separately from inferred classifications, with provenance.
+Allow user confirmations/overrides stored separately from inferred classifications, with provenance. *(Landed 2026-12-11: `strata confirm <db> <entity> <concept> --verdict V [--note]` writes `concept_override` facts — `human-confirmation` producer, `Certainty::Certain`, `SourceKind::UserInput` — `strata overrides` lists them, and `strata concepts --db`/`strata query --db` apply them to displayed/queried classifications without mutating inferred facts. Remaining: dispute/reconciliation surfacing and builtin override/disable.)*
 
 #### F6. Configured concept paths
 
@@ -706,9 +705,10 @@ Validate Phase 2 against real projects before Phase 3 UI work.
 Research identifies candidate corpus tiers. The manifest format is
 implemented (2026-12-10): `core::corpus` parses versioned TOML manifests,
 `strata corpus <manifest> [--json] [--strict]` validates and lists entries,
-and `corpus/manifest.toml` pins the eight pilot projects (the original
-six plus fmt for C++, axios for JavaScript, and gson for Java) plus disabled
-candidates ([`../decisions/corpus-manifest.md`](../decisions/corpus-manifest.md)).
+and `corpus/manifest.toml` pins twelve entries — nine enabled pilots (the
+original six plus fmt for C++, axios for JavaScript, and gson for Java) plus
+three disabled candidates (fd, httpx, curl) — see
+[`../decisions/corpus-manifest.md`](../decisions/corpus-manifest.md).
 The runner exists (2026-12-10): `strata corpus run` checks out pinned
 revisions, applies entry `subdir`/`exclusions`, and records baseline
 metrics (scan/semantic coverage, parse diagnostics, optional call-graph

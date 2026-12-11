@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+"this test is failing, figure out why",true,train,explicit
+strata crashes on this fixture — debug it,true,train,implicit
+the call graph misses edges for closures; investigate,true,train,contextual
+build is broken after my change,true,train,build failure
+add error handling to the parser,false,train,feature work
+explain how CFG lowering works,false,train,explanation
+run the test suite,false,train,belongs to verify
+review this code,false,validation,belongs to review

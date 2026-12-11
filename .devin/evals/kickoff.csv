@@ -1,0 +1,13 @@
+query,should_trigger,split,notes
+/kickoff night,true,train,explicit skill invocation with effort level
+/kickoff research large,true,train,explicit research session type
+/kickoff plan medium,true,train,explicit plan session type
+start an autonomous session on the roadmap,true,train,implicit kickoff intent (work default)
+continue working on phase 2 items autonomously,true,train,implicit kickoff intent
+autonomously research the open questions in the backlog,true,train,implicit research session
+reconcile the roadmap statuses against the actual code,true,train,implicit plan session
+pick whatever tasks you think are most valuable,true,train,auto effort
+just fix this one small bug in the parser,false,train,single targeted fix not a session
+explain how the concept engine works,false,train,question not work session
+run the test suite,false,train,belongs to verify
+audit the frontend crates,false,train,belongs to audit skill not kickoff

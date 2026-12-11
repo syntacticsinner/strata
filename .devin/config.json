@@ -1,0 +1,49 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(**)",
+      "Exec(git status)",
+      "Exec(git diff)",
+      "Exec(git log)",
+      "Exec(git show)",
+      "Exec(git rev-parse)",
+      "Exec(git ls-files)",
+      "Exec(git blame)",
+      "Exec(gh pr list)",
+      "Exec(gh pr view)",
+      "Exec(gh pr checks)",
+      "Exec(gh run list)",
+      "Exec(gh run view)",
+      "Exec(gh issue list)",
+      "Exec(gh issue view)",
+      "Exec(cargo build)",
+      "Exec(cargo test)",
+      "Exec(cargo clippy)",
+      "Exec(cargo fmt)",
+      "Exec(cargo check)",
+      "Exec(cargo metadata)",
+      "Exec(cargo tree)",
+      "Exec(cargo doc)",
+      "Exec(fd)",
+      "Exec(ls)",
+      "Exec(cat)",
+      "Exec(head)",
+      "Exec(tail)",
+      "Exec(wc)",
+      "Exec(echo)"
+    ],
+    "deny": [
+      "Exec(sudo)",
+      "Exec(git push --force)",
+      "Exec(git push -f)",
+      "Exec(git push --force-with-lease)",
+      "Exec(git reset --hard)",
+      "Exec(git clean -f)",
+      "Exec(git clean -fd)",
+      "Exec(git branch -D)",
+      "Exec(git tag -d)",
+      "Write(**/.env*)",
+      "Write(.env*)"
+    ]
+  }
+}

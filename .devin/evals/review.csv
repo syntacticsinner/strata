@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+review my changes before I commit,true,train,explicit
+self-review this diff,true,train,implicit
+check this branch against the roadmap item,true,train,contextual spec-axis
+look over the staged changes for issues,true,train,explicit
+fix the clippy warnings,false,train,implementation
+audit the whole repo security posture,false,train,belongs to audit/security-review
+write tests for this,false,train,implementation
+what does this function do,false,validation,question

@@ -1,11 +1,19 @@
 # Agent Skills Integration Plan
 
-This document describes how Strata will gradually adopt **agent skills** — reusable
+This document describes how Strata adopts **agent skills** — reusable
 `SKILL.md` workflows for AI coding agents (Devin CLI and compatible tools) — to make
 repeated tasks consistent and reduce reliance on re-explaining procedures each session.
 
-All content here is **proposed**. Skills are added incrementally as workflows prove
-themselves repeated.
+Two batches are **implemented** (2026-12-11): process skills (`verify`,
+`audit`, `decision`, `research`, `report`, `handoff`, `pr`, `ci-status`) and
+engineering-discipline skills (`debug`, `review`, `tdd`, `retro`,
+`security-review`, `frontend`) live under `.devin/skills/`. A third addition,
+`kickoff` (2026-12-11), wraps `agent-kickoff-prompt.md` with effort levels and
+binds sessions to [`agent-cadence.md`](agent-cadence.md). Design choices
+follow [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md). Additional agent tooling (lifecycle hooks, permission
+presets, subagent profiles, snapshot blueprint) is documented under
+[Agent configuration beyond skills](#agent-configuration-beyond-skills).
+Further skills are added incrementally as workflows prove themselves repeated.
 
 ## What agent skills are
 
@@ -48,40 +56,90 @@ Key frontmatter fields used by this project:
 Skills are grouped by the project phase in which they become useful. Names are
 directory names under `.devin/skills/`.
 
-### Phase 0 — documentation and process workflows (add first)
-
-These workflows already exist as docs and repeat at every milestone. No code
-required, so they can be created immediately.
+### Phase 0 — documentation and process workflows (implemented 2026-12-11)
 
 | Skill | Purpose | Canonical docs | Notes |
 |---|---|---|---|
-| `audit` | Run a scoped audit (choose scale, apply template, write findings, update index) | `docs/audits/` | `argument-hint: "[scale] [focus]"`; likely `subagent: true` for large scales |
-| `decision` | Draft a decision record following the repo format | `docs/decisions/README.md` | Interactive: gather context/alternives/consequences |
-| `research` | Run the research protocol and produce a research note | `docs/development/research-protocol.md`, `docs/research/README.md` | Requires a defined question before starting |
-| `report` | Produce a milestone/mission report in `docs/reports/` | `docs/reports/README.md` | For major missions only; routine work uses handoff |
-| `handoff` | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Saved to `docs/reports/handoff-*.md`; complements AGENTS.md handoff rules |
-| `pr` | Create a PR via `gh` following repo conventions (conventional title, template body, linked issues) | `AGENTS.md` GitHub workflow section | `allowed-tools: exec` for `gh`/`git` read ops |
+| `audit` | Implemented | Run a scoped audit (choose scale, apply template, write findings, update index) | `docs/audits/` | `argument-hint: "[scale] [focus]"` |
+| `decision` | Implemented | Draft a decision record following the repo format | `docs/decisions/README.md` | Drafts as `Proposed` unless told otherwise |
+| `research` | Implemented | Run the research protocol and produce a research note | `docs/development/research-protocol.md`, `docs/research/README.md` | Requires a defined question before starting |
+| `report` | Implemented | Produce a milestone/mission report in `docs/reports/` | `docs/reports/README.md` | For major missions only; routine work uses handoff |
+| `handoff` | Implemented | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Saves `docs/reports/handoff-*.md`; commits only that file |
+| `pr` | Implemented | Create a PR via `gh` following repo conventions | `docs/decisions/branching-strategy.md`, `.github/PULL_REQUEST_TEMPLATE.md` | Does not merge; release-plz owns versions/tags |
+| `kickoff` | Implemented | Run an autonomous session at a chosen type (`work`/`research`/`plan`) and effort level | `docs/development/agent-session-types.md`, `agent-kickoff-prompt.md`, `agent-cadence.md` | Thin invoker — session-types doc stays canonical; added 2026-12-11 |
 
-### Phase 0.1–0.2 — build and CI workflows (add once Cargo workspace exists)
+### Phase 0.1–0.2 — build and CI workflows (implemented 2026-12-11)
 
-| Skill | Purpose | Canonical docs | Notes |
-|---|---|---|---|
-| `verify` | Run the standard verification suite (fmt, clippy, test) and report | `docs/development/testing.md`, CONTRIBUTING.md | Encodes exact commands once they exist |
-| `ci-status` | Check CI run status and summarize failures | `docs/research/git-github-integration.md` | `gh run list`/`gh run view` |
+| Skill | Status | Purpose | Canonical docs | Notes |
+|---|---|---|---|---|
+| `verify` | Implemented | Run the standard verification suite (build, test, clippy, fmt) and report | `docs/development/testing.md`, CONTRIBUTING.md | Encodes the exact CI commands |
+| `ci-status` | Implemented | Check CI run status and summarize failures | `docs/research/git-github-integration.md` | Read-only; never retries runs |
 
-### Phase 1 — vertical slice workflows (add as components land)
+### Phase 1 — vertical slice workflows
 
-| Skill | Purpose | Canonical docs | Notes |
-|---|---|---|---|
-| `frontend` | Scaffold a new language frontend at a given tier (directory, crate wiring, test skeleton) | `docs/architecture/frontend-model.md`, `docs/development/implementation-planning.md` | Highest-value repeat candidate once frontends multiply |
-| `concept` | Draft an executable concept definition with evidence requirements and tests | `docs/architecture/concepts.md` | Depends on concept representation decisions |
-| `analysis` | Add a new typed analysis pass following the pass/orchestration conventions | `docs/architecture/analysis-engines.md` | Depends on analysis language design |
+| Skill | Status | Purpose | Canonical docs | Notes |
+|---|---|---|---|---|
+| `frontend` | Implemented | Scaffold or extend a language frontend at the correct tier | `docs/architecture/frontend-model.md`, `docs/development/implementation-planning.md` | Precondition arrived: 8 frontends exist; added 2026-12-11 |
+| `concept` | Planned | Draft an executable concept definition with evidence requirements and tests | `docs/architecture/concepts.md` | Add when concept-file edits repeat |
+| `analysis` | Planned | Add a new typed analysis pass following the pass/orchestration conventions | `docs/architecture/analysis-engines.md` | Add when analysis additions repeat |
+
+### Engineering-discipline skills (implemented 2026-12-11)
+
+Adapted from open-source skill patterns (mattpocock/skills, obra/superpowers,
+trailofbits/skills) per the ecosystem research — see
+[`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md).
+
+| Skill | Purpose | Notes |
+|---|---|---|
+| `debug` | Systematic root-cause debugging: reproduce → evidence → hypothesis → minimal fix → regression test | Model-invoked discipline skill |
+| `review` | Two-axis diff review (repo standards + originating spec) via the `reviewer` subagent | `agent: reviewer`; run before `/pr` |
+| `tdd` | Red-green-refactor loop tied to `docs/development/testing.md` conventions | Exceptions require asking first |
+| `retro` | Post-session review proposing agent-environment improvements (skills/hooks/docs) | Closes the loop on this very document |
+| `security-review` | Focused security checklist: unsafe, untrusted parsing, plugin trust boundary, secrets, DoS | Domain-appropriate subset of Trail of Bits patterns |
+| `frontend` | (listed above) | |
 
 ### Phase 2+ — evaluate later
 
 Candidates, not committed: release checklist, corpus evaluation runner, LSP
 debugging helper, plugin scaffolding. Reassess once the vertical slice exists and
 real repetition patterns emerge.
+
+## Agent configuration beyond skills
+
+The first support batch (2026-12-11, per
+[`../research/agent-development-support.md`](../research/agent-development-support.md))
+added the following under `.devin/`:
+
+| File | Purpose |
+|---|---|
+| `config.json` | Permission presets: auto-approve read-only inspection and the `cargo build/test/clippy/fmt/check/metadata/tree/doc` verification commands plus `gh`/`git` read operations; deny `sudo`, force-push, `git reset --hard`, `git clean -f`, `git branch -D`, `git tag -d`, and writes to `.env*` files |
+| `hooks.v1.json` + `hooks/` | Lifecycle hooks: `PreToolUse` on `exec`/`write_to_process` runs `hooks/block_destructive.py` (blocks force-push, hard resets, `rm -rf` outside `target/`+`/tmp`, `sudo`, device writes — fails open); `PostToolUse` on `edit`/`write` runs `hooks/remind_verify.py` (once-per-turn fmt/test reminder after `.rs` edits); `SessionStart` runs `hooks/session_context.py` injecting branch/dirty-count/last-commit context |
+| `agents/researcher.md`, `agents/reviewer.md` | Custom subagent profiles: read-only codebase research and read-only code review (the `agent:` frontmatter field can bind skills to them) |
+| `../environment.yaml` | Devin snapshot-setup blueprint (Rust toolchain + clippy/rustfmt + `cargo fetch`); **not yet verified** via `devin cloud drs build` |
+| `evals/` | Trigger-eval CSVs per skill (`<skill>.csv`: query, should_trigger, split, notes) — 8 rows each covering explicit/implicit/negative cases; unexecuted, expand on observed misfires |
+
+Deferred per the research note: nested per-crate `AGENTS.md` files, dogfooding
+`strata` facts as agent context, and MCP exposure of Strata query surfaces.
+
+## Design principles adopted (2026-12-11)
+
+From [`../research/agent-skills-ecosystem-and-design.md`](../research/agent-skills-ecosystem-and-design.md):
+
+- **Descriptions carry all triggering weight** — third person, "Use when…"
+  phrasing, concrete triggers; rewritten on all skills 2026-12-11.
+- **Degrees of freedom match fragility** — exact commands for fragile ops
+  (`verify`), heuristics + canonical docs for judgment tasks (`audit`,
+  `debug`, `review`).
+- **One coherent capability per skill** — no mega-skills; orchestrators
+  reference other skills rather than duplicating them.
+- **Docs stay canonical** — skill bodies point at `docs/` instead of copying
+  procedures (progressive disclosure: body loads only on selection).
+- **Eval before trusting** — `.devin/evals/<skill>.csv` starter sets per
+  OpenAI's eval guidance; grow them when a skill misfires in practice.
+- **Enforcement stays deterministic** — "always/never" rules live in hooks
+  and `config.json` denies, not in skill prose.
+- **User vs model triggers** — side-effecting flows the agent shouldn't
+  self-start can use `triggers: [user]`; disciplines stay model-reachable.
 
 ## Conventions for writing skills
 
@@ -118,8 +176,9 @@ real repetition patterns emerge.
 
 ## Open questions
 
-- Whether to adopt custom subagent profiles (`agent:` field) for restricted
-  workflows such as read-only audits — decide after the first skills prove useful.
+- Custom subagent profiles now exist (`researcher`, `reviewer` in
+  `.devin/agents/`); revisit whether the `audit`/`research` skills should bind
+  to them via `agent:` once the skills prove useful in practice.
 - Whether any skills should be global (`~/.config/devin/skills/`) vs. project-scoped.
   Default is project-scoped so they are versioned with the code.
 
@@ -128,16 +187,21 @@ real repetition patterns emerge.
 - [`../audits/`](../audits/) — audit program the `audit` skill wraps
 - [`../decisions/README.md`](../decisions/README.md) — decision record format
 - [`../development/handoff-template.md`](../development/handoff-template.md)
+- [`../development/agent-session-types.md`](../development/agent-session-types.md) — session types (`work`/`research`/`plan`) and effort scopes; canonical doc the `kickoff` skill wraps
+- [`../development/agent-kickoff-prompt.md`](../development/agent-kickoff-prompt.md) — canonical `work`-session procedure
+- [`../development/agent-cadence.md`](../development/agent-cadence.md) — cadence rules (audits/decisions/research/reports) and docs freshness triggers
 - [`../development/research-protocol.md`](../development/research-protocol.md)
 - [`../reports/README.md`](../reports/README.md)
+- [`../research/agent-development-support.md`](../research/agent-development-support.md) — broader agent-support assessment (hooks, permissions, subagents, env setup)
 
 ## Evidence basis
 
 Based on the Devin CLI skills documentation (SKILL.md format, triggers,
-permissions, subagent execution) and the existing docs-driven workflows in this
-repository. No skills exist yet; this is a plan, not a description of implemented
-functionality.
+permissions, subagent execution), the Agent Skills open standard
+(agentskills.io), and the existing docs-driven workflows in this repository.
+Fifteen skills are implemented under `.devin/skills/`; the remaining tables are
+still plans, not descriptions of implemented functionality.
 
 ## Last updated
 
-2026-12-08
+2026-12-11

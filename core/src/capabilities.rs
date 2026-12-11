@@ -25,7 +25,9 @@ use crate::versions::LanguageVersion;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanguageFeature {
     /// Language name matching [`LanguageVersion::name`] (`rust`,
-    /// `python`, `go`, `cmake`, `node`).
+    /// `python`, `go`, `cmake`, `node`, `java`, `typescript`, `c`,
+    /// `cpp`). C/C++ `since` values are standard publication years
+    /// (the form [`crate::versions`] normalizes declarations to).
     pub language: &'static str,
     /// Stable feature identifier (kebab-case).
     pub feature: &'static str,
@@ -193,6 +195,136 @@ pub const FEATURES: &[LanguageFeature] = &[
         feature: "top-level-await",
         since: "14.8",
         note: "top-level await in ES modules",
+    },
+    // Java (JDK versions; declarations normalized from `1.8` -> `8`).
+    LanguageFeature {
+        language: "java",
+        feature: "records",
+        since: "16",
+        note: "record classes",
+    },
+    LanguageFeature {
+        language: "java",
+        feature: "sealed-classes",
+        since: "17",
+        note: "sealed classes and interfaces",
+    },
+    LanguageFeature {
+        language: "java",
+        feature: "pattern-matching-switch",
+        since: "21",
+        note: "pattern matching for switch (final in JDK 21)",
+    },
+    LanguageFeature {
+        language: "java",
+        feature: "virtual-threads",
+        since: "21",
+        note: "virtual threads (Project Loom, final in JDK 21)",
+    },
+    LanguageFeature {
+        language: "java",
+        feature: "unnamed-variables",
+        since: "22",
+        note: "unnamed variables and patterns (_)",
+    },
+    // TypeScript (compiler versions from package.json dependencies).
+    LanguageFeature {
+        language: "typescript",
+        feature: "satisfies-operator",
+        since: "4.9",
+        note: "satisfies type operator",
+    },
+    LanguageFeature {
+        language: "typescript",
+        feature: "const-type-parameters",
+        since: "5.0",
+        note: "const modifier on type parameters",
+    },
+    LanguageFeature {
+        language: "typescript",
+        feature: "using-declarations",
+        since: "5.2",
+        note: "using declarations for explicit resource management",
+    },
+    // C (since = standard publication year).
+    LanguageFeature {
+        language: "c",
+        feature: "generic-selections",
+        since: "2011",
+        note: "_Generic selection expressions",
+    },
+    LanguageFeature {
+        language: "c",
+        feature: "static-assert",
+        since: "2011",
+        note: "_Static_assert",
+    },
+    LanguageFeature {
+        language: "c",
+        feature: "alignas-alignof",
+        since: "2011",
+        note: "alignas/alignof/_Alignas/_Alignof",
+    },
+    LanguageFeature {
+        language: "c",
+        feature: "nullptr",
+        since: "2023",
+        note: "nullptr keyword",
+    },
+    LanguageFeature {
+        language: "c",
+        feature: "constexpr",
+        since: "2023",
+        note: "constexpr specifier (C23)",
+    },
+    // C++ (since = standard publication year).
+    LanguageFeature {
+        language: "cpp",
+        feature: "lambda-expressions",
+        since: "2011",
+        note: "lambda expressions",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "range-based-for",
+        since: "2011",
+        note: "range-based for loops",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "nullptr",
+        since: "2011",
+        note: "nullptr keyword",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "structured-bindings",
+        since: "2017",
+        note: "structured bindings",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "if-constexpr",
+        since: "2017",
+        note: "if constexpr / fold-friendly constexpr control flow",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "fold-expressions",
+        since: "2017",
+        note: "fold expressions",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "concepts",
+        since: "2020",
+        note: "concepts and requires-clauses",
+    },
+    LanguageFeature {
+        language: "cpp",
+        feature: "three-way-comparison",
+        since: "2020",
+        note: "operator<=> (spaceship)",
     },
 ];
 

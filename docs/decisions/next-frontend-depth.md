@@ -121,6 +121,8 @@ step, retained as a later tier.
 - `docs/research/real-world-corpus-projects.md` — C/C++ flagship targets.
 - `docs/research/compiler-backed-semantic-extraction.md` — optional
   backend tiering.
+- `docs/research/cpp-libclang-semantic-tier.md` — libclang C-API coverage
+  evaluation for the gated spike (2026-12-11).
 - `docs/planning/near-term-phase-2.md` §2C — the ordering this refines.
 
 ## Assumptions and conditions
@@ -146,6 +148,8 @@ step, retained as a later tier.
 - [`canonical-build-model.md`](canonical-build-model.md)
 - [`variant-dimension.md`](variant-dimension.md)
 - [`python-variant-agnostic.md`](python-variant-agnostic.md)
+- [`typescript-semantic-producer.md`](typescript-semantic-producer.md) —
+  proposed adapter boundary for the deferred TS compiler-backed producer
 
 ## Evidence basis
 
@@ -158,4 +162,4 @@ day.
 
 ## Last updated
 
-2026-12-09
+2026-12-11

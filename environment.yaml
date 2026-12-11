@@ -1,0 +1,47 @@
+# Devin snapshot-setup blueprint for Strata.
+#
+# Installs the Rust toolchain (repo requires 1.82+ with clippy/rustfmt per
+# CONTRIBUTING.md) and pre-fetches dependencies so agent sessions start warm.
+# Not yet verified via `devin cloud drs build` — see
+# docs/research/agent-development-support.md.
+
+initialize:
+  - run: |
+      set -e
+      if ! command -v rustc >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      fi
+      # shellcheck disable=SC1091
+      . "$HOME/.cargo/env"
+      rustup component add clippy rustfmt
+      rustup update stable
+      cargo fetch --locked
+
+maintenance:
+  - run: |
+      # shellcheck disable=SC1091
+      . "$HOME/.cargo/env" 2>/dev/null || true
+      cargo fetch --locked
+
+knowledge:
+  - name: build
+    contents: |
+      cargo build --workspace --all-targets
+  - name: test
+    contents: |
+      cargo test --workspace
+  - name: lint
+    contents: |
+      cargo clippy --workspace --all-targets -- -D warnings
+      cargo fmt --all -- --check
+  - name: verify
+    contents: |
+      Full CI-equivalent suite: cargo build --workspace --all-targets &&
+      cargo test --workspace &&
+      cargo clippy --workspace --all-targets -- -D warnings &&
+      cargo fmt --all -- --check
+      (also `/verify` skill or docs/development/testing.md)
+  - name: startup
+    contents: |
+      cargo run -p strata-cli -- --help
+      CLI binary name is `strata`; fixtures live under tests/fixtures/.

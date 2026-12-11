@@ -92,6 +92,7 @@ fn vertical_slice_pipeline_end_to_end() {
             entity_kind: Some("function".to_string()),
         },
         &strata_core::concepts::builtin_definitions(),
+        None,
     )
     .unwrap();
     assert_eq!(hits.len(), 2);
@@ -250,6 +251,7 @@ fn call_graph_resolves_fixture_edges() {
     calls::store_call_edges(
         &store,
         &vs().join("app/src/lib.rs"),
+        &vs(),
         &graph,
         "rust-call-graph",
         calls::CALL_GRAPH_ASSUMPTIONS,
@@ -278,6 +280,7 @@ fn call_edge_storage_is_replace_on_rerun() {
         calls::store_call_edges(
             &store,
             &root,
+            &vs(),
             &graph,
             "rust-call-graph",
             calls::CALL_GRAPH_ASSUMPTIONS,
@@ -400,6 +403,7 @@ fn cpp_call_graph_resolves_fixture_edges() {
     calls::store_call_edges(
         &store,
         &entry,
+        &fixture("cpp-sample"),
         &graph,
         "cpp-call-graph",
         calls::CPP_CALL_GRAPH_ASSUMPTIONS,
@@ -448,6 +452,7 @@ fn go_call_graph_resolves_fixture_edges() {
     calls::store_call_edges(
         &store,
         &entry,
+        &fixture("go-sample"),
         &graph,
         "go-call-graph",
         calls::GO_CALL_GRAPH_ASSUMPTIONS,
@@ -495,6 +500,7 @@ fn c_call_graph_resolves_fixture_edges() {
     calls::store_call_edges(
         &store,
         &entry,
+        &fixture("c-sample"),
         &graph,
         "c-call-graph",
         calls::C_CALL_GRAPH_ASSUMPTIONS,
@@ -587,6 +593,7 @@ fn js_call_graph_resolves_fixture_edges() {
     calls::store_call_edges(
         &store,
         &entry,
+        &fixture("js-sample"),
         &graph,
         "js-call-graph",
         calls::JS_CALL_GRAPH_ASSUMPTIONS,
@@ -665,6 +672,7 @@ fn ts_call_graph_resolves_fixture_edges() {
     calls::store_call_edges(
         &store,
         &entry,
+        &fixture("ts-sample"),
         &graph,
         "ts-call-graph",
         calls::TS_CALL_GRAPH_ASSUMPTIONS,

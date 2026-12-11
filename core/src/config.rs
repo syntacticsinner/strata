@@ -68,6 +68,7 @@ const SUPPORTED_SCHEMA_VERSION: u64 = 1;
 /// data-flow analyses.
 const KNOWN_ENGINES: &[&str] = &[
     "versions",
+    "deps",
     "dataflow",
     "callgraph",
     "concepts",

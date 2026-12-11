@@ -8,6 +8,39 @@ The prompt below is self-contained: it directs the agent to the canonical docs
 (`AGENTS.md`, `docs/project-status.md`, the implementation roadmap) rather than
 duplicating them, so it stays valid as the project evolves.
 
+This document is the canonical procedure for **`work` sessions** — it is
+normally invoked through the `kickoff` skill
+(`.devin/skills/kickoff/SKILL.md`), which adds session types and effort levels.
+Session types (`work`/`research`/`plan`), the shared autonomy rules, and the
+per-type effort scopes are defined in
+[`agent-session-types.md`](agent-session-types.md); the `work` type binds the
+session to the cadence rules in [`agent-cadence.md`](agent-cadence.md). When
+started via `/kickoff work <effort>`, apply the matching scope below instead
+of the default "chain everything" behavior. For `research` or `plan` sessions,
+follow `agent-session-types.md` instead of this prompt.
+
+## Session effort levels
+
+Effort describes **scope, never duration** — agents cannot estimate time
+reliably, so levels are defined by how much work is selected, not how long it
+takes:
+
+| Level | Scope |
+|---|---|
+| `small` | One increment within a roadmap item; verify; local commit; stop and report |
+| `medium` | One complete roadmap item or coherent batch; verify per increment; one PR at the boundary |
+| `large` | Multiple roadmap items or a phase chunk; batched PRs; milestone report at end |
+| `night` | All actionable items through the current phase; cadence checkpoints enforced every 3–5 completed items; full handoff + report at end |
+| `auto` | Agent selects tasks itself by value/risk judgment; records the selection rationale in the handoff |
+
+Default (no level given): behave as `large` — chain roadmap items until a stop
+condition, batching PRs at coherent boundaries.
+
+Regardless of level, [`agent-cadence.md`](agent-cadence.md) applies: audits,
+decisions, research notes, and reports are expected at their triggers, or an
+explicit deferral must be recorded. Larger sessions have *more* cadence
+obligations, not fewer.
+
 ---
 
 ```markdown
@@ -24,6 +57,11 @@ selecting follow-on tasks for as long as your context allows.
    `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, and
    `docs/risks-and-unknowns.md`.
 2. Check `.devin/skills/` for a skill matching your task and invoke it if present.
+   Note that `.devin/` also provides enforced guardrails: `hooks.v1.json` blocks
+   destructive shell commands (force-push, `git reset --hard`, `rm -rf` outside
+   `target/`+`/tmp`, `sudo`) and `config.json` pre-approves read-only/verification
+   commands — do not work around blocked commands; if one is genuinely needed,
+   stop and record it as a blocker instead.
 3. Select work from the roadmap's Status annotations: Phase 1 is complete, so
    start with the earliest incomplete Phase 2 item. For "Started" items, continue
    the unfinished increment rather than restarting the item. Once an item (or
@@ -116,10 +154,18 @@ remains.
 - Update the prompt above when workflows or documentation structure change.
 - Keep it delegating to canonical docs; avoid hardcoding details that live
   elsewhere (commands, templates, phase contents).
+- Session types and per-type effort scopes live in
+  [`agent-session-types.md`](agent-session-types.md); cadence rules live in
+  [`agent-cadence.md`](agent-cadence.md) — update those, not the skill, when
+  policy changes (the `kickoff` skill only routes here). The `work` effort
+  table above mirrors the `work` row in `agent-session-types.md` — keep them
+  in sync.
 
 ## Related documentation
 
 - [`handoff-template.md`](handoff-template.md) — end-of-task summary format
+- [`agent-session-types.md`](agent-session-types.md) — session types (`work`/`research`/`plan`) and effort scopes; this prompt is the `work` canonical
+- [`agent-cadence.md`](agent-cadence.md) — when audits/decisions/research/reports are expected
 - [`implementation-roadmap.md`](implementation-roadmap.md) — the task queue this prompt works from
 - [`../repository-map.md`](../repository-map.md) — subsystem/file atlas for navigation
 - [`agent-skills.md`](agent-skills.md) — plan for `.devin/skills/` the prompt references
@@ -131,4 +177,4 @@ Created 2026-12-06 from the project's documentation structure and agent-workflow
 
 ## Last updated
 
-2026-12-10
+2026-12-11

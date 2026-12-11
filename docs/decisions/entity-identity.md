@@ -7,9 +7,10 @@
 
 Facts, call edges, concept classifications, and CLI output all refer to
 repository entities (files, functions, modules, classes). Identities must
-be unambiguous enough for the current five languages (Rust, Python, Go, C,
-JavaScript) while leaving room for overloads, generated code, renamed
-symbols, and cross-revision history.
+be unambiguous enough for the languages then current (Rust, Python, Go, C,
+JavaScript — the set has since grown to eight frontends including C++,
+TypeScript, and Java) while leaving room for overloads, generated code,
+renamed symbols, and cross-revision history.
 
 Two options were on the table (see
 [`../planning/integration-contracts.md`](../planning/integration-contracts.md)

@@ -11,7 +11,7 @@
 //! consume — the registry matters more than any deployment shape.
 //!
 //! This first slice registers the passes that exist today: the
-//! `dataflow.*` analyses, the five `callgraph.*` language frontends,
+//! `dataflow.*` analyses, the `callgraph.*` language frontends,
 //! `entities`, `concepts`, `diff`, `versions`, and `deps`. Build-model
 //! parsers (`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`)
 //! are parses rather than analyses and are not registered here.
@@ -180,6 +180,7 @@ pub static PASSES: &[AnalysisPass] = &[
     callgraph_pass("callgraph.cpp"),
     callgraph_pass("callgraph.js"),
     callgraph_pass("callgraph.ts"),
+    callgraph_pass("callgraph.java"),
     AnalysisPass {
         name: "entities",
         version: 1,

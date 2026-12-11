@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+implement X test-first,true,train,explicit
+add the new dataflow analysis using TDD,true,train,implicit
+write a failing test then make it pass,true,train,explicit cycle
+fix this bug red-green style,true,train,contextual
+just fix the typo,false,train,trivial change
+update the docs,false,train,docs task
+run the existing tests,false,train,belongs to verify
+explain what TDD is,false,validation,question

@@ -1,0 +1,9 @@
+query,should_trigger,split,notes
+security-review the plugin runtime changes,true,train,explicit
+audit this diff for unsafe code and panics on hostile input,true,train,implicit
+check for secrets before release,true,train,contextual
+review the new frontend for untrusted-input handling,true,train,domain fit
+add a new tree-sitter frontend,false,train,belongs to frontend skill
+run cargo audit,false,train,"single command, not review"
+fix the borrow error,false,train,implementation
+explain what taint analysis does,false,validation,question
