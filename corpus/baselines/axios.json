@@ -1,0 +1,69 @@
+{
+  "project": "axios",
+  "revision": "ab06109b40e129e43096f9c75aaa21bc74ef9fc8",
+  "recorded_at": "2026-12-11T13:56:24.041482254Z",
+  "metrics": {
+    "root": ".",
+    "files_total": 132,
+    "files_by_language": {
+      "JSON": 5,
+      "JavaScript": 84,
+      "Markdown": 16,
+      "TypeScript": 2,
+      "Unknown": 7,
+      "YAML": 18
+    },
+    "generated_files": 0,
+    "files_parsed": 86,
+    "parse_errors": 0,
+    "files_with_parse_errors": 0,
+    "scan_warnings": 0,
+    "symbols": 1752,
+    "imports": 230,
+    "call_sites": 1311,
+    "callgraph": {
+      "seeds": 2,
+      "seeds_ok": 2,
+      "functions": 2235,
+      "edges": 5651,
+      "resolved_edges": 412,
+      "unresolved_edges": 5239
+    },
+    "dataflow": {
+      "graphs": 473,
+      "facts_by_analysis": {
+        "available-definitions": 1597,
+        "available-expressions": 1597,
+        "available-variables": 1597,
+        "branch-pruning": 1,
+        "constant-propagation": 41,
+        "dead-stores": 98,
+        "interval-analysis": 29,
+        "liveness": 1597,
+        "reaching-definitions": 5051,
+        "unreachable-blocks": 30,
+        "unused-variables": 45,
+        "use-def-chains": 1463
+      },
+      "facts_total": 13146
+    },
+    "stages_ms": {
+      "callgraph": 35914,
+      "dataflow": 2214,
+      "entities": 674,
+      "scan": 43
+    },
+    "runtime_ms": 38848,
+    "memory_bytes": 49688576
+  },
+  "baseline": {
+    "files": 132,
+    "symbols": 1752,
+    "call_edges": 5651,
+    "resolved_call_edges": 412,
+    "facts": 13146,
+    "runtime_ms": 38848,
+    "memory_bytes": 49688576,
+    "recorded_at": "2026-12-11T13:56:24.041482254Z"
+  }
+}
