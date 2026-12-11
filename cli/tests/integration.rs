@@ -1389,3 +1389,41 @@ fn cli_error_returns_failure_for_text_and_json_modes() {
         std::process::ExitCode::FAILURE
     );
 }
+
+#[test]
+fn analyze_stores_repository_facts() {
+    let dir = std::env::temp_dir().join(format!("strata-analyze-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "/// Adds two numbers.\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let summary = strata_cli::analyze::run(
+        &dir,
+        &store,
+        &strata_core::variant::Variant::agnostic(),
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.files, 1);
+    assert_eq!(summary.symbols, 1);
+    assert!(summary.classifications > 0);
+
+    let types: std::collections::BTreeSet<String> = store
+        .query_exported(&Default::default())
+        .unwrap()
+        .into_iter()
+        .map(|f| f.fact_type)
+        .collect();
+    assert!(types.contains("symbol"));
+    assert!(types.contains("semantic_entity"));
+    assert!(types.contains("concept_classification"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

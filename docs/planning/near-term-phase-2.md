@@ -602,6 +602,13 @@ Implemented:
   context — same decision)
 - `--format json|text` alias for `--json` on every structured command
   (`normalize_format_args` in `cli/src/main.rs`; `--json` retained)
+- `strata analyze <dir>` umbrella command (G5 first slice):
+  `cli::analyze::run` composes the repository-scoped passes —
+  `entities::extract_entities`, `versions`/`deps` detection stored as
+  facts, `concepts::classify_repository` + `store_classifications` —
+  into one fact store (default `<dir>/.strata/facts.db`, `--db`
+  override); per-function dataflow and per-entry-point call graphs
+  remain single commands until their pipelines are extracted
 - `PluginTrust` levels, `PluginContext`, `SUPPORTED_PAYLOADS` incl.
   `strata-result/1`
 - plugin-fact provenance write path: `plugin run --db <facts.db>` stores
@@ -615,7 +622,6 @@ Missing:
   `strata-build-model/1`, deferred `strata-change-plan/1`)
 - cursor pagination beyond `strata facts` (keyset cursors landed there; `search`/`reach` orderings not yet cursor-stable)
 - per-command payload normalization inside `strata-result/1` `results`
-- unified analysis command
 - watch/incremental mode
 
 ### Planned work
@@ -669,7 +675,13 @@ See [`../research/plugin-and-build-sandboxing.md`](../research/plugin-and-build-
 
 #### G5. Unified analysis command
 
-Consider `strata analyze` as a future umbrella command once pass metadata exists. Do not implement it before the scheduler contract is stable.
+`strata analyze <dir>` landed 2026-12-11 as a first slice
+(`cli::analyze::run`): it composes the repository-scoped passes that
+already have reusable pipelines — entities, versions, deps, concepts —
+into one fact store, with `ANALYZE_LIMITATIONS` documenting that
+dataflow/call-graph passes remain per-command until the scheduler
+contract stabilizes and their pipelines are extracted from
+`cli/src/main.rs`.
 
 ### Acceptance criteria
 
