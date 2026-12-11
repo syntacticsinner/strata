@@ -36,7 +36,8 @@ fn usage() -> ! {
     eprintln!("  build <makefile> [--set K=V]... [--json]");
     eprintln!("                           parse a Makefile and print the build model");
     eprintln!("  build-model <path> [--json]  detect the build manifest (Cargo.toml, CMakeLists.txt, meson.build,");
-    eprintln!("                           package.json, Makefile, compile_commands.json, CMakePresets.json — first match wins)");
+    eprintln!("                           package.json, Makefile, compile_commands.json, CMakePresets.json,");
+    eprintln!("                           pom.xml, build.gradle[.kts] — first match wins)");
     eprintln!("                           and print the canonical BuildProject (2B/B1)");
     eprintln!("  cargo <manifest.toml> [--json]  parse a Cargo manifest and print the build model");
     eprintln!(
