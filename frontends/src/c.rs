@@ -96,7 +96,7 @@ impl CFile {
     }
 
     /// The syntax tree's root node kind (`translation_unit` for C).
-    pub fn root_kind(&self) -> &'static str {
+    pub fn root_kind(&self) -> &str {
         self.tree.root_node().kind()
     }
 

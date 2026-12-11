@@ -112,7 +112,7 @@ impl TsFile {
     }
 
     /// The syntax tree's root node kind (`program` for TypeScript).
-    pub fn root_kind(&self) -> &'static str {
+    pub fn root_kind(&self) -> &str {
         self.tree.root_node().kind()
     }
 

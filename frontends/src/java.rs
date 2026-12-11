@@ -100,7 +100,7 @@ impl JavaFile {
     }
 
     /// The syntax tree's root node kind (`program` for Java).
-    pub fn root_kind(&self) -> &'static str {
+    pub fn root_kind(&self) -> &str {
         self.tree.root_node().kind()
     }
 
