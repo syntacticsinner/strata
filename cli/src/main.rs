@@ -50,7 +50,7 @@ use strata_frontends::ts::cfg::{
 };
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
-use strata_cli::{calls, cli_error, concepts, corpus, diff, entities, facts, summaries};
+use strata_cli::{analyze, calls, cli_error, concepts, corpus, diff, entities, facts, summaries};
 
 fn usage() -> ! {
     eprintln!("usage: strata <command> [args]");
@@ -137,6 +137,10 @@ fn usage() -> ! {
         "  --json output           is wrapped in a strata-result/1 envelope
   --format json|text      output format; json is an alias for --json (text is default)"
     );
+    eprintln!(
+        "  analyze <dir> [--db <facts.db>] [--variant JSON] [--definitions <path>]... [--json]"
+    );
+    eprintln!("                           run the repository-level analysis suite (entities, concepts, versions, deps) into a fact store (default <dir>/.strata/facts.db)");
     eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
     eprintln!("  summaries <lib.rs|main.rs> [--json]");
     eprintln!("                           compute interprocedural parameter/return constant summaries (2D/D4; Rust only)");
@@ -4971,6 +4975,108 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
+        }
+        Some("analyze") => {
+            let Some(path) = args.next() else {
+                usage();
+            };
+            let mut db_path: Option<String> = None;
+            let mut json = false;
+            let mut definition_paths: Vec<PathBuf> = Vec::new();
+            let mut variant = configured_variant(Path::new(&path));
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--variant" => match parse_variant_arg(args.next()) {
+                        Ok(v) => variant = v,
+                        Err(()) => return variant_arg_error(json),
+                    },
+                    "--definitions" => match args.next() {
+                        Some(p) => definition_paths.push(PathBuf::from(p)),
+                        None => usage(),
+                    },
+                    "--json" => json = true,
+                    _ => usage(),
+                }
+            }
+            let root = Path::new(&path);
+            let cfg = discover_config(root);
+            // Default store: <root>/.strata/facts.db (created on demand).
+            let (db, created_default) = match &db_path {
+                Some(p) => (p.clone(), false),
+                None => (
+                    root.join(".strata").join("facts.db").display().to_string(),
+                    true,
+                ),
+            };
+            if created_default {
+                if let Some(parent) = Path::new(&db).parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            match FactStore::open(Path::new(&db)) {
+                Ok(store) => {
+                    match analyze::run(root, &store, &variant, &definition_paths, cfg.as_ref()) {
+                        Ok(summary) => {
+                            if json {
+                                let doc = serde_json::json!({
+                                    "root": path,
+                                    "db": db,
+                                    "files": summary.files,
+                                    "entities": summary.entities,
+                                    "symbols": summary.symbols,
+                                    "imports": summary.imports,
+                                    "call_sites": summary.call_sites,
+                                    "classifications": summary.classifications,
+                                    "language_versions": summary.language_versions,
+                                    "dependency_versions": summary.dependency_versions,
+                                });
+                                let env = ResultEnvelope::new(
+                                    "analyze",
+                                    serde_json::json!({"root": path, "db": db}),
+                                    doc,
+                                )
+                                .snapshot(SnapshotInfo::for_path_with_config(
+                                    &path,
+                                    Some(&variant),
+                                    cfg.as_ref(),
+                                ))
+                                .limitations(analyze::ANALYZE_LIMITATIONS.iter().copied());
+                                println!("{}", env.to_json_string_pretty());
+                            } else {
+                                println!("analyzed {} ({} files)", path, summary.files);
+                                println!("  entities:      {}", summary.entities);
+                                println!("  symbols:       {}", summary.symbols);
+                                println!("  imports:       {}", summary.imports);
+                                println!("  call sites:    {}", summary.call_sites);
+                                println!("  classifications: {}", summary.classifications);
+                                println!("  language versions: {}", summary.language_versions);
+                                println!("  dependency versions: {}", summary.dependency_versions);
+                                println!("facts stored in {db}");
+                                for l in analyze::ANALYZE_LIMITATIONS {
+                                    eprintln!("note: {l}");
+                                }
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => cli_error(
+                            json,
+                            "analysis_failed",
+                            ErrorClass::AnalysisFailed,
+                            format!("error analyzing {path}: {e}"),
+                        ),
+                    }
+                }
+                Err(e) => cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {db}: {e}"),
+                ),
+            }
         }
         Some("passes") => {
             let mut json = false;
