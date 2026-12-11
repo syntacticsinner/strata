@@ -180,6 +180,120 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     )
 }
 
+/// Build a [`FunctionGraph`] for a C++ `lambda_expression`: parameters
+/// from the `declarator`'s `parameters` field are entry definitions
+/// and the `body` compound statement lowers like a function body.
+/// Named `<lambda@LINE:COL>` (1-based, matching the Python/JS
+/// convention). Used by `cpp::cfg`'s graph walk and by
+/// [`lambda_capture_uses`] for free-variable computation.
+pub(crate) fn build_lambda_graph(source: &str, lambda: Node) -> FunctionGraph {
+    let p = lambda.start_position();
+    let name = format!("<lambda@{}:{}>", p.row + 1, p.column + 1);
+    let mut b = CfgBuilder {
+        nested_captures: false,
+        ..CfgBuilder::new(source)
+    };
+    let entry = b.new_block();
+    b.current = Some(entry);
+
+    if let Some(declarator) = lambda.child_by_field_name("declarator") {
+        if let Some(params) = declarator.child_by_field_name("parameters") {
+            b.param_defs(params);
+        }
+    }
+
+    // Init captures (`[z = init]`) bind `z` inside the lambda like a
+    // parameter; the init expression evaluates once in the enclosing
+    // scope and is recorded there by `lambda_capture_uses`.
+    if let Some(captures) = lambda.child_by_field_name("captures") {
+        let mut stack = vec![captures];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "lambda_capture_initializer" {
+                if let Some(left) = n.child_by_field_name("left") {
+                    let name = node_text(&left, source).to_string();
+                    if !name.is_empty() {
+                        let def = b.def(&name, pos_of(&left));
+                        b.emit(Statement {
+                            uses: vec![],
+                            defs: vec![def],
+                            ..Default::default()
+                        });
+                    }
+                }
+                continue;
+            }
+            let mut c = n.walk();
+            for ch in n.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+    }
+
+    if let Some(body) = lambda.child_by_field_name("body") {
+        collect_goto_targets(body, source, &mut b.goto_targets);
+        b.gen_seq(body);
+    }
+
+    FunctionGraph {
+        name,
+        entry,
+        blocks: b.blocks,
+        branches: b.branches,
+        ..Default::default()
+    }
+}
+
+/// Variables a C++ lambda reads from the enclosing scope: uses inside
+/// its own graph with no reaching definition (parameters and locals
+/// are local to the lambda), plus the capture specifier's own reads —
+/// `[x]`/`[&y]` capture names and `[z = f()]` initializer expressions
+/// evaluate in the enclosing scope. Mirrors
+/// [`nested_def_capture_uses`].
+fn lambda_capture_uses(lambda: Node, source: &str) -> Vec<VariableUse> {
+    let graph = build_lambda_graph(source, lambda);
+    let mut seen = HashSet::new();
+    let mut out: Vec<VariableUse> = reaching_definitions(&graph)
+        .into_iter()
+        .filter(|r| r.reaching.is_empty())
+        .filter(|r| seen.insert(r.variable.clone()))
+        .map(|r| VariableUse {
+            variable: r.variable,
+            pos: r.use_pos,
+        })
+        .collect();
+    if let Some(captures) = lambda.child_by_field_name("captures") {
+        capture_spec_uses(captures, source, &mut out);
+    }
+    out
+}
+
+/// Uses contributed by a `lambda_capture_specifier`: plain capture
+/// identifiers are reads of the enclosing scope; an init capture's
+/// `right` expression is too, while its `left` name binds inside the
+/// lambda (not an enclosing use).
+fn capture_spec_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+    match node.kind() {
+        "lambda_capture_initializer" => {
+            if let Some(right) = node.child_by_field_name("right") {
+                collect_uses(right, source, out);
+            }
+            return;
+        }
+        "identifier" => {
+            out.push(VariableUse {
+                variable: node_text(&node, source).to_string(),
+                pos: pos_of(&node),
+            });
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        capture_spec_uses(child, source, out);
+    }
+}
+
 /// Shared CFG lowering for one `function_definition`: `name` is the
 /// bare declared name and `func_declarator` the name's own
 /// `function_declarator` (the parameter-list source), resolved by the
@@ -1948,6 +2062,13 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
         });
         return;
     }
+    // C++ lambdas lower to their own graphs; their free variables and
+    // capture-specifier reads are uses of the enclosing scope, and
+    // the body is not descended into here.
+    if node.kind() == "lambda_expression" {
+        out.extend(lambda_capture_uses(node, source));
+        return;
+    }
     // Type-descriptor subtrees (`cast_expression` types,
     // `sizeof(type)`, declaration specifiers) never contain plain
     // `identifier` uses worth modeling; `statement_identifier` and
@@ -2007,6 +2128,12 @@ fn collect_expr_parts(
             }
             return;
         }
+        // C++ lambdas bind nothing in the enclosing scope; their
+        // capture reads contribute uses (see `collect_uses`).
+        "lambda_expression" => {
+            uses.extend(lambda_capture_uses(node, source));
+            return;
+        }
         "comment" => return,
         _ => {}
     }
@@ -2060,7 +2187,7 @@ fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
                 });
             }
         }
-        "function_definition" => return,
+        "function_definition" | "lambda_expression" => return,
         k if k.contains("comment") => return,
         _ => {}
     }
