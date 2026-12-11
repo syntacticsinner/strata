@@ -403,7 +403,7 @@ Plugin requests should eventually include:
 
 ### Current state (updated 2026-12-09)
 
-The CLI is the only user-facing interface, but structured output has begun: `--json` flags on `scan`/`symbols`/`versions`/`calls`/`concepts`/`query`/`diff` emit serde-serialized result payloads (not yet schema-versioned envelopes), `strata facts`/`reach`/`search`/`export`/`import` expose store-level queries, and `strata concepts --export` emits `strata-entities/1`. There is still no shared query/result contract, pagination model, or stable error schema.
+The CLI is the only user-facing interface. Every `--json` flag now emits the `strata-result/1` envelope (`core::result::ResultEnvelope` — schema name, normalized request, snapshot identity, status, results payload, limitations, coverage, page) wrapping the command's structured payload; `strata facts`/`reach`/`search`/`export`/`import` expose store-level queries (`export`/`import` and `concepts --export` intentionally bypass the envelope — they are file/payload formats), and `strata concepts --export` emits `strata-entities/1`. `strata-result/1` is advertised in `plugin::SUPPORTED_PAYLOADS`. Remaining gaps: per-command payload normalization inside `results`, cursor pagination, snapshot revision/config fingerprint, `strata-error/1`, and a stable pagination model.
 
 ### Proposed contract
 
@@ -701,4 +701,4 @@ Based on inspection of `core/src/fact_store.rs`, `core/src/semantic_model.rs`, `
 
 ## Last updated
 
-2026-12-08
+2026-12-11

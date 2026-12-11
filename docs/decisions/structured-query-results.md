@@ -1,6 +1,6 @@
 # Decision: Structured query/result envelope for CLI, plugins, LSP, and UI
 
-**Status:** Proposed
+**Status:** Accepted — `strata-result/1` envelope implemented for all `--json` command output (2026-12-11); `--format` alias, `strata-error/1`, cursor pagination, and per-command payload normalization remain deferred (see Consequences).
 **Date:** 2026-12-09
 
 ## Context and forces
@@ -64,7 +64,21 @@ Field rules:
 
 ### 2. Per-command payload mapping (first slice)
 
-| Command | `results[]` item | Notes |
+**Implemented deviation:** `results` carries each command's existing `--json`
+payload verbatim (the same shapes listed below, nested one level down)
+rather than being normalized into per-item arrays up front. Per-command
+payload shapes are versioned separately under the payload catalog
+(`plugin-payload-catalog.md`); normalization to typed item arrays is a
+follow-on once consumers exist. `page.truncated` is conservative
+(`returned >= limit`) until keyset cursors land; `cursor` is always null.
+`snapshot.revision`/`config_fingerprint` are null for now; `root` and
+`variant` are populated where the command has them. `limitations` is
+populated for `dataflow` (CFG assumptions + config/compile-command
+provenance assumptions) and empty elsewhere. `export`, `import`,
+`concepts --export`, and corpus baseline files intentionally bypass the
+envelope — they are file/payload formats, not command results.
+
+| Command | `results` payload | Notes |
 |---|---|---|
 | `scan` | `FileEntry` | already serde-ready |
 | `symbols` | `Symbol` + file context | entity-key qualified names |
@@ -186,9 +200,16 @@ surfaces later. Consumers can still request additions additively.
 ## Evidence basis
 
 Based on inspection of `cli/src/*.rs` `--json` output paths and
-`core/src/plugin.rs` payload advertisement on 2026-12-09. This record
-proposes the envelope; no `strata-result/1` schema exists yet.
+`core/src/plugin.rs` payload advertisement on 2026-12-09. Implemented
+2026-12-11: `core::result` (`ResultEnvelope`, `SnapshotInfo`,
+`ResultStatus`, `PageInfo`, `RESULT_SCHEMA`) wraps every `--json` stdout
+payload in `cli/src/main.rs` and `cli/src/summaries.rs`; `strata-result/1`
+is advertised in `plugin::SUPPORTED_PAYLOADS` (realizing the catalog's
+`strata-query-result/1` row under the envelope's own schema name).
+Deferred per the table above: `--format` alias, `strata-error/1`,
+cursor pagination, snapshot revision/config fingerprint, and
+per-command payload normalization.
 
 ## Last updated
 
-2026-12-09
+2026-12-11

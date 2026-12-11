@@ -594,15 +594,22 @@ Implemented:
 - timeout/capability enforcement
 - `strata-entities/1` payload
 - `echo` and `classify-report` examples
+- `strata-result/1` structured result envelope on every `--json` command
+  (`core::result`; schema/command/request/snapshot/status/results/
+  limitations/coverage/page — decision `structured-query-results.md`)
+- `PluginTrust` levels, `PluginContext`, `SUPPORTED_PAYLOADS` incl.
+  `strata-result/1`
 
 Missing:
 
 - persistent/streaming protocol
-- broader payload catalog
-- plugin trust levels
-- structured CLI output
+- remaining payload catalog entries (`strata-diagnostics/1`,
+  `strata-build-model/1`, deferred `strata-change-plan/1`)
+- plugin-fact provenance write path (contract defined in
+  `plugin-payload-catalog.md`, no producer yet)
+- `--format` alias, `strata-error/1` structured errors
+- cursor pagination / snapshot revision + config fingerprint
 - unified analysis command
-- machine-readable errors
 - watch/incremental mode
 
 ### Planned work
@@ -798,4 +805,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-10
+2026-12-11

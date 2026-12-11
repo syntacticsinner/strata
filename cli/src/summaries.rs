@@ -85,13 +85,16 @@ pub fn run(path: &Path, json: bool) -> ExitCode {
             .into_iter()
             .map(|(entity, summary)| SummaryReport { entity, summary })
             .collect();
-        match serde_json::to_string_pretty(&docs) {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("error serializing summaries: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
+        let env = strata_core::result::ResultEnvelope::new(
+            "summaries",
+            serde_json::json!({"root": path.display().to_string()}),
+            serde_json::to_value(&docs).unwrap_or_default(),
+        )
+        .snapshot(strata_core::result::SnapshotInfo::for_path(
+            &path.display().to_string(),
+            None,
+        ));
+        println!("{}", env.to_json_string_pretty());
     } else {
         println!("summaries for {}", path.display());
         println!("{} functions", reports.len());
