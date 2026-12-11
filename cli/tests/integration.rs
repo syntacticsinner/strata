@@ -1400,6 +1400,11 @@ fn analyze_stores_repository_facts() {
         "/// Adds two numbers.\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
     )
     .unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"t\"\nversion = \"0.1.0\"\nrust-version = \"1.70\"\n",
+    )
+    .unwrap();
 
     let db = dir.join("facts.db");
     let store = strata_core::fact_store::FactStore::open(&db).unwrap();
@@ -1419,6 +1424,7 @@ fn analyze_stores_repository_facts() {
     assert_eq!(summary.files, 1);
     assert_eq!(summary.symbols, 1);
     assert!(summary.classifications > 0);
+    assert!(summary.language_capabilities > 0);
 
     let types: std::collections::BTreeSet<String> = store
         .query_exported(&Default::default())
@@ -1429,6 +1435,7 @@ fn analyze_stores_repository_facts() {
     assert!(types.contains("symbol"));
     assert!(types.contains("semantic_entity"));
     assert!(types.contains("concept_classification"));
+    assert!(types.contains("language_capability"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
