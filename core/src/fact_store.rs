@@ -1727,23 +1727,44 @@ impl FactStore {
     /// The index is reconciled before querying, so results always
     /// reflect the current facts table.
     pub fn search(&self, query: &str, limit: usize) -> SqliteResult<Vec<ExportedFact>> {
+        Ok(self.search_page(query, limit, 0)?.0)
+    }
+
+    /// [`FactStore::search`] with offset pagination. Ranked FTS5
+    /// results cannot use keyset cursors (rank is a computed score,
+    /// not a stored column), so the cursor is an opaque offset into
+    /// the deterministic `ORDER BY rank, id` ordering — stable for a
+    /// fixed index state, may shift as facts are inserted/deleted.
+    /// Returns `(page, next_offset)`; `next_offset` is `Some` only
+    /// when the page came back full (possibly more results).
+    pub fn search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> SqliteResult<(Vec<ExportedFact>, Option<usize>)> {
         self.sync_search_index()?;
-        match self.search_rows(query, limit) {
-            Ok(rows) => Ok(rows),
+        match self.search_rows(query, limit, offset) {
+            Ok((rows, next)) => Ok((rows, next)),
             Err(e) => {
                 // FTS5 query syntax is strict (`a.rs`, stray quotes, etc.
                 // are errors). Fall back to a conservative AND of
                 // alphanumeric terms so plain-text queries always work.
                 let safe = sanitize_fts5_query(query);
                 if safe.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), None));
                 }
-                self.search_rows(&safe, limit).map_err(|_| e)
+                self.search_rows(&safe, limit, offset).map_err(|_| e)
             }
         }
     }
 
-    fn search_rows(&self, query: &str, limit: usize) -> SqliteResult<Vec<ExportedFact>> {
+    fn search_rows(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> SqliteResult<(Vec<ExportedFact>, Option<usize>)> {
         let mut stmt = self.conn.prepare(
             "SELECT f.fact_type, f.data, f.source, f.producer, f.configuration, f.assumptions,
                     f.variant, f.certainty, f.producer_version, f.revision, f.source_kind,
@@ -1751,11 +1772,11 @@ impl FactStore {
              FROM facts f
              JOIN search_fts ON search_fts.rowid = f.id
              WHERE search_fts MATCH ?1
-             ORDER BY search_fts.rank
-             LIMIT ?2",
+             ORDER BY search_fts.rank, f.id
+             LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
-            .query_map(params![query, limit as i64], |row| {
+            .query_map(params![query, limit as i64, offset as i64], |row| {
                 let derived_from: Option<String> = row.get(11)?;
                 Ok(ExportedFact {
                     fact_type: row.get(0)?,
@@ -1776,7 +1797,12 @@ impl FactStore {
                 })
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
-        Ok(rows)
+        let next = if rows.len() == limit && limit > 0 {
+            Some(offset + rows.len())
+        } else {
+            None
+        };
+        Ok((rows, next))
     }
 
     /// Build the `facts` query for [`FactQuery`]: SELECT includes the
@@ -2193,6 +2219,24 @@ impl FactStore {
         max_depth: usize,
         max_results: usize,
     ) -> SqliteResult<Vec<ReachableEntity>> {
+        Ok(self
+            .reachable_page(entity, callers, max_depth, max_results, 0)?
+            .0)
+    }
+
+    /// [`FactStore::reachable`] with offset pagination over the
+    /// deterministic `ORDER BY depth, entity` result ordering. The
+    /// cursor is an opaque offset (depth-ordered BFS results cannot
+    /// use keyset cursors); `next_offset` is `Some` only when the page
+    /// came back full.
+    pub fn reachable_page(
+        &self,
+        entity: &str,
+        callers: bool,
+        max_depth: usize,
+        max_results: usize,
+        offset: usize,
+    ) -> SqliteResult<(Vec<ReachableEntity>, Option<usize>)> {
         // (seed_column, next_column): for callers we start at edges
         // whose callee matches, then follow edges whose callee is the
         // reached caller; for callees the roles swap.
@@ -2223,12 +2267,18 @@ impl FactStore {
                   AND r.depth < ?3
             )
             SELECT entity, MIN(depth) AS depth FROM reach
-            GROUP BY entity ORDER BY depth, entity LIMIT ?4"
+            GROUP BY entity ORDER BY depth, entity LIMIT ?4 OFFSET ?5"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(
-                params![entity, pattern, max_depth as i64, max_results as i64],
+                params![
+                    entity,
+                    pattern,
+                    max_depth as i64,
+                    max_results as i64,
+                    offset as i64
+                ],
                 |row| {
                     Ok(ReachableEntity {
                         entity: row.get(0)?,
@@ -2237,7 +2287,12 @@ impl FactStore {
                 },
             )?
             .collect::<SqliteResult<Vec<_>>>()?;
-        Ok(rows)
+        let next = if rows.len() == max_results && max_results > 0 {
+            Some(offset + rows.len())
+        } else {
+            None
+        };
+        Ok((rows, next))
     }
 
     /// Call edges where `entity` is the resolved callee, across all
@@ -3417,6 +3472,84 @@ mod tests {
         // Suffix seed matching works like callers_of.
         let by_suffix = store.reachable("leaf", true, 8, 100).unwrap();
         assert_eq!(by_suffix.len(), 2);
+    }
+
+    #[test]
+    fn reachable_page_paginates_by_offset() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "a.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            ..Default::default()
+        };
+        // Star: hub calls a, b, c — callees of hub in entity order.
+        for name in ["a", "b", "c"] {
+            store
+                .insert(&Fact::CallEdge {
+                    caller: "function:a.rs::hub".to_string(),
+                    callee_text: name.to_string(),
+                    callee: Some(format!("function:a.rs::{name}")),
+                    row: 0,
+                    col: 0,
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+
+        let (page1, next1) = store
+            .reachable_page("function:a.rs::hub", false, 8, 2, 0)
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(next1, Some(2));
+        let (page2, next2) = store
+            .reachable_page("function:a.rs::hub", false, 8, 2, next1.unwrap())
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(next2, None);
+        // Pages are disjoint and cover the full result set.
+        let all = store
+            .reachable("function:a.rs::hub", false, 8, 100)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        let paged: Vec<_> = page1
+            .iter()
+            .chain(page2.iter())
+            .map(|r| r.entity.as_str())
+            .collect();
+        let expected: Vec<_> = all.iter().map(|r| r.entity.as_str()).collect();
+        assert_eq!(paged, expected);
+    }
+
+    #[test]
+    fn search_page_paginates_ranked_results() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "a.rs".to_string(),
+            producer: "test".to_string(),
+            ..Default::default()
+        };
+        for i in 0..5 {
+            store
+                .insert(&Fact::Symbol {
+                    id: format!("sym{i}"),
+                    name: "needle".to_string(),
+                    kind: "function".to_string(),
+                    file_path: "a.rs".to_string(),
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+        let (p1, n1) = store.search_page("needle", 2, 0).unwrap();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(n1, Some(2));
+        let (p2, n2) = store.search_page("needle", 2, n1.unwrap()).unwrap();
+        assert_eq!(p2.len(), 2);
+        assert_eq!(n2, Some(4));
+        let (p3, n3) = store.search_page("needle", 2, n2.unwrap()).unwrap();
+        assert_eq!(p3.len(), 1);
+        assert_eq!(n3, None);
+        // `search` still returns the unpaginated prefix.
+        assert_eq!(store.search("needle", 3).unwrap().len(), 3);
     }
 
     #[test]

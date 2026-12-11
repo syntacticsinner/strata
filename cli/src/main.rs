@@ -65,7 +65,9 @@ fn usage() -> ! {
     eprintln!("                           build the call graph and print call edges");
     eprintln!("  callers <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callees of an entity (canonical id or ::suffix)");
-    eprintln!("  reach <facts.db> <entity> [--callees] [--depth N] [--limit N] [--json]");
+    eprintln!(
+        "  reach <facts.db> <entity> [--callees] [--depth N] [--limit N] [--cursor N] [--json]"
+    );
     eprintln!("                           bounded transitive call-graph reachability (2E/E5)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
@@ -88,7 +90,7 @@ fn usage() -> ! {
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
     eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--baselines DIR] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
-    eprintln!("  search <facts.db> <query> [--limit N] [--json]");
+    eprintln!("  search <facts.db> <query> [--limit N] [--cursor N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!(
         "  facts <facts.db> [--type T] [--producer P] [--function F] [--name N] [--concept C]"
@@ -2378,6 +2380,7 @@ fn main() -> ExitCode {
             let mut callers = true;
             let mut depth = 8usize;
             let mut limit = 100usize;
+            let mut offset = 0usize;
             let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -2388,6 +2391,10 @@ fn main() -> ExitCode {
                     },
                     "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
                         Some(n) => limit = n,
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => offset = n,
                         None => usage(),
                     },
                     "--json" => json = true,
@@ -2405,8 +2412,8 @@ fn main() -> ExitCode {
                     );
                 }
             };
-            match store.reachable(&entity, callers, depth, limit) {
-                Ok(hits) => {
+            match store.reachable_page(&entity, callers, depth, limit, offset) {
+                Ok((hits, next_offset)) => {
                     if json {
                         let values: Vec<serde_json::Value> = hits
                             .iter()
@@ -2427,11 +2434,17 @@ fn main() -> ExitCode {
                                 "direction": if callers { "callers" } else { "callees" },
                                 "max_depth": depth,
                                 "limit": limit,
+                                "cursor": offset,
                             }),
                             doc,
                         )
                         .snapshot(SnapshotInfo::for_path(&db, None))
-                        .page(PageInfo::bounded(Some(limit), hits.len()));
+                        .page(PageInfo {
+                            limit: Some(limit),
+                            returned: hits.len(),
+                            truncated: hits.len() >= limit,
+                            cursor: next_offset.map(|o| o.to_string()),
+                        });
                         println!("{}", env.to_json_string_pretty());
                     } else {
                         println!(
@@ -3120,6 +3133,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut limit = 20usize;
+            let mut offset = 0usize;
             let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -3127,13 +3141,17 @@ fn main() -> ExitCode {
                         Some(n) => limit = n,
                         None => usage(),
                     },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => offset = n,
+                        None => usage(),
+                    },
                     "--json" => json = true,
                     _ => usage(),
                 }
             }
             match FactStore::open(Path::new(&db)) {
-                Ok(store) => match store.search(&query, limit) {
-                    Ok(hits) => {
+                Ok(store) => match store.search_page(&query, limit, offset) {
+                    Ok((hits, next_offset)) => {
                         if json {
                             let values: Vec<serde_json::Value> =
                                 hits.iter().map(facts::exported_to_json).collect();
@@ -3144,11 +3162,16 @@ fn main() -> ExitCode {
                             });
                             let env = ResultEnvelope::new(
                                 "search",
-                                serde_json::json!({"db": db, "query": query, "limit": limit}),
+                                serde_json::json!({"db": db, "query": query, "limit": limit, "cursor": offset}),
                                 doc,
                             )
                             .snapshot(SnapshotInfo::for_path(&db, None))
-                            .page(PageInfo::bounded(Some(limit), hits.len()));
+                            .page(PageInfo {
+                                limit: Some(limit),
+                                returned: hits.len(),
+                                truncated: hits.len() >= limit,
+                                cursor: next_offset.map(|o| o.to_string()),
+                            });
                             println!("{}", env.to_json_string_pretty());
                         } else {
                             println!("{} result(s) for \"{query}\"", hits.len());
