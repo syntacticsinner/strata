@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use strata_core::build::{
-    cargo, cmake, cmake_presets, compile_commands, gradle, maven, meson, package_json, tsconfig,
+    cargo, cmake, cmake_presets, compile_commands, gradle, maven, meson, package_json, project,
+    tsconfig,
 };
 use strata_core::cache::ContentCache;
 use strata_core::error::{ErrorClass, ErrorEnvelope};
@@ -34,6 +35,9 @@ fn usage() -> ! {
     eprintln!("  config <dir> [--json]        show the discovered strata.toml project config");
     eprintln!("  build <makefile> [--set K=V]... [--json]");
     eprintln!("                           parse a Makefile and print the build model");
+    eprintln!("  build-model <path> [--json]  detect the build manifest (Cargo.toml, CMakeLists.txt, meson.build,");
+    eprintln!("                           package.json, Makefile, compile_commands.json, CMakePresets.json — first match wins)");
+    eprintln!("                           and print the canonical BuildProject (2B/B1)");
     eprintln!("  cargo <manifest.toml> [--json]  parse a Cargo manifest and print the build model");
     eprintln!(
         "  cmake <CMakeLists.txt> [--json]  parse a CMakeLists.txt and print the build model"
@@ -162,6 +166,158 @@ fn capabilities_json(v: &versions::LanguageVersion) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+/// Which build system a canonical [`project::BuildProject`] lowering
+/// came from (manifest auto-detection for `strata build-model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildManifestKind {
+    Cargo,
+    CMake,
+    Meson,
+    Npm,
+    Make,
+    CompileDb,
+    Presets,
+}
+
+/// Manifest filename → lowering kind for explicit file arguments.
+fn manifest_kind_for_file(path: &Path) -> Option<BuildManifestKind> {
+    match path.file_name()?.to_str()? {
+        "Cargo.toml" => Some(BuildManifestKind::Cargo),
+        "CMakeLists.txt" => Some(BuildManifestKind::CMake),
+        "meson.build" => Some(BuildManifestKind::Meson),
+        "package.json" => Some(BuildManifestKind::Npm),
+        "Makefile" | "makefile" | "GNUmakefile" => Some(BuildManifestKind::Make),
+        "compile_commands.json" => Some(BuildManifestKind::CompileDb),
+        "CMakePresets.json" | "CMakeUserPresets.json" => Some(BuildManifestKind::Presets),
+        _ => None,
+    }
+}
+
+/// Probe order for directory arguments: first existing manifest wins.
+const BUILD_MANIFEST_PROBE: &[(&str, BuildManifestKind)] = &[
+    ("Cargo.toml", BuildManifestKind::Cargo),
+    ("CMakeLists.txt", BuildManifestKind::CMake),
+    ("meson.build", BuildManifestKind::Meson),
+    ("package.json", BuildManifestKind::Npm),
+    ("Makefile", BuildManifestKind::Make),
+    ("makefile", BuildManifestKind::Make),
+    ("GNUmakefile", BuildManifestKind::Make),
+    ("compile_commands.json", BuildManifestKind::CompileDb),
+    ("CMakePresets.json", BuildManifestKind::Presets),
+    ("CMakeUserPresets.json", BuildManifestKind::Presets),
+];
+
+/// Detect the build manifest at `path` (a manifest file, or a
+/// directory probed in [`BUILD_MANIFEST_PROBE`] order), parse it with
+/// the native parser, and lower it into the canonical
+/// [`project::BuildProject`].
+fn canonical_build_project(path: &Path) -> Result<project::BuildProject, String> {
+    let (kind, manifest) = if path.is_file() {
+        let kind = manifest_kind_for_file(path).ok_or_else(|| {
+            format!(
+                "unrecognized build manifest {} (expected Cargo.toml, CMakeLists.txt, meson.build, package.json, Makefile, compile_commands.json, or CMakePresets.json)",
+                path.display()
+            )
+        })?;
+        (kind, path.to_path_buf())
+    } else {
+        let dir = if path.is_dir() { path } else { Path::new(".") };
+        BUILD_MANIFEST_PROBE
+            .iter()
+            .map(|(name, kind)| (*kind, dir.join(name)))
+            .find(|(_, p)| p.is_file())
+            .ok_or_else(|| format!("no supported build manifest found under {}", dir.display()))?
+    };
+    match kind {
+        BuildManifestKind::Cargo => cargo::parse_cargo_toml(&manifest)
+            .map(|m| project::lower_cargo(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+        BuildManifestKind::CMake => cmake::parse_cmake(&manifest)
+            .map(|m| project::lower_cmake(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+        BuildManifestKind::Meson => meson::parse_meson(&manifest)
+            .map(|m| project::lower_meson(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+        BuildManifestKind::Npm => package_json::parse_package_json(&manifest)
+            .map(|m| project::lower_package_json(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+        BuildManifestKind::Make => build::parse_makefile(&manifest)
+            .map(|m| project::lower_makefile(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+        BuildManifestKind::CompileDb => compile_commands::parse_compile_commands(&manifest)
+            .map(|m| project::lower_compile_commands(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+        BuildManifestKind::Presets => cmake_presets::parse_cmake_presets(&manifest)
+            .map(|m| project::lower_cmake_presets(&m))
+            .map_err(|e| format!("error parsing {}: {e}", manifest.display())),
+    }
+}
+
+/// `strata build-model <path> [--json]`: parse the detected build
+/// manifest and print the canonical [`project::BuildProject`] (2B/B1).
+fn build_model_command(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let Some(path) = args.next() else {
+        usage();
+    };
+    let mut json = false;
+    for arg in args.by_ref() {
+        match arg.as_str() {
+            "--json" => json = true,
+            _ => usage(),
+        }
+    }
+    let cfg = discover_config(Path::new(&path));
+    if engine_disabled(&cfg, "build-model") {
+        return ExitCode::SUCCESS;
+    }
+    match canonical_build_project(Path::new(&path)) {
+        Ok(proj) => {
+            if json {
+                let root = proj.root.display().to_string();
+                return print_model_json(
+                    "build-model",
+                    serde_json::json!({"path": path, "kind": proj.kind.as_str()}),
+                    &root,
+                    &proj,
+                );
+            }
+            println!("build-project {}", proj.id);
+            println!(
+                "  kind {}  root {}",
+                proj.kind.as_str(),
+                proj.root.display()
+            );
+            if let Some(n) = &proj.name {
+                println!("  name {n}");
+            }
+            if let Some(v) = &proj.version {
+                println!("  version {v}");
+            }
+            println!(
+                "  {} members, {} targets, {} edges, {} packages, {} commands, {} variant sources, {} diagnostics",
+                proj.members.len(),
+                proj.targets.len(),
+                proj.edges.len(),
+                proj.packages.len(),
+                proj.commands.len(),
+                proj.variants.len(),
+                proj.diagnostics.len()
+            );
+            for t in &proj.targets {
+                println!("  target {:<12} {}", t.kind.name(), t.name);
+            }
+            for p in &proj.packages {
+                println!("  package {:<24} {}", p.name, p.spec);
+            }
+            for d in &proj.diagnostics {
+                println!("  diagnostic: {}", d.message);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => cli_error(json, "not_found", ErrorClass::NotFound, e),
+    }
 }
 
 /// Print a parsed build model wrapped in a `strata-result/1` envelope
@@ -599,6 +755,7 @@ fn main() -> ExitCode {
                 ),
             }
         }
+        Some("build-model") => build_model_command(args),
         Some("cargo") => {
             let Some(path) = args.next() else {
                 usage();

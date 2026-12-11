@@ -1131,6 +1131,18 @@ fn tsconfig_fixture_merges_extends_chain() {
     assert!(cfg.extends[0].resolved.is_some());
     assert_eq!(cfg.base_files.len(), 1);
     assert!(cfg.base_files[0].ends_with("tsconfig.base.json"));
+    // AUDIT-BUILD-002: per-field provenance — inherited `exclude`
+    // originates from the base config, child-set `include`/
+    // `references` from the leaf (paths resolve against the
+    // originating file's directory per tsc semantics).
+    let canon = |p: &std::path::Path| p.canonicalize().unwrap();
+    assert_eq!(
+        canon(&cfg.field_sources["exclude"]),
+        canon(&cfg.base_files[0])
+    );
+    assert!(canon(&cfg.field_sources["include"]).ends_with("tsconfig.json"));
+    assert!(canon(&cfg.field_sources["references"]).ends_with("tsconfig.json"));
+    assert!(cfg.field_sources.contains_key("compilerOptions.target"));
 
     // jsconfig.json parses identically (lib fallback has no target).
     let lib = fixture("tsconfig-sample/packages/lib");
@@ -1633,4 +1645,101 @@ fn analyze_with_callgraph_stores_call_edges() {
     assert_eq!(edges.len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_model_canonical_lowering_covers_fixtures() {
+    // 2B/B1: every build parser lowers into the canonical
+    // `core::build::project::BuildProject` consumed by
+    // `strata build-model`.
+    use strata_core::build::project::{
+        self, BuildProjectKind, CanonicalTargetKind, EdgeKind, PackageSource,
+    };
+
+    // Makefile (vertical-slice): targets, depends_on edges, commands.
+    let make = project::lower_makefile(&build::parse_makefile(&vs().join("Makefile")).unwrap());
+    assert_eq!(make.kind, BuildProjectKind::Make);
+    assert!(make
+        .targets
+        .iter()
+        .any(|t| t.name == "transform" && t.kind == CanonicalTargetKind::Phony));
+    assert!(make.edges.iter().any(|e| e.kind == EdgeKind::DependsOn));
+    assert!(!make.commands.is_empty());
+
+    // Cargo: targets + declared packages + cfg/features variant sources.
+    let cargo_root = fixture("cargo-sample");
+    let cargo = project::lower_cargo(
+        &strata_core::build::cargo::parse_cargo_toml(&cargo_root.join("Cargo.toml")).unwrap(),
+    );
+    assert_eq!(cargo.kind, BuildProjectKind::CargoPackage);
+    assert!(cargo
+        .targets
+        .iter()
+        .any(|t| t.kind == CanonicalTargetKind::Lib));
+    assert!(cargo
+        .packages
+        .iter()
+        .any(|p| p.source == PackageSource::Registry));
+
+    // CMake: executable/library/custom targets + custom-command.
+    let cmake_root = fixture("cmake-sample");
+    let cmake = project::lower_cmake(
+        &strata_core::build::cmake::parse_cmake(&cmake_root.join("CMakeLists.txt")).unwrap(),
+    );
+    assert_eq!(cmake.kind, BuildProjectKind::CMake);
+    assert!(cmake
+        .targets
+        .iter()
+        .any(|t| t.kind == CanonicalTargetKind::Bin));
+
+    // Meson: targets + dependency() packages + options variant sources.
+    let meson_root = fixture("meson-sample");
+    let meson = project::lower_meson(
+        &strata_core::build::meson::parse_meson(&meson_root.join("meson.build")).unwrap(),
+    );
+    assert_eq!(meson.kind, BuildProjectKind::Meson);
+    assert!(meson
+        .targets
+        .iter()
+        .any(|t| t.kind == CanonicalTargetKind::Bin));
+    assert!(!meson.variants.is_empty());
+
+    // package.json: workspace members + scripts/commands + deps.
+    let npm_root = fixture("package-json-sample");
+    let npm = project::lower_package_json(
+        &strata_core::build::package_json::parse_package_json(&npm_root.join("package.json"))
+            .unwrap(),
+    );
+    assert_eq!(npm.kind, BuildProjectKind::Npm);
+    assert_eq!(npm.members.len(), 3);
+    assert!(npm
+        .packages
+        .iter()
+        .any(|p| p.source == PackageSource::Registry));
+
+    // compile_commands.json: entries become compile BuildCommands.
+    let cc = project::lower_compile_commands(
+        &strata_core::build::compile_commands::parse_compile_commands(&fixture(
+            "compile-commands-sample/build/compile_commands.json",
+        ))
+        .unwrap(),
+    );
+    assert_eq!(cc.kind, BuildProjectKind::CompileDb);
+    assert_eq!(cc.commands.len(), 2);
+
+    // CMakePresets: configure/build/test presets become commands.
+    let presets = project::lower_cmake_presets(
+        &strata_core::build::cmake_presets::parse_cmake_presets(&fixture(
+            "cmake-presets-sample/CMakePresets.json",
+        ))
+        .unwrap(),
+    );
+    assert_eq!(presets.kind, BuildProjectKind::CMakePresets);
+    assert_eq!(presets.commands.len(), 4);
+
+    // Merge composes fragments deterministically.
+    let target_count = make.targets.len();
+    let mut merged = make.clone();
+    merged.merge(make);
+    assert_eq!(merged.targets.len(), target_count);
 }

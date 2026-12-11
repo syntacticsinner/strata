@@ -81,7 +81,7 @@ Session cadence — four bounded increments landed (tsconfig build model; `[conc
 - **Confidence:** High on the code shape; Medium on tsc semantics details (documented TS behavior: relative paths resolve against the originating config file).
 - **Type:** Observed gap.
 - **Recommended next action:** Record per-field provenance (originating config path) or rebase path-bearing fields to absolute/leaf-relative paths at merge time; document the choice in the module docs.
-- **Status:** Open.
+- **Status:** Resolved (2026-12-11) — `TsConfig` now carries `field_sources` (per-field originating config path); module docs document the provenance contract and integration tests assert leaf-vs-base origins across the fixture's cross-directory `extends` chain. Consumers must resolve inherited relative paths against the recorded origin directory.
 
 **Finding 3:**
 
@@ -118,7 +118,7 @@ See above — coverage and doc discipline were consistent with repo conventions.
 - [ ] Fix UTF-8 handling in `strip_jsonc`/`strip_trailing_commas` + regression test (AUDIT-BUILD-001)
 
 **Short-term actions (medium priority):**
-- [ ] Decide and implement extends path provenance/rebasing before any consumer resolves `include`/`files`/`compilerOptions` paths (AUDIT-BUILD-002)
+- [x] Decide and implement extends path provenance/rebasing before any consumer resolves `include`/`files`/`compilerOptions` paths (AUDIT-BUILD-002) — resolved via per-field `field_sources` provenance
 - [ ] Route downgrading override notes out of `supporting` (AUDIT-CONCEPT-001)
 
 **Long-term actions (low priority):**
