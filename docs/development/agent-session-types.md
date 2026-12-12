@@ -2,7 +2,15 @@
 
 This document defines the **session types** the `kickoff` skill
 (`.devin/skills/kickoff/SKILL.md`) supports. A session type determines *what kind
-of work* an autonomous session does; an effort level determines *how much*.
+of work* an autonomous session does; an effort level determines *how much work
+each round selects*.
+
+Every session runs as **repeated rounds**: select a batch of work sized by the
+effort level → complete it (verify, commit, PR at the boundary) → immediately
+select the next batch. Completing a batch is never a stop condition — kickoff
+means the loop continues until a real stop condition (below) is hit. Effort
+levels size the **batch chosen per round**, not the session total; the session
+runs as many rounds as its context allows.
 
 ```
 /kickoff [type] [effort] [focus]
@@ -10,16 +18,17 @@ of work* an autonomous session does; an effort level determines *how much*.
 
 - **type** — `work` (default), `research`, or `plan`
 - **effort** — `small`, `medium` (default), `large`, `night`, or `auto`;
-  scope is defined per type below — never as a duration
+  batch size per round is defined per type below — never as a duration
 - **focus** — optional hint (question, phase, subsystem, doc) narrowing the
   selection within the type
 
-Effort levels describe **minimum scope, not ceilings**. Agents consistently
-overestimate how much they can accomplish per session — when in doubt, take
-the larger reading of the scope table and expect to hit cadence checkpoints
-rather than finish early. A session that completes less than its tier's scope
-should say so explicitly in the handoff; silently undershooting is a failure
-mode, not efficiency.
+Effort levels describe the **size of each round's batch, never duration** —
+agents cannot estimate time reliably, so levels are defined by how much work is
+selected per round, not how long it takes. Each round's batch is a **minimum,
+not a ceiling**: finish the batch fully before moving on, but keep going to the
+next round rather than stopping. A session that stops while actionable scoped
+work remains (other than via context exhaustion or a documented blocker) has
+failed — silently ending after one round is not a kickoff.
 
 Audits are deliberately **not** a session type: `/audit <scale> [focus]` is a
 single-purpose skill that already covers them. A `work` session may still *owe*
@@ -38,11 +47,13 @@ the session's goal.
    type — its triggers require the artifact or a recorded deferral.
 4. **Docs freshness:** update the docs a session type's output invalidates, in
    the same commit — per the cadence doc's freshness table.
-5. **Stop conditions:** stop only when the type's scope is complete, work is
-   blocked on something only the user can provide, or further work is
-   speculative. Always end with a handoff per
+5. **Stop conditions:** stop only when the type's scope is exhausted (no
+   actionable items remain in scope), work is blocked on something only the
+   user can provide, or context is exhausted — never merely because a round's
+   batch is done. Always end with a handoff per
    [`handoff-template.md`](handoff-template.md) saved to `docs/reports/`,
-   listing produced artifacts and any deferrals.
+   listing produced artifacts, completed-vs-remaining work so the next session
+   resumes without re-surveying, and any deferrals.
 6. **Git:** follow [`../decisions/branching-strategy.md`](../decisions/branching-strategy.md)
    and the kickoff prompt's batching rules — local conventional commits per
    increment, PRs at coherent boundaries, never push to `main`.
@@ -52,15 +63,15 @@ the session's goal.
 Roadmap execution. Canonical procedure:
 [`agent-kickoff-prompt.md`](agent-kickoff-prompt.md) — follow it exactly,
 including its startup procedure, autonomy rules, token-economy rules,
-per-task loop, and stop conditions.
+per-round loop, and stop conditions.
 
-| Effort | Scope |
+| Effort | Batch size per round |
 |---|---|
-| `small` | One increment within a roadmap item; verify; local commit; stop and report |
-| `medium` | One complete roadmap item **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the boundary |
-| `large` | A phase chunk — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs; milestone report at end |
-| `night` | Everything actionable through the current phase **and** the start of the next phase where dependencies allow — scope this like a week of work, not an overnight run; cadence checkpoints enforced every 3–5 completed items; full handoff + report at end |
-| `auto` | Agent selects tasks by value/risk judgment; records selection rationale in the handoff |
+| `small` | One increment within a roadmap item per round; verify; commit; then select the next item |
+| `medium` | One complete roadmap item per round **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the round boundary |
+| `large` | A phase chunk per round — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs per round; milestone report at end |
+| `night` | A large multi-item batch per round — several roadmap items plus next-phase starts where dependencies allow; cadence checkpoints enforced every 3–5 completed items; full handoff + report at session end |
+| `auto` | Agent selects batch size by value/risk judgment each round; records selection rationale in the handoff |
 
 ## `research` — external-evidence sessions
 
@@ -84,13 +95,13 @@ use primary sources, write the note in the protocol's format, update the
 backlog status, and link decision records. When a conclusion enables a
 decision, draft the record as `Proposed` (don't silently accept it).
 
-| Effort | Scope |
+| Effort | Batch size per round |
 |---|---|
-| `small` | One question |
-| `medium` | A coherent cluster of 3–8 related questions (e.g., one full backlog section) |
-| `large` | All open near-term backlog questions in scope, plus mid-term questions that gate them |
-| `night` | Near-term, mid-term, and externally-answerable long-term backlog; may also resolve `Unknown`s in `risks-and-unknowns.md` — expect a week of research, not an evening |
-| `auto` | Agent picks questions by decision-impact; records prioritization rationale in the handoff |
+| `small` | One question per round |
+| `medium` | A coherent cluster of 3–8 related questions per round (e.g., one full backlog section) |
+| `large` | All open near-term backlog questions in scope per round, plus mid-term questions that gate them |
+| `night` | Near-term, mid-term, and externally-answerable long-term backlog per round — may also resolve `Unknown`s in `risks-and-unknowns.md` |
+| `auto` | Agent picks the question batch by decision-impact each round; records prioritization rationale in the handoff |
 
 **Session output:** research notes, updated `research-backlog.md` statuses,
 updated `risks-and-unknowns.md` where resolved, decision records drafted as
@@ -99,10 +110,11 @@ updated `risks-and-unknowns.md` where resolved, decision records drafted as
 produce a short synthesis in `docs/reports/` summarizing what is now known,
 what remains open, and which decisions are unblocked.
 
-**Stop conditions:** the scoped questions are answered or explicitly deferred;
-remaining questions need access only the user has; or context is exhausted —
-handoff must list answered vs. deferred questions so the next session resumes
-without re-surveying.
+**Stop conditions:** the scoped questions are answered or explicitly deferred
+(no questions remain in scope); remaining questions need access only the user
+has; or context is exhausted — a completed round's batch is not a stop.
+Handoff must list answered vs. deferred questions and the next questions in
+priority order so the next session resumes without re-surveying.
 
 ## `plan` — planning-and-reconciliation sessions
 
@@ -139,17 +151,19 @@ decision candidates, and known-unknowns. This is the session type for the
    covering what was verified, what changed, open decision candidates, and
    recommended next work.
 
-| Effort | Scope |
+| Effort | Batch size per round |
 |---|---|
-| `small` | One planning doc or one roadmap section reconciled |
-| `medium` | One phase or subsystem end-to-end, including adjacent stale docs it touches (status + planning docs + report) |
-| `large` | Full planning refresh: roadmap, project-status, repository-map, all horizon docs, findings index |
-| `night` | `large` plus restructuring proposals for **every** phase whose assumptions failed evidence — as `Proposed` decision records, not silent rewrites |
-| `auto` | Agent decides which planning surface is most stale or most decision-relevant |
+| `small` | One planning doc or one roadmap section reconciled per round |
+| `medium` | One phase or subsystem end-to-end per round, including adjacent stale docs it touches (status + planning docs) |
+| `large` | Full planning refresh per round: roadmap, project-status, repository-map, all horizon docs, findings index |
+| `night` | `large` plus restructuring proposals for **every** phase whose assumptions failed evidence per round — as `Proposed` decision records, not silent rewrites |
+| `auto` | Agent decides which planning surface to reconcile each round — most stale or most decision-relevant first |
 
 **Stop conditions:** planning docs are consistent with verified code state for
-the scoped area, or the remaining drift requires user judgment — handoff lists
-verified-unchanged vs. updated vs. blocked items.
+the scoped area and no further drift is detectable (or the remaining drift
+requires user judgment); context exhaustion is a normal stop — handoff lists
+verified-unchanged vs. updated vs. blocked items and the next planning surface
+to check.
 
 ## Choosing a session type
 
@@ -180,4 +194,4 @@ When in doubt between `research` and `plan`: if the gap is *external knowledge*
 
 ## Last updated
 
-2026-12-11
+2026-12-12
