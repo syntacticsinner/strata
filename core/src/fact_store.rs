@@ -638,6 +638,28 @@ pub enum Fact {
         ambiguous_calls: usize,
         provenance: Provenance,
     },
+    /// A context-insensitive effect summary for one function in the
+    /// analyzed scope (roadmap 2D/D6 item 5 first slice — see
+    /// `dataflow::effect_analysis` for the documented subset and
+    /// vocabulary): I/O, allocation, and lock/synchronization kinds
+    /// observed at the function's call sites plus effects propagated
+    /// from resolved same-scope callees.
+    FunctionEffects {
+        /// Analysis that produced this fact (`effect-analysis`).
+        analysis: String,
+        /// Function label — duplicated from `effects.function` for
+        /// the `function` lookup column.
+        function: String,
+        /// The per-function effect summary payload.
+        effects: crate::dataflow::FunctionEffects,
+        /// Call records in scope that resolved to no analyzed
+        /// function (external callees, dynamic dispatch).
+        unresolved_calls: usize,
+        /// Call records whose callee matched more than one analyzed
+        /// function — they contributed to no summary.
+        ambiguous_calls: usize,
+        provenance: Provenance,
+    },
     /// A call-graph edge: one call site and its resolution.
     CallEdge {
         /// Caller entity id (`function:{file}::{fn}` or
@@ -1779,6 +1801,25 @@ impl FactStore {
                     "returns": summary.returns,
                     "call_sites": summary.call_sites,
                     "entity": summary.entity,
+                    "unresolved_calls": unresolved_calls,
+                    "ambiguous_calls": ambiguous_calls
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::FunctionEffects {
+                analysis,
+                function,
+                effects,
+                unresolved_calls,
+                ambiguous_calls,
+                provenance,
+            } => (
+                "function_effects",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "effects": effects,
                     "unresolved_calls": unresolved_calls,
                     "ambiguous_calls": ambiguous_calls
                 })
@@ -3961,6 +4002,28 @@ impl FactStore {
                             as usize,
                     },
                     function,
+                    unresolved_calls: value["unresolved_calls"].as_u64().unwrap_or(0) as usize,
+                    ambiguous_calls: value["ambiguous_calls"].as_u64().unwrap_or(0) as usize,
+                    provenance,
+                })
+            }
+            "function_effects" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse function_effects fact: {}", e))?;
+                let effects: crate::dataflow::FunctionEffects =
+                    serde_json::from_value(value["effects"].clone())
+                        .map_err(|e| format!("effects payload is invalid: {e}"))?;
+                let function = value["function"]
+                    .as_str()
+                    .ok_or("missing function")?
+                    .to_string();
+                Ok(Fact::FunctionEffects {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function,
+                    effects,
                     unresolved_calls: value["unresolved_calls"].as_u64().unwrap_or(0) as usize,
                     ambiguous_calls: value["ambiguous_calls"].as_u64().unwrap_or(0) as usize,
                     provenance,
@@ -6221,6 +6284,75 @@ mod tests {
                 assert_eq!(*ambiguous_calls, 1);
             }
             other => panic!("expected function_summary fact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_effects_facts_round_trip() {
+        // Roadmap 2D/D6 item 5: `function_effects` facts persist
+        // effect-analysis summaries; `function` feeds the function
+        // lookup column.
+        use crate::dataflow::{EffectKind, EffectSite, FunctionEffects};
+
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "effect-analysis".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        let effects = FunctionEffects {
+            function: "T::m".to_string(),
+            entity: Some("function:t.rs::T::m".to_string()),
+            deferred: false,
+            effects: vec![EffectKind::Io, EffectKind::Lock],
+            direct: vec![EffectKind::Io],
+            sites: vec![EffectSite {
+                callee: "open".to_string(),
+                kinds: vec![EffectKind::Io],
+                pos: crate::dataflow::SourcePos { row: 3, col: 5 },
+            }],
+            sites_truncated: false,
+            propagated_from: vec!["helper".to_string()],
+        };
+        store
+            .insert(&Fact::FunctionEffects {
+                analysis: "effect-analysis".to_string(),
+                function: "T::m".to_string(),
+                effects,
+                unresolved_calls: 4,
+                ambiguous_calls: 1,
+                provenance,
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("function_effects").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::FunctionEffects {
+                analysis,
+                function,
+                effects,
+                unresolved_calls,
+                ambiguous_calls,
+                ..
+            } => {
+                assert_eq!(analysis, "effect-analysis");
+                assert_eq!(function, "T::m");
+                assert_eq!(effects.function, "T::m");
+                assert_eq!(effects.entity.as_deref(), Some("function:t.rs::T::m"));
+                assert_eq!(effects.effects, vec![EffectKind::Io, EffectKind::Lock]);
+                assert_eq!(effects.direct, vec![EffectKind::Io]);
+                assert_eq!(effects.sites.len(), 1);
+                assert_eq!(effects.sites[0].callee, "open");
+                assert_eq!(effects.sites[0].pos.row, 3);
+                assert!(!effects.sites_truncated);
+                assert_eq!(effects.propagated_from, vec!["helper".to_string()]);
+                assert_eq!(*unresolved_calls, 4);
+                assert_eq!(*ambiguous_calls, 1);
+            }
+            other => panic!("expected function_effects fact, got {other:?}"),
         }
     }
 
