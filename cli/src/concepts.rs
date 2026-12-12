@@ -321,8 +321,8 @@ pub struct DataflowEvidence {
 /// Fact families counted as data-flow *findings* for concept evidence.
 /// Informational analyses (`reaching_definition`, `liveness`,
 /// `available_*`, `constant_propagation`, `interval_bound`,
-/// `use_def_chain`, `function_summary`) are not findings and are not
-/// counted.
+/// `use_def_chain`, `function_summary`, `function_effects`) are not
+/// findings and are not counted.
 const DATAFLOW_FINDING_FAMILIES: &[&str] = &[
     "dead_store",
     "unused_variable",

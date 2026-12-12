@@ -72,6 +72,7 @@ pub const ANALYSES: &[&str] = &[
     "taint-analysis",
     "null-analysis",
     "interprocedural-summaries",
+    "effect-analysis",
 ];
 
 /// A source position: zero-based row and column.
@@ -3657,6 +3658,1138 @@ where
         .collect()
 }
 
+// ---------------------------------------------------------------------
+// Effect summaries (roadmap 2D/D6 item 5 first slice)
+// ---------------------------------------------------------------------
+
+/// Effect categories reported by [`effect_analysis`]
+/// (roadmap 2D/D6 item 5 — resource/effect summaries).
+///
+/// The first slice classifies recorded [`CallRecord`]s against a
+/// per-language name vocabulary for three effect families:
+///
+/// - [`EffectKind::Io`] — external input/output: console and standard
+///   streams, file and directory operations, network/process/env
+///   access, logging, and database/command-execution entry points.
+/// - [`EffectKind::Allocation`] — heap/resource allocation through
+///   recognized allocator entry points (`malloc` family, Rust
+///   `Box::new`/`Rc::new`/`Arc::new`/`with_capacity`, Go `make`/`new`,
+///   JS `ArrayBuffer`/`Buffer`, C++ `make_shared`/`make_unique`).
+/// - [`EffectKind::Lock`] — lock/synchronization acquisition, release,
+///   and blocking waits through recognized synchronization entry
+///   points (mutexes, semaphores, conditions, barriers, `sleep`-family
+///   delays, and unambiguous thread joins).
+///
+/// State-mutation effects (field/element stores, collection updates)
+/// are deliberately not classified: nearly every definition is a
+/// state change, and meaningful classification needs the LT2
+/// resource/effect model rather than a name table.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffectKind {
+    /// External I/O — console/standard streams, file, directory,
+    /// network, process, environment, logging, and database or
+    /// command-execution entry points.
+    Io,
+    /// Heap/resource allocation via recognized allocator entry points.
+    Allocation,
+    /// Lock/synchronization acquisition, release, or blocking wait.
+    Lock,
+}
+
+impl EffectKind {
+    /// Stable lowercase tag used in text/JSON reporting.
+    pub fn label(&self) -> &'static str {
+        match self {
+            EffectKind::Io => "io",
+            EffectKind::Allocation => "allocation",
+            EffectKind::Lock => "lock",
+        }
+    }
+}
+
+/// One call site whose callee matched the effect vocabulary.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EffectSite {
+    /// Callee as written at the call site.
+    pub callee: String,
+    /// Vocabulary-classified effect kinds, sorted.
+    pub kinds: Vec<EffectKind>,
+    /// Source position of the call expression.
+    pub pos: SourcePos,
+}
+
+/// Context-insensitive effect summary for one function
+/// (roadmap 2D/D6 item 5 first slice): the union of
+/// vocabulary-classified effects at the function's own call sites and
+/// effects propagated from resolved same-scope callees.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FunctionEffects {
+    /// Function label: the frontend-recorded entity qualifier
+    /// (`Type::method`) or bare name.
+    pub function: String,
+    /// Canonical entity id (`function:{file}::{entity}`) when the
+    /// frontend stamped `FunctionGraph::function_id`; `None` for
+    /// deferred contexts and unnamed graphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// `true` for deferred contexts (closures, lambdas, async blocks,
+    /// function literals) — they carry their own summaries but are
+    /// never resolution targets.
+    #[serde(default)]
+    pub deferred: bool,
+    /// Union of vocabulary-classified and propagated effect kinds,
+    /// sorted.
+    pub effects: Vec<EffectKind>,
+    /// Kinds observed at this function's own vocabulary-matched call
+    /// sites, sorted.
+    pub direct: Vec<EffectKind>,
+    /// Vocabulary-classified call sites in source order, bounded by
+    /// [`MAX_EFFECT_SITES`].
+    pub sites: Vec<EffectSite>,
+    /// Whether `sites` was truncated at [`MAX_EFFECT_SITES`].
+    #[serde(default)]
+    pub sites_truncated: bool,
+    /// Labels of resolved same-scope callees whose summaries
+    /// contributed effects, sorted.
+    pub propagated_from: Vec<String>,
+}
+
+/// Result of [`effect_analysis`]: per-function summaries plus
+/// scope-level resolution statistics.
+#[derive(Debug, Clone, Default)]
+pub struct EffectSummarySet {
+    /// One summary per graph with a non-empty effect set, in input
+    /// order.
+    pub summaries: Vec<FunctionEffects>,
+    /// Input-graph index each summary describes, aligned with
+    /// `summaries`.
+    pub graph_indices: Vec<usize>,
+    /// Call records in scope whose callee resolved to no analyzed
+    /// function (external callees, dynamic dispatch, unmodeled
+    /// syntax).
+    pub unresolved_calls: usize,
+    /// Call records whose callee matched more than one analyzed
+    /// function — they propagated to no function.
+    pub ambiguous_calls: usize,
+    /// Stated assumptions the summaries rely on.
+    pub assumptions: Vec<String>,
+}
+
+/// Cap on recorded [`EffectSite`]s per function summary.
+const MAX_EFFECT_SITES: usize = 32;
+
+/// Whether vocabulary `entry` matches `callee` text. Entries ending
+/// in `::` or `.` are path prefixes matched literally; all other
+/// entries match the callee's trailing `::`/`.`-separated segments, so
+/// `fs::read` matches `std::fs::read` and `read` matches both `read(...)`
+/// and `x.read(...)`.
+fn vocab_entry_matches(entry: &str, callee: &str) -> bool {
+    if entry.ends_with("::") || entry.ends_with('.') {
+        return callee.starts_with(entry);
+    }
+    if callee == entry {
+        return true;
+    }
+    match callee.strip_suffix(entry) {
+        Some(rest) => rest.ends_with("::") || rest.ends_with('.'),
+        None => false,
+    }
+}
+
+type VocabTable = &'static [(&'static str, EffectKind)];
+
+const V_RUST: VocabTable = &[
+    // I/O — std I/O, filesystem, network, process, and environment
+    // modules plus the unqualified aliases `use` commonly brings into
+    // scope.
+    ("std::io::", EffectKind::Io),
+    ("std::fs::", EffectKind::Io),
+    ("std::net::", EffectKind::Io),
+    ("std::process::", EffectKind::Io),
+    ("std::env::", EffectKind::Io),
+    ("io::", EffectKind::Io),
+    ("fs::", EffectKind::Io),
+    ("net::", EffectKind::Io),
+    ("process::", EffectKind::Io),
+    ("env::", EffectKind::Io),
+    ("open", EffectKind::Io),
+    ("close", EffectKind::Io),
+    ("read", EffectKind::Io),
+    ("write", EffectKind::Io),
+    ("read_to_string", EffectKind::Io),
+    ("read_to_end", EffectKind::Io),
+    ("read_line", EffectKind::Io),
+    ("write_all", EffectKind::Io),
+    ("getenv", EffectKind::Io),
+    ("setenv", EffectKind::Io),
+    ("putenv", EffectKind::Io),
+    ("unsetenv", EffectKind::Io),
+    // Allocation — explicit allocator API, smart-pointer/container
+    // constructors that allocate, `with_capacity` builders, and the
+    // libc allocator family reachable via FFI.
+    ("std::alloc::", EffectKind::Allocation),
+    ("Box::new", EffectKind::Allocation),
+    ("Rc::new", EffectKind::Allocation),
+    ("Arc::new", EffectKind::Allocation),
+    ("with_capacity", EffectKind::Allocation),
+    ("malloc", EffectKind::Allocation),
+    ("calloc", EffectKind::Allocation),
+    ("realloc", EffectKind::Allocation),
+    ("free", EffectKind::Allocation),
+    ("aligned_alloc", EffectKind::Allocation),
+    ("posix_memalign", EffectKind::Allocation),
+    ("memalign", EffectKind::Allocation),
+    ("valloc", EffectKind::Allocation),
+    ("strdup", EffectKind::Allocation),
+    ("strndup", EffectKind::Allocation),
+    // Locks/synchronization — std::sync types plus lock/unlock leaf
+    // methods (mutexes, file locks, parking_lot-style APIs) and
+    // thread park/unpark.
+    ("std::sync::Mutex::", EffectKind::Lock),
+    ("std::sync::RwLock::", EffectKind::Lock),
+    ("std::sync::Condvar::", EffectKind::Lock),
+    ("std::sync::Barrier::", EffectKind::Lock),
+    ("std::sync::Once::", EffectKind::Lock),
+    ("std::sync::mpsc::", EffectKind::Lock),
+    ("lock", EffectKind::Lock),
+    ("unlock", EffectKind::Lock),
+    ("try_lock", EffectKind::Lock),
+    ("park", EffectKind::Lock),
+    ("unpark", EffectKind::Lock),
+];
+
+const V_PY: VocabTable = &[
+    // I/O — builtins, os/subprocess/shutil file+process APIs, network
+    // and database clients, logging, compression/archive libs, and
+    // the io module.
+    ("open", EffectKind::Io),
+    ("print", EffectKind::Io),
+    ("input", EffectKind::Io),
+    ("pprint.", EffectKind::Io),
+    ("os.system", EffectKind::Io),
+    ("os.popen", EffectKind::Io),
+    ("os.spawnl", EffectKind::Io),
+    ("os.spawnv", EffectKind::Io),
+    ("os.spawnlp", EffectKind::Io),
+    ("os.spawnvp", EffectKind::Io),
+    ("os.execl", EffectKind::Io),
+    ("os.execv", EffectKind::Io),
+    ("os.execlp", EffectKind::Io),
+    ("os.execvp", EffectKind::Io),
+    ("os.execvpe", EffectKind::Io),
+    ("os._exit", EffectKind::Io),
+    ("os.abort", EffectKind::Io),
+    ("os.remove", EffectKind::Io),
+    ("os.removedirs", EffectKind::Io),
+    ("os.rename", EffectKind::Io),
+    ("os.replace", EffectKind::Io),
+    ("os.unlink", EffectKind::Io),
+    ("os.mkdir", EffectKind::Io),
+    ("os.makedirs", EffectKind::Io),
+    ("os.rmdir", EffectKind::Io),
+    ("os.chmod", EffectKind::Io),
+    ("os.chown", EffectKind::Io),
+    ("os.chflags", EffectKind::Io),
+    ("os.lchmod", EffectKind::Io),
+    ("os.lchown", EffectKind::Io),
+    ("os.utime", EffectKind::Io),
+    ("os.truncate", EffectKind::Io),
+    ("os.link", EffectKind::Io),
+    ("os.symlink", EffectKind::Io),
+    ("os.readlink", EffectKind::Io),
+    ("os.listdir", EffectKind::Io),
+    ("os.scandir", EffectKind::Io),
+    ("os.walk", EffectKind::Io),
+    ("os.fwalk", EffectKind::Io),
+    ("os.open", EffectKind::Io),
+    ("os.read", EffectKind::Io),
+    ("os.write", EffectKind::Io),
+    ("os.close", EffectKind::Io),
+    ("os.pread", EffectKind::Io),
+    ("os.pwrite", EffectKind::Io),
+    ("os.lseek", EffectKind::Io),
+    ("os.dup", EffectKind::Io),
+    ("os.dup2", EffectKind::Io),
+    ("os.pipe", EffectKind::Io),
+    ("os.getcwd", EffectKind::Io),
+    ("os.chdir", EffectKind::Io),
+    ("os.getenv", EffectKind::Io),
+    ("os.putenv", EffectKind::Io),
+    ("os.unsetenv", EffectKind::Io),
+    ("os.clearenv", EffectKind::Io),
+    ("subprocess.", EffectKind::Io),
+    ("shutil.", EffectKind::Io),
+    ("socket.", EffectKind::Io),
+    ("requests.", EffectKind::Io),
+    ("urllib.", EffectKind::Io),
+    ("http.", EffectKind::Io),
+    ("ftplib.", EffectKind::Io),
+    ("smtplib.", EffectKind::Io),
+    ("telnetlib.", EffectKind::Io),
+    ("logging.", EffectKind::Io),
+    ("tempfile.", EffectKind::Io),
+    ("gzip.", EffectKind::Io),
+    ("bz2.", EffectKind::Io),
+    ("lzma.", EffectKind::Io),
+    ("zipfile.", EffectKind::Io),
+    ("tarfile.", EffectKind::Io),
+    ("sqlite3.", EffectKind::Io),
+    ("sqlalchemy.", EffectKind::Io),
+    ("pymysql.", EffectKind::Io),
+    ("psycopg.", EffectKind::Io),
+    ("psycopg2.", EffectKind::Io),
+    ("mysql.", EffectKind::Io),
+    ("redis.", EffectKind::Io),
+    ("sys.exit", EffectKind::Io),
+    ("sys.stdout.", EffectKind::Io),
+    ("sys.stderr.", EffectKind::Io),
+    ("sys.stdin.", EffectKind::Io),
+    ("io.", EffectKind::Io),
+    // Distinctive pathlib/file-method leaves.
+    ("read_text", EffectKind::Io),
+    ("write_text", EffectKind::Io),
+    ("read_bytes", EffectKind::Io),
+    ("write_bytes", EffectKind::Io),
+    ("iterdir", EffectKind::Io),
+    // Locks/synchronization — threading primitives by name and
+    // acquire/release/wait leaves (mutexes, semaphores, conditions,
+    // events, barriers).
+    ("acquire", EffectKind::Lock),
+    ("release", EffectKind::Lock),
+    ("wait", EffectKind::Lock),
+    ("notify", EffectKind::Lock),
+    ("notify_all", EffectKind::Lock),
+    ("Lock", EffectKind::Lock),
+    ("RLock", EffectKind::Lock),
+    ("Condition", EffectKind::Lock),
+    ("Semaphore", EffectKind::Lock),
+    ("BoundedSemaphore", EffectKind::Lock),
+    ("Event", EffectKind::Lock),
+    ("Barrier", EffectKind::Lock),
+    ("allocate_lock", EffectKind::Lock),
+];
+
+const V_GO: VocabTable = &[
+    // I/O — fmt print/scan families, log/slog, net/http clients,
+    // os file+env+process APIs, io helpers, exec, sql clients, and
+    // stream read/write/close leaves.
+    ("fmt.Print", EffectKind::Io),
+    ("fmt.Println", EffectKind::Io),
+    ("fmt.Printf", EffectKind::Io),
+    ("fmt.Fprint", EffectKind::Io),
+    ("fmt.Fprintf", EffectKind::Io),
+    ("fmt.Fprintln", EffectKind::Io),
+    ("fmt.Scan", EffectKind::Io),
+    ("fmt.Scanf", EffectKind::Io),
+    ("fmt.Scanln", EffectKind::Io),
+    ("fmt.Fscan", EffectKind::Io),
+    ("fmt.Fscanf", EffectKind::Io),
+    ("fmt.Fscanln", EffectKind::Io),
+    ("log.", EffectKind::Io),
+    ("slog.", EffectKind::Io),
+    ("net.", EffectKind::Io),
+    ("http.", EffectKind::Io),
+    ("https.", EffectKind::Io),
+    ("tls.", EffectKind::Io),
+    ("grpc.", EffectKind::Io),
+    ("io.", EffectKind::Io),
+    ("exec.", EffectKind::Io),
+    ("os.Open", EffectKind::Io),
+    ("os.OpenFile", EffectKind::Io),
+    ("os.Create", EffectKind::Io),
+    ("os.Read", EffectKind::Io),
+    ("os.Write", EffectKind::Io),
+    ("os.Close", EffectKind::Io),
+    ("os.Remove", EffectKind::Io),
+    ("os.RemoveAll", EffectKind::Io),
+    ("os.Rename", EffectKind::Io),
+    ("os.Mkdir", EffectKind::Io),
+    ("os.MkdirAll", EffectKind::Io),
+    ("os.Chmod", EffectKind::Io),
+    ("os.Chown", EffectKind::Io),
+    ("os.Chtimes", EffectKind::Io),
+    ("os.Symlink", EffectKind::Io),
+    ("os.Link", EffectKind::Io),
+    ("os.Truncate", EffectKind::Io),
+    ("os.Exit", EffectKind::Io),
+    ("os.StartProcess", EffectKind::Io),
+    ("os.FindProcess", EffectKind::Io),
+    ("os.Getenv", EffectKind::Io),
+    ("os.Setenv", EffectKind::Io),
+    ("os.Unsetenv", EffectKind::Io),
+    ("os.Clearenv", EffectKind::Io),
+    ("os.Environ", EffectKind::Io),
+    ("os.ReadFile", EffectKind::Io),
+    ("os.WriteFile", EffectKind::Io),
+    ("os.ReadDir", EffectKind::Io),
+    ("os.Stat", EffectKind::Io),
+    ("os.Lstat", EffectKind::Io),
+    ("os.Getwd", EffectKind::Io),
+    ("os.Chdir", EffectKind::Io),
+    ("os.Hostname", EffectKind::Io),
+    ("Query", EffectKind::Io),
+    ("QueryRow", EffectKind::Io),
+    ("Exec", EffectKind::Io),
+    ("Prepare", EffectKind::Io),
+    ("Ping", EffectKind::Io),
+    ("Execute", EffectKind::Io),
+    ("ExecuteTemplate", EffectKind::Io),
+    ("Read", EffectKind::Io),
+    ("Write", EffectKind::Io),
+    ("Close", EffectKind::Io),
+    // Allocation — the make/new builtins.
+    ("make", EffectKind::Allocation),
+    ("new", EffectKind::Allocation),
+    // Locks/synchronization — sync primitives and blocking waits.
+    ("Lock", EffectKind::Lock),
+    ("Unlock", EffectKind::Lock),
+    ("TryLock", EffectKind::Lock),
+    ("TryRLock", EffectKind::Lock),
+    ("RLock", EffectKind::Lock),
+    ("RUnlock", EffectKind::Lock),
+    ("Wait", EffectKind::Lock),
+];
+
+/// C library surface shared by C and C++ lowerings. `wait` is I/O
+/// (process wait); C++ `condition_variable`/`future` waits inherit it
+/// — see [`V_CPP`].
+const V_C: VocabTable = &[
+    // Standard I/O and formatted output.
+    ("printf", EffectKind::Io),
+    ("fprintf", EffectKind::Io),
+    ("sprintf", EffectKind::Io),
+    ("snprintf", EffectKind::Io),
+    ("vprintf", EffectKind::Io),
+    ("vfprintf", EffectKind::Io),
+    ("vsprintf", EffectKind::Io),
+    ("vsnprintf", EffectKind::Io),
+    ("dprintf", EffectKind::Io),
+    ("vdprintf", EffectKind::Io),
+    ("asprintf", EffectKind::Io),
+    ("puts", EffectKind::Io),
+    ("putchar", EffectKind::Io),
+    ("fputs", EffectKind::Io),
+    ("fputc", EffectKind::Io),
+    ("putc", EffectKind::Io),
+    ("getc", EffectKind::Io),
+    ("getchar", EffectKind::Io),
+    ("ungetc", EffectKind::Io),
+    ("perror", EffectKind::Io),
+    ("err", EffectKind::Io),
+    ("errx", EffectKind::Io),
+    ("warn", EffectKind::Io),
+    ("warnx", EffectKind::Io),
+    ("verr", EffectKind::Io),
+    ("verrx", EffectKind::Io),
+    ("vwarn", EffectKind::Io),
+    ("vwarnx", EffectKind::Io),
+    ("error", EffectKind::Io),
+    ("error_at_line", EffectKind::Io),
+    // File and directory operations.
+    ("fopen", EffectKind::Io),
+    ("fopen64", EffectKind::Io),
+    ("fdopen", EffectKind::Io),
+    ("freopen", EffectKind::Io),
+    ("fclose", EffectKind::Io),
+    ("fflush", EffectKind::Io),
+    ("fread", EffectKind::Io),
+    ("fwrite", EffectKind::Io),
+    ("fgets", EffectKind::Io),
+    ("fgetc", EffectKind::Io),
+    ("fseek", EffectKind::Io),
+    ("ftell", EffectKind::Io),
+    ("rewind", EffectKind::Io),
+    ("feof", EffectKind::Io),
+    ("ferror", EffectKind::Io),
+    ("clearerr", EffectKind::Io),
+    ("tmpfile", EffectKind::Io),
+    ("tmpnam", EffectKind::Io),
+    ("mkstemp", EffectKind::Io),
+    ("mkostemp", EffectKind::Io),
+    ("mkdtemp", EffectKind::Io),
+    ("open", EffectKind::Io),
+    ("open64", EffectKind::Io),
+    ("openat", EffectKind::Io),
+    ("openat64", EffectKind::Io),
+    ("creat", EffectKind::Io),
+    ("close", EffectKind::Io),
+    ("read", EffectKind::Io),
+    ("write", EffectKind::Io),
+    ("pread", EffectKind::Io),
+    ("pwrite", EffectKind::Io),
+    ("pread64", EffectKind::Io),
+    ("pwrite64", EffectKind::Io),
+    ("readv", EffectKind::Io),
+    ("writev", EffectKind::Io),
+    ("preadv", EffectKind::Io),
+    ("pwritev", EffectKind::Io),
+    ("lseek", EffectKind::Io),
+    ("dup", EffectKind::Io),
+    ("dup2", EffectKind::Io),
+    ("dup3", EffectKind::Io),
+    ("pipe", EffectKind::Io),
+    ("pipe2", EffectKind::Io),
+    ("remove", EffectKind::Io),
+    ("rename", EffectKind::Io),
+    ("renameat", EffectKind::Io),
+    ("unlink", EffectKind::Io),
+    ("unlinkat", EffectKind::Io),
+    ("mkdir", EffectKind::Io),
+    ("mkdirat", EffectKind::Io),
+    ("rmdir", EffectKind::Io),
+    ("chdir", EffectKind::Io),
+    ("fchdir", EffectKind::Io),
+    ("getcwd", EffectKind::Io),
+    ("chmod", EffectKind::Io),
+    ("fchmod", EffectKind::Io),
+    ("chown", EffectKind::Io),
+    ("fchown", EffectKind::Io),
+    ("lchown", EffectKind::Io),
+    ("truncate", EffectKind::Io),
+    ("ftruncate", EffectKind::Io),
+    ("fallocate", EffectKind::Io),
+    ("sync", EffectKind::Io),
+    ("fsync", EffectKind::Io),
+    ("fdatasync", EffectKind::Io),
+    ("syncfs", EffectKind::Io),
+    ("msync", EffectKind::Io),
+    ("stat", EffectKind::Io),
+    ("fstat", EffectKind::Io),
+    ("lstat", EffectKind::Io),
+    ("fstatat", EffectKind::Io),
+    ("statx", EffectKind::Io),
+    ("access", EffectKind::Io),
+    ("faccessat", EffectKind::Io),
+    ("euidaccess", EffectKind::Io),
+    ("opendir", EffectKind::Io),
+    ("fdopendir", EffectKind::Io),
+    ("readdir", EffectKind::Io),
+    ("readdir_r", EffectKind::Io),
+    ("readdir64", EffectKind::Io),
+    ("closedir", EffectKind::Io),
+    ("rewinddir", EffectKind::Io),
+    ("scandir", EffectKind::Io),
+    ("scandirat", EffectKind::Io),
+    ("alphasort", EffectKind::Io),
+    ("versionsort", EffectKind::Io),
+    ("ftw", EffectKind::Io),
+    ("nftw", EffectKind::Io),
+    ("nftw64", EffectKind::Io),
+    ("glob", EffectKind::Io),
+    ("glob64", EffectKind::Io),
+    ("globfree", EffectKind::Io),
+    ("realpath", EffectKind::Io),
+    ("canonicalize_file_name", EffectKind::Io),
+    ("readlink", EffectKind::Io),
+    ("readlinkat", EffectKind::Io),
+    ("symlink", EffectKind::Io),
+    ("symlinkat", EffectKind::Io),
+    ("link", EffectKind::Io),
+    ("linkat", EffectKind::Io),
+    ("mknod", EffectKind::Io),
+    ("mknodat", EffectKind::Io),
+    // Process, environment, and dynamic loading.
+    ("system", EffectKind::Io),
+    ("popen", EffectKind::Io),
+    ("pclose", EffectKind::Io),
+    ("fork", EffectKind::Io),
+    ("vfork", EffectKind::Io),
+    ("execv", EffectKind::Io),
+    ("execve", EffectKind::Io),
+    ("execvp", EffectKind::Io),
+    ("execvpe", EffectKind::Io),
+    ("execl", EffectKind::Io),
+    ("execlp", EffectKind::Io),
+    ("execle", EffectKind::Io),
+    ("fexecve", EffectKind::Io),
+    ("posix_spawn", EffectKind::Io),
+    ("posix_spawnp", EffectKind::Io),
+    ("wait", EffectKind::Io),
+    ("waitpid", EffectKind::Io),
+    ("waitid", EffectKind::Io),
+    ("wait3", EffectKind::Io),
+    ("wait4", EffectKind::Io),
+    ("kill", EffectKind::Io),
+    ("raise", EffectKind::Io),
+    ("abort", EffectKind::Io),
+    ("exit", EffectKind::Io),
+    ("_exit", EffectKind::Io),
+    ("_Exit", EffectKind::Io),
+    ("quick_exit", EffectKind::Io),
+    ("atexit", EffectKind::Io),
+    ("on_exit", EffectKind::Io),
+    ("getenv", EffectKind::Io),
+    ("secure_getenv", EffectKind::Io),
+    ("setenv", EffectKind::Io),
+    ("putenv", EffectKind::Io),
+    ("unsetenv", EffectKind::Io),
+    ("clearenv", EffectKind::Io),
+    ("sysconf", EffectKind::Io),
+    ("pathconf", EffectKind::Io),
+    ("fpathconf", EffectKind::Io),
+    ("confstr", EffectKind::Io),
+    ("syslog", EffectKind::Io),
+    ("closelog", EffectKind::Io),
+    ("openlog", EffectKind::Io),
+    ("setlogmask", EffectKind::Io),
+    ("dlopen", EffectKind::Io),
+    ("dlmopen", EffectKind::Io),
+    ("dlclose", EffectKind::Io),
+    ("dlsym", EffectKind::Io),
+    ("dlvsym", EffectKind::Io),
+    ("dladdr", EffectKind::Io),
+    ("dlerror", EffectKind::Io),
+    // Sockets and name resolution.
+    ("socket", EffectKind::Io),
+    ("socketpair", EffectKind::Io),
+    ("connect", EffectKind::Io),
+    ("bind", EffectKind::Io),
+    ("listen", EffectKind::Io),
+    ("accept", EffectKind::Io),
+    ("accept4", EffectKind::Io),
+    ("getsockname", EffectKind::Io),
+    ("getpeername", EffectKind::Io),
+    ("getsockopt", EffectKind::Io),
+    ("setsockopt", EffectKind::Io),
+    ("send", EffectKind::Io),
+    ("sendto", EffectKind::Io),
+    ("sendmsg", EffectKind::Io),
+    ("sendmmsg", EffectKind::Io),
+    ("recv", EffectKind::Io),
+    ("recvfrom", EffectKind::Io),
+    ("recvmsg", EffectKind::Io),
+    ("recvmmsg", EffectKind::Io),
+    ("shutdown", EffectKind::Io),
+    ("gethostbyname", EffectKind::Io),
+    ("gethostbyaddr", EffectKind::Io),
+    ("getaddrinfo", EffectKind::Io),
+    ("getnameinfo", EffectKind::Io),
+    ("freeaddrinfo", EffectKind::Io),
+    ("gai_strerror", EffectKind::Io),
+    ("gethostname", EffectKind::Io),
+    ("sethostname", EffectKind::Io),
+    ("if_nametoindex", EffectKind::Io),
+    ("if_indextoname", EffectKind::Io),
+    ("if_nameindex", EffectKind::Io),
+    ("if_freenameindex", EffectKind::Io),
+    ("getifaddrs", EffectKind::Io),
+    ("freeifaddrs", EffectKind::Io),
+    ("res_init", EffectKind::Io),
+    ("res_query", EffectKind::Io),
+    ("res_search", EffectKind::Io),
+    ("herror", EffectKind::Io),
+    ("hstrerror", EffectKind::Io),
+    // Terminal I/O.
+    ("isatty", EffectKind::Io),
+    ("ttyname", EffectKind::Io),
+    ("ttyname_r", EffectKind::Io),
+    ("ctermid", EffectKind::Io),
+    ("tcgetattr", EffectKind::Io),
+    ("tcsetattr", EffectKind::Io),
+    ("tcflow", EffectKind::Io),
+    ("tcflush", EffectKind::Io),
+    ("tcsendbreak", EffectKind::Io),
+    ("cfmakeraw", EffectKind::Io),
+    ("cfsetispeed", EffectKind::Io),
+    ("cfsetospeed", EffectKind::Io),
+    ("cfgetispeed", EffectKind::Io),
+    ("cfgetospeed", EffectKind::Io),
+    ("tcgetpgrp", EffectKind::Io),
+    ("tcsetpgrp", EffectKind::Io),
+    ("posix_openpt", EffectKind::Io),
+    ("grantpt", EffectKind::Io),
+    ("unlockpt", EffectKind::Io),
+    ("ptsname", EffectKind::Io),
+    ("ptsname_r", EffectKind::Io),
+    // Clock/time access.
+    ("time", EffectKind::Io),
+    ("times", EffectKind::Io),
+    ("clock_gettime", EffectKind::Io),
+    ("clock_settime", EffectKind::Io),
+    ("gettimeofday", EffectKind::Io),
+    ("settimeofday", EffectKind::Io),
+    ("adjtime", EffectKind::Io),
+    ("adjtimex", EffectKind::Io),
+    ("stime", EffectKind::Io),
+    ("ftime", EffectKind::Io),
+    ("getdate", EffectKind::Io),
+    // Allocation — libc allocators, the strdup family, and asprintf
+    // (which is also formatted output — listed under I/O above).
+    ("malloc", EffectKind::Allocation),
+    ("calloc", EffectKind::Allocation),
+    ("realloc", EffectKind::Allocation),
+    ("free", EffectKind::Allocation),
+    ("aligned_alloc", EffectKind::Allocation),
+    ("posix_memalign", EffectKind::Allocation),
+    ("memalign", EffectKind::Allocation),
+    ("valloc", EffectKind::Allocation),
+    ("pvalloc", EffectKind::Allocation),
+    ("malloc_usable_size", EffectKind::Allocation),
+    ("mallinfo", EffectKind::Allocation),
+    ("mallinfo2", EffectKind::Allocation),
+    ("malloc_stats", EffectKind::Allocation),
+    ("malloc_trim", EffectKind::Allocation),
+    ("strdup", EffectKind::Allocation),
+    ("strndup", EffectKind::Allocation),
+    ("strdupa", EffectKind::Allocation),
+    ("strndupa", EffectKind::Allocation),
+    ("memdup", EffectKind::Allocation),
+    ("asprintf", EffectKind::Allocation),
+    ("alloca", EffectKind::Allocation),
+    // Locks/synchronization — POSIX threads, C11 threads, semaphores,
+    // conditions, barriers, spinlocks, rwlocks, and stdio locking.
+    ("pthread_mutex_lock", EffectKind::Lock),
+    ("pthread_mutex_unlock", EffectKind::Lock),
+    ("pthread_mutex_trylock", EffectKind::Lock),
+    ("pthread_mutex_timedlock", EffectKind::Lock),
+    ("pthread_mutex_init", EffectKind::Lock),
+    ("pthread_mutex_destroy", EffectKind::Lock),
+    ("pthread_mutex_consistent", EffectKind::Lock),
+    ("pthread_mutexattr_init", EffectKind::Lock),
+    ("pthread_mutexattr_destroy", EffectKind::Lock),
+    ("pthread_rwlock_rdlock", EffectKind::Lock),
+    ("pthread_rwlock_wrlock", EffectKind::Lock),
+    ("pthread_rwlock_unlock", EffectKind::Lock),
+    ("pthread_rwlock_tryrdlock", EffectKind::Lock),
+    ("pthread_rwlock_trywrlock", EffectKind::Lock),
+    ("pthread_rwlock_init", EffectKind::Lock),
+    ("pthread_rwlock_destroy", EffectKind::Lock),
+    ("pthread_rwlockattr_init", EffectKind::Lock),
+    ("pthread_rwlockattr_destroy", EffectKind::Lock),
+    ("pthread_spin_lock", EffectKind::Lock),
+    ("pthread_spin_unlock", EffectKind::Lock),
+    ("pthread_spin_trylock", EffectKind::Lock),
+    ("pthread_spin_init", EffectKind::Lock),
+    ("pthread_spin_destroy", EffectKind::Lock),
+    ("pthread_cond_wait", EffectKind::Lock),
+    ("pthread_cond_timedwait", EffectKind::Lock),
+    ("pthread_cond_signal", EffectKind::Lock),
+    ("pthread_cond_broadcast", EffectKind::Lock),
+    ("pthread_cond_init", EffectKind::Lock),
+    ("pthread_cond_destroy", EffectKind::Lock),
+    ("pthread_barrier_wait", EffectKind::Lock),
+    ("pthread_barrier_init", EffectKind::Lock),
+    ("pthread_barrier_destroy", EffectKind::Lock),
+    ("pthread_once", EffectKind::Lock),
+    ("mtx_lock", EffectKind::Lock),
+    ("mtx_unlock", EffectKind::Lock),
+    ("mtx_trylock", EffectKind::Lock),
+    ("mtx_timedlock", EffectKind::Lock),
+    ("mtx_init", EffectKind::Lock),
+    ("mtx_destroy", EffectKind::Lock),
+    ("sem_wait", EffectKind::Lock),
+    ("sem_trywait", EffectKind::Lock),
+    ("sem_timedwait", EffectKind::Lock),
+    ("sem_post", EffectKind::Lock),
+    ("sem_init", EffectKind::Lock),
+    ("sem_destroy", EffectKind::Lock),
+    ("sem_open", EffectKind::Lock),
+    ("sem_close", EffectKind::Lock),
+    ("sem_unlink", EffectKind::Lock),
+    ("flockfile", EffectKind::Lock),
+    ("funlockfile", EffectKind::Lock),
+    ("lockf", EffectKind::Lock),
+    ("lockf64", EffectKind::Lock),
+    ("sleep", EffectKind::Lock),
+    ("usleep", EffectKind::Lock),
+    ("nanosleep", EffectKind::Lock),
+    ("clock_nanosleep", EffectKind::Lock),
+];
+
+/// C++-only additions layered on [`V_C`]: synchronization wrappers and
+/// smart-pointer factories. `new`/`delete` expressions are not
+/// recorded as calls by the C++ lowering, so they cannot be
+/// classified.
+const V_CPP: VocabTable = &[
+    ("lock", EffectKind::Lock),
+    ("unlock", EffectKind::Lock),
+    ("try_lock", EffectKind::Lock),
+    ("unique_lock", EffectKind::Lock),
+    ("shared_lock", EffectKind::Lock),
+    ("lock_guard", EffectKind::Lock),
+    ("scoped_lock", EffectKind::Lock),
+    ("wait", EffectKind::Lock),
+    ("notify_one", EffectKind::Lock),
+    ("notify_all", EffectKind::Lock),
+    ("join", EffectKind::Lock),
+    ("sleep_for", EffectKind::Lock),
+    ("sleep_until", EffectKind::Lock),
+    ("make_shared", EffectKind::Allocation),
+    ("make_unique", EffectKind::Allocation),
+    ("allocate_shared", EffectKind::Allocation),
+    ("allocate_unique", EffectKind::Allocation),
+];
+
+const V_JS: VocabTable = &[
+    // I/O — console, node fs/http/net/child_process/process modules,
+    // browser dialogs and web storage, and common fs method leaves.
+    ("console.", EffectKind::Io),
+    ("fs.", EffectKind::Io),
+    ("http.", EffectKind::Io),
+    ("https.", EffectKind::Io),
+    ("net.", EffectKind::Io),
+    ("tls.", EffectKind::Io),
+    ("dgram.", EffectKind::Io),
+    ("child_process.", EffectKind::Io),
+    ("localStorage.", EffectKind::Io),
+    ("sessionStorage.", EffectKind::Io),
+    ("indexedDB.", EffectKind::Io),
+    ("process.exit", EffectKind::Io),
+    ("process.kill", EffectKind::Io),
+    ("process.abort", EffectKind::Io),
+    ("process.chdir", EffectKind::Io),
+    ("process.dlopen", EffectKind::Io),
+    ("process.binding", EffectKind::Io),
+    ("fetch", EffectKind::Io),
+    ("XMLHttpRequest", EffectKind::Io),
+    ("WebSocket", EffectKind::Io),
+    ("EventSource", EffectKind::Io),
+    ("alert", EffectKind::Io),
+    ("confirm", EffectKind::Io),
+    ("prompt", EffectKind::Io),
+    ("require", EffectKind::Io),
+    ("import", EffectKind::Io),
+    ("readFileSync", EffectKind::Io),
+    ("writeFileSync", EffectKind::Io),
+    ("readFile", EffectKind::Io),
+    ("writeFile", EffectKind::Io),
+    ("appendFile", EffectKind::Io),
+    ("appendFileSync", EffectKind::Io),
+    ("readdir", EffectKind::Io),
+    ("readdirSync", EffectKind::Io),
+    ("existsSync", EffectKind::Io),
+    ("unlink", EffectKind::Io),
+    ("unlinkSync", EffectKind::Io),
+    ("mkdir", EffectKind::Io),
+    ("mkdirSync", EffectKind::Io),
+    ("rmdir", EffectKind::Io),
+    ("rmdirSync", EffectKind::Io),
+    ("rm", EffectKind::Io),
+    ("rmSync", EffectKind::Io),
+    ("rename", EffectKind::Io),
+    ("renameSync", EffectKind::Io),
+    ("copyFile", EffectKind::Io),
+    ("copyFileSync", EffectKind::Io),
+    ("stat", EffectKind::Io),
+    ("statSync", EffectKind::Io),
+    ("lstat", EffectKind::Io),
+    ("lstatSync", EffectKind::Io),
+    ("access", EffectKind::Io),
+    ("accessSync", EffectKind::Io),
+    ("chmod", EffectKind::Io),
+    ("chmodSync", EffectKind::Io),
+    ("chown", EffectKind::Io),
+    ("chownSync", EffectKind::Io),
+    ("truncate", EffectKind::Io),
+    ("open", EffectKind::Io),
+    ("openSync", EffectKind::Io),
+    ("close", EffectKind::Io),
+    ("read", EffectKind::Io),
+    ("write", EffectKind::Io),
+    ("readSync", EffectKind::Io),
+    ("writeSync", EffectKind::Io),
+    ("createReadStream", EffectKind::Io),
+    ("createWriteStream", EffectKind::Io),
+    ("watch", EffectKind::Io),
+    ("watchFile", EffectKind::Io),
+    ("unwatchFile", EffectKind::Io),
+    ("realpath", EffectKind::Io),
+    ("realpathSync", EffectKind::Io),
+    ("symlink", EffectKind::Io),
+    ("symlinkSync", EffectKind::Io),
+    ("link", EffectKind::Io),
+    ("linkSync", EffectKind::Io),
+    ("mkdtemp", EffectKind::Io),
+    ("mkdtempSync", EffectKind::Io),
+    ("readlink", EffectKind::Io),
+    ("readlinkSync", EffectKind::Io),
+    ("opendir", EffectKind::Io),
+    ("opendirSync", EffectKind::Io),
+    // Allocation — buffer/array-buffer constructors.
+    ("ArrayBuffer", EffectKind::Allocation),
+    ("SharedArrayBuffer", EffectKind::Allocation),
+    ("Buffer.alloc", EffectKind::Allocation),
+    ("Buffer.from", EffectKind::Allocation),
+    ("Buffer.concat", EffectKind::Allocation),
+];
+
+const V_JAVA: VocabTable = &[
+    // I/O — System streams, java.io/nio/net/sql prefixes (constructor
+    // callees carry qualified type text), Files./Paths. prefixes via
+    // the receiver-joined candidate, and common stream/file/JDBC
+    // method leaves (Java method calls record the bare method name).
+    ("System.out.", EffectKind::Io),
+    ("System.err.", EffectKind::Io),
+    ("System.in.", EffectKind::Io),
+    ("System.exit", EffectKind::Io),
+    ("System.getenv", EffectKind::Io),
+    ("System.console", EffectKind::Io),
+    ("java.io.", EffectKind::Io),
+    ("java.nio.", EffectKind::Io),
+    ("java.net.", EffectKind::Io),
+    ("javax.net.", EffectKind::Io),
+    ("java.sql.", EffectKind::Io),
+    ("java.rmi.", EffectKind::Io),
+    ("Files.", EffectKind::Io),
+    ("Paths.", EffectKind::Io),
+    ("println", EffectKind::Io),
+    ("print", EffectKind::Io),
+    ("printf", EffectKind::Io),
+    ("printStackTrace", EffectKind::Io),
+    ("readLine", EffectKind::Io),
+    ("read", EffectKind::Io),
+    ("write", EffectKind::Io),
+    ("close", EffectKind::Io),
+    ("flush", EffectKind::Io),
+    ("open", EffectKind::Io),
+    ("skip", EffectKind::Io),
+    ("transferTo", EffectKind::Io),
+    ("readAllBytes", EffectKind::Io),
+    ("readAllLines", EffectKind::Io),
+    ("readString", EffectKind::Io),
+    ("writeString", EffectKind::Io),
+    ("newInputStream", EffectKind::Io),
+    ("newOutputStream", EffectKind::Io),
+    ("newBufferedReader", EffectKind::Io),
+    ("newBufferedWriter", EffectKind::Io),
+    ("newByteChannel", EffectKind::Io),
+    ("exists", EffectKind::Io),
+    ("isFile", EffectKind::Io),
+    ("isDirectory", EffectKind::Io),
+    ("isHidden", EffectKind::Io),
+    ("canRead", EffectKind::Io),
+    ("canWrite", EffectKind::Io),
+    ("canExecute", EffectKind::Io),
+    ("mkdir", EffectKind::Io),
+    ("mkdirs", EffectKind::Io),
+    ("createNewFile", EffectKind::Io),
+    ("renameTo", EffectKind::Io),
+    ("delete", EffectKind::Io),
+    ("listFiles", EffectKind::Io),
+    ("setLastModified", EffectKind::Io),
+    ("toRealPath", EffectKind::Io),
+    ("execute", EffectKind::Io),
+    ("executeQuery", EffectKind::Io),
+    ("executeUpdate", EffectKind::Io),
+    ("executeBatch", EffectKind::Io),
+    ("prepareStatement", EffectKind::Io),
+    ("prepareCall", EffectKind::Io),
+    ("createStatement", EffectKind::Io),
+    ("getConnection", EffectKind::Io),
+    ("connect", EffectKind::Io),
+    ("send", EffectKind::Io),
+    ("receive", EffectKind::Io),
+    // Locks/synchronization — java.util.concurrent primitives and
+    // Object monitor methods. `join`/`get`/`put`/`accept` are omitted:
+    // `String.join`, collection accessors, and visitor `accept` are
+    // too common to classify safely.
+    ("lock", EffectKind::Lock),
+    ("unlock", EffectKind::Lock),
+    ("tryLock", EffectKind::Lock),
+    ("lockInterruptibly", EffectKind::Lock),
+    ("newCondition", EffectKind::Lock),
+    ("acquire", EffectKind::Lock),
+    ("release", EffectKind::Lock),
+    ("tryAcquire", EffectKind::Lock),
+    ("tryRelease", EffectKind::Lock),
+    ("await", EffectKind::Lock),
+    ("signal", EffectKind::Lock),
+    ("signalAll", EffectKind::Lock),
+    ("countDown", EffectKind::Lock),
+    ("awaitTermination", EffectKind::Lock),
+    ("awaitAdvance", EffectKind::Lock),
+    ("arrive", EffectKind::Lock),
+    ("arriveAndAwaitAdvance", EffectKind::Lock),
+    ("wait", EffectKind::Lock),
+    ("notify", EffectKind::Lock),
+    ("notifyAll", EffectKind::Lock),
+    ("sleep", EffectKind::Lock),
+];
+
+/// Vocabulary tables for a language tag (`rust`, `python`, `go`, `c`,
+/// `cpp`, `js`, `ts`, `java`). C++ checks the shared C table plus its
+/// own additions; JS and TS share a table; unknown tags yield no
+/// vocabulary (propagation still applies).
+fn effect_vocab(language: &str) -> &'static [&'static [(&'static str, EffectKind)]] {
+    match language {
+        "rust" => &[V_RUST],
+        "python" => &[V_PY],
+        "go" => &[V_GO],
+        "c" => &[V_C],
+        "cpp" => &[V_C, V_CPP],
+        "js" | "ts" => &[V_JS],
+        "java" => &[V_JAVA],
+        _ => &[],
+    }
+}
+
+/// Effect kinds a recorded call contributes via the language
+/// vocabulary. `rec.callee` is matched as written; when the call is a
+/// receiver call whose receiver summarizes to a plain variable, the
+/// joined `recv.callee` form is matched too — this recovers qualified
+/// names for lowerings (e.g. Java `Files.readAllBytes(...)`, which
+/// records only the method name) that keep the qualifier elsewhere.
+fn call_effect_kinds(language: &str, rec: &CallRecord) -> BTreeSet<EffectKind> {
+    let mut candidates: Vec<&str> = vec![rec.callee.as_str()];
+    let joined;
+    if rec.method {
+        if let Some(Expr::Var(v)) = &rec.receiver {
+            joined = format!("{v}.{}", rec.callee);
+            candidates.push(joined.as_str());
+        }
+    }
+    let mut kinds = BTreeSet::new();
+    for table in effect_vocab(language) {
+        for (entry, kind) in *table {
+            if candidates.iter().any(|c| vocab_entry_matches(entry, c)) {
+                kinds.insert(*kind);
+            }
+        }
+    }
+    kinds
+}
+
+/// Compute context-insensitive effect summaries over a set of
+/// function graphs (roadmap 2D/D6 item 5 first slice).
+///
+/// Each graph's *direct* effects are the union of vocabulary kinds
+/// over its recorded [`CallRecord`]s in reachable blocks.
+/// [`FunctionEffects::effects`] additionally unions the effects of
+/// resolved same-scope callees, iterated to a fixpoint so call chains
+/// (`wrapper()` → `std::fs::read`) and recursion join correctly —
+/// context-insensitive and variant-agnostic like
+/// [`interprocedural_summaries`].
+///
+/// Resolution reuses the summary tables' semantics: exact entity-label
+/// match first, then unique-leaf fallback; ambiguous callees propagate
+/// to no function. Callees outside the analyzed scope contribute only
+/// their vocabulary kinds (external calls are still classified by
+/// name). Deferred contexts (closures/lambdas) get their own summaries
+/// but are never resolution targets. `language` selects the
+/// vocabulary (`rust`/`python`/`go`/`c`/`cpp`/`js`/`ts`/`java`); an
+/// unknown tag yields propagation-only summaries.
+pub fn effect_analysis<G>(graphs: &[G], language: &str) -> EffectSummarySet
+where
+    G: std::borrow::Borrow<FunctionGraph>,
+{
+    // Resolution targets: named, non-deferred graphs — the same
+    // entity-carrying functions call-graph endpoints name.
+    let mut full: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut leaf: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, g) in graphs.iter().enumerate() {
+        let g = g.borrow();
+        if g.name.is_empty() || g.deferred {
+            continue;
+        }
+        full.entry(summary_label(g)).or_default().push(i);
+        leaf.entry(g.name.clone()).or_default().push(i);
+    }
+
+    let n = graphs.len();
+    let mut direct: Vec<BTreeSet<EffectKind>> = vec![BTreeSet::new(); n];
+    let mut sites: Vec<Vec<EffectSite>> = vec![Vec::new(); n];
+    let mut sites_overflow = vec![false; n];
+    let mut resolved: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut unresolved_calls = 0usize;
+    let mut ambiguous_calls = 0usize;
+
+    for (i, g) in graphs.iter().enumerate() {
+        let g = g.borrow();
+        let reachable = reachable_blocks(g);
+        let mut seen_targets: BTreeSet<usize> = BTreeSet::new();
+        for block in &g.blocks {
+            if !reachable[block.id] {
+                continue;
+            }
+            for stmt in &block.statements {
+                for rec in &stmt.calls {
+                    let kinds = call_effect_kinds(language, rec);
+                    if !kinds.is_empty() {
+                        direct[i].extend(kinds.iter().copied());
+                        if sites[i].len() < MAX_EFFECT_SITES {
+                            sites[i].push(EffectSite {
+                                callee: rec.callee.clone(),
+                                kinds: kinds.iter().copied().collect(),
+                                pos: rec.pos,
+                            });
+                        } else {
+                            sites_overflow[i] = true;
+                        }
+                    }
+                    match resolve_summary_target(&full, &leaf, &rec.callee) {
+                        Ok(t) => {
+                            seen_targets.insert(t);
+                        }
+                        Err("ambiguous") => ambiguous_calls += 1,
+                        Err(_) => unresolved_calls += 1,
+                    }
+                }
+            }
+        }
+        resolved[i] = seen_targets.into_iter().collect();
+    }
+
+    // Fixpoint: effects flow caller ← callee; unions are monotone over
+    // a finite kind set, so this terminates (recursion included).
+    let mut effects: Vec<BTreeSet<EffectKind>> = direct.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            for &t in &resolved[i] {
+                let gained: Vec<EffectKind> = effects[t]
+                    .iter()
+                    .filter(|k| !effects[i].contains(k))
+                    .copied()
+                    .collect();
+                if !gained.is_empty() {
+                    effects[i].extend(gained);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut summaries = Vec::new();
+    let mut graph_indices = Vec::new();
+    for (i, g) in graphs.iter().enumerate() {
+        if effects[i].is_empty() {
+            continue;
+        }
+        let g = g.borrow();
+        let propagated: BTreeSet<String> = resolved[i]
+            .iter()
+            .filter(|&&t| !effects[t].is_empty())
+            .map(|&t| summary_label(graphs[t].borrow()))
+            .collect();
+        summaries.push(FunctionEffects {
+            function: summary_label(g),
+            entity: g.function_id.clone(),
+            deferred: g.deferred,
+            effects: effects[i].iter().copied().collect(),
+            direct: direct[i].iter().copied().collect(),
+            sites: sites[i].clone(),
+            sites_truncated: sites_overflow[i],
+            propagated_from: propagated.into_iter().collect(),
+        });
+        graph_indices.push(i);
+    }
+
+    EffectSummarySet {
+        summaries,
+        graph_indices,
+        unresolved_calls,
+        ambiguous_calls,
+        assumptions: vec![
+            "effects are a may-analysis over recorded CallRecords: a function's effect set unions vocabulary-classified callees and resolved same-scope callees' summaries".to_string(),
+            "callee classification is a per-language name-table heuristic; dynamic dispatch, function pointers, macros, operators, and unrecorded constructs contribute nothing".to_string(),
+            "scope is the provided function set (one file for `strata dataflow`); calls resolving outside it rely on vocabulary classification only".to_string(),
+            "context-insensitive; recursion joins to the union fixpoint; per-function variants are merged".to_string(),
+            "state-mutation effects (field/element stores, collection updates) are not classified — they need the LT2 effect model".to_string(),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7093,5 +8226,193 @@ mod tests {
         // x is Const(2) on one path and Const(5) on the other — the
         // join is Overdefined, so no constant fact is reported.
         assert!(per_graph[2].is_empty());
+    }
+
+    // ---- effect summaries (2D/D6 item 5) ----
+
+    #[test]
+    fn vocab_entry_matches_prefix_leaf_and_boundary() {
+        // Prefix entries match literally at the start only — `fs::`
+        // covers unqualified `fs::read`, `std::fs::` covers the
+        // qualified path.
+        assert!(vocab_entry_matches("fs::", "fs::read"));
+        assert!(!vocab_entry_matches("fs::", "std::fs::read"));
+        assert!(vocab_entry_matches("std::fs::", "std::fs::read"));
+        assert!(!vocab_entry_matches("fs::", "myfs::read"));
+        assert!(vocab_entry_matches("console.", "console.log"));
+        assert!(!vocab_entry_matches("console.", "console2.log"));
+        // Leaf entries match whole trailing segments.
+        assert!(vocab_entry_matches("read", "read"));
+        assert!(vocab_entry_matches("read", "std::fs::read"));
+        assert!(vocab_entry_matches("read", "x.read"));
+        assert!(!vocab_entry_matches("read", "spread"));
+        // `thread` ends in `read` but not on a segment boundary.
+        assert!(!vocab_entry_matches("read", "thread"));
+        assert!(vocab_entry_matches("Mutex::lock", "std::sync::Mutex::lock"));
+    }
+
+    #[test]
+    fn call_effect_kinds_uses_language_vocab() {
+        let rec = |callee: &str| CallRecord {
+            callee: callee.to_string(),
+            method: false,
+            receiver: None,
+            args: vec![],
+            pos: pos(0),
+        };
+        assert_eq!(
+            call_effect_kinds("python", &rec("open")),
+            BTreeSet::from([EffectKind::Io])
+        );
+        // `open` is also a Rust leaf entry.
+        assert!(call_effect_kinds("rust", &rec("open")).contains(&EffectKind::Io));
+        // Unknown language tags yield no vocabulary.
+        assert!(call_effect_kinds("cobol", &rec("open")).is_empty());
+        // Go `make` is Allocation only.
+        assert_eq!(
+            call_effect_kinds("go", &rec("make")),
+            BTreeSet::from([EffectKind::Allocation])
+        );
+    }
+
+    #[test]
+    fn call_effect_kinds_joins_var_receiver() {
+        // Java records only the method name on method calls; joining a
+        // plain-variable receiver recovers `Files.*` classification.
+        let rec = CallRecord {
+            callee: "probeContentType".to_string(),
+            method: true,
+            receiver: Some(Expr::Var("Files".to_string())),
+            args: vec![],
+            pos: pos(0),
+        };
+        assert!(call_effect_kinds("java", &rec).contains(&EffectKind::Io));
+        // The same record in a language without the entry stays empty.
+        assert!(call_effect_kinds("go", &rec).is_empty());
+    }
+
+    fn effect_graph(name: &str, callees: &[&str]) -> FunctionGraph {
+        FunctionGraph {
+            name: name.to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: callees.iter().map(|c| call_stmt(c, vec![])).collect(),
+                successors: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn effect_analysis_propagates_through_same_scope_calls() {
+        // helper() calls open() → helper is Io; caller() calls helper()
+        // → caller inherits Io through propagation.
+        let helper = effect_graph("helper", &["open"]);
+        let caller = effect_graph("caller", &["helper"]);
+        let set = effect_analysis(&[helper, caller], "python");
+        assert_eq!(set.graph_indices, vec![0, 1]);
+        assert_eq!(set.summaries.len(), 2);
+        assert!(set.summaries[0].effects.contains(&EffectKind::Io));
+        assert!(set.summaries[0].direct.contains(&EffectKind::Io));
+        assert!(set.summaries[0].propagated_from.is_empty());
+        assert_eq!(set.summaries[0].function, "helper");
+        assert!(set.summaries[1].effects.contains(&EffectKind::Io));
+        assert!(set.summaries[1].direct.is_empty());
+        assert_eq!(set.summaries[1].propagated_from, vec!["helper".to_string()]);
+    }
+
+    #[test]
+    fn effect_analysis_fixpoint_handles_chains_and_recursion() {
+        // outer → mid → inner → open: effects flow through the chain.
+        let inner = effect_graph("inner", &["open"]);
+        let mid = effect_graph("mid", &["inner"]);
+        let outer = effect_graph("outer", &["mid"]);
+        // loop calls itself and open: recursion must not hang and the
+        // self-edge contributes nothing new.
+        let loop_fn = effect_graph("loop", &["loop", "open"]);
+        let set = effect_analysis(&[inner, mid, outer, loop_fn], "python");
+        assert_eq!(set.summaries.len(), 4);
+        assert!(set.summaries[2].effects.contains(&EffectKind::Io));
+        assert_eq!(set.summaries[2].propagated_from, vec!["mid".to_string()]);
+        assert!(set.summaries[3].effects.contains(&EffectKind::Io));
+        assert!(set.summaries[3]
+            .propagated_from
+            .contains(&"loop".to_string()));
+    }
+
+    #[test]
+    fn effect_analysis_ignores_unreachable_blocks() {
+        let g = FunctionGraph {
+            name: "g".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![call_stmt("open", vec![])],
+                    successors: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let set = effect_analysis(&[g], "python");
+        assert!(set.summaries.is_empty());
+    }
+
+    #[test]
+    fn effect_analysis_deferred_gets_summary_but_not_target() {
+        // A deferred lambda records its own effects but is excluded
+        // from resolution targets, so a call to its name is
+        // unresolved rather than propagated.
+        let mut cb = effect_graph("cb", &["open"]);
+        cb.deferred = true;
+        let caller = effect_graph("caller", &["cb"]);
+        let set = effect_analysis(&[cb, caller], "python");
+        assert_eq!(set.summaries.len(), 1);
+        assert!(set.summaries[0].deferred);
+        // `open` is an external callee and `cb` names a deferred
+        // context — neither resolves to an analyzed function.
+        assert_eq!(set.unresolved_calls, 2);
+    }
+
+    #[test]
+    fn effect_analysis_counts_ambiguous_and_unresolved() {
+        // Two same-named functions make "dup" ambiguous; "missing"
+        // resolves to nothing.
+        let dup_a = effect_graph("dup", &[]);
+        let dup_b = effect_graph("dup", &[]);
+        let caller = effect_graph("caller", &["dup", "missing"]);
+        let set = effect_analysis(&[dup_a, dup_b, caller], "python");
+        assert_eq!(set.ambiguous_calls, 1);
+        assert_eq!(set.unresolved_calls, 1);
+        assert!(set.summaries.is_empty());
+    }
+
+    #[test]
+    fn effect_analysis_bounds_sites() {
+        let stmts: Vec<Statement> = (0..MAX_EFFECT_SITES + 5)
+            .map(|_| call_stmt("open", vec![]))
+            .collect();
+        let g = FunctionGraph {
+            name: "g".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: stmts,
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = effect_analysis(&[g], "python");
+        assert_eq!(set.summaries.len(), 1);
+        assert_eq!(set.summaries[0].sites.len(), MAX_EFFECT_SITES);
+        assert!(set.summaries[0].sites_truncated);
+        // Direct effects are unaffected by site truncation.
+        assert!(set.summaries[0].direct.contains(&EffectKind::Io));
     }
 }

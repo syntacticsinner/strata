@@ -219,6 +219,35 @@ pub static PASSES: &[AnalysisPass] = &[
             "only frontends populating params/call/return records contribute",
         ],
     },
+    // Effect summaries classify recorded call sites against a
+    // per-language vocabulary and propagate through resolved
+    // same-file callees — file-scoped like interprocedural summaries.
+    AnalysisPass {
+        name: "dataflow.effect-analysis",
+        version: 1,
+        inputs: DF_INPUTS,
+        outputs: &["function_effects"],
+        scope: PassScope::File,
+        precision: Precision::InterproceduralFlow,
+        assumptions: &[
+            "frontend CFG lowering records CallRecords with callee text",
+            "callee classification is a per-language name-table heuristic",
+            "context-insensitive; file-local resolution only",
+        ],
+        resource_budget: ResourceBudget {
+            max_input_bytes: Some(4 << 20),
+            note: "per-file function set; vocab match plus union fixpoint",
+        },
+        cache_key_inputs: DF_CACHE,
+        invalidation_deps: &["producer=dataflow.effect-analysis", "source=<file>"],
+        depends_on: &[],
+        determinism: Determinism::Deterministic,
+        limitations: &[
+            "name-table heuristic; dynamic dispatch and unrecorded constructs contribute nothing",
+            "file-local resolution; cross-file callees rely on vocabulary only",
+            "state-mutation effects not classified (needs the LT2 effect model)",
+        ],
+    },
     callgraph_pass("callgraph.rust"),
     callgraph_pass("callgraph.python"),
     callgraph_pass("callgraph.go"),

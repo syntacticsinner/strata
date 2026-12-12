@@ -13,7 +13,7 @@ use strata_core::build::compile_commands;
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
-    constant_propagation, constant_propagation_interprocedural, dead_stores,
+    constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
     interprocedural_summaries, interval_analysis, liveness, null_analysis, reaching_definitions,
     taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
 };
@@ -1351,6 +1351,116 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     analysis: analysis.clone(),
                     function: summary.function.clone(),
                     summary: summary.clone(),
+                    unresolved_calls: set.unresolved_calls,
+                    ambiguous_calls: set.ambiguous_calls,
+                    provenance: provenance.clone(),
+                };
+                if let Err(e) = s.insert_with_variant(&fact, &variant) {
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error storing fact: {e}"),
+                    );
+                }
+            }
+        }
+    } else if analysis == "effect-analysis" {
+        // File-scope analysis like interprocedural-summaries:
+        // vocabulary-classified call-site effects plus propagation
+        // through resolved same-file callees (roadmap 2D/D6 item 5
+        // first slice). The vocabulary is keyed by language tag,
+        // derived from the file extension.
+        let graph_refs: Vec<&strata_core::dataflow::FunctionGraph> =
+            graphs.iter().map(|(g, _)| g).collect();
+        let language = match ext {
+            Some("rs") => "rust",
+            Some("py") => "python",
+            Some("go") => "go",
+            Some("c") | Some("h") => "c",
+            Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+                "cpp"
+            }
+            Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => "js",
+            Some("ts") | Some("tsx") | Some("mts") | Some("cts") => "ts",
+            Some("java") => "java",
+            _ => unreachable!("extension checked above"),
+        };
+        let set = effect_analysis(&graph_refs, language);
+        if json {
+            for s in &set.summaries {
+                json_functions.push(serde_json::json!({
+                    "function": s.function,
+                    "entity": s.entity,
+                    "deferred": s.deferred,
+                    "effects": s.effects.iter().map(|k| k.label()).collect::<Vec<_>>(),
+                    "direct": s.direct.iter().map(|k| k.label()).collect::<Vec<_>>(),
+                    "sites": s.sites,
+                    "sites_truncated": s.sites_truncated,
+                    "propagated_from": s.propagated_from,
+                    "unresolved_calls": set.unresolved_calls,
+                    "ambiguous_calls": set.ambiguous_calls,
+                }));
+                json_total += 1;
+            }
+        } else {
+            for s in &set.summaries {
+                let _ = writeln!(out, "function {}", s.function);
+                let kinds = s
+                    .effects
+                    .iter()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(out, "  effects: {kinds}");
+                if !s.direct.is_empty() {
+                    let direct = s
+                        .direct
+                        .iter()
+                        .map(|k| k.label())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = writeln!(out, "  direct: {direct}");
+                }
+                for site in &s.sites {
+                    let site_kinds = site
+                        .kinds
+                        .iter()
+                        .map(|k| k.label())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = writeln!(
+                        out,
+                        "    site '{}' at {}:{} -> {}",
+                        site.callee,
+                        site.pos.row + 1,
+                        site.pos.col,
+                        site_kinds
+                    );
+                }
+                if s.sites_truncated {
+                    let _ = writeln!(out, "    ... sites truncated");
+                }
+                if !s.propagated_from.is_empty() {
+                    let _ = writeln!(out, "  propagated from: {}", s.propagated_from.join(", "));
+                }
+            }
+            let _ = writeln!(
+                out,
+                "{} function effect summaries; {} unresolved call{}, {} ambiguous call{}",
+                set.summaries.len(),
+                set.unresolved_calls,
+                if set.unresolved_calls == 1 { "" } else { "s" },
+                set.ambiguous_calls,
+                if set.ambiguous_calls == 1 { "" } else { "s" },
+            );
+        }
+        if let Some(s) = &store {
+            for summary in &set.summaries {
+                let fact = Fact::FunctionEffects {
+                    analysis: analysis.clone(),
+                    function: summary.function.clone(),
+                    effects: summary.clone(),
                     unresolved_calls: set.unresolved_calls,
                     ambiguous_calls: set.ambiguous_calls,
                     provenance: provenance.clone(),
