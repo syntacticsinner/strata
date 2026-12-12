@@ -77,6 +77,7 @@ Each decision record should contain:
 | [`uninitialized-use-analysis.md`](uninitialized-use-analysis.md) | Accepted | 2026-12-12 | CFG-generic definite-assignment analysis over `reaching_definitions` (`uninitialized_use` facts; capability X1 first slice) |
 | [`finding-baselines.md`](finding-baselines.md) | Accepted | 2026-12-12 | Position-independent `FindingKey` identity + multiset baseline diff; `strata findings` list/record/baseline modes with nonzero-exit CI gate (capability X3 first slice) |
 | [`sarif-export.md`](sarif-export.md) | Accepted | 2026-12-12 | SARIF 2.1.0 log emitter over finding + diagnostic facts via `strata findings --sarif`; fact-type/`diagnostic.<kind>` ruleIds, `FindingKey` partial fingerprints (capability X4 first slice) |
+| [`external-finding-ingestion.md`](external-finding-ingestion.md) | Accepted | 2026-12-12 | rustc `--error-format=json` → `diagnostic` facts via `strata ingest rustc`; per-tool certainty authority, primary-span locations, per-input replace-on-rerun (capability X5 first slice) |
 
 ## Creating a decision record
 

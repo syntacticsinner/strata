@@ -22,6 +22,7 @@ pub mod error;
 pub mod fact_store;
 pub mod findings;
 pub mod graph;
+pub mod ingest;
 pub mod passes;
 pub mod plugin;
 pub mod profiles;

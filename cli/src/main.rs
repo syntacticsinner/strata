@@ -26,7 +26,8 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, concepts, corpus, dataflow, diagnostics, diff,
-    discover_config, engine_disabled, engine_disabled_quiet, entities, facts, findings, summaries,
+    discover_config, engine_disabled, engine_disabled_quiet, entities, facts, findings, ingest,
+    summaries,
 };
 
 fn usage() -> ! {
@@ -113,6 +114,8 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
     eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
     eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
+    eprintln!("  ingest <tool> <file> [--db <facts.db>] [--json]");
+    eprintln!("                           import external-tool diagnostics as diagnostic facts (tools: rustc — rustc --error-format=json JSONL; X5)");
     eprintln!(
         "  diagnostics <facts.db> [--kind K] [--producer P] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
@@ -3888,6 +3891,23 @@ fn main() -> ExitCode {
                 }
             }
             findings::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("ingest") => {
+            let (Some(tool), Some(file)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut opts = ingest::IngestOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--db" => match args.next() {
+                        Some(p) => opts.db_path = Some(p),
+                        None => usage(),
+                    },
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            ingest::run(&tool, &file, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {
