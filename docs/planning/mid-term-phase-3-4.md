@@ -60,7 +60,7 @@ Make Strata's model accessible to CLI, LSP, UI, plugins, and future services thr
 - `strata-result/1` structured result envelopes wrap every `--json` command (schema/request/snapshot/status/results/limitations/coverage/page); `strata-error/1` structured errors go to stderr on `--json` failures; `--format json|text` is accepted everywhere `--json` is.
 - Facts can be exported/imported as JSON (`strata-facts/1`).
 - `strata concepts --export` emits `strata-entities/1`.
-- `strata facts`/`callers`/`callees` support keyset cursor pagination; `strata search`/`reach` support offset cursors.
+- `strata facts`/`callers`/`callees` support keyset cursor pagination; `strata search`/`reach` support keyset cursors (`sk:`/`rk:` tokens; legacy integer offsets still accepted).
 - Plugin protocol v1 has command schemas but no general query service.
 - No general entity/symbol lookup API, graph-traversal query beyond `reach`/`callers`/`callees`, or unified diagnostics/change-impact result model exists.
 
@@ -734,4 +734,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-11
+2026-12-12
