@@ -301,20 +301,34 @@ Implemented analyses:
 - taint analysis (documented-subset: `value: None` definitions as
   sources flowing to recorded uses — `tainted_use` facts;
   [`../decisions/taint-analysis.md`](../decisions/taint-analysis.md))
+- null analysis (definitely-null uses of `ConstValue::Null` bindings —
+  `null_use` facts; maybe-null/`Option` out of scope)
+- interprocedural summaries (context-insensitive file-local
+  param/return constant summaries — `function_summary` facts)
+- effect analysis (file-local call-effect classification into
+  Io/Allocation/Lock kinds via per-language callee vocabularies —
+  `function_effects` facts; [`../decisions/effect-analysis.md`](../decisions/effect-analysis.md))
 
 Current limitations:
 
 - variable identity is by name
 - analyses are intraprocedural, except the file-local
-  `interprocedural-summaries` slice (below)
+  `interprocedural-summaries` slice (below) and its
+  `constant_propagation_interprocedural` consumer under `deep`/`corpus`
+  profiles
 - no path/context sensitivity
 - interprocedural coverage is constant summaries only (context-insensitive,
-  file-local; all eight CFG lowerings now populate `CallRecord`s/
+  file-local; all eight CFG lowerings populate `CallRecord`s/
   `ReturnValue`s/`params`)
 - taint tracking covers only the documented unmodeled-source subset
-  (`call_context` sink attribution populated by the Rust lowering only)
-- no effect/resource analyses
-- no unified scheduler or analysis profiles
+  (`call_context` sink attribution populated by all eight CFG lowerings)
+- effect analysis is a file-local name-vocabulary first slice
+  (`function_effects` facts are informational, not findings); cross-file
+  propagation, state-mutation effects, and resource-lifecycle findings
+  (e.g. acquire-without-release) remain open
+- no unified scheduler (the `editor`/`cli`/`ci`/`corpus`/`deep` profiles
+  first slice landed via `core::profiles` + `strata analyze --profile`;
+  pass-set/precision/budget distinctions remain open)
 
 (D3 expression-use recording landed 2026-12-11: `Statement.expr_uses` is populated by all eight CFG lowerings and `available_expressions` reports per-use-site availability.)
 
@@ -922,6 +936,7 @@ per-analysis fact maps remain full-metrics-only.)*
 - [`../research/frontend-and-search-substrate-options.md`](../research/frontend-and-search-substrate-options.md)
 - [`../research/plugin-and-build-sandboxing.md`](../research/plugin-and-build-sandboxing.md)
 - [`../research/historical-entity-identity.md`](../research/historical-entity-identity.md)
+- [`../architecture/detection-capabilities.md`](../architecture/detection-capabilities.md) — catalog of detectable defect/error classes
 
 ## Evidence basis
 

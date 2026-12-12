@@ -68,6 +68,11 @@ The eight exploratory dreaming reports form one deliberate arc: runs 1–6 expan
 - [Run 7 — Unfulfillable wishes](project-dreaming-far-future-2026-12-09-run-7.md)
 - [Run 8 — Latent developer pain](project-dreaming-far-future-2026-12-09-run-8.md)
 
+## Capability extension brainstorm (2026-12-12)
+
+- [Capability extension brainstorm](capability-extension-brainstorm-2026-12-12.md) — wild ideation on deeper/complex analytical extensions; distilled catalog at [`../planning/capability-extensions.md`](../planning/capability-extensions.md)
+- [Defect-detection capability survey](defect-detection-survey-2026-12-12.md) — survey consolidating detectable defect/error classes into [`../architecture/detection-capabilities.md`](../architecture/detection-capabilities.md)
+
 ## Maintenance
 
 - Reports are historical records; they should not be modified after creation
@@ -81,4 +86,4 @@ The eight exploratory dreaming reports form one deliberate arc: runs 1–6 expan
 
 ## Last updated
 
-2026-12-09
+2026-12-12

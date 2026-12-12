@@ -894,6 +894,8 @@ The eight 2026-12-09 dreaming reports are synthesized in [`project-dreaming-synt
 
 Promotion rule: a direction leaves this section only through a decision record after a bounded probe; the synthesis catalogs probes and dependencies.
 
+A second ideation pass on 2026-12-12 focused on *analytical capability extensions* (deeper reasoning engines, new analysis targets, finding lifecycle, evaluation harnesses) rather than product/pain directions; its distilled catalog is [`capability-extensions.md`](capability-extensions.md) (brainstorm report: [`../reports/capability-extension-brainstorm-2026-12-12.md`](../reports/capability-extension-brainstorm-2026-12-12.md)). Same promotion rule applies.
+
 ## Product strategy questions
 
 Long-term ambition needs a focused wedge. Candidate minimum useful products:
@@ -1028,4 +1030,4 @@ Created 2026-12-08 from the existing planning documents, architecture docs, impl
 
 ## Last updated
 
-2026-12-11
+2026-12-12
