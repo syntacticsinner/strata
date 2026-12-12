@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "strata-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "strata-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ignore",
  "jiff",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "strata-frontends"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
