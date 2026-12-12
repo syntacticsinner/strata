@@ -26,6 +26,7 @@ pub mod passes;
 pub mod plugin;
 pub mod profiles;
 pub mod result;
+pub mod sarif;
 pub mod scan;
 pub mod semantic_model;
 pub mod summaries;

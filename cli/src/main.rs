@@ -111,7 +111,8 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> [--type T]... [--function F] [--json]");
     eprintln!("  findings <facts.db> --record <baseline.json>   write current findings as a strata-findings-baseline/1 file");
     eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
-    eprintln!("                           finding-level view + baselines over analysis facts (X3)");
+    eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
+    eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
     eprintln!(
         "  diagnostics <facts.db> [--kind K] [--producer P] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
@@ -3881,6 +3882,7 @@ fn main() -> ExitCode {
                         Some(v) => opts.baseline = Some(v),
                         None => usage(),
                     },
+                    "--sarif" => opts.sarif = true,
                     "--json" => opts.json = true,
                     _ => usage(),
                 }
