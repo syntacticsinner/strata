@@ -1,0 +1,482 @@
+//! Model consistency oracles (capability catalog X7 first slice —
+//! `docs/planning/capability-extensions.md`; see
+//! `docs/decisions/model-consistency-oracles.md`).
+//!
+//! Oracles are cheap, high-precision checks that the *stored model* is
+//! internally consistent — contradictions between fact families that
+//! indicate stale stores, partial runs, or producer bugs. They read
+//! facts only (no filesystem, no reparsing) and emit
+//! [`crate::diagnostics::Diagnostic`]s under the
+//! [`ORACLE_PRODUCER`] producer.
+//!
+//! First-slice checks:
+//!
+//! - `entity_file_anchor`: `symbol`/`import`/`reference` facts whose
+//!   `file_path` has no `file:` `semantic_entity` anchor — facts for a
+//!   file the entities pass never covered (partial/stale store).
+//! - `call_edge_file_anchor`: `call_edge` caller/callee entity ids whose
+//!   file component has no `semantic_entity` anchor.
+//! - `build_edge_endpoint`: `build_edge` endpoints with canonical
+//!   `build-target:`/`build-command:`/`build-unit:` ids that match no
+//!   `canonical_target`/`build_command`/`build_unit` fact.
+//!
+//! Known limitations: entity-id *leaf* matching is not attempted
+//! (disambiguated `symbol` ids and call-edge ids can legitimately
+//! differ); filesystem-existence checks (target sources/outputs,
+//! diagnostic file paths) are deferred — oracles are store-internal.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
+use crate::entity::EntityKey;
+use crate::fact_store::{Fact, FactStore};
+
+/// Producer tag stamped on oracle diagnostics and their facts.
+pub const ORACLE_PRODUCER: &str = "strata-oracles";
+
+fn symbol_file(fact: &Fact) -> Option<&str> {
+    match fact {
+        Fact::Symbol { file_path, .. } => Some(file_path),
+        _ => None,
+    }
+}
+
+fn import_file(fact: &Fact) -> Option<&str> {
+    match fact {
+        Fact::Import { file_path, .. } => Some(file_path),
+        _ => None,
+    }
+}
+
+fn reference_file(fact: &Fact) -> Option<&str> {
+    match fact {
+        Fact::Reference { file_path, .. } => Some(file_path),
+        _ => None,
+    }
+}
+
+/// Extract a fact's file path for the entity-file check.
+type FileExtractor = fn(&Fact) -> Option<&str>;
+
+/// `(fact type, file-path extractor)` pairs for the entity-file check.
+const ENTITY_FACT_FAMILIES: &[(&str, FileExtractor)] = &[
+    ("symbol", symbol_file),
+    ("import", import_file),
+    ("reference", reference_file),
+];
+
+/// Files anchored by `file:` `semantic_entity` facts.
+fn anchored_files(store: &FactStore) -> Result<BTreeSet<String>, String> {
+    let mut files = BTreeSet::new();
+    for fact in store
+        .query_by_type("semantic_entity")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::SemanticEntity { entity_id, .. } = fact {
+            if let Some(key) = EntityKey::parse(&entity_id) {
+                files.insert(key.file);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// `entity_file_anchor`: facts referencing files with no anchor.
+fn entity_file_anchor(
+    store: &FactStore,
+    anchored: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    // file -> set of fact families referencing it
+    let mut hits: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+    for &(family, extract) in ENTITY_FACT_FAMILIES {
+        for fact in store.query_by_type(family).map_err(|e| e.to_string())? {
+            if let Some(file_path) = extract(&fact) {
+                if !anchored.contains(file_path) {
+                    hits.entry(file_path.to_string())
+                        .or_default()
+                        .insert(family);
+                }
+            }
+        }
+    }
+    for (file, families) in hits {
+        let list = families.into_iter().collect::<Vec<_>>().join("/");
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::AnalysisFinding,
+            Severity::Warning,
+            format!(
+                "{list} facts reference this file but no semantic_entity anchor exists \
+                 (partial run or stale store)"
+            ),
+            file,
+            0,
+            0,
+            ORACLE_PRODUCER,
+        ));
+    }
+    Ok(())
+}
+
+/// `call_edge_file_anchor`: call-graph endpoints in unanchored files.
+fn call_edge_file_anchor(
+    store: &FactStore,
+    anchored: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    // file -> endpoint count
+    let mut hits: BTreeMap<String, usize> = BTreeMap::new();
+    for fact in store
+        .query_by_type("call_edge")
+        .map_err(|e| e.to_string())?
+    {
+        let Fact::CallEdge { caller, callee, .. } = fact else {
+            continue;
+        };
+        for id in [Some(caller), callee].into_iter().flatten() {
+            if let Some(key) = EntityKey::parse(&id) {
+                if !anchored.contains(&key.file) {
+                    *hits.entry(key.file).or_default() += 1;
+                }
+            }
+        }
+    }
+    for (file, count) in hits {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::AnalysisFinding,
+            Severity::Warning,
+            format!(
+                "{count} call_edge endpoint(s) reference this file but no \
+                 semantic_entity anchor exists (partial run or stale store)"
+            ),
+            file,
+            0,
+            0,
+            ORACLE_PRODUCER,
+        ));
+    }
+    Ok(())
+}
+
+/// Canonical id sets for `build_edge_endpoint` resolution.
+struct BuildIds {
+    targets: BTreeSet<String>,
+    commands: BTreeSet<String>,
+    units: BTreeSet<String>,
+    /// project id -> manifest path (for diagnostic file attribution).
+    manifests: BTreeMap<String, String>,
+}
+
+fn collect_build_ids(store: &FactStore) -> Result<BuildIds, String> {
+    let mut ids = BuildIds {
+        targets: BTreeSet::new(),
+        commands: BTreeSet::new(),
+        units: BTreeSet::new(),
+        manifests: BTreeMap::new(),
+    };
+    for fact in store
+        .query_by_type("build_target")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::CanonicalTarget { target, .. } = fact {
+            ids.targets.insert(target.id);
+        }
+    }
+    for fact in store
+        .query_by_type("build_command")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::BuildCommand { command, .. } = fact {
+            ids.commands.insert(command.id);
+        }
+    }
+    for fact in store
+        .query_by_type("build_unit")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::BuildUnit { unit, .. } = fact {
+            ids.units.insert(unit.id);
+        }
+    }
+    for fact in store
+        .query_by_type("build_project")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::BuildProject { id, manifest, .. } = fact {
+            ids.manifests.insert(id, manifest);
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether a `build_edge` endpoint resolves to a stored canonical fact.
+/// Path-like endpoints (generated artifacts, sources) are not
+/// id-checked in this slice.
+fn known_endpoint(endpoint: &str, ids: &BuildIds) -> bool {
+    if endpoint.starts_with("build-target:") {
+        ids.targets.contains(endpoint)
+    } else if endpoint.starts_with("build-command:") {
+        ids.commands.contains(endpoint)
+    } else if endpoint.starts_with("build-unit:") {
+        ids.units.contains(endpoint)
+    } else {
+        true
+    }
+}
+
+/// `build_edge_endpoint`: canonical endpoints with no backing fact.
+fn build_edge_endpoint(
+    store: &FactStore,
+    ids: &BuildIds,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    // endpoint id -> (edge kind, project)
+    let mut missing: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for fact in store
+        .query_by_type("build_edge")
+        .map_err(|e| e.to_string())?
+    {
+        let Fact::BuildEdge { project, edge, .. } = fact else {
+            continue;
+        };
+        let kind = serde_json::to_value(edge.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        for endpoint in [&edge.from, &edge.to] {
+            if !known_endpoint(endpoint, ids) {
+                missing
+                    .entry(endpoint.clone())
+                    .or_insert_with(|| (kind.clone(), project.clone()));
+            }
+        }
+    }
+    for (endpoint, (kind, project)) in missing {
+        let file = ids
+            .manifests
+            .get(&project)
+            .cloned()
+            .unwrap_or_else(|| project.clone());
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::AnalysisFinding,
+            Severity::Warning,
+            format!(
+                "build_edge ({kind}) references unknown canonical endpoint \
+                 `{endpoint}` — no matching build fact in the store"
+            ),
+            file,
+            0,
+            0,
+            ORACLE_PRODUCER,
+        ));
+    }
+    Ok(())
+}
+
+/// Run every consistency oracle over `store`'s facts and return the
+/// resulting diagnostics, sorted for deterministic output.
+pub fn run_oracles(store: &FactStore) -> Result<Vec<Diagnostic>, String> {
+    let anchored = anchored_files(store)?;
+    let ids = collect_build_ids(store)?;
+    let mut diagnostics = Vec::new();
+    entity_file_anchor(store, &anchored, &mut diagnostics)?;
+    call_edge_file_anchor(store, &anchored, &mut diagnostics)?;
+    build_edge_endpoint(store, &ids, &mut diagnostics)?;
+    diagnostics.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
+    Ok(diagnostics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::project::{
+        BuildEdge, BuildUnit, CanonicalTarget, CanonicalTargetKind, EdgeKind,
+    };
+    use crate::fact_store::Provenance;
+    use std::path::PathBuf;
+
+    fn prov() -> Provenance {
+        Provenance::default()
+    }
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, FactStore) {
+        let dir = std::env::temp_dir().join(format!("strata-oracles-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FactStore::open(&dir.join("facts.db")).unwrap();
+        (dir, store)
+    }
+
+    fn anchor(file: &str) -> Fact {
+        Fact::SemanticEntity {
+            entity_id: format!("file:{file}"),
+            language: "rust".into(),
+            symbol_count: 0,
+            import_count: 0,
+            call_count: 0,
+            provenance: prov(),
+        }
+    }
+
+    fn symbol(id: &str, file_path: &str) -> Fact {
+        Fact::Symbol {
+            id: id.into(),
+            name: "f".into(),
+            kind: "function".into(),
+            file_path: file_path.into(),
+            provenance: prov(),
+        }
+    }
+
+    #[test]
+    fn clean_store_produces_no_diagnostics() {
+        let (_dir, store) = temp_store("clean");
+        store.insert(&anchor("src/a.rs")).unwrap();
+        store
+            .insert(&symbol("function:src/a.rs::f", "src/a.rs"))
+            .unwrap();
+        assert!(run_oracles(&store).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn unanchored_symbol_file_is_flagged() {
+        let (_dir, store) = temp_store("unanchored");
+        store.insert(&anchor("src/a.rs")).unwrap();
+        store
+            .insert(&symbol("function:src/b.rs::g", "src/b.rs"))
+            .unwrap();
+        let diags = run_oracles(&store).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "src/b.rs");
+        assert!(diags[0].message.contains("symbol"));
+        assert_eq!(diags[0].producer, ORACLE_PRODUCER);
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn call_edge_to_unanchored_file_is_flagged() {
+        let (_dir, store) = temp_store("call");
+        store.insert(&anchor("src/a.rs")).unwrap();
+        store
+            .insert(&Fact::CallEdge {
+                caller: "function:src/a.rs::f".into(),
+                callee_text: "g".into(),
+                callee: Some("function:src/ext.rs::g".into()),
+                row: 0,
+                col: 0,
+                provenance: prov(),
+            })
+            .unwrap();
+        let diags = run_oracles(&store).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "src/ext.rs");
+        assert!(diags[0].message.contains("call_edge"));
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    fn build_project_fact() -> Fact {
+        Fact::BuildProject {
+            id: "make:app".into(),
+            kind: "make".into(),
+            manifest: "Makefile".into(),
+            root: ".".into(),
+            name: None,
+            version: None,
+            members: 0,
+            targets: 0,
+            edges: 1,
+            packages: 0,
+            commands: 0,
+            variants: 0,
+            diagnostics: 0,
+            provenance: prov(),
+        }
+    }
+
+    fn canonical_target(id: &str) -> Fact {
+        Fact::CanonicalTarget {
+            project: "make:app".into(),
+            target: CanonicalTarget {
+                id: id.into(),
+                name: "all".into(),
+                kind: CanonicalTargetKind::Custom,
+                sources: vec![],
+                outputs: vec![],
+                required_features: vec![],
+                conditions: None,
+                commands: vec![],
+            },
+            provenance: prov(),
+        }
+    }
+
+    fn build_edge(from: &str, to: &str) -> Fact {
+        Fact::BuildEdge {
+            project: "make:app".into(),
+            edge: BuildEdge {
+                kind: EdgeKind::DependsOn,
+                from: from.into(),
+                to: to.into(),
+                conditions: None,
+            },
+            provenance: prov(),
+        }
+    }
+
+    #[test]
+    fn dangling_build_endpoint_is_flagged() {
+        let (_dir, store) = temp_store("build");
+        store.insert(&build_project_fact()).unwrap();
+        store
+            .insert(&canonical_target("build-target:make:app:custom:all"))
+            .unwrap();
+        store
+            .insert(&build_edge(
+                "build-target:make:app:custom:all",
+                "build-target:make:app:custom:missing",
+            ))
+            .unwrap();
+        let diags = run_oracles(&store).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "Makefile");
+        assert!(diags[0]
+            .message
+            .contains("build-target:make:app:custom:missing"));
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn build_unit_endpoint_checked() {
+        let (_dir, store) = temp_store("unit");
+        store
+            .insert(&Fact::BuildUnit {
+                project: "cargo:app".into(),
+                unit: BuildUnit {
+                    id: "build-unit:cargo:app:member:crates/x".into(),
+                    name: "x".into(),
+                    kind: "workspace-member".into(),
+                    root: PathBuf::from("crates/x"),
+                },
+                provenance: prov(),
+            })
+            .unwrap();
+        // An edge to a *known* unit id is fine; to an unknown one flags.
+        store
+            .insert(&Fact::BuildEdge {
+                project: "cargo:app".into(),
+                edge: BuildEdge {
+                    kind: EdgeKind::DependsOn,
+                    from: "build-unit:cargo:app:member:crates/x".into(),
+                    to: "build-unit:cargo:app:member:crates/y".into(),
+                    conditions: None,
+                },
+                provenance: prov(),
+            })
+            .unwrap();
+        let diags = run_oracles(&store).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("crates/y"));
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+}

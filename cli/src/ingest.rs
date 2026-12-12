@@ -3,8 +3,11 @@
 //! `docs/planning/capability-extensions.md`; see
 //! `docs/decisions/external-finding-ingestion.md`).
 //!
-//! First slice supports `rustc --error-format=json` output (JSONL).
-//! Facts are stored under the tool producer (`rustc`) with
+//! Supported tools: `rustc` (`--error-format=json` JSONL), `ruff`
+//! (`--output-format=json`), and `eslint` (`-f json`) — see
+//! `strata_core::ingest::ingest_spec`. Facts are stored under the tool
+//! producer with the per-tool certainty from the spec
+//! (compiler-grade → `Certain`, linters → `Likely`) and
 //! replace-on-rerun scoped to the input file, matching the
 //! `delete_for_source` convention used by other producers.
 
@@ -14,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use strata_core::error::ErrorClass;
-use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
-use strata_core::ingest::{parse_rustc_json, RUSTC_PRODUCER};
+use strata_core::fact_store::{Fact, FactStore, Provenance};
+use strata_core::ingest::{ingest_spec, supported_tools, IngestSpec};
 use strata_core::result::ResultEnvelope;
 
 use crate::cli_error;
@@ -33,11 +36,12 @@ pub struct IngestOptions {
 /// facts ingested from the same input file (producer + source scoped).
 fn store_diagnostics(
     store: &FactStore,
+    spec: &IngestSpec,
     source: &str,
     diagnostics: &[strata_core::diagnostics::Diagnostic],
 ) -> Result<usize, String> {
     store
-        .delete_for_source(RUSTC_PRODUCER, source)
+        .delete_for_source(spec.producer, source)
         .map_err(|e| e.to_string())?;
     let mut stored = 0usize;
     for d in diagnostics {
@@ -46,12 +50,12 @@ fn store_diagnostics(
                 diagnostic: d.clone(),
                 provenance: Provenance {
                     source: source.to_string(),
-                    producer: RUSTC_PRODUCER.to_string(),
+                    producer: spec.producer.to_string(),
                     configuration: None,
-                    assumptions: vec!["imported from rustc --error-format=json output".to_string()],
+                    assumptions: vec![spec.assumption.to_string()],
                     source_kind: None,
                     revision: None,
-                    certainty: Certainty::Certain,
+                    certainty: spec.certainty,
                     producer_version: None,
                     derived_from: Vec::new(),
                 },
@@ -64,14 +68,17 @@ fn store_diagnostics(
 
 /// Run `strata ingest <tool> <file>`.
 pub fn run(tool: &str, file: &str, opts: &IngestOptions, out: &mut dyn Write) -> ExitCode {
-    if tool != "rustc" {
+    let Some(spec) = ingest_spec(tool) else {
         return cli_error(
             opts.json,
             "usage",
             ErrorClass::Usage,
-            format!("error: unsupported ingest tool '{tool}' (supported: rustc)"),
+            format!(
+                "error: unsupported ingest tool '{tool}' (supported: {})",
+                supported_tools()
+            ),
         );
-    }
+    };
     let text = match fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) => {
@@ -83,7 +90,7 @@ pub fn run(tool: &str, file: &str, opts: &IngestOptions, out: &mut dyn Write) ->
             );
         }
     };
-    let (diagnostics, skipped) = match parse_rustc_json(&text) {
+    let (diagnostics, skipped) = match (spec.parse)(&text) {
         Ok(v) => v,
         Err(e) => {
             return cli_error(opts.json, "parse_error", ErrorClass::Usage, e);
@@ -108,7 +115,7 @@ pub fn run(tool: &str, file: &str, opts: &IngestOptions, out: &mut dyn Write) ->
         let source = fs::canonicalize(file)
             .map(|p: PathBuf| p.display().to_string())
             .unwrap_or_else(|_| file.to_string());
-        match store_diagnostics(&store, &source, &diagnostics) {
+        match store_diagnostics(&store, &spec, &source, &diagnostics) {
             Ok(n) => stored = n,
             Err(e) => {
                 return cli_error(
@@ -226,9 +233,51 @@ mod tests {
     }
 
     #[test]
+    fn eslint_ingest_stores_linter_certainty() {
+        let dir = std::env::temp_dir().join(format!("strata-ingest-eslint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("eslint.json");
+        fs::write(
+            &input,
+            r#"[{"filePath":"src/a.js","messages":[{"ruleId":"no-unused-vars","severity":2,"message":"'x' unused","line":1,"column":1}],"errorCount":1,"warningCount":0,"fatalErrorCount":0}]"#,
+        )
+        .unwrap();
+        let db = dir.join("facts.db");
+
+        let mut out = Vec::new();
+        let code = run(
+            "eslint",
+            &input.to_string_lossy(),
+            &IngestOptions {
+                db_path: Some(db.to_string_lossy().to_string()),
+                json: false,
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let store = FactStore::open(&db).unwrap();
+        let facts = store.query_by_type("diagnostic").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::Diagnostic { provenance, .. } => {
+                assert_eq!(provenance.producer, "eslint");
+                assert_eq!(
+                    provenance.certainty,
+                    strata_core::fact_store::Certainty::Likely
+                );
+            }
+            _ => panic!("expected diagnostic fact"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unsupported_tool_and_bad_file_fail() {
         let mut out = Vec::new();
-        let code = run("eslint", "x.json", &IngestOptions::default(), &mut out);
+        let code = run("pylint", "x.json", &IngestOptions::default(), &mut out);
         assert_eq!(code, ExitCode::FAILURE);
         let code = run(
             "rustc",
