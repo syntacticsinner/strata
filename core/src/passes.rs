@@ -36,6 +36,9 @@ pub enum Precision {
     SyntaxDirected,
     /// Per-function CFG data-flow reasoning.
     IntraproceduralFlow,
+    /// Data-flow reasoning joined across the functions of one
+    /// analyzed scope (e.g. context-insensitive summaries, 2D/D4).
+    InterproceduralFlow,
     /// Whole-repository graph reasoning.
     RepositoryGraph,
     /// Heuristic classification over extracted evidence.
@@ -173,6 +176,37 @@ pub static PASSES: &[AnalysisPass] = &[
     dataflow_pass("dataflow.branch-pruning", &["dead_branch"]),
     dataflow_pass("dataflow.interval-analysis", &["interval_bound"]),
     dataflow_pass("dataflow.taint-analysis", &["tainted_use"]),
+    // Interprocedural summaries join call-site evidence across a
+    // file's function set, so they are file-scoped rather than
+    // per-function like the `dataflow_pass` entries above.
+    AnalysisPass {
+        name: "dataflow.interprocedural-summaries",
+        version: 1,
+        inputs: DF_INPUTS,
+        outputs: &["function_summary"],
+        scope: PassScope::File,
+        precision: Precision::InterproceduralFlow,
+        assumptions: &[
+            "frontend CFG lowering records params/calls/returns (Rust today)",
+            "context-insensitive: call-site evidence joined across the file",
+            "variable identity by name within a function",
+        ],
+        resource_budget: ResourceBudget {
+            max_input_bytes: Some(4 << 20),
+            note: "per-file function set; one seeded const-prop pass per function",
+        },
+        cache_key_inputs: DF_CACHE,
+        invalidation_deps: &[
+            "producer=dataflow.interprocedural-summaries",
+            "source=<file>",
+        ],
+        determinism: Determinism::Deterministic,
+        limitations: &[
+            "context-insensitive; no path or call-site sensitivity",
+            "file-local resolution; cross-file calls count as unresolved",
+            "only frontends populating params/call/return records contribute",
+        ],
+    },
     callgraph_pass("callgraph.rust"),
     callgraph_pass("callgraph.python"),
     callgraph_pass("callgraph.go"),
@@ -301,8 +335,11 @@ mod tests {
         for analysis in crate::dataflow::ANALYSES {
             let name = format!("dataflow.{analysis}");
             let p = pass(&name).unwrap_or_else(|| panic!("missing pass {name}"));
-            assert_eq!(p.scope, PassScope::Function);
-            assert_eq!(p.precision, Precision::IntraproceduralFlow);
+            assert!(matches!(p.scope, PassScope::Function | PassScope::File));
+            assert!(matches!(
+                p.precision,
+                Precision::IntraproceduralFlow | Precision::InterproceduralFlow
+            ));
             assert!(!p.outputs.is_empty());
         }
     }

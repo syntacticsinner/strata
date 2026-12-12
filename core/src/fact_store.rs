@@ -596,6 +596,28 @@ pub enum Fact {
         expr_uses: Vec<ExprUseResult>,
         provenance: Provenance,
     },
+    /// A context-insensitive interprocedural constant summary for
+    /// one function in the analyzed scope (roadmap 2D/D4): joined
+    /// parameter cells, the return cell, and the resolved call-site
+    /// count. Scope-level resolution statistics ride along so queries
+    /// can gauge how much evidence the summary rests on.
+    FunctionSummary {
+        /// Analysis that produced this fact
+        /// (`interprocedural-summaries`).
+        analysis: String,
+        /// Function label (`Type::method` or bare name) — duplicated
+        /// from `summary.function` for the `function` lookup column.
+        function: String,
+        /// The per-function summary payload.
+        summary: crate::dataflow::InterproceduralSummary,
+        /// Call records in scope that resolved to no analyzed
+        /// function (external callees, dynamic dispatch).
+        unresolved_calls: usize,
+        /// Call records whose callee matched more than one analyzed
+        /// function — they contributed to no summary.
+        ambiguous_calls: usize,
+        provenance: Provenance,
+    },
     /// A call-graph edge: one call site and its resolution.
     CallEdge {
         /// Caller entity id (`function:{file}::{fn}` or
@@ -1677,6 +1699,27 @@ impl FactStore {
                 .to_string(),
                 provenance,
             ),
+            Fact::FunctionSummary {
+                analysis,
+                function,
+                summary,
+                unresolved_calls,
+                ambiguous_calls,
+                provenance,
+            } => (
+                "function_summary",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "params": summary.params,
+                    "returns": summary.returns,
+                    "call_sites": summary.call_sites,
+                    "unresolved_calls": unresolved_calls,
+                    "ambiguous_calls": ambiguous_calls
+                })
+                .to_string(),
+                provenance,
+            ),
             Fact::CallEdge {
                 caller,
                 callee_text,
@@ -2480,6 +2523,97 @@ impl FactStore {
                 params![
                     entity,
                     pattern,
+                    max_depth as i64,
+                    max_results as i64,
+                    offset as i64
+                ],
+                |row| {
+                    Ok(ReachableEntity {
+                        entity: row.get(0)?,
+                        depth: row.get::<_, i64>(1)? as usize,
+                    })
+                },
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let next = if rows.len() == max_results && max_results > 0 {
+            Some(offset + rows.len())
+        } else {
+            None
+        };
+        Ok((rows, next))
+    }
+
+    /// [`FactStore::reachable`] over persisted `build_edge` facts
+    /// (roadmap 2E/E5 build-graph projection; `strata reach --build`).
+    ///
+    /// Unlike [`FactStore::reachable`], edge endpoints are not indexed
+    /// columns — they live in the fact JSON payload — so the walk runs
+    /// as a SQL recursive CTE over `json_extract` rather than
+    /// materializing every `build_edge`/`build_target` row in Rust
+    /// (AUDIT-STORE-002). Seeds are the entity string verbatim plus
+    /// canonical `build-target` ids whose `name` column matches.
+    /// `forward = true` follows `from`→`to` edges (dependencies,
+    /// generated artifacts); `false` follows them in reverse
+    /// (dependents, generators). All edge kinds are traversed — this
+    /// is a kind-agnostic build-graph neighborhood query.
+    pub fn reachable_build(
+        &self,
+        entity: &str,
+        forward: bool,
+        max_depth: usize,
+        max_results: usize,
+    ) -> SqliteResult<Vec<ReachableEntity>> {
+        Ok(self
+            .reachable_build_page(entity, forward, max_depth, max_results, 0)?
+            .0)
+    }
+
+    /// [`FactStore::reachable_build`] with offset pagination over the
+    /// deterministic `ORDER BY depth, entity` result ordering — same
+    /// cursor convention as [`FactStore::reachable_page`].
+    pub fn reachable_build_page(
+        &self,
+        entity: &str,
+        forward: bool,
+        max_depth: usize,
+        max_results: usize,
+        offset: usize,
+    ) -> SqliteResult<(Vec<ReachableEntity>, Option<usize>)> {
+        // (edge-source field, edge-target field): forward walks
+        // from→to, reverse walks to→from.
+        let (from_field, to_field) = if forward {
+            ("from", "to")
+        } else {
+            ("to", "from")
+        };
+        let sql = format!(
+            "WITH RECURSIVE seeds(entity) AS (
+                SELECT ?1
+                UNION
+                SELECT json_extract(f.data, '$.id')
+                FROM facts f
+                WHERE f.fact_type = 'build_target'
+                  AND f.name = ?2
+                  AND json_extract(f.data, '$.id') IS NOT NULL
+            ),
+            reach(entity, depth) AS (
+                SELECT entity, 0 FROM seeds
+                UNION
+                SELECT DISTINCT json_extract(e.data, '$.{to_field}'), r.depth + 1
+                FROM facts e
+                JOIN reach r ON json_extract(e.data, '$.{from_field}') = r.entity
+                WHERE e.fact_type = 'build_edge' AND r.depth < ?3
+            )
+            SELECT entity, MIN(depth) AS depth FROM reach
+            WHERE depth > 0
+            GROUP BY entity ORDER BY depth, entity LIMIT ?4 OFFSET ?5"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    entity,
+                    entity,
                     max_depth as i64,
                     max_results as i64,
                     offset as i64
@@ -3444,6 +3578,43 @@ impl FactStore {
                     provenance,
                 })
             }
+            "function_summary" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse function_summary fact: {}", e))?;
+                let params = value["params"]
+                    .as_array()
+                    .ok_or("missing params")?
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| format!("params entry is invalid: {e}"))
+                    })
+                    .collect::<Result<Vec<crate::dataflow::SummaryParam>, String>>()?;
+                let returns: crate::dataflow::SummaryCell =
+                    serde_json::from_value(value["returns"].clone())
+                        .map_err(|e| format!("returns cell is invalid: {e}"))?;
+                let function = value["function"]
+                    .as_str()
+                    .ok_or("missing function")?
+                    .to_string();
+                Ok(Fact::FunctionSummary {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    summary: crate::dataflow::InterproceduralSummary {
+                        function: function.clone(),
+                        params,
+                        returns,
+                        call_sites: value["call_sites"].as_u64().ok_or("missing call_sites")?
+                            as usize,
+                    },
+                    function,
+                    unresolved_calls: value["unresolved_calls"].as_u64().unwrap_or(0) as usize,
+                    ambiguous_calls: value["ambiguous_calls"].as_u64().unwrap_or(0) as usize,
+                    provenance,
+                })
+            }
             "call_edge" => {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse call_edge fact: {}", e))?;
@@ -3864,6 +4035,86 @@ mod tests {
             .collect();
         let expected: Vec<_> = all.iter().map(|r| r.entity.as_str()).collect();
         assert_eq!(paged, expected);
+    }
+
+    #[test]
+    fn reachable_build_walks_persisted_edges_both_directions() {
+        // Roadmap 2E/E5 build-graph projection (AUDIT-STORE-002):
+        // `strata reach --build` traverses persisted `build_edge`
+        // facts in SQL; target names seed the walk through the
+        // `name` column on `build_target` facts.
+        use crate::build::project::{CanonicalTargetKind, EdgeKind};
+
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Makefile".to_string(),
+            producer: "build-model".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        let target = |name: &str| CanonicalTarget {
+            id: format!("build-target:test:phony:{name}"),
+            name: name.to_string(),
+            kind: CanonicalTargetKind::Phony,
+            sources: vec![],
+            outputs: vec![],
+            required_features: vec![],
+            conditions: None,
+            commands: vec![],
+        };
+        for name in ["a", "b", "c"] {
+            store
+                .insert(&Fact::CanonicalTarget {
+                    project: "test".to_string(),
+                    target: target(name),
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+        let edge = |from: &str, to: &str| BuildEdge {
+            kind: EdgeKind::DependsOn,
+            from: format!("build-target:test:phony:{from}"),
+            to: format!("build-target:test:phony:{to}"),
+            conditions: None,
+        };
+        for (from, to) in [("a", "b"), ("b", "c")] {
+            store
+                .insert(&Fact::BuildEdge {
+                    project: "test".to_string(),
+                    edge: edge(from, to),
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+
+        // Forward (dependencies): a -> b -> c, seeded by target name.
+        let fwd = store.reachable_build("a", true, 8, 100).unwrap();
+        assert_eq!(fwd.len(), 2);
+        assert_eq!(fwd[0].entity, "build-target:test:phony:b");
+        assert_eq!(fwd[0].depth, 1);
+        assert_eq!(fwd[1].entity, "build-target:test:phony:c");
+        assert_eq!(fwd[1].depth, 2);
+        // Depth bound truncates the chain.
+        let shallow = store.reachable_build("a", true, 1, 100).unwrap();
+        assert_eq!(shallow.len(), 1);
+        assert!(shallow.iter().all(|h| h.depth <= 1));
+        // Reverse (dependents): c -> b -> a.
+        let rev = store.reachable_build("c", false, 8, 100).unwrap();
+        assert_eq!(rev.len(), 2);
+        assert_eq!(rev[0].entity, "build-target:test:phony:b");
+        assert_eq!(rev[0].depth, 1);
+        assert_eq!(rev[1].entity, "build-target:test:phony:a");
+        assert_eq!(rev[1].depth, 2);
+        // Unknown entity seeds still return an empty (not error) walk.
+        assert!(store
+            .reachable_build("no-such-target", true, 8, 100)
+            .unwrap()
+            .is_empty());
+        // Pagination matches `reachable_page`'s offset convention.
+        let (page, next) = store.reachable_build_page("a", true, 8, 1, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(next, Some(1));
     }
 
     #[test]
@@ -5405,6 +5656,74 @@ mod tests {
                 ..
             } if kind == "call" && text == "format"
         )));
+    }
+
+    #[test]
+    fn function_summary_facts_round_trip() {
+        // Roadmap 2D/D4: `function_summary` facts persist
+        // interprocedural constant summaries; `function` feeds the
+        // function lookup column.
+        use crate::dataflow::{ConstValue, InterproceduralSummary, SummaryCell, SummaryParam};
+
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "interprocedural-summaries".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        let summary = InterproceduralSummary {
+            function: "T::m".to_string(),
+            params: vec![
+                SummaryParam {
+                    name: "self".to_string(),
+                    cell: SummaryCell::Const(ConstValue::Int(1)),
+                },
+                SummaryParam {
+                    name: "a".to_string(),
+                    cell: SummaryCell::Overdefined,
+                },
+            ],
+            returns: SummaryCell::Const(ConstValue::Int(2)),
+            call_sites: 3,
+        };
+        store
+            .insert(&Fact::FunctionSummary {
+                analysis: "interprocedural-summaries".to_string(),
+                function: "T::m".to_string(),
+                summary,
+                unresolved_calls: 4,
+                ambiguous_calls: 1,
+                provenance,
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("function_summary").unwrap();
+        assert_eq!(facts.len(), 1);
+        match &facts[0] {
+            Fact::FunctionSummary {
+                analysis,
+                function,
+                summary,
+                unresolved_calls,
+                ambiguous_calls,
+                ..
+            } => {
+                assert_eq!(analysis, "interprocedural-summaries");
+                assert_eq!(function, "T::m");
+                assert_eq!(summary.params.len(), 2);
+                assert_eq!(
+                    summary.params[0].cell,
+                    SummaryCell::Const(ConstValue::Int(1))
+                );
+                assert_eq!(summary.returns, SummaryCell::Const(ConstValue::Int(2)));
+                assert_eq!(summary.call_sites, 3);
+                assert_eq!(*unresolved_calls, 4);
+                assert_eq!(*ambiguous_calls, 1);
+            }
+            other => panic!("expected function_summary fact, got {other:?}"),
+        }
     }
 
     #[test]

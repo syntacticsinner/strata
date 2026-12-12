@@ -48,6 +48,7 @@ pub const ANALYSES: &[&str] = &[
     "branch-pruning",
     "interval-analysis",
     "taint-analysis",
+    "interprocedural-summaries",
 ];
 
 /// A source position: zero-based row and column.
@@ -1474,6 +1475,15 @@ fn predecessors(func: &FunctionGraph) -> Vec<Vec<usize>> {
 /// Compute per-block constant-propagation environments (the fixpoint
 /// half of [`constant_propagation`]).
 fn const_envs(func: &FunctionGraph) -> ConstEnvs {
+    const_envs_seeded(func, None)
+}
+
+/// [`const_envs`] with an optional seed environment for the entry
+/// block — interprocedural summaries seed parameter constants so
+/// return expressions evaluate under known argument values (2D/D4).
+/// The seed participates in the entry block's `in` environment like
+/// any other predecessor contribution.
+fn const_envs_seeded(func: &FunctionGraph, seed: Option<&HashMap<String, ConstLat>>) -> ConstEnvs {
     let preds = predecessors(func);
 
     // Blocks unreachable from the entry never execute: exclude them
@@ -1492,7 +1502,11 @@ fn const_envs(func: &FunctionGraph) -> ConstEnvs {
             if !reachable[block.id] {
                 continue;
             }
-            let mut new_in: HashMap<String, ConstLat> = HashMap::new();
+            let mut new_in: HashMap<String, ConstLat> = if block.id == func.entry {
+                seed.cloned().unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
             for &p in &preds[block.id] {
                 for (var, val) in &outs[p] {
                     new_in
@@ -2797,6 +2811,352 @@ pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
     }
 
     results
+}
+
+// ---------------------------------------------------------------------
+// Interprocedural constant summaries (roadmap 2D/D4 first slice)
+// ---------------------------------------------------------------------
+
+/// One lattice cell of an interprocedural constant summary: what a
+/// parameter or return position provably is across the analyzed
+/// scope.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum SummaryCell {
+    /// No evidence in the analyzed scope (no resolved call sites
+    /// constrain the parameter; no return records for the function).
+    Unknown,
+    /// Every observed contribution agrees on this constant.
+    Const(ConstValue),
+    /// Contributions disagree or cannot be summarized — the position
+    /// is not provably constant.
+    Overdefined,
+    /// The position provably yields no value (void/unit returns;
+    /// never produced for parameters).
+    Unit,
+}
+
+impl SummaryCell {
+    /// Stable lowercase tag used in text/JSON reporting.
+    pub fn label(&self) -> String {
+        match self {
+            SummaryCell::Unknown => "unknown".to_string(),
+            SummaryCell::Const(c) => format!("const {c}"),
+            SummaryCell::Overdefined => "overdefined".to_string(),
+            SummaryCell::Unit => "unit".to_string(),
+        }
+    }
+}
+
+/// Parameter name plus its summary cell.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SummaryParam {
+    /// Parameter name as recorded by the frontend.
+    pub name: String,
+    /// Joined constant cell across resolved call sites.
+    pub cell: SummaryCell,
+}
+
+/// Context-insensitive parameter/return constant summary for one
+/// function (roadmap 2D/D4). Named `InterproceduralSummary` to stay
+/// distinct from [`crate::summaries::FunctionSummary`], the
+/// syntax-directed per-function digest.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InterproceduralSummary {
+    /// Function label: the frontend-recorded entity qualifier
+    /// (`Type::method`) or bare name.
+    pub function: String,
+    /// Per-parameter cells aligned with `FunctionGraph::params`.
+    pub params: Vec<SummaryParam>,
+    /// Joined return-value cell across all recorded exits.
+    pub returns: SummaryCell,
+    /// Resolved call sites observed in the analyzed scope.
+    pub call_sites: usize,
+}
+
+/// Result of [`interprocedural_summaries`]: per-function summaries
+/// plus scope-level resolution statistics.
+#[derive(Debug, Clone, Default)]
+pub struct InterproceduralSummarySet {
+    /// One summary per eligible function graph, in input order.
+    pub summaries: Vec<InterproceduralSummary>,
+    /// Call records in scope whose callee resolved to no analyzed
+    /// function (external callees, dynamic dispatch, unmodeled
+    /// syntax).
+    pub unresolved_calls: usize,
+    /// Call records whose callee leaf matched more than one analyzed
+    /// function — contributions went to none.
+    pub ambiguous_calls: usize,
+    /// Stated assumptions the summaries rely on.
+    pub assumptions: Vec<String>,
+}
+
+/// Entity-ish label for resolution and reporting: the recorded
+/// `qualifier` (`Type::method`) or the bare `name`.
+fn summary_label(graph: &FunctionGraph) -> String {
+    graph
+        .qualifier
+        .clone()
+        .unwrap_or_else(|| graph.name.clone())
+}
+
+/// Whether a graph carries interprocedural evidence worth summarizing
+/// (parameters, call records, or return records). Frontends that do
+/// not populate these fields contribute nothing.
+fn has_summary_evidence(graph: &FunctionGraph) -> bool {
+    !graph.params.is_empty()
+        || graph.blocks.iter().any(|b| {
+            b.statements
+                .iter()
+                .any(|s| !s.calls.is_empty() || !s.returns.is_empty())
+        })
+}
+
+/// Leaf name of a callee text for fallback resolution: the segment
+/// after the last `::` or `.` (`a::b::c` → `c`, `recv.f` → `f`).
+fn callee_leaf(callee: &str) -> &str {
+    callee
+        .rsplit("::")
+        .next()
+        .unwrap_or(callee)
+        .rsplit('.')
+        .next()
+        .unwrap_or(callee)
+}
+
+/// Evaluate a call argument expression as a constant contribution.
+/// Only syntactically constant expressions contribute `Const`;
+/// variable references and unsummarizable arguments contribute
+/// `Overdefined` (the parameter is not provably constant).
+fn arg_contribution(expr: Option<&Expr>) -> SummaryCell {
+    match expr {
+        Some(e) => match e.eval(&HashMap::new()) {
+            Some(c) => SummaryCell::Const(c),
+            None => SummaryCell::Overdefined,
+        },
+        None => SummaryCell::Overdefined,
+    }
+}
+
+/// Join one contribution into an accumulating parameter cell state.
+#[derive(Clone, Default)]
+struct ParamJoin {
+    saw_any: bool,
+    agreed: Option<ConstValue>,
+    poisoned: bool,
+}
+
+impl ParamJoin {
+    fn add(&mut self, cell: &SummaryCell) {
+        self.saw_any = true;
+        match cell {
+            SummaryCell::Const(c) => match &self.agreed {
+                None => self.agreed = Some(c.clone()),
+                Some(a) if *a == *c => {}
+                Some(_) => self.poisoned = true,
+            },
+            _ => self.poisoned = true,
+        }
+    }
+
+    fn finish(&self) -> SummaryCell {
+        if !self.saw_any {
+            SummaryCell::Unknown
+        } else if self.poisoned {
+            SummaryCell::Overdefined
+        } else {
+            self.agreed
+                .clone()
+                .map(SummaryCell::Const)
+                .unwrap_or(SummaryCell::Unknown)
+        }
+    }
+}
+
+/// Evaluate every recorded return against the seeded constant
+/// environment and join the exits into one cell.
+fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> SummaryCell {
+    let ConstEnvs { ins, reachable, .. } = const_envs_seeded(func, Some(seed));
+    let mut saw_any = false;
+    let mut saw_unit = false;
+    let mut agreed: Option<ConstValue> = None;
+    let mut poisoned = false;
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut env = ins[block.id].clone();
+        for stmt in &block.statements {
+            for rv in &stmt.returns {
+                saw_any = true;
+                match &rv.expr {
+                    None => saw_unit = true,
+                    Some(e) => match e.eval(&env) {
+                        Some(c) => match &agreed {
+                            None => agreed = Some(c),
+                            Some(a) if *a == c => {}
+                            Some(_) => poisoned = true,
+                        },
+                        None => poisoned = true,
+                    },
+                }
+            }
+            for def in &stmt.defs {
+                env.insert(def.variable.clone(), const_transfer(def, &env));
+            }
+        }
+    }
+    if !saw_any {
+        SummaryCell::Unknown
+    } else if poisoned || (saw_unit && agreed.is_some()) {
+        SummaryCell::Overdefined
+    } else if let Some(c) = agreed {
+        SummaryCell::Const(c)
+    } else {
+        // Every recorded exit produced no value.
+        SummaryCell::Unit
+    }
+}
+
+/// Compute context-insensitive parameter/return constant summaries
+/// over a set of function graphs (roadmap 2D/D4 first slice).
+///
+/// Scope: the graphs passed in — `strata dataflow` supplies one file's
+/// graphs, so resolution and call-site evidence are file-local;
+/// cross-file calls count as unresolved. Summaries are
+/// context-insensitive and variant-agnostic: call sites under
+/// different per-function `#[cfg]` variants contribute together.
+///
+/// Parameter cells require *every* resolved call site's corresponding
+/// argument to evaluate to the same constant — variable arguments,
+/// unsummarizable arguments, and missing arguments all poison the
+/// cell to `Overdefined`. Return cells evaluate recorded return
+/// operands under an environment seeded with the parameter cells, so
+/// `fn f(x) { x + 1 }` summarizes its return only when `x` is a
+/// proven constant.
+pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSummarySet {
+    // Eligible graphs and resolution indexes. `full` maps entity-ish
+    // labels (`Type::method`) to graph indices; `leaf` maps bare
+    // function names for path/receiver-call fallback.
+    let eligible: Vec<usize> = graphs
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<'))
+        .map(|(i, _)| i)
+        .collect();
+    let mut full: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut leaf: HashMap<String, Vec<usize>> = HashMap::new();
+    for &i in &eligible {
+        let g = &graphs[i];
+        full.entry(summary_label(g)).or_default().push(i);
+        leaf.entry(g.name.clone()).or_default().push(i);
+    }
+
+    // param contributions[target graph] -> per-param join state
+    let mut joins: HashMap<usize, Vec<ParamJoin>> = HashMap::new();
+    let mut call_sites: HashMap<usize, usize> = HashMap::new();
+    let mut unresolved_calls = 0usize;
+    let mut ambiguous_calls = 0usize;
+
+    // Exact entity-label match first (`Type::method()`, qualified
+    // paths), then the unique-leaf fallback (`recv.f()`, `f()`).
+    // Multiple candidates at either level are ambiguous — the call
+    // contributes to no function rather than guessing.
+    let resolve = |callee: &str| -> Result<usize, &'static str> {
+        let c = callee.trim();
+        if let Some(v) = full.get(c) {
+            return if v.len() == 1 {
+                Ok(v[0])
+            } else {
+                Err("ambiguous")
+            };
+        }
+        match leaf.get(callee_leaf(c)) {
+            Some(v) if v.len() == 1 => Ok(v[0]),
+            Some(_) => Err("ambiguous"),
+            None => Err("unresolved"),
+        }
+    };
+
+    for &gi in &eligible {
+        for block in &graphs[gi].blocks {
+            for stmt in &block.statements {
+                for rec in &stmt.calls {
+                    let target = match resolve(&rec.callee) {
+                        Ok(t) => t,
+                        Err("ambiguous") => {
+                            ambiguous_calls += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            unresolved_calls += 1;
+                            continue;
+                        }
+                    };
+                    *call_sites.entry(target).or_insert(0) += 1;
+                    let g = &graphs[target];
+                    // Effective argument list: a receiver call on a
+                    // `self`-first method maps the receiver onto the
+                    // first parameter; every other form aligns
+                    // positionally.
+                    let mut effective: Vec<Option<&Expr>> = Vec::with_capacity(g.params.len());
+                    if rec.method && g.params.first().map(String::as_str) == Some("self") {
+                        effective.push(rec.receiver.as_ref());
+                    }
+                    effective.extend(rec.args.iter().map(|a| a.as_ref()));
+                    let entry = joins
+                        .entry(target)
+                        .or_insert_with(|| vec![ParamJoin::default(); g.params.len()]);
+                    for (i, join) in entry.iter_mut().enumerate() {
+                        join.add(&arg_contribution(effective.get(i).copied().flatten()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut summaries = Vec::with_capacity(eligible.len());
+    for &i in &eligible {
+        let g = &graphs[i];
+        // Seed the constant environment with proven-constant
+        // parameters only; unknown/overdefined parameters stay absent
+        // (top), which the `x = x` parameter definitions fold to
+        // `Overdefined`.
+        let mut seed: HashMap<String, ConstLat> = HashMap::new();
+        let joins_for = joins.get(&i);
+        let mut params = Vec::with_capacity(g.params.len());
+        for (pi, name) in g.params.iter().enumerate() {
+            let cell = joins_for
+                .and_then(|j| j.get(pi))
+                .map(ParamJoin::finish)
+                .unwrap_or(SummaryCell::Unknown);
+            if let SummaryCell::Const(c) = &cell {
+                seed.insert(name.clone(), ConstLat::Const(c.clone()));
+            }
+            params.push(SummaryParam {
+                name: name.clone(),
+                cell,
+            });
+        }
+        summaries.push(InterproceduralSummary {
+            function: summary_label(g),
+            params,
+            returns: return_summary(g, &seed),
+            call_sites: call_sites.get(&i).copied().unwrap_or(0),
+        });
+    }
+
+    InterproceduralSummarySet {
+        summaries,
+        unresolved_calls,
+        ambiguous_calls,
+        assumptions: vec![
+            "context-insensitive: call-site evidence is joined across the analyzed scope".to_string(),
+            "scope is the provided function set (one file for `strata dataflow`); calls to functions outside it count as unresolved".to_string(),
+            "parameter cells require every resolved argument to evaluate to the same constant; variable or unsummarizable arguments poison the cell".to_string(),
+            "return cells evaluate recorded return operands under parameter-constant seeds only; local constants propagate, calls and unmodeled expressions do not".to_string(),
+            "per-function cfg variants are merged; summaries are variant-agnostic within the analyzed scope".to_string(),
+        ],
+    }
 }
 
 #[cfg(test)]
@@ -5473,5 +5833,255 @@ mod tests {
         let tainted = taint_analysis(&func);
         assert_eq!(tainted.len(), 1);
         assert!(tainted[0].call_context.is_empty());
+    }
+
+    // ---- interprocedural constant summaries (2D/D4) ----
+
+    fn call_stmt(callee: &str, args: Vec<Option<Expr>>) -> Statement {
+        Statement {
+            calls: vec![CallRecord {
+                callee: callee.to_string(),
+                method: false,
+                receiver: None,
+                args,
+                pos: pos(0),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn return_stmt(expr: Option<Expr>) -> Statement {
+        Statement {
+            returns: vec![ReturnValue { expr, pos: pos(0) }],
+            ..Default::default()
+        }
+    }
+
+    /// `fn callee(x) { x }` — one param, identity return.
+    fn identity_callee() -> FunctionGraph {
+        FunctionGraph {
+            name: "callee".to_string(),
+            entry: 0,
+            params: vec!["x".to_string()],
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(
+                        vec![],
+                        vec![def_val(1, "x", 0, Some(DefValue::Var("x".to_string())))],
+                    ),
+                    return_stmt(Some(Expr::Var("x".to_string()))),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn summaries_const_arg_flows_to_param_and_return() {
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![call_stmt(
+                    "callee",
+                    vec![Some(Expr::Const(ConstValue::Int(3)))],
+                )],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[identity_callee(), caller]);
+        assert_eq!(set.summaries.len(), 2);
+        let callee = &set.summaries[0];
+        assert_eq!(callee.function, "callee");
+        assert_eq!(
+            callee.params[0].cell,
+            SummaryCell::Const(ConstValue::Int(3))
+        );
+        assert_eq!(callee.returns, SummaryCell::Const(ConstValue::Int(3)));
+        assert_eq!(callee.call_sites, 1);
+        assert_eq!(set.unresolved_calls, 0);
+        assert_eq!(set.ambiguous_calls, 0);
+    }
+
+    #[test]
+    fn summaries_variable_arg_poisons_param_and_return() {
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![call_stmt("callee", vec![Some(Expr::Var("y".to_string()))])],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[identity_callee(), caller]);
+        let callee = &set.summaries[0];
+        assert_eq!(callee.params[0].cell, SummaryCell::Overdefined);
+        assert_eq!(callee.returns, SummaryCell::Overdefined);
+    }
+
+    #[test]
+    fn summaries_conflicting_consts_and_unresolved_and_ambiguous() {
+        let mk_caller = |callee: &str, v: i64| FunctionGraph {
+            name: format!("caller{v}"),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![call_stmt(
+                    callee,
+                    vec![Some(Expr::Const(ConstValue::Int(v)))],
+                )],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        // Two same-named functions make `dup()` ambiguous.
+        let dup_a = FunctionGraph {
+            name: "dup".to_string(),
+            params: vec!["x".to_string()],
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![return_stmt(Some(Expr::Var("x".to_string())))],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let dup_b = dup_a.clone();
+        let set = interprocedural_summaries(&[
+            identity_callee(),
+            mk_caller("callee", 1),
+            mk_caller("callee", 2),
+            mk_caller("external", 0),
+            mk_caller("dup", 0),
+            dup_a,
+            dup_b,
+        ]);
+        let callee = set
+            .summaries
+            .iter()
+            .find(|s| s.function == "callee")
+            .unwrap();
+        // Conflicting constants 1 and 2 -> Overdefined.
+        assert_eq!(callee.params[0].cell, SummaryCell::Overdefined);
+        assert_eq!(callee.returns, SummaryCell::Overdefined);
+        assert_eq!(set.unresolved_calls, 1);
+        assert_eq!(set.ambiguous_calls, 1);
+        // Ambiguous call contributed to neither `dup`.
+        for s in set.summaries.iter().filter(|s| s.function == "dup") {
+            assert_eq!(s.params[0].cell, SummaryCell::Unknown);
+            assert_eq!(s.call_sites, 0);
+        }
+    }
+
+    #[test]
+    fn summaries_unit_and_mixed_returns() {
+        let void_fn = FunctionGraph {
+            name: "void_fn".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![return_stmt(None)],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        // Call evidence but no return records -> returns Unknown
+        // (frontend recorded nothing; cannot distinguish from
+        // unanalyzed).
+        let silent = FunctionGraph {
+            name: "silent".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![call_stmt("external", vec![])],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        // Value return plus a unit exit -> Overdefined.
+        let mixed = FunctionGraph {
+            name: "mixed".to_string(),
+            entry: 0,
+            params: vec!["x".to_string()],
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    return_stmt(Some(Expr::Const(ConstValue::Int(7)))),
+                    return_stmt(None),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[void_fn, silent, mixed]);
+        let by_name = |n: &str| set.summaries.iter().find(|s| s.function == n).unwrap();
+        assert_eq!(by_name("void_fn").returns, SummaryCell::Unit);
+        assert_eq!(by_name("silent").returns, SummaryCell::Unknown);
+        assert_eq!(by_name("mixed").returns, SummaryCell::Overdefined);
+    }
+
+    #[test]
+    fn summaries_method_receiver_maps_to_self_param() {
+        // `impl T { fn m(self, a) { a } }` called as `r.m(5)`.
+        let method = FunctionGraph {
+            name: "m".to_string(),
+            qualifier: Some("T::m".to_string()),
+            entry: 0,
+            params: vec!["self".to_string(), "a".to_string()],
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![return_stmt(Some(Expr::Var("a".to_string())))],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![Statement {
+                    calls: vec![CallRecord {
+                        callee: "r.m".to_string(),
+                        method: true,
+                        receiver: Some(Expr::Const(ConstValue::Int(1))),
+                        args: vec![Some(Expr::Const(ConstValue::Int(2)))],
+                        pos: pos(0),
+                    }],
+                    ..Default::default()
+                }],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[method, caller]);
+        let m = set.summaries.iter().find(|s| s.function == "T::m").unwrap();
+        assert_eq!(m.params[0].cell, SummaryCell::Const(ConstValue::Int(1)));
+        assert_eq!(m.params[1].cell, SummaryCell::Const(ConstValue::Int(2)));
+        assert_eq!(m.returns, SummaryCell::Const(ConstValue::Int(2)));
+        assert_eq!(m.call_sites, 1);
+    }
+
+    #[test]
+    fn summaries_skips_graphs_without_evidence() {
+        // A graph with no params/calls/returns (e.g. non-Rust
+        // lowering) produces no summary.
+        let bare = FunctionGraph {
+            name: "bare".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![stmt(vec![], vec![])],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[bare]);
+        assert!(set.summaries.is_empty());
     }
 }
