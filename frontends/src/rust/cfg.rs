@@ -353,6 +353,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         entry,
         blocks: b.blocks,
         params,
+        deferred: true,
         branches: b.branches,
         ..Default::default()
     }
@@ -384,6 +385,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        deferred: true,
         branches: b.branches,
         ..Default::default()
     }

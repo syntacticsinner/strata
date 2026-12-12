@@ -332,55 +332,72 @@ pub(crate) fn declared_name<'a>(node: &Node, source: &'a str) -> Option<&'a str>
         .filter(|s| !s.is_empty())
 }
 
-/// Infer a callable name for a function-like node: the declared name,
-/// else the binding name when the node is the value of a variable
+/// The binding name a function-like node is assigned to: the declared
+/// name, else the binding name when the node is the value of a variable
 /// declarator or assignment (`const f = () => {}`, `f = function(){}`),
-/// else `<anonymous@LINE:COL>`.
-pub(crate) fn function_name(node: &Node, source: &str) -> String {
+/// an object-literal `pair` value, or a class field initializer.
+/// `None` when the function-like is anonymous — the cases
+/// [`function_name`] labels `<anonymous@LINE:COL>`/`<default>`.
+/// Callers that need to know whether a graph names a real callable
+/// (CFG `deferred` marking, AUDIT-DF-005) use this directly rather
+/// than inspecting the synthesized display name.
+pub(crate) fn binding_name(node: &Node, source: &str) -> Option<String> {
     if let Some(name) = declared_name(node, source) {
-        return name.to_string();
+        return Some(name.to_string());
     }
     // `const f = () => {}` / `let f = function(){}`: parent chain
     // declarator -> lexical_declaration/variable_declaration.
-    if let Some(parent) = node.parent() {
-        if parent.kind() == "variable_declarator" {
-            if let Some(name) = parent.child_by_field_name("name") {
-                if name.kind() == "identifier" {
-                    return node_trimmed(&name, source).to_string();
-                }
+    let parent = node.parent()?;
+    if parent.kind() == "variable_declarator" {
+        if let Some(name) = parent.child_by_field_name("name") {
+            if name.kind() == "identifier" {
+                return Some(node_trimmed(&name, source).to_string());
             }
         }
-        if parent.kind() == "assignment_expression" {
-            if let Some(left) = parent.child_by_field_name("left") {
-                if left.kind() == "identifier" {
-                    return node_trimmed(&left, source).to_string();
-                }
+    }
+    if parent.kind() == "assignment_expression" {
+        if let Some(left) = parent.child_by_field_name("left") {
+            if left.kind() == "identifier" {
+                return Some(node_trimmed(&left, source).to_string());
             }
         }
-        // `export default function(){}` — anonymous default export.
-        if parent.kind() == "export_statement" {
-            return "<default>".to_string();
+    }
+    // Object-literal method value: `{ n: () => {} }` binds `n`.
+    if parent.kind() == "pair" {
+        if let Some(key) = parent.child_by_field_name("key") {
+            return Some(node_trimmed(&key, source).to_string());
         }
-        // Object-literal method value: `{ n: () => {} }` binds `n`.
-        if parent.kind() == "pair" {
-            if let Some(key) = parent.child_by_field_name("key") {
-                return node_trimmed(&key, source).to_string();
-            }
+    }
+    // Class field initializer: `class K { f = () => {} }` binds
+    // `f` (`field_definition` in JS, `public_field_definition` in
+    // TypeScript).
+    if matches!(
+        parent.kind(),
+        "field_definition" | "public_field_definition"
+    ) {
+        if let Some(name) = parent
+            .child_by_field_name("name")
+            .or_else(|| parent.child_by_field_name("property"))
+        {
+            return Some(node_trimmed(&name, source).to_string());
         }
-        // Class field initializer: `class K { f = () => {} }` binds
-        // `f` (`field_definition` in JS, `public_field_definition` in
-        // TypeScript).
-        if matches!(
-            parent.kind(),
-            "field_definition" | "public_field_definition"
-        ) {
-            if let Some(name) = parent
-                .child_by_field_name("name")
-                .or_else(|| parent.child_by_field_name("property"))
-            {
-                return node_trimmed(&name, source).to_string();
-            }
-        }
+    }
+    None
+}
+
+/// Infer a callable name for a function-like node: the [`binding_name`]
+/// when the node is bound to a name, else `<default>` for anonymous
+/// `export default` function-likes, else `<anonymous@LINE:COL>`.
+pub(crate) fn function_name(node: &Node, source: &str) -> String {
+    if let Some(name) = binding_name(node, source) {
+        return name;
+    }
+    // `export default function(){}` — anonymous default export.
+    if node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement")
+    {
+        return "<default>".to_string();
     }
     let p = node.start_position();
     format!("<anonymous@{}:{}>", p.row + 1, p.column + 1)

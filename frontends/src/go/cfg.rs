@@ -180,6 +180,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         receiver_param: func.kind() == "method_declaration",
         branches: b.branches,
         function_id: None,
+        deferred: func.kind() == "func_literal",
     }
 }
 

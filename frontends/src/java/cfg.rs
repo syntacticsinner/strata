@@ -215,6 +215,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         blocks: b.blocks,
         params,
         qualifier,
+        deferred: func.kind() == "lambda_expression",
         branches: b.branches,
         ..Default::default()
     }

@@ -72,7 +72,7 @@ use strata_core::dataflow::{
 use strata_core::variant::Variant;
 use tree_sitter::Node;
 
-use super::{declared_name, function_name, is_function_like, node_text, JsFile};
+use super::{binding_name, declared_name, function_name, is_function_like, node_text, JsFile};
 
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
@@ -136,6 +136,10 @@ fn pos_of(node: &Node) -> SourcePos {
 }
 
 fn build_function(source: &str, func: Node) -> FunctionGraph {
+    // Only bound function-likes name a real callable; anonymous ones
+    // (`<anonymous@…>`/`<default>` display names) are deferred contexts
+    // with no call-graph entity (AUDIT-DF-005).
+    let deferred = binding_name(&func, source).is_none();
     let name = function_name(&func, source);
 
     let mut b = CfgBuilder::new(source);
@@ -196,6 +200,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         blocks: b.blocks,
         params,
         qualifier,
+        deferred,
         branches: b.branches,
         ..Default::default()
     }

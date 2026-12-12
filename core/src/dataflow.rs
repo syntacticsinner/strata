@@ -457,6 +457,13 @@ pub struct FunctionGraph {
     /// [`FunctionGraph::assign_function_id`] at lowering time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_id: Option<String>,
+    /// `true` for deferred contexts — closures, lambdas, async
+    /// blocks, function literals — which have no call-graph entity.
+    /// Set structurally by each lowering at graph construction
+    /// (AUDIT-DF-005); [`FunctionGraph::assign_function_id`] leaves
+    /// `function_id` unset for these graphs regardless of `name`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deferred: bool,
     /// Conditional edges with their guard expressions. Empty for
     /// graphs whose frontend does not annotate branches yet;
     /// `#[serde(default)]` keeps pre-guard payloads deserializable.
@@ -467,12 +474,13 @@ pub struct FunctionGraph {
 impl FunctionGraph {
     /// Stamp the canonical entity id (`function:{file}::{entity}`)
     /// onto this graph — the D2 stable-identity slice. Deferred
-    /// contexts (`<closure@…>`/`<lambda@…>`/`<func_literal@…>` names)
-    /// and empty names keep `None`: they have no call-graph entity.
-    /// The entity qualifier is the recorded `qualifier`
-    /// (`Type::method`) when present, else the bare `name`.
+    /// contexts ([`FunctionGraph::deferred`]: closures, lambdas,
+    /// async blocks, function literals) and empty names keep `None`:
+    /// they have no call-graph entity. The entity qualifier is the
+    /// recorded `qualifier` (`Type::method`) when present, else the
+    /// bare `name`.
     pub fn assign_function_id(&mut self, file: &Path) {
-        if self.name.is_empty() || self.name.starts_with('<') {
+        if self.deferred || self.name.is_empty() {
             return;
         }
         let entity = self.qualifier.clone().unwrap_or_else(|| self.name.clone());
@@ -3141,7 +3149,7 @@ where
         .enumerate()
         .filter(|(_, g)| {
             let g = g.borrow();
-            has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<')
+            has_summary_evidence(g) && !g.name.is_empty() && !g.deferred
         })
         .map(|(i, _)| i)
         .collect();
@@ -6366,10 +6374,22 @@ mod tests {
         );
         let mut l = FunctionGraph {
             name: "<lambda@1:1>".to_string(),
+            deferred: true,
             ..Default::default()
         };
         l.assign_function_id(Path::new("src/lib.rs"));
         assert!(l.function_id.is_none());
+        // The `deferred` flag — not the display name — decides:
+        // a non-deferred graph keeps its id even with a `<…>` name.
+        let mut odd = FunctionGraph {
+            name: "<custom>".to_string(),
+            ..Default::default()
+        };
+        odd.assign_function_id(Path::new("src/lib.rs"));
+        assert_eq!(
+            odd.function_id.as_deref(),
+            Some("function:src/lib.rs::<custom>")
+        );
     }
 
     #[test]

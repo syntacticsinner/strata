@@ -274,6 +274,7 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        deferred: true,
         branches: b.branches,
 
         ..Default::default()

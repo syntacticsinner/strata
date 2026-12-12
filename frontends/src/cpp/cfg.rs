@@ -136,8 +136,12 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         .unwrap_or_default();
     let qualifier = join_container(&scope_prefix(&func, source), &qualified_scope)
         .map(|c| format!("{c}::{name}"));
+    // A nameless declarator has no call-graph entity.
+    let deferred = named.is_none();
     let func_declarator = named.and_then(|(n, _)| function_declarator_for(&n));
-    build_function_inner(source, func, name, func_declarator, false, qualifier)
+    let mut graph = build_function_inner(source, func, name, func_declarator, false, qualifier);
+    graph.deferred = deferred;
+    graph
 }
 
 #[cfg(test)]

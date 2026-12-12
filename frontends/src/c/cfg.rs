@@ -174,7 +174,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     let name = name_node
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_else(|| "<anonymous>".to_string());
-    build_function_inner(
+    let mut graph = build_function_inner(
         source,
         func,
         name,
@@ -183,7 +183,10 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         // C has no qualified entity names; the graph label is the
         // bare declared name.
         None,
-    )
+    );
+    // A nameless declarator has no call-graph entity.
+    graph.deferred = name_node.is_none();
+    graph
 }
 
 /// Build a [`FunctionGraph`] for a C++ `lambda_expression`: parameters
@@ -244,6 +247,7 @@ pub(crate) fn build_lambda_graph(source: &str, lambda: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        deferred: true,
         branches: b.branches,
         ..Default::default()
     }
