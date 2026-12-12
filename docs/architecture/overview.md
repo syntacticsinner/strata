@@ -144,14 +144,15 @@ The following questions remain open and should be resolved during implementation
 - [`frontend-model.md`](frontend-model.md) — Language frontend architecture
 - [`storage-and-query.md`](storage-and-query.md) — Storage and query architecture
 - [`analysis-engines.md`](analysis-engines.md) — Analysis engine portfolio
+- [`detection-capabilities.md`](detection-capabilities.md) — Catalog of detectable defect/error classes
 - [`concepts.md`](concepts.md) — Higher-level concept system
 - [`cross-language.md`](cross-language.md) — Cross-language workflow modeling
 - [`../planning/project-dreaming-synthesis.md`](../planning/project-dreaming-synthesis.md) — Exploratory far-future directions synthesized from dreaming reports
 
 ## Evidence basis
 
-This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store with search/reachability, graph library, eight language frontends with CFG lowering, thirteen data-flow analyses, plugin runtime v1); most of this document remains proposed.
+This architecture document is based on the accompanying technical blueprint. Partial implementation exists (Rust workspace, scanner, build-model parsing, fact store with search/reachability, graph library, eight language frontends with CFG lowering, fifteen data-flow analyses, plugin runtime v1); most of this document remains proposed.
 
 ## Last updated
 
-2026-12-11
+2026-12-12

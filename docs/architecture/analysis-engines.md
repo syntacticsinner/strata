@@ -23,9 +23,9 @@ Different bug classes and software concepts require different reasoning techniqu
 - unused-variables and unreachable-blocks (dead-binding and unreachable-CFG-block detection over the same graphs)
 - branch-pruning (dead-branch detection: `FunctionGraph.branches` `BranchGuard`s re-evaluated under constant/interval evaluation report `dead_branch` facts)
 - interval-analysis (a forward may-analysis over a per-variable {integer interval, top} lattice with widening and per-edge guard strengthening; reports `interval_bound` facts)
-- taint-analysis (documented-subset source-to-sink slice: `value: None` definitions are sources propagated to recorded uses as bounded `tainted_use` facts, with `call_context` sink attribution where Rust `CallRecord`s populate it)
+- taint-analysis (documented-subset source-to-sink slice: `value: None` definitions are sources propagated to recorded uses as bounded `tainted_use` facts, with `call_context` sink attribution populated by all eight CFG lowerings)
 - null-analysis (definitely-null reasoning, roadmap 2D/D6 item 4 first slice: `ConstValue::Null` literals — `None`/`null`/`undefined`/`nil`/`NULL`/`nullptr` — recorded by the frontend `rhs_value` lowerings flow through `DefValue::Var` copies and are killed by every other definition shape; a forward must-analysis reports uses of variables null on every reaching path as `null_use` facts, with `call_context` sink attribution matching taint)
-- interprocedural-summaries (the first interprocedural slice, roadmap 2D/D4: file-scope, context-insensitive parameter/return constant summaries joined across a file's `FunctionGraph` set — `SummaryCell` {unknown, const, overdefined, unit} per parameter from resolved call-site arguments, return cells under parameter-constant seeds; persisted as `function_summary` facts; Rust-only today since it is the sole frontend populating `params`/`CallRecord`/`ReturnValue`)
+- interprocedural-summaries (the first interprocedural slice, roadmap 2D/D4: file-scope, context-insensitive parameter/return constant summaries joined across a file's `FunctionGraph` set — `SummaryCell` {unknown, const, overdefined, unit} per parameter from resolved call-site arguments, return cells under parameter-constant seeds; persisted as `function_summary` facts; all eight CFG lowerings populate `params`/`qualifier`/`CallRecord`/`ReturnValue` as of 2026-12-12 — Go records `receiver_param`, C has no qualifier, entity-less lambdas record params only)
 - `frontends::rust::cfg`, `frontends::python::cfg`, `frontends::go::cfg`, `frontends::c::cfg` (shared with `frontends::cpp::cfg`), `frontends::js::cfg` (shared with `frontends::ts::cfg`), and `frontends::java::cfg` lower documented Rust, Python, Go, C/C++, JavaScript/TypeScript, and Java function-body subsets to CFGs (see `CFG_ASSUMPTIONS`/`PYTHON_CFG_ASSUMPTIONS`/`GO_CFG_ASSUMPTIONS`/`C_CFG_ASSUMPTIONS`/`CPP_CFG_ASSUMPTIONS`/`JS_CFG_ASSUMPTIONS`/`TS_CFG_ASSUMPTIONS`/`JAVA_CFG_ASSUMPTIONS`).
 - Variable identity is by name only.
 - Expression availability covers definition right-hand sides only for `available_expressions` (condition and call-argument expressions are recorded separately as `Statement.expr_uses`); interprocedural analysis beyond the file-local constant-summaries slice remains proposed.
@@ -221,6 +221,7 @@ Test not only whether the expected warning appears, but also whether its evidenc
 ## Related documentation
 
 - [`overview.md`](overview.md) — High-level architecture
+- [`detection-capabilities.md`](detection-capabilities.md) — Catalog of detectable defect/error classes (implemented vs. proposed)
 - [`representations.md`](representations.md) — What analyses operate on
 - [`storage-and-query.md`](storage-and-query.md) — How analysis results are stored
 
