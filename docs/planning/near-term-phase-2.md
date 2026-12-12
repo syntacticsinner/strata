@@ -345,6 +345,14 @@ Before interprocedural analysis:
 - preserve source ranges for results
 - record unsupported constructs as diagnostics
 
+*(Minimal slice landed 2026-12-12: `FunctionGraph::function_id` carries the
+canonical `function:{file}::{entity}` id, stamped by
+`FunctionGraph::assign_function_id` in all eight CFG lowerings and
+propagated through `interprocedural_summaries` as
+`InterproceduralSummary::entity` → `function_summary` fact payloads +
+`--json` output. Scoped variable identity, statement/expression ids,
+result source ranges, and unsupported-construct diagnostics remain.)*
+
 #### D3. Expression-use recording
 
 Available expressions currently sees definition RHS expressions only. Extend CFG lowering to record condition/call/index/field expressions enough to improve available-expression and future analyses without exploding fact volume.

@@ -45,6 +45,13 @@ engines (LT4 ordering: unused/unreachable → taint → bounded interprocedural
 
 ### 2. CFG identity prerequisite (D2, minimal slice)
 
+*(Landed 2026-12-12: `FunctionGraph::function_id` carries the canonical
+`EntityKey` id — `function:{file}::{qualified}` — stamped by
+`FunctionGraph::assign_function_id` in all eight CFG lowerings;
+`interprocedural_summaries` propagates it as `InterproceduralSummary::entity`
+into `function_summary` fact payloads and `--json` output. Scoped variable
+identity, statement/expression ids, and result source ranges remain open.)*
+
 Before interprocedural summaries: `FunctionGraph` gains a stable
 `function_id` field carrying the canonical `EntityKey` id
 (`function:file::qualified`) in addition to the display name. `VariableId`
@@ -188,4 +195,4 @@ exists yet; this record proposes the contract and first analysis choice.
 
 ## Last updated
 
-2026-12-09
+2026-12-12
