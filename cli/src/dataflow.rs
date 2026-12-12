@@ -18,6 +18,7 @@ use strata_core::dataflow::{
     taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
+use strata_core::explain::{positional_ref, MAX_DERIVED_FROM};
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
 use strata_core::result::{ResultEnvelope, ResultStatus, SnapshotInfo};
 use strata_core::variant::Variant;
@@ -77,6 +78,41 @@ pub struct DataflowOptions {
     pub entity_base: Option<PathBuf>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
+}
+
+/// Clone `base` provenance with `derived_from` premise links (and a
+/// truncation assumption when the premise list hit the cap).
+fn provenance_with_links(base: &Provenance, links: Vec<String>, truncated: bool) -> Provenance {
+    let mut p = base.clone();
+    p.derived_from = links;
+    if truncated {
+        p.assumptions.push(format!(
+            "derived_from premise links truncated at {MAX_DERIVED_FROM}"
+        ));
+    }
+    p
+}
+
+/// `derived_from` links for a use-def chain fact: one
+/// `reaching_definition` ref per recorded use, capped at
+/// [`MAX_DERIVED_FROM`]. Returns `(links, truncated)`.
+fn chain_premise_links(c: &strata_core::dataflow::UseDefChain) -> (Vec<String>, bool) {
+    let truncated = c.uses.len() > MAX_DERIVED_FROM;
+    let links = c
+        .uses
+        .iter()
+        .take(MAX_DERIVED_FROM)
+        .map(|u| {
+            positional_ref(
+                "reaching_definition",
+                &c.function,
+                &u.variable,
+                u.pos.row,
+                u.pos.col,
+            )
+        })
+        .collect();
+    (links, truncated)
 }
 
 /// Run one data-flow analysis over `path`, writing human-readable
@@ -506,6 +542,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     }
                 }
                 if let Some(s) = &store {
+                    // `use_def_chains` inverts `reaching_definitions`
+                    // results — link each chain fact to the premise
+                    // use-position facts it was derived from (X27
+                    // remainder; links resolve when the
+                    // reaching-definitions family is also stored).
+                    let (links, truncated) = chain_premise_links(c);
                     let fact = Fact::UseDefChain {
                         analysis: analysis.clone(),
                         function: c.function.clone(),
@@ -521,7 +563,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                                 col: u.pos.col,
                             })
                             .collect(),
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(&provenance, links, truncated),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
@@ -1331,6 +1373,10 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     );
                 }
                 if let Some(s) = &store {
+                    // `uninitialized_uses` consumes
+                    // `reaching_definitions` results — link each
+                    // finding to the premise use-position fact (X27
+                    // remainder).
                     let fact = Fact::UninitializedUse {
                         analysis: analysis.clone(),
                         function: f.function.clone(),
@@ -1338,7 +1384,17 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                         use_row: f.use_pos.row,
                         use_col: f.use_pos.col,
                         definite: f.definite,
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![positional_ref(
+                                "reaching_definition",
+                                &f.function,
+                                &f.variable,
+                                f.use_pos.row,
+                                f.use_pos.col,
+                            )],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {

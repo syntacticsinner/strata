@@ -6,7 +6,8 @@
 //!   [--subject S] [--json]` renders the provenance/evidence envelope
 //!   of matching finding facts — the derivation endpoint: producer,
 //!   source, certainty, configuration, assumptions, variant, and any
-//!   recorded `derived_from` links.
+//!   recorded `derived_from` links, each resolved against the stored
+//!   facts via `core::explain::resolve_links` (X27 remainder).
 //! - `strata explain-debt <facts.db> [--json]` reports per-fact-family
 //!   provenance-field population (`core::explain::provenance_debt`) so
 //!   families that cannot be explained/audited are visible.
@@ -114,6 +115,28 @@ pub fn run(db_path: &str, opts: &ExplainOptions, out: &mut dyn Write) -> ExitCod
         Ok(e) => e,
         Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
     };
+    // Resolve every recorded `derived_from` link against the store so
+    // explain shows whether premises are present (X27 remainder).
+    let all_links: Vec<String> = explained
+        .iter()
+        .flat_map(|e| e.provenance.derived_from.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let resolutions = match strata_core::explain::resolve_links(&store, &all_links) {
+        Ok(r) => r
+            .into_iter()
+            .map(|r| (r.link.clone(), r))
+            .collect::<std::collections::HashMap<_, _>>(),
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error resolving derived_from links: {e}"),
+            );
+        }
+    };
     let request = serde_json::json!({
         "db": db_path,
         "types": opts.types,
@@ -124,10 +147,24 @@ pub fn run(db_path: &str, opts: &ExplainOptions, out: &mut dyn Write) -> ExitCod
         let findings: Vec<serde_json::Value> = explained
             .iter()
             .map(|e| {
+                let link_resolution: Vec<serde_json::Value> = e
+                    .provenance
+                    .derived_from
+                    .iter()
+                    .map(|l| {
+                        let r = resolutions.get(l);
+                        serde_json::json!({
+                            "link": l,
+                            "fact_type": r.and_then(|r| r.fact_type.clone()),
+                            "matches": r.map(|r| r.matches).unwrap_or(0),
+                        })
+                    })
+                    .collect();
                 serde_json::json!({
                     "key": e.key,
                     "variant": e.variant,
                     "provenance": e.provenance,
+                    "link_resolution": link_resolution,
                 })
             })
             .collect();
@@ -172,7 +209,17 @@ pub fn run(db_path: &str, opts: &ExplainOptions, out: &mut dyn Write) -> ExitCod
             if p.derived_from.is_empty() {
                 let _ = writeln!(out, "  derived_from: none recorded");
             } else {
-                let _ = writeln!(out, "  derived_from: {}", p.derived_from.join(", "));
+                let _ = writeln!(out, "  derived_from:");
+                for link in &p.derived_from {
+                    match resolutions.get(link) {
+                        Some(r) if r.matches > 0 => {
+                            let _ = writeln!(out, "    - {link} -> {} stored fact(s)", r.matches);
+                        }
+                        _ => {
+                            let _ = writeln!(out, "    - {link} -> unresolved");
+                        }
+                    }
+                }
             }
         }
     }
@@ -315,6 +362,57 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("dead_store g y"), "{text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explain_resolves_derived_from_links() {
+        let (dir, store) = temp_store("links");
+        // A reaching_definition premise fact plus a finding derived
+        // from it via a canonical `fact:` ref.
+        store
+            .insert(&Fact::ReachingDefinition {
+                analysis: "reaching-definitions".into(),
+                function: "f".into(),
+                variable: "x".into(),
+                use_row: 3,
+                use_col: 4,
+                reaching: vec![],
+                provenance: Provenance::default(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::DeadStore {
+                analysis: "dead-stores".into(),
+                function: "f".into(),
+                variable: "x".into(),
+                row: 1,
+                col: 1,
+                provenance: Provenance {
+                    derived_from: vec![
+                        "fact:reaching_definition:f|x|3|4".into(),
+                        "fact:reaching_definition:f|x|9|9".into(),
+                    ],
+                    ..Provenance::default()
+                },
+            })
+            .unwrap();
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(&db_s, &ExplainOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("fact:reaching_definition:f|x|3|4 -> 1 stored fact(s)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fact:reaching_definition:f|x|9|9 -> unresolved"),
+            "{text}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

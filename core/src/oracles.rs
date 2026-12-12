@@ -27,16 +27,51 @@
 //! `file`/`semantic_entity`/`diagnostic` facts exist on disk —
 //! catching moved trees and stale stores. Build-target source/output
 //! path checks remain deferred.
+//!
+//! Every [`OracleFinding`] carries `derived_from` links — canonical
+//! [`crate::explain::fact_ref`] references to the stored facts the
+//! check inspected as evidence (bounded by
+//! [`crate::explain::MAX_DERIVED_FROM`]) — so `strata oracles --store`
+//! diagnostics are derivable back to their premises (capability X27
+//! remainder; see `docs/decisions/finding-derivation-links.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::entity::EntityKey;
+use crate::explain::{fact_ref, MAX_DERIVED_FROM};
 use crate::fact_store::{Fact, FactStore};
 
 /// Producer tag stamped on oracle diagnostics and their facts.
 pub const ORACLE_PRODUCER: &str = "strata-oracles";
+
+/// One oracle result: the diagnostic plus the canonical `fact:` refs
+/// of the stored facts it was derived from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OracleFinding {
+    /// The consistency diagnostic.
+    pub diagnostic: Diagnostic,
+    /// `fact:{type}:{key}` refs of the premise facts inspected by the
+    /// check, sorted and deduplicated, capped at
+    /// [`MAX_DERIVED_FROM`].
+    pub derived_from: Vec<String>,
+    /// Whether the premise list was truncated at [`MAX_DERIVED_FROM`].
+    pub links_truncated: bool,
+}
+
+/// Build an [`OracleFinding`] from a diagnostic and its premise refs.
+fn finding(diagnostic: Diagnostic, mut refs: Vec<String>) -> OracleFinding {
+    refs.sort();
+    refs.dedup();
+    let truncated = refs.len() > MAX_DERIVED_FROM;
+    refs.truncate(MAX_DERIVED_FROM);
+    OracleFinding {
+        diagnostic,
+        derived_from: refs,
+        links_truncated: truncated,
+    }
+}
 
 fn symbol_file(fact: &Fact) -> Option<&str> {
     match fact {
@@ -89,34 +124,37 @@ fn anchored_files(store: &FactStore) -> Result<BTreeSet<String>, String> {
 fn entity_file_anchor(
     store: &FactStore,
     anchored: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
+    findings: &mut Vec<OracleFinding>,
 ) -> Result<(), String> {
-    // file -> set of fact families referencing it
-    let mut hits: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+    // file -> (fact families, premise refs) referencing it
+    let mut hits: BTreeMap<String, (BTreeSet<&'static str>, Vec<String>)> = BTreeMap::new();
     for &(family, extract) in ENTITY_FACT_FAMILIES {
         for fact in store.query_by_type(family).map_err(|e| e.to_string())? {
             if let Some(file_path) = extract(&fact) {
                 if !anchored.contains(file_path) {
-                    hits.entry(file_path.to_string())
-                        .or_default()
-                        .insert(family);
+                    let entry = hits.entry(file_path.to_string()).or_default();
+                    entry.0.insert(family);
+                    entry.1.push(fact_ref(&fact, family));
                 }
             }
         }
     }
-    for (file, families) in hits {
+    for (file, (families, refs)) in hits {
         let list = families.into_iter().collect::<Vec<_>>().join("/");
-        diagnostics.push(Diagnostic::new(
-            DiagnosticKind::AnalysisFinding,
-            Severity::Warning,
-            format!(
-                "{list} facts reference this file but no semantic_entity anchor exists \
-                 (partial run or stale store)"
+        findings.push(finding(
+            Diagnostic::new(
+                DiagnosticKind::AnalysisFinding,
+                Severity::Warning,
+                format!(
+                    "{list} facts reference this file but no semantic_entity anchor exists \
+                     (partial run or stale store)"
+                ),
+                file,
+                0,
+                0,
+                ORACLE_PRODUCER,
             ),
-            file,
-            0,
-            0,
-            ORACLE_PRODUCER,
+            refs,
         ));
     }
     Ok(())
@@ -126,37 +164,49 @@ fn entity_file_anchor(
 fn call_edge_file_anchor(
     store: &FactStore,
     anchored: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
+    findings: &mut Vec<OracleFinding>,
 ) -> Result<(), String> {
-    // file -> endpoint count
-    let mut hits: BTreeMap<String, usize> = BTreeMap::new();
+    // file -> premise refs of edges with unanchored endpoints
+    let mut hits: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for fact in store
         .query_by_type("call_edge")
         .map_err(|e| e.to_string())?
     {
-        let Fact::CallEdge { caller, callee, .. } = fact else {
+        let Fact::CallEdge { caller, callee, .. } = &fact else {
             continue;
         };
-        for id in [Some(caller), callee].into_iter().flatten() {
-            if let Some(key) = EntityKey::parse(&id) {
+        let mut touched = BTreeSet::new();
+        for id in [Some(caller.as_str()), callee.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(key) = EntityKey::parse(id) {
                 if !anchored.contains(&key.file) {
-                    *hits.entry(key.file).or_default() += 1;
+                    touched.insert(key.file);
                 }
             }
         }
+        let link = fact_ref(&fact, "call_edge");
+        for file in touched {
+            hits.entry(file).or_default().push(link.clone());
+        }
     }
-    for (file, count) in hits {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticKind::AnalysisFinding,
-            Severity::Warning,
-            format!(
-                "{count} call_edge endpoint(s) reference this file but no \
-                 semantic_entity anchor exists (partial run or stale store)"
+    for (file, refs) in hits {
+        let count = refs.len();
+        findings.push(finding(
+            Diagnostic::new(
+                DiagnosticKind::AnalysisFinding,
+                Severity::Warning,
+                format!(
+                    "{count} call_edge fact(s) have endpoint(s) in this file but no \
+                     semantic_entity anchor exists (partial run or stale store)"
+                ),
+                file,
+                0,
+                0,
+                ORACLE_PRODUCER,
             ),
-            file,
-            0,
-            0,
-            ORACLE_PRODUCER,
+            refs,
         ));
     }
     Ok(())
@@ -232,46 +282,51 @@ fn known_endpoint(endpoint: &str, ids: &BuildIds) -> bool {
 fn build_edge_endpoint(
     store: &FactStore,
     ids: &BuildIds,
-    diagnostics: &mut Vec<Diagnostic>,
+    findings: &mut Vec<OracleFinding>,
 ) -> Result<(), String> {
-    // endpoint id -> (edge kind, project)
-    let mut missing: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // endpoint id -> (edge kind, project, premise refs)
+    let mut missing: BTreeMap<String, (String, String, Vec<String>)> = BTreeMap::new();
     for fact in store
         .query_by_type("build_edge")
         .map_err(|e| e.to_string())?
     {
-        let Fact::BuildEdge { project, edge, .. } = fact else {
+        let Fact::BuildEdge { project, edge, .. } = &fact else {
             continue;
         };
         let kind = serde_json::to_value(edge.kind)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "unknown".to_string());
+        let link = fact_ref(&fact, "build_edge");
         for endpoint in [&edge.from, &edge.to] {
             if !known_endpoint(endpoint, ids) {
-                missing
+                let entry = missing
                     .entry(endpoint.clone())
-                    .or_insert_with(|| (kind.clone(), project.clone()));
+                    .or_insert_with(|| (kind.clone(), project.clone(), Vec::new()));
+                entry.2.push(link.clone());
             }
         }
     }
-    for (endpoint, (kind, project)) in missing {
+    for (endpoint, (kind, project, refs)) in missing {
         let file = ids
             .manifests
             .get(&project)
             .cloned()
             .unwrap_or_else(|| project.clone());
-        diagnostics.push(Diagnostic::new(
-            DiagnosticKind::AnalysisFinding,
-            Severity::Warning,
-            format!(
-                "build_edge ({kind}) references unknown canonical endpoint \
-                 `{endpoint}` — no matching build fact in the store"
+        findings.push(finding(
+            Diagnostic::new(
+                DiagnosticKind::AnalysisFinding,
+                Severity::Warning,
+                format!(
+                    "build_edge ({kind}) references unknown canonical endpoint \
+                     `{endpoint}` — no matching build fact in the store"
+                ),
+                file,
+                0,
+                0,
+                ORACLE_PRODUCER,
             ),
-            file,
-            0,
-            0,
-            ORACLE_PRODUCER,
+            refs,
         ));
     }
     Ok(())
@@ -284,21 +339,28 @@ fn build_edge_endpoint(
 fn file_exists(
     store: &FactStore,
     root: &Path,
-    diagnostics: &mut Vec<Diagnostic>,
+    findings: &mut Vec<OracleFinding>,
 ) -> Result<(), String> {
-    let mut paths = BTreeSet::new();
+    // path -> premise refs of facts referencing it
+    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for fact in store.query_by_type("file").map_err(|e| e.to_string())? {
-        if let Fact::File { path, .. } = fact {
-            paths.insert(path);
+        if let Fact::File { path, .. } = &fact {
+            paths
+                .entry(path.clone())
+                .or_default()
+                .push(fact_ref(&fact, "file"));
         }
     }
     for fact in store
         .query_by_type("semantic_entity")
         .map_err(|e| e.to_string())?
     {
-        if let Fact::SemanticEntity { entity_id, .. } = fact {
-            if let Some(key) = EntityKey::parse(&entity_id) {
-                paths.insert(key.file);
+        if let Fact::SemanticEntity { entity_id, .. } = &fact {
+            if let Some(key) = EntityKey::parse(entity_id) {
+                paths
+                    .entry(key.file)
+                    .or_default()
+                    .push(fact_ref(&fact, "semantic_entity"));
             }
         }
     }
@@ -306,11 +368,14 @@ fn file_exists(
         .query_by_type("diagnostic")
         .map_err(|e| e.to_string())?
     {
-        if let Fact::Diagnostic { diagnostic, .. } = fact {
-            paths.insert(diagnostic.file.clone());
+        if let Fact::Diagnostic { diagnostic, .. } = &fact {
+            paths
+                .entry(diagnostic.file.clone())
+                .or_default()
+                .push(fact_ref(&fact, "diagnostic"));
         }
     }
-    for path in paths {
+    for (path, refs) in paths {
         if path.is_empty() {
             continue;
         }
@@ -323,18 +388,21 @@ fn file_exists(
             }
         };
         if !full.try_exists().unwrap_or(false) {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::AnalysisFinding,
-                Severity::Warning,
-                format!(
-                    "facts reference `{path}` but it does not exist under \
-                     --root `{}` (moved tree or stale store)",
-                    root.display()
+            findings.push(finding(
+                Diagnostic::new(
+                    DiagnosticKind::AnalysisFinding,
+                    Severity::Warning,
+                    format!(
+                        "facts reference `{path}` but it does not exist under \
+                         --root `{}` (moved tree or stale store)",
+                        root.display()
+                    ),
+                    path,
+                    0,
+                    0,
+                    ORACLE_PRODUCER,
                 ),
-                path,
-                0,
-                0,
-                ORACLE_PRODUCER,
+                refs,
             ));
         }
     }
@@ -342,21 +410,28 @@ fn file_exists(
 }
 
 /// Run every consistency oracle over `store`'s facts and return the
-/// resulting diagnostics, sorted for deterministic output. When
-/// `fs_root` is `Some`, filesystem-existence checks resolve stored
-/// file paths against that directory.
-pub fn run_oracles(store: &FactStore, fs_root: Option<&Path>) -> Result<Vec<Diagnostic>, String> {
+/// resulting findings (diagnostic + premise `derived_from` links),
+/// sorted for deterministic output. When `fs_root` is `Some`,
+/// filesystem-existence checks resolve stored file paths against that
+/// directory.
+pub fn run_oracles(
+    store: &FactStore,
+    fs_root: Option<&Path>,
+) -> Result<Vec<OracleFinding>, String> {
     let anchored = anchored_files(store)?;
     let ids = collect_build_ids(store)?;
-    let mut diagnostics = Vec::new();
-    entity_file_anchor(store, &anchored, &mut diagnostics)?;
-    call_edge_file_anchor(store, &anchored, &mut diagnostics)?;
-    build_edge_endpoint(store, &ids, &mut diagnostics)?;
+    let mut findings = Vec::new();
+    entity_file_anchor(store, &anchored, &mut findings)?;
+    call_edge_file_anchor(store, &anchored, &mut findings)?;
+    build_edge_endpoint(store, &ids, &mut findings)?;
     if let Some(root) = fs_root {
-        file_exists(store, root, &mut diagnostics)?;
+        file_exists(store, root, &mut findings)?;
     }
-    diagnostics.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
-    Ok(diagnostics)
+    findings.sort_by(|a, b| {
+        (&a.diagnostic.file, &a.diagnostic.message)
+            .cmp(&(&b.diagnostic.file, &b.diagnostic.message))
+    });
+    Ok(findings)
 }
 
 #[cfg(test)]
@@ -421,9 +496,13 @@ mod tests {
             .unwrap();
         let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].file, "src/b.rs");
-        assert!(diags[0].message.contains("symbol"));
-        assert_eq!(diags[0].producer, ORACLE_PRODUCER);
+        assert_eq!(diags[0].diagnostic.file, "src/b.rs");
+        assert!(diags[0].diagnostic.message.contains("symbol"));
+        assert_eq!(diags[0].diagnostic.producer, ORACLE_PRODUCER);
+        // The premise link names the offending symbol fact.
+        assert_eq!(diags[0].derived_from.len(), 1);
+        assert!(diags[0].derived_from[0].starts_with("fact:symbol:"));
+        assert!(!diags[0].links_truncated);
         let _ = std::fs::remove_dir_all(&_dir);
     }
 
@@ -443,8 +522,10 @@ mod tests {
             .unwrap();
         let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].file, "src/ext.rs");
-        assert!(diags[0].message.contains("call_edge"));
+        assert_eq!(diags[0].diagnostic.file, "src/ext.rs");
+        assert!(diags[0].diagnostic.message.contains("call_edge"));
+        assert_eq!(diags[0].derived_from.len(), 1);
+        assert!(diags[0].derived_from[0].starts_with("fact:call_edge:"));
         let _ = std::fs::remove_dir_all(&_dir);
     }
 
@@ -512,8 +593,9 @@ mod tests {
             .unwrap();
         let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].file, "Makefile");
+        assert_eq!(diags[0].diagnostic.file, "Makefile");
         assert!(diags[0]
+            .diagnostic
             .message
             .contains("build-target:make:app:custom:missing"));
         let _ = std::fs::remove_dir_all(&_dir);
@@ -536,8 +618,8 @@ mod tests {
         assert!(run_oracles(&store, None).unwrap().is_empty());
         let diags = run_oracles(&store, Some(&dir)).unwrap();
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].file, "gone.rs");
-        assert!(diags[0].message.contains("--root"));
+        assert_eq!(diags[0].diagnostic.file, "gone.rs");
+        assert!(diags[0].diagnostic.message.contains("--root"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -571,7 +653,7 @@ mod tests {
             .unwrap();
         let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
-        assert!(diags[0].message.contains("crates/y"));
+        assert!(diags[0].diagnostic.message.contains("crates/y"));
         let _ = std::fs::remove_dir_all(&_dir);
     }
 }

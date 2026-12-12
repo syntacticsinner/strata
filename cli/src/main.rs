@@ -25,9 +25,9 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
-    analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, diagnostics, diff,
-    discover_config, engine_disabled, engine_disabled_quiet, entities, explain, facts, findings,
-    ingest, oracles, summaries,
+    analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
+    diagnostics, diff, discover_config, engine_disabled, engine_disabled_quiet, entities, explain,
+    facts, findings, ingest, oracles, summaries,
 };
 
 fn usage() -> ! {
@@ -130,6 +130,8 @@ fn usage() -> ! {
     eprintln!("                           per-fact-family provenance-field coverage report (X35)");
     eprintln!("  clusters <facts.db> [--json]");
     eprintln!("                           root-cause clusters of tainted_use findings by source definition (X29)");
+    eprintln!("  dead-code <facts.db> [--store] [--json]");
+    eprintln!("                           possibly-unreachable functions over call facts; --store persists findings as diagnostic facts (X2)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -3992,6 +3994,20 @@ fn main() -> ExitCode {
                 }
             }
             clusters::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("dead-code") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = deadcode::DeadCodeOptions::default();
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--store" => opts.store = true,
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            deadcode::run(&db, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {
