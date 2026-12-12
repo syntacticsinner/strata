@@ -285,6 +285,7 @@ impl<'a> CfgBuilder<'a> {
             variable: variable.to_string(),
             pos,
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -521,6 +522,7 @@ impl<'a> CfgBuilder<'a> {
                         .is_some_and(|n| n.kind() == "identifier")
                 {
                     defs[0].value = rhs_value(value, self.source);
+                    defs[0].rhs_is_call = is_bare_call(value);
                 }
             }
             if !uses.is_empty()
@@ -578,6 +580,7 @@ impl<'a> CfgBuilder<'a> {
             ) {
                 if l.kind() == "identifier" {
                     defs[0].value = rhs_value(r, self.source);
+                    defs[0].rhs_is_call = is_bare_call(r);
                 }
             }
         }
@@ -633,6 +636,7 @@ impl<'a> CfgBuilder<'a> {
             self.current = Some(arm_b);
             let mut d = self.def(node_text(&target, self.source), pos_of(&target));
             d.value = rhs_value(arm, self.source);
+            d.rhs_is_call = is_bare_call(arm);
             let uses = self.node_uses(arm);
             let expr_uses = self.expr_uses_in(arm);
             self.emit(Statement {
@@ -1602,6 +1606,30 @@ fn ts_value_child(node: Node) -> Option<Node> {
 /// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
 /// unary `-`/`+` on integer literals negates; everything else
 /// (calls, arithmetic, templates, `null`, floats, bigints) is `None`.
+/// `true` when `node` is exactly one call — `f(...)`, `o.f(...)`,
+/// `new F(...)` aside (`new_expression` records no [`CallRecord`]) —
+/// the `x = f()` shape. Parentheses and the TypeScript value wrappers
+/// (`as`/`satisfies`/`!`/instantiation) unwrap since they preserve
+/// the call result; `await`, unary/binary operators, member access,
+/// and every other wrapper stay `false`. Feeds
+/// [`Definition::rhs_is_call`] for the interprocedural
+/// constant-propagation consumer (AUDIT-DF-006).
+fn is_bare_call(node: Node) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .is_some_and(is_bare_call),
+        "non_null_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "type_assertion"
+        | "instantiation_expression" => ts_value_child(node).is_some_and(is_bare_call),
+        "call_expression" => true,
+        _ => false,
+    }
+}
+
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
     match node.kind() {
         // TypeScript wrappers are transparent for the summarized value.

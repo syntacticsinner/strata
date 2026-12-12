@@ -489,6 +489,7 @@ impl<'a> CfgBuilder<'a> {
             variable: variable.to_string(),
             pos,
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -613,6 +614,7 @@ impl<'a> CfgBuilder<'a> {
         };
         let mut d = def;
         d.value = rhs_value(node, self.source);
+        d.rhs_is_call = is_bare_call(node);
         emitted.set(true);
         vec![d]
     }
@@ -843,6 +845,7 @@ impl<'a> CfgBuilder<'a> {
                 if simple_pattern_name(p, self.source).as_deref() == Some(defs[0].variable.as_str())
                 {
                     defs[0].value = rhs_value(v, self.source);
+                    defs[0].rhs_is_call = is_bare_call(v);
                 }
             }
         }
@@ -1036,6 +1039,7 @@ impl<'a> CfgBuilder<'a> {
             if let (Some(l), Some(r)) = (left, right) {
                 if l.kind() == "identifier" {
                     defs[0].value = rhs_value(r, self.source);
+                    defs[0].rhs_is_call = is_bare_call(r);
                 }
             }
         }
@@ -2455,6 +2459,23 @@ fn simple_pattern_name(mut node: Node, source: &str) -> Option<String> {
             }
             _ => return None,
         }
+    }
+}
+
+/// `true` when `node` is exactly one call expression — the `x = f()`
+/// shape. Parentheses unwrap; every other wrapper (`-f()`, `f()?`,
+/// `f() as T`, `f().await`, field/method chains ending in a call are
+/// still `call_expression` at the top) decides structurally. Feeds
+/// [`Definition::rhs_is_call`] for the interprocedural
+/// constant-propagation consumer (AUDIT-DF-006).
+fn is_bare_call(node: Node) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .is_some_and(is_bare_call),
+        "call_expression" => true,
+        _ => false,
     }
 }
 

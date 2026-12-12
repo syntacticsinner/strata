@@ -349,6 +349,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             variable: variable.to_string(),
             pos,
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -605,6 +606,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             self.current = Some(arm_b);
             let mut d = self.def(node_text(&left, self.source), pos_of(&left));
             d.value = rhs_value(arm, self.source);
+            d.rhs_is_call = is_bare_call(arm);
             let mut defs = self.walrus_defs_of(arm);
             defs.push(d);
             let uses = self.uses_of(arm);
@@ -670,6 +672,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                     && !matches!(r.kind(), "assignment" | "augmented_assignment")
                 {
                     defs[0].value = rhs_value(r, self.source);
+                    defs[0].rhs_is_call = is_bare_call(r);
                 }
             }
         }
@@ -1934,6 +1937,22 @@ fn graph_capture_uses(graph: &FunctionGraph) -> Vec<VariableUse> {
 /// [`DefValue::Var`] copies, parenthesized expressions unwrap, unary
 /// `-`/`+` on integer literals negates; everything else (calls,
 /// arithmetic, floats, `None`, f-strings) is `None`.
+/// `true` when `node` is exactly one call — the `x = f()` shape.
+/// Parentheses unwrap; `await f()`, `-f()`, `f().attr`, subscripts,
+/// and every other wrapper stay `false`. Feeds
+/// [`Definition::rhs_is_call`] for the interprocedural
+/// constant-propagation consumer (AUDIT-DF-006).
+fn is_bare_call(node: Node) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .is_some_and(is_bare_call),
+        "call" => true,
+        _ => false,
+    }
+}
+
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
     match node.kind() {
         "parenthesized_expression" => node

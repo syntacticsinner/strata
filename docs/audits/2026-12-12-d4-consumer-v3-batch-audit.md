@@ -30,7 +30,7 @@ hardening for correctness, convention fit, and doc accuracy.
 
 ## Findings
 
-### AUDIT-DF-006 — OPEN — interprocedural const-prop seeds wrapped call RHS with the callee's raw return constant
+### AUDIT-DF-006 — RESOLVED — interprocedural const-prop seeds wrapped call RHS with the callee's raw return constant
 
 - **Finding:** `constant_propagation_interprocedural` seeds a
   `value: None` definition whenever a statement has exactly one
@@ -59,12 +59,17 @@ hardening for correctness, convention fit, and doc accuracy.
   that "calls inside larger expressions are deliberately not attributed"
   is inaccurate (the link is positional and cannot see RHS shape).
 - **Type:** Observed defect
-- **Recommended action:** Give definitions a structural "RHS is exactly
-  one call" signal — e.g. a `Definition::rhs_is_call`-style flag (or a
-  `DefValue::Call` marker) set by each lowering where the assignment RHS
-  node is a bare call modulo parentheses — and gate seeding on it.
-  Update the `constant_propagation_interprocedural` doc comment to match
-  whichever semantics land.
+- **Recommended action:** Resolved in-batch — `Definition::rhs_is_call`
+  (`#[serde(default, skip_serializing_if)]`) is set structurally by each
+  CFG lowering only where the assignment RHS is exactly one call
+  (parentheses and value-transparent TypeScript wrappers unwrap;
+  `-f()`, `f() as T`, `f()?`, `await`, for-loop iterables, match
+  bindings, and destructuring stay unset). The consumer now requires
+  the flag in addition to the single-call/single-def shape, and the
+  doc comment was rewritten to describe the attested semantics.
+  Regression coverage: `iprop_skips_unflagged_wrapped_call` plus the
+  live repro (`y = -f()`, `x = f() as u64 as i64`, `z = f()?` produce
+  no constant facts; `let w = f()`/`let v = (f())` still seed `5`).
 
 ### Verified — no finding
 
@@ -96,7 +101,8 @@ hardening for correctness, convention fit, and doc accuracy.
 
 **Summary:** Five increments verified. One real defect found and
 reproduced (AUDIT-DF-006 — wrapped-call RHS inherits raw return
-constants under the interprocedural consumer, open/medium with a
-concrete fix direction). AUDIT-DF-005 confirmed resolved by the
+constants under the interprocedural consumer — resolved same-day via
+the structural `Definition::rhs_is_call` flag gated in the consumer).
+AUDIT-DF-005 confirmed resolved by the
 structural `deferred` marker; vocabulary v3 and the D2 docs slice are
 accurate.

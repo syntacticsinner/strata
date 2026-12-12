@@ -309,6 +309,7 @@ mod tests {
             variable: var.to_string(),
             pos: pos(row),
             value,
+            rhs_is_call: false,
         }
     }
 

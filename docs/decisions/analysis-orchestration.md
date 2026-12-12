@@ -97,9 +97,12 @@ interprocedural analysis:
   (profile-gated, `deep`/`corpus`) that seeds call results from summaries;
   default `cli` profile stays intraprocedural.
   *(Landed 2026-12-12: `core::dataflow::constant_propagation_interprocedural`
-  seeds `value: None` definitions paired with exactly one recorded call and
-  exactly one such def per statement — the `x = f()` shape — from resolved
-  callees' `SummaryCell::Const` return cells; seeds key on
+  seeds `value: None` definitions flagged `rhs_is_call` — set by each CFG
+  lowering only when the assignment RHS is exactly one call — paired with
+  exactly one recorded call and exactly one such def per statement, from
+  resolved callees' `SummaryCell::Const` return cells; wrapped calls
+  (`-f()`, `f() as T`, `f()?`) never inherit the raw return (AUDIT-DF-006).
+  Seeds key on
   `(block, statement, def)` position so cloned `Definition`s in branch
   leaves meet correctly. `strata analyze --with-dataflow --profile deep|corpus`
   selects the mode and records an `interprocedural mode` provenance

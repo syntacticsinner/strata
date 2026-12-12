@@ -315,6 +315,15 @@ pub struct Definition {
     /// destructuring bindings, call results, and arithmetic all land
     /// here.
     pub value: Option<DefValue>,
+    /// `true` when this definition's right-hand side is exactly one
+    /// call expression (parentheses unwrapped) — the `x = f()` shape.
+    /// Set structurally by each lowering at the assignment site
+    /// (AUDIT-DF-006); the interprocedural constant-propagation
+    /// consumer seeds call results only for flagged defs, so wrapped
+    /// calls (`-f()`, `f() as T`, `f()?`) never inherit the callee's
+    /// raw return constant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rhs_is_call: bool,
 }
 
 /// A variable use at a program point.
@@ -3341,20 +3350,21 @@ where
 /// `deep`/`corpus` analysis profiles.
 ///
 /// Computes [`interprocedural_summaries`] over `graphs`, then seeds
-/// each function's constant environment at definitions the frontend
-/// left unsummarized ([`Definition::value`] `None`) when the
-/// statement pairs *exactly one* recorded call with *exactly one*
-/// such definition whose variable the statement does not read — the
-/// `x = f()` shape. The seed is the resolved callee summary's
-/// `returns` cell, and only `SummaryCell::Const` seeds: unknown,
-/// overdefined, and unit returns leave the definition `Overdefined`,
-/// matching unresolved-call semantics.
+/// each function's constant environment at definitions flagged
+/// [`Definition::rhs_is_call`] — the frontend-attested `x = f()`
+/// shape — when the statement pairs *exactly one* recorded call with
+/// *exactly one* such definition whose variable the statement does
+/// not read. The seed is the resolved callee summary's `returns`
+/// cell, and only `SummaryCell::Const` seeds: unknown, overdefined,
+/// and unit returns leave the definition `Overdefined`, matching
+/// unresolved-call semantics.
 ///
 /// Calls inside larger expressions are deliberately not attributed:
-/// the def→call link is positional, not syntactic, so only the
-/// unambiguous single-call/single-def shape is used. `x = x + f()`,
-/// multi-call statements, destructuring, and defs whose variable is
-/// read by the statement all stay `Overdefined`.
+/// `rhs_is_call` is set only when the right-hand side is exactly one
+/// call (parentheses unwrapped), so `x = x + f()`, `x = -f()`,
+/// `x = f() as T`, `x = f()?`, multi-call statements,
+/// destructuring, and defs whose variable is read by the statement
+/// all stay `Overdefined`.
 ///
 /// Seeds key on `(block, statement, def)` position rather than
 /// [`DefId`] because lowerings clone `Definition`s into multiple
@@ -3396,6 +3406,7 @@ where
                         }
                         let def = &stmt.defs[0];
                         if def.value.is_some()
+                            || !def.rhs_is_call
                             || stmt.uses.iter().any(|u| u.variable == def.variable)
                         {
                             continue;
@@ -3434,6 +3445,7 @@ mod tests {
             variable: var.to_string(),
             pos: pos(row),
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -4404,6 +4416,16 @@ mod tests {
             variable: var.to_string(),
             pos: pos(row),
             value,
+            rhs_is_call: false,
+        }
+    }
+
+    /// A `value: None` definition the frontend flagged as a bare-call
+    /// RHS (`x = f()`) — the shape the interprocedural consumer seeds.
+    fn call_rhs_def(id: usize, var: &str, row: usize) -> Definition {
+        Definition {
+            rhs_is_call: true,
+            ..def_val(id, var, row, None)
         }
     }
 
@@ -6467,7 +6489,7 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 statements: vec![
-                    call_def_stmt("two", vec![], vec![def_val(1, "x", 0, None)]),
+                    call_def_stmt("two", vec![], vec![call_rhs_def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
                 ],
                 successors: vec![],
@@ -6495,8 +6517,32 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 statements: vec![
-                    call_def_stmt("two", vec![use_("x", 0)], vec![def_val(1, "x", 0, None)]),
+                    call_def_stmt("two", vec![use_("x", 0)], vec![call_rhs_def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let per_graph = constant_propagation_interprocedural(&[callee, caller]);
+        assert!(per_graph[1].is_empty());
+    }
+
+    #[test]
+    fn iprop_skips_unflagged_wrapped_call() {
+        // AUDIT-DF-006: `y = -f()` lowers to one call record and one
+        // `value: None` def, but the RHS is not a bare call — the
+        // frontend leaves `rhs_is_call` unset and the consumer must
+        // not inherit the callee's raw return constant.
+        let callee = const_callee("five", 5);
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    call_def_stmt("five", vec![], vec![def_val(1, "y", 0, None)]),
+                    stmt(vec![use_("y", 1)], vec![]),
                 ],
                 successors: vec![],
             }],
@@ -6519,7 +6565,7 @@ mod tests {
                     call_def_stmt(
                         "two",
                         vec![],
-                        vec![def_val(1, "a", 0, None), def_val(2, "b", 0, None)],
+                        vec![call_rhs_def(1, "a", 0), call_rhs_def(2, "b", 0)],
                     ),
                     stmt(vec![use_("a", 1), use_("b", 1)], vec![]),
                 ],
@@ -6534,7 +6580,7 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 statements: vec![
-                    call_def_stmt("missing", vec![], vec![def_val(1, "x", 0, None)]),
+                    call_def_stmt("missing", vec![], vec![call_rhs_def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
                 ],
                 successors: vec![],
@@ -6556,7 +6602,7 @@ mod tests {
         // meets them to Overdefined rather than picking one.
         let f = const_callee("f", 2);
         let h = const_callee("h", 5);
-        let x_def = || def_val(1, "x", 0, None);
+        let x_def = || call_rhs_def(1, "x", 0);
         let caller = FunctionGraph {
             name: "caller".to_string(),
             entry: 0,

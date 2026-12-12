@@ -403,8 +403,9 @@ resolved: the summaries CLI arm passes graph references, no clones.)*
 *(Consumer slice landed 2026-12-12 per
 [`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md)
 §3: `constant_propagation_interprocedural` seeds `value: None` definitions
-paired with exactly one recorded call and one such def per statement (the
-`x = f()` shape) from resolved callees' `Const` return cells; seeds key on
+flagged `rhs_is_call` (bare-call RHS only, set structurally per lowering —
+AUDIT-DF-006) paired with exactly one recorded call and one such def per
+statement, from resolved callees' `Const` return cells; seeds key on
 `(block, statement, def)` position so cloned defs in branch leaves meet
 correctly. `strata analyze --with-dataflow --profile deep|corpus` selects the
 mode with an `interprocedural mode` provenance assumption; all other profiles
