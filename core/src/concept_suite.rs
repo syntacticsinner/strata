@@ -187,6 +187,7 @@ fn case_profile(case: &ConceptCase) -> EntityProfile {
         entry_point: case.entry_point,
         calls: case.calls.clone(),
         called_by: case.called_by.clone(),
+        variant: None,
         location: None,
     }
 }

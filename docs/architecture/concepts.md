@@ -23,7 +23,7 @@ Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 
 
 ## Predicate vocabulary v1
 
-`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 1) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any` nests other ops. Catalog:
+`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 2) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any` nests other ops. Catalog:
 
 | op | payload | checks |
 | --- | --- | --- |
@@ -42,9 +42,10 @@ Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 
 | `entry_point` | — | entity is a pipeline entry point |
 | `calls` | `pattern` | entity calls a function matching `pattern` (call-graph evidence) |
 | `called_by` | `pattern` | entity is called by a function matching `pattern` |
+| `variant_contains` | `pattern` | entity's variant constraints contain `pattern` — rendered atoms `platform:…`, `build-type:…`, `cfg:…`, `version:lang=…` (v2; entities without variant evidence never match) |
 | `any` | `predicates` | at least one nested predicate matches |
 
-Reserved for future vocabulary versions (not yet implemented): type/effect predicates, data-flow evidence predicates, and variant/config applicability predicates.
+Reserved for future vocabulary versions (not yet implemented): type/effect predicates and data-flow evidence predicates.
 
 ## Overview
 

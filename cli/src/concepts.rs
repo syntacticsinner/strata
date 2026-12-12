@@ -734,6 +734,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
             called_by: file_ev
                 .map(|e| e.called_by.iter().cloned().collect())
                 .unwrap_or_default(),
+            variant: None,
             location: Some(EntityLocation {
                 file: rel.clone(),
                 range: None,
@@ -791,6 +792,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 called_by: fn_ev
                     .map(|e| e.called_by.iter().cloned().collect())
                     .unwrap_or_default(),
+                variant: None,
                 location: Some(EntityLocation {
                     file: rel.clone(),
                     range: Some(SourceRange {
@@ -802,6 +804,14 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 }),
             });
         }
+    }
+    // Attach per-entity variant constraints (planning 2F/F2 variant
+    // applicability): `entity_variants` records only non-agnostic
+    // variants keyed by the same canonical entity ids profiles use;
+    // absent keys stay `None` (agnostic or no variant evidence).
+    let variants = entity_variants(ctx);
+    for p in &mut profiles {
+        p.variant = variants.get(&p.entity.id).cloned();
     }
     profiles
 }
@@ -2083,6 +2093,34 @@ mod tests {
             .get("function:gated.c::gated")
             .is_some_and(|x| x.features.contains("LINUX")));
         assert!(!v.contains_key("function:gated.c::plain"));
+
+        // build_profiles attaches the same variants to EntityProfiles
+        // for variant- applicability predicates (2F/F2).
+        let profiles = build_profiles(&ctx);
+        let gated = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:gated.rs::gated")
+            .unwrap();
+        assert!(gated
+            .variant
+            .as_ref()
+            .is_some_and(|x| x.features.contains("unix")));
+        let plain = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:gated.rs::plain")
+            .unwrap();
+        assert!(plain.variant.is_none());
+        let go_gated = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:gated.go::gated")
+            .unwrap();
+        assert_eq!(
+            go_gated
+                .variant
+                .as_ref()
+                .and_then(|x| x.platform.as_deref()),
+            Some("linux")
+        );
 
         // A compile_commands.json entry defining LINUX resolves the
         // atom: the gated function becomes agnostic and drops out of

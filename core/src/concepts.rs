@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fact_store::{Certainty, Provenance};
+use crate::variant::Variant;
 
 /// Producer name recorded in the provenance of `concept_classification`
 /// facts. [`FactStore::delete_for_source`](crate::fact_store::FactStore::delete_for_source)
@@ -124,6 +125,12 @@ pub struct EntityProfile {
     pub calls: Vec<String>,
     /// Entities that call this entity (resolved call-graph callers).
     pub called_by: Vec<String>,
+    /// The configuration variant this entity exists under, when the
+    /// caller can derive one (e.g. `#[cfg]`/`//go:build`/preprocessor
+    /// constraints, planning 2F/F2 variant applicability). `None` for
+    /// agnostic entities and callers without variant evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<Variant>,
     /// Source location for navigation from a concept classification down
     /// to code. `None` when the caller cannot locate the entity.
     pub location: Option<EntityLocation>,
@@ -188,6 +195,12 @@ pub enum Predicate {
     CalledBy(String),
     /// At least one sub-predicate matches.
     Any(Vec<Predicate>),
+    /// The entity's recorded variant constraints contain `pattern`
+    /// (case-insensitive) — variant/config applicability evidence
+    /// (planning 2F/F2). Matches against rendered atoms
+    /// (`platform:…`, `build-type:…`, `cfg:…`, `version:lang=…`); an
+    /// entity with no variant evidence never matches.
+    VariantContains(String),
 }
 
 impl Predicate {
@@ -281,8 +294,36 @@ impl Predicate {
                 };
                 (matched, desc)
             }
+            Predicate::VariantContains(pat) => {
+                let hit = profile
+                    .variant
+                    .as_ref()
+                    .is_some_and(|v| variant_haystack(v).contains(&pat.to_lowercase()));
+                (hit, format!("variant constraints contain \"{pat}\""))
+            }
         }
     }
+}
+
+/// Render a [`Variant`] as a lowercase space-joined atom haystack for
+/// [`Predicate::VariantContains`]: `platform:…`, `build-type:…`,
+/// `cfg:…` per feature/cfg atom, and `version:lang=…` per declared
+/// version.
+fn variant_haystack(v: &Variant) -> String {
+    let mut atoms = Vec::new();
+    if let Some(p) = &v.platform {
+        atoms.push(format!("platform:{p}"));
+    }
+    if let Some(b) = &v.build_type {
+        atoms.push(format!("build-type:{b}"));
+    }
+    for f in &v.features {
+        atoms.push(format!("cfg:{f}"));
+    }
+    for (lang, ver) in &v.versions {
+        atoms.push(format!("version:{lang}={ver}"));
+    }
+    atoms.join(" ").to_lowercase()
 }
 
 /// Classification confidence.
@@ -822,6 +863,37 @@ mod tests {
         assert!(m);
         let (m, _) = Predicate::DocContains("json line".to_string()).evaluate(&p);
         assert!(m);
+    }
+
+    #[test]
+    fn variant_contains_matches_rendered_atoms() {
+        let mut p = transformer_profile();
+        p.variant = Some(Variant {
+            platform: Some("windows".to_string()),
+            features: ["serde".to_string(), "any(unix,windows)".to_string()]
+                .into_iter()
+                .collect(),
+            versions: [("rust".to_string(), "1.85".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        for (pat, expected) in [
+            ("platform:windows", true),
+            ("PLATFORM:WINDOWS", true),
+            ("cfg:serde", true),
+            ("cfg:any(unix", true),
+            ("version:rust=1.85", true),
+            ("platform:linux", false),
+            ("cfg:tokio", false),
+        ] {
+            let (m, _) = Predicate::VariantContains(pat.to_string()).evaluate(&p);
+            assert_eq!(m, expected, "pattern {pat}");
+        }
+        // No variant evidence never matches.
+        let p2 = transformer_profile();
+        let (m, _) = Predicate::VariantContains("cfg:".to_string()).evaluate(&p2);
+        assert!(!m);
     }
 
     #[test]

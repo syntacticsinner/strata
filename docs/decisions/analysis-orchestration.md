@@ -92,6 +92,15 @@ interprocedural analysis:
 - Consumer: `constant_propagation` gains an optional interprocedural mode
   (profile-gated, `deep`/`corpus`) that seeds call results from summaries;
   default `cli` profile stays intraprocedural.
+  *(Landed 2026-12-12: `core::dataflow::constant_propagation_interprocedural`
+  seeds `value: None` definitions paired with exactly one recorded call and
+  exactly one such def per statement — the `x = f()` shape — from resolved
+  callees' `SummaryCell::Const` return cells; seeds key on
+  `(block, statement, def)` position so cloned `Definition`s in branch
+  leaves meet correctly. `strata analyze --with-dataflow --profile deep|corpus`
+  selects the mode and records an `interprocedural mode` provenance
+  assumption; all other profiles stay intraprocedural. Direct
+  `strata dataflow` runs have no profile and stay intraprocedural.)*
 
 Rationale over the alternatives:
 

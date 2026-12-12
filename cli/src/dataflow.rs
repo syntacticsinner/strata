@@ -13,8 +13,9 @@ use strata_core::build::compile_commands;
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
-    constant_propagation, dead_stores, interprocedural_summaries, interval_analysis, liveness,
-    reaching_definitions, taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
+    constant_propagation, constant_propagation_interprocedural, dead_stores,
+    interprocedural_summaries, interval_analysis, liveness, reaching_definitions, taint_analysis,
+    unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
@@ -889,10 +890,34 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
             let _ = writeln!(out, "{} blocks with available expressions", total);
         }
     } else if analysis == "constant-propagation" {
+        // Interprocedural mode (2D/D4 consumer,
+        // decisions/analysis-orchestration.md §3): the `deep`/`corpus`
+        // profiles seed call results from context-insensitive
+        // summaries; every other profile stays intraprocedural.
+        let interprocedural = matches!(profile.as_deref(), Some("deep") | Some("corpus"));
+        let per_graph = if interprocedural {
+            let graph_refs: Vec<&strata_core::dataflow::FunctionGraph> =
+                graphs.iter().map(|(g, _)| g).collect();
+            constant_propagation_interprocedural(&graph_refs)
+        } else {
+            graphs
+                .iter()
+                .map(|(g, _)| constant_propagation(g))
+                .collect()
+        };
+        let fact_provenance = if interprocedural {
+            let mut p = provenance.clone();
+            p.assumptions.push(
+                "interprocedural mode: call results seeded from context-insensitive constant summaries (deep/corpus profile)"
+                    .to_string(),
+            );
+            p
+        } else {
+            provenance.clone()
+        };
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for ((graph, graph_variant), facts) in graphs.iter().zip(per_graph) {
             let stored_variant = variant.merge(graph_variant);
-            let facts = constant_propagation(graph);
             if facts.is_empty() {
                 continue;
             }
@@ -925,7 +950,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                         use_row: f.use_pos.row,
                         use_col: f.use_pos.col,
                         value: f.value.to_string(),
-                        provenance: provenance.clone(),
+                        provenance: fact_provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {

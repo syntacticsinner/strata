@@ -1745,6 +1745,64 @@ fn analyze_dataflow_function_ids_are_repo_relative() {
 }
 
 #[test]
+fn analyze_deep_profile_seeds_interprocedural_constants() {
+    // 2D/D4 consumer: under the `deep` profile, `constant-propagation`
+    // seeds call results from context-insensitive summaries, so `x`
+    // in `let x = two()` is a proven constant; the `cli` profile
+    // stays intraprocedural.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-iprop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn two() -> i32 { 2 }\nfn caller() -> i32 { let x = two(); x + 1 }\n",
+    )
+    .unwrap();
+
+    let run = |profile: strata_core::profiles::AnalysisProfile| {
+        let db = dir.join(format!("facts-{}.db", profile.name()));
+        let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+        let variant = strata_core::variant::Variant::agnostic();
+        strata_cli::analyze::run(
+            &dir,
+            &store,
+            &strata_cli::analyze::AnalyzeOptions {
+                variant: Some(&variant),
+                extra_definitions: &[],
+                config: None,
+                with_callgraph: false,
+                with_dataflow: true,
+                dataflow_db: Some(db.to_str().unwrap()),
+                profile: Some(profile),
+            },
+        )
+        .unwrap();
+        store.query_exported(&Default::default()).unwrap()
+    };
+
+    let deep_facts = run(strata_core::profiles::AnalysisProfile::Deep);
+    let seeded = deep_facts.iter().any(|f| {
+        f.fact_type == "constant_propagation"
+            && f.provenance
+                .assumptions
+                .iter()
+                .any(|a| a.contains("interprocedural mode"))
+    });
+    assert!(seeded, "expected interprocedural constant_propagation fact");
+
+    let cli_facts = run(strata_core::profiles::AnalysisProfile::Cli);
+    assert!(!cli_facts.iter().any(|f| {
+        f.fact_type == "constant_propagation"
+            && f.provenance
+                .assumptions
+                .iter()
+                .any(|a| a.contains("interprocedural mode"))
+    }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn build_model_canonical_lowering_covers_fixtures() {
     // 2B/B1: every build parser lowers into the canonical
     // `core::build::project::BuildProject` consumed by
