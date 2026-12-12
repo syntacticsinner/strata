@@ -205,4 +205,4 @@ Based on the accompanying technical blueprint. The "Implemented subset" section 
 
 ## Last updated
 
-2026-12-08
+2026-12-12
