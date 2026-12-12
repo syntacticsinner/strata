@@ -320,6 +320,10 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
         return;
     }
     let db_path = opts.dataflow_db.map(str::to_string);
+    // `function_id` entity ids relativize against the canonicalized
+    // analyze root — the same base `run_callgraph` uses — so
+    // `function_summary` entities match `entities`/`call_edge` ids.
+    let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for file in &repo.files {
         let supported = file
             .absolute_path
@@ -338,6 +342,7 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
                     analysis: (*analysis).to_string(),
                     variant: opts.variant.cloned().unwrap_or_default(),
                     profile: profile_name.clone(),
+                    entity_base: Some(rel_base.clone()),
                     json: false,
                 },
                 &mut std::io::sink(),

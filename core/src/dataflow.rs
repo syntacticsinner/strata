@@ -2910,7 +2910,10 @@ pub struct InterproceduralSummary {
     /// Canonical entity id (`function:{file}::{entity}`) when the
     /// frontend stamped `FunctionGraph::function_id` — the stable
     /// identity call-graph endpoints and `entities` facts share.
-    /// `None` for graphs without a call-graph entity.
+    /// `None` for graphs without a call-graph entity. The CLI
+    /// relativizes the file portion against the analysis base
+    /// (`strata analyze` root / current directory) before emitting
+    /// or storing, matching `call_edge` endpoint convention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity: Option<String>,
     /// Per-parameter cells aligned with `FunctionGraph::params`.

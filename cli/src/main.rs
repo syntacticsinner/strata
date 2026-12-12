@@ -2336,6 +2336,7 @@ fn main() -> ExitCode {
                     analysis,
                     variant,
                     profile: None,
+                    entity_base: None,
                     json,
                 },
                 &mut std::io::stdout(),

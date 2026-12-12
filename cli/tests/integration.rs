@@ -1692,6 +1692,59 @@ fn analyze_profile_editor_limits_dataflow_analyses() {
 }
 
 #[test]
+fn analyze_dataflow_function_ids_are_repo_relative() {
+    // 2D/D2: `function_summary` entities relativize against the
+    // canonicalized analyze root so they join with the repo-relative
+    // ids `entities`/`call_edge` facts carry — not the absolute
+    // `file.absolute_path` the dataflow pipeline lowers.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-fid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn f(x: i32) -> i32 { x + 1 }\nfn g() -> i32 { f(1) }\n",
+    )
+    .unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    strata_cli::analyze::run(
+        &dir,
+        &store,
+        &strata_cli::analyze::AnalyzeOptions {
+            variant: Some(&variant),
+            extra_definitions: &[],
+            config: None,
+            with_callgraph: false,
+            with_dataflow: true,
+            dataflow_db: Some(db.to_str().unwrap()),
+            profile: None,
+        },
+    )
+    .unwrap();
+
+    let facts = store.query_exported(&Default::default()).unwrap();
+    let entities: Vec<String> = facts
+        .iter()
+        .filter(|f| f.fact_type == "function_summary")
+        .map(|f| {
+            let v: serde_json::Value = serde_json::from_str(&f.data).unwrap();
+            v["entity"].as_str().unwrap_or_default().to_string()
+        })
+        .collect();
+    assert!(!entities.is_empty(), "expected function_summary facts");
+    for entity in &entities {
+        assert!(
+            entity.starts_with("function:src/lib.rs::"),
+            "entity id not repo-relative: {entity}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn build_model_canonical_lowering_covers_fixtures() {
     // 2B/B1: every build parser lowers into the canonical
     // `core::build::project::BuildProject` consumed by

@@ -69,6 +69,11 @@ pub struct DataflowOptions {
     /// roadmap 2D/D5) recorded in fact provenance; `None` for direct
     /// `strata dataflow` runs.
     pub profile: Option<String>,
+    /// Base for relativizing `FunctionGraph::function_id` entity ids
+    /// (2D/D2) so `function_summary` facts join with the
+    /// repo-relative ids `entities`/`call_edge` facts carry;
+    /// `None` relativizes against the current directory.
+    pub entity_base: Option<PathBuf>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -84,6 +89,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         analysis,
         variant,
         profile,
+        entity_base,
         json,
     } = opts;
     let path = Path::new(&path);
@@ -201,7 +207,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
     // `parse_diags` holds structured syntax diagnostics
     // (roadmap 2E/E3). Cache hits skip re-parsing, so they
     // yield no diagnostics — a known limitation of `--cache`.
-    let (graphs, parse_diags): (
+    let (mut graphs, parse_diags): (
         Vec<(strata_core::dataflow::FunctionGraph, Variant)>,
         Vec<strata_core::diagnostics::Diagnostic>,
     ) = match cached {
@@ -365,6 +371,20 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
             (graphs, diags)
         }
     };
+
+    // Relativize `function_id` entity ids against the analysis base
+    // (2D/D2): `strata analyze` passes the canonicalized repo root so
+    // `function_summary` entities join with the repo-relative ids
+    // `entities`/`call_edge` facts carry; direct runs relativize
+    // against the current directory (paths already relative to it
+    // pass through unchanged).
+    if let Some(base) = entity_base.clone().or_else(|| std::env::current_dir().ok()) {
+        for (g, _) in &mut graphs {
+            if let Some(id) = &mut g.function_id {
+                *id = strata_core::entity::relativize_entity_id(id, &base);
+            }
+        }
+    }
 
     let store = match &db_path {
         Some(p) => match FactStore::open(Path::new(p)) {
