@@ -332,19 +332,25 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             b.gen_seq(body);
             record_tail_return(&mut b, body, source);
         } else {
-            let uses = b.uses_of(body);
-            let expr_uses = b.expr_uses_of(body);
-            b.emit_with_try(uses, expr_uses, vec![], contains_try(body));
-            // An expression body is the closure's return value.
-            let rv = ReturnValue {
-                expr: expr_summary(body, source),
-                unit: false,
-                pos: pos_of(&body),
-            };
-            b.emit(Statement {
-                returns: vec![rv],
-                ..Default::default()
-            });
+            // Expression bodies go through `gen_expr` so control-flow
+            // expressions (`match`/`if`/loops) lower to real branches —
+            // a flat `uses_of` would record pattern bindings as uses
+            // with no definitions, producing phantom capture uses on
+            // the enclosing function.
+            b.gen_expr(body);
+            // An expression body is the closure's return value; emit
+            // it on the surviving path (a diverging body has none).
+            if b.current.is_some() {
+                let rv = ReturnValue {
+                    expr: expr_summary(body, source),
+                    unit: false,
+                    pos: pos_of(&body),
+                };
+                b.emit(Statement {
+                    returns: vec![rv],
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -805,13 +811,16 @@ impl<'a> CfgBuilder<'a> {
             "assignment_expression" => self.gen_assign(expr),
             "macro_invocation" => {
                 // Uses come from the argument token tree only; the macro
-                // name itself is not a variable use.
+                // name itself is not a variable use. The invocation still
+                // yields a value, so a pending result binding (`let x =
+                // if .. { m!() } else { .. }`, match arms) binds here.
                 let tt = expr
                     .children(&mut expr.walk())
                     .find(|c| c.kind() == "token_tree");
                 let uses = tt.map(|t| self.uses_of(t)).unwrap_or_default();
                 let expr_uses = tt.map(|t| self.expr_uses_of(t)).unwrap_or_default();
-                self.emit_with_try(uses, expr_uses, vec![], contains_try(expr));
+                let defs = self.result_defs(expr);
+                self.emit_with_try(uses, expr_uses, defs, contains_try(expr));
             }
             "block" => self.gen_seq(expr),
             k if is_item_or_comment(k) => {}
@@ -1931,6 +1940,19 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
             out.extend(closure_capture_uses(node, source));
             return;
         }
+        // Pattern-bearing statements reachable inside flattened
+        // expression subtrees (a `match`/`if` nested in a call
+        // argument whose arms contain blocks): their `pattern`
+        // fields bind names — only constructor/path uses count,
+        // never the bindings themselves.
+        "let_declaration" | "for_expression" | "let_condition" => {
+            collect_uses_with_patterns(node, source, out);
+            return;
+        }
+        "match_arm" => {
+            collect_uses_match_arm(node, source, out);
+            return;
+        }
         "call_expression" => {
             // `recv.m(..)` / `Type::m(..)` may resolve to a trait
             // method/assoc-fn provided by an in-scope `use` import;
@@ -2421,6 +2443,47 @@ fn collect_pattern_bindings(node: Node, source: &str, out: &mut Vec<(String, Sou
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_pattern_bindings(child, source, out);
+    }
+}
+
+/// [`collect_uses`] for nodes carrying a `pattern` field
+/// (`let_declaration`, `for_expression`, `let_condition`): the
+/// pattern subtree contributes only constructor/path uses via
+/// [`collect_pattern_uses`]; every other field recurses normally.
+fn collect_uses_with_patterns(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+    let mut cursor = node.walk();
+    for (i, child) in node.named_children(&mut cursor).enumerate() {
+        if node.field_name_for_named_child(i as u32) == Some("pattern") {
+            collect_pattern_uses(child, source, out, false);
+        } else {
+            collect_uses(child, source, out);
+        }
+    }
+}
+
+/// [`collect_uses`] for `match_arm` nodes inside flattened
+/// expression subtrees: the `match_pattern` wrapper's pattern child
+/// binds names (constructor/path uses only) while its `condition`
+/// guard and the arm `value` recurse normally — the same split
+/// `gen_match` applies.
+fn collect_uses_match_arm(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+    if let Some(pat) = node.child_by_field_name("pattern") {
+        if pat.kind() == "match_pattern" {
+            let guard = pat.child_by_field_name("condition");
+            let mut cur = pat.walk();
+            for c in pat.named_children(&mut cur) {
+                if Some(c.id()) == guard.map(|g| g.id()) {
+                    collect_uses(c, source, out);
+                } else {
+                    collect_pattern_uses(c, source, out, false);
+                }
+            }
+        } else {
+            collect_pattern_uses(pat, source, out, false);
+        }
+    }
+    if let Some(val) = node.child_by_field_name("value") {
+        collect_uses(val, source, out);
     }
 }
 
@@ -4363,6 +4426,100 @@ fn f() -> i64 {
         assert!(uses.contains(&"Read"), "uses: {uses:?}");
         assert!(uses.contains(&"PermissionsExt"), "uses: {uses:?}");
         assert!(uses.contains(&"String"), "uses: {uses:?}");
+    }
+
+    /// An expression-bodied closure whose body is a `match` lowers to
+    /// real branches: arm pattern bindings define names used by the
+    /// arm values, and nothing leaks to the enclosing function as a
+    /// phantom capture use.
+    #[test]
+    fn closure_expression_body_match_binds_arm_patterns() {
+        let src = "enum Fact { CallEdge { caller: String } }\nfn f(facts: Vec<Fact>) -> Vec<String> {\n    facts.into_iter().map(|f| match f {\n        Fact::CallEdge { caller, .. } => caller,\n        _ => panic!(\"expected\"),\n    }).collect()\n}\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let outer = graph_for(&graphs, "f");
+        assert!(
+            !outer
+                .blocks
+                .iter()
+                .flat_map(|b| &b.statements)
+                .flat_map(|s| &s.uses)
+                .any(|u| u.variable == "caller"),
+            "arm binding leaked as enclosing capture use"
+        );
+        let closure = graphs
+            .iter()
+            .find(|g| g.name.starts_with("<closure@"))
+            .expect("closure graph");
+        assert!(
+            closure
+                .blocks
+                .iter()
+                .flat_map(|b| &b.statements)
+                .flat_map(|s| &s.defs)
+                .any(|d| d.variable == "caller"),
+            "arm pattern binding 'caller' has no def"
+        );
+    }
+
+    /// A macro call in a value-producing leaf position (`matches!` as
+    /// a match-arm value feeding `let is_null = match ..`) still binds
+    /// the pending result — every arm must define the variable so
+    /// must-analyses (available variables, uninitialized uses) see it
+    /// on all paths.
+    #[test]
+    fn macro_value_leaf_binds_pending_result() {
+        let src = "fn f(env: &mut BTreeSet<String>, v: &String) -> bool {\n    let is_null = match v {\n        \"a\" => true,\n        \"b\" => env.contains(v),\n        \"c\" => matches!(v, \"c\"),\n        _ => false,\n    };\n    if is_null {\n        return true;\n    }\n    false\n}\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The `if is_null` block (the one using `is_null`) must have a
+        // reaching `is_null` def on every predecessor arm: count the
+        // blocks that define `is_null` — expect one per match arm.
+        let def_blocks: Vec<usize> = g
+            .blocks
+            .iter()
+            .filter(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.defs.iter().any(|d| d.variable == "is_null"))
+            })
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(def_blocks.len(), 4, "blocks: {def_blocks:?}");
+    }
+
+    /// A `let` inside a flattened expression subtree (here a `match`
+    /// nested in `Some(..)` inside `return`): pattern bindings are
+    /// not uses — only the value's uses and the arm value's uses are
+    /// recorded. Flat mode still emits no defs for the inner `let`
+    /// (documented approximation).
+    #[test]
+    fn flattened_let_pattern_bindings_are_not_uses() {
+        let src = "enum C { Caret { base: i32, prec: i32 } }\nfn f(part: &str) -> Option<C> {\n    for op in [\">=\", \"^\"] {\n        if let Some(rest) = part.strip_prefix(op) {\n            let rest = rest.trim();\n            return Some(match op {\n                \">=\" => C::Caret { base: 0, prec: 0 },\n                \"^\" => {\n                    let (b, p) = g(rest)?;\n                    C::Caret { base: b, prec: p }\n                }\n                _ => unreachable!(),\n            });\n        }\n    }\n    None\n}\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // `let (b, p)` sits on source row 8 (0-based); the bindings at
+        // cols 25/28 must not appear as uses, while the value's
+        // `g`/`rest` uses and the arm value's `b`/`p` uses must.
+        let uses: Vec<(String, usize, usize)> = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.statements)
+            .flat_map(|s| &s.uses)
+            .map(|u| (u.variable.clone(), u.pos.row, u.pos.col))
+            .collect();
+        assert!(
+            !uses.iter().any(|(v, r, _)| v == "b" && *r == 8),
+            "pattern binding 'b' recorded as use: {uses:?}"
+        );
+        assert!(
+            !uses.iter().any(|(v, r, _)| v == "p" && *r == 8),
+            "pattern binding 'p' recorded as use: {uses:?}"
+        );
+        assert!(uses.iter().any(|(v, r, _)| v == "b" && *r == 9));
+        assert!(uses.iter().any(|(v, r, _)| v == "p" && *r == 9));
+        assert!(uses.iter().any(|(v, r, _)| v == "g" && *r == 8));
+        assert!(uses.iter().any(|(v, r, _)| v == "rest" && *r == 8));
     }
 
     #[test]

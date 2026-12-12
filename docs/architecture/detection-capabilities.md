@@ -85,7 +85,7 @@ reasoning, null-vs-undefined distinction, field/element nullness.
 
 | Defect class | Analysis | Fact | Limits |
 |---|---|---|---|
-| Use of a binding with no reaching definition on some path | `uninitialized-uses` | `uninitialized_use` | May-analysis over `reaching_definitions`: `uninitialized` (no path carries a def) vs `possibly uninitialized` (some paths do); only names defined in the function are reported; CFG-generic across all eight languages; residual false positives from documented lowering approximations (destructuring `let` + `?`, closures inside macro token trees, match-expression def propagation — see [`../decisions/uninitialized-use-analysis.md`](../decisions/uninitialized-use-analysis.md)) |
+| Use of a binding with no reaching definition on some path | `uninitialized-uses` | `uninitialized_use` | May-analysis over `reaching_definitions`: `uninitialized` (no path carries a def) vs `possibly uninitialized` (some paths do); only names defined in the function are reported; CFG-generic across all eight languages; residual false positives from documented approximations (macro token-tree bindings, `::`-path-head type-namespace uses vs same-named locals, flat-mode inner `let`s — see [`../decisions/uninitialized-use-analysis.md`](../decisions/uninitialized-use-analysis.md); self-scan baseline 333→160 findings after 2026-12-12 lowering fixes) |
 
 ## Implemented: taint-style provenance (documented subset)
 

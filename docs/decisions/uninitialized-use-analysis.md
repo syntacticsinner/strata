@@ -82,22 +82,34 @@ derived from `reaching_definitions` results:
 
 - All eight languages gain uninitialized-use findings with no
   per-language work; `ANALYSES` grows to seventeen entries.
-- **Known noise (self-scan baseline ~188 findings / 80 workspace
-  `.rs` files, 2026-12-12):** residual false positives trace to
-  pre-existing lowering approximations, not the analysis:
-  1. `?`-containing destructuring `let`s (e.g.
-     `let (b, p) = parse_partial(rest)?;`) emit pattern uses at the
-     binding sites and reaching definitions reports "no reaching
-     definition" for the real bindings (defs missing or not
-     propagated — undetermined which).
-  2. Closures inside macro token trees are flat tokens: `|p|` params
-     bind nothing and body uses land on the enclosing function,
-     colliding with same-named outer bindings under name identity.
-  3. Match-expression/scrutinee definition propagation gaps can
-     leave `possibly uninitialized` findings on bindings that are
-     in fact initialized on all modeled paths.
+- **Known noise (self-scan baseline, workspace `.rs` files):** 333
+  findings at landing, 160 after the lowering fixes below
+  (2026-12-12). Residual false positives trace to documented
+  approximations:
+  1. **Fixed 2026-12-12:** pattern bindings inside *flattened*
+     expression subtrees (a `match`/`if` nested in a call argument
+     whose arm blocks contain `let`/`for`/`if let`) were recorded as
+     uses — `collect_uses` now routes `pattern` fields through
+     `collect_pattern_uses` for `let_declaration`/`for_expression`/
+     `let_condition`/`match_arm`.
+  2. **Fixed 2026-12-12:** `macro_invocation` value leaves dropped
+     pending result definitions — `let x = match { .. => m!() }`
+     lost `x`'s def on that arm (`gen_expr` now calls
+     `result_defs`).
+  3. **Fixed 2026-12-12:** expression-bodied closures flattened
+     control-flow bodies — `|f| match f { .. }` recorded arm pattern
+     bindings as uses with no defs, leaking phantom *capture* uses
+     onto the enclosing function; bodies now go through `gen_expr`.
+  4. **Open:** bindings inside macro token trees are unmodeled —
+     `matches!(x, Some(c2) if ..)` records `c2` uses with no defs;
+     closures inside token trees likewise (`|p|`). When the same
+     name is bound elsewhere in the function, uses flag.
+  5. **Open:** `::`-path-head uses are type/module-namespace reads,
+     not local-variable reads, but name identity cannot distinguish
+     them from same-named locals (`env::args()` vs a local `env`).
+  6. **Open:** flat-mode inner `let`s still emit no defs — uses of
+     such bindings flag only when a same-named def exists elsewhere
+     in the function (otherwise filtered as non-local).
 - Findings are heuristic leads, not defects: consumers should treat
   `uninitialized_use` facts like other may-analysis output — review
-  before acting. Follow-up work should fix the lowering gaps above
-  (they also affect `dead-stores`/`unused-variables` precision) and
-  re-measure the self-scan baseline.
+  before acting.
