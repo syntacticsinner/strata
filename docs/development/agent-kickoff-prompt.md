@@ -27,8 +27,10 @@ Effort describes **batch size per round, never duration** — agents cannot
 estimate time reliably, so levels are defined by how much work is selected each
 round, not how long it takes. Each round's batch is a **minimum, not a
 ceiling**: finish the batch fully, then keep going — a completed batch is never
-a reason to stop. A session that stops while actionable work remains (other
-than via context exhaustion or a documented blocker) has failed.
+a reason to stop. Context compression between tasks or rounds is allowed and
+is not a stop condition; keep state durable so it cannot lose work. A session
+that stops while actionable work remains (other than via a documented blocker
+or forced runtime termination after durable state is saved) has failed.
 
 | Level | Batch size per round |
 |---|---|
@@ -46,6 +48,19 @@ Regardless of level, [`agent-cadence.md`](agent-cadence.md) applies: audits,
 decisions, research notes, and reports are expected at their triggers, or an
 explicit deferral must be recorded. Larger sessions have *more* cadence
 obligations, not fewer.
+
+## Context continuity
+
+Context budget is not a stop condition and must not be used to estimate how
+many rounds a session may run. Scope each task or increment so it can be
+verified and committed without crossing a compression boundary. At every
+boundary, leave durable state — commits, roadmap/status docs,
+handoffs/session notes, or other persistent files, including explicit
+todo/done/next-step lists — so context compression cannot lose work. If
+context is compressed between tasks or rounds, resume from those artifacts
+and continue the loop. Never let a single task span a compression boundary;
+finish it or checkpoint it at a verifiable boundary first. If the runtime
+itself cannot continue, write the handoff before stopping.
 
 ---
 
@@ -105,7 +120,7 @@ pass through it.
 - Conserve shared resources: do NOT open a PR per task or per small increment.
   Batch aggressively — accumulate a whole roadmap item or several related items
   on one feature branch and open a PR only at a coherent boundary: a completed
-  roadmap item, a phase milestone, or when your context is nearly exhausted.
+  roadmap item or a phase milestone.
   Local commits per increment are fine and encouraged; a longer branch with
   many focused commits is normal here.
 - Releases are fully automated by release-plz (`release-plz.toml`,
@@ -131,6 +146,19 @@ half-finished work to save tokens:
   (project-status, repository-map, affected architecture docs) rather than in
   one large pass at the end.
 
+## Context continuity
+
+Context budget is not a stop condition and must not be used to estimate how
+many rounds this session may run. Scope each task or increment so it can be
+verified and committed without crossing a compression boundary. At every
+boundary, leave durable state — commits, roadmap/status docs,
+handoffs/session notes, or other persistent files, including explicit
+todo/done/next-step lists — so context compression cannot lose work. If
+context is compressed between tasks or rounds, resume from those artifacts
+and continue the loop. Never let a single task span a compression boundary;
+finish it or checkpoint it at a verifiable boundary first. If the runtime
+itself cannot continue, write the handoff before stopping.
+
 ## Per-round loop
 
 Each round repeats this loop:
@@ -148,11 +176,10 @@ Each round repeats this loop:
    `docs/development/testing.md`).
 4. **Commit** each increment locally with a focused conventional commit
    message; update affected docs before moving to the next item.
-5. **Close the round** at a coherent boundary — a completed roadmap item, a
-   phase milestone, or when your context is nearly exhausted — by pushing the
-   branch and opening ONE PR covering the batch (prefer larger batches over
-   frequent small ones). Merge it once checks pass (or immediately if no CI
-   exists).
+5. **Close the round** at a coherent boundary — a completed roadmap item or
+   a phase milestone — by pushing the branch and opening ONE PR covering the
+   batch (prefer larger batches over frequent small ones). Merge it once
+   checks pass (or immediately if no CI exists).
 6. **Start the next round** from updated `main` on a fresh branch. A finished
    round is not a stop condition — only the conditions below end the session.
 
@@ -165,8 +192,8 @@ Stop only when one of these is true:
 - You are blocked by something only the user can provide (credentials, external
   accounts, paid services, approval for destructive actions) and no unblocked
   work remains.
-- Your context is exhausted — write the handoff so the next session resumes
-  mid-stream.
+- The runtime itself cannot continue (forced termination) — first write the
+  handoff so the next session resumes mid-stream.
 - Further work would be speculative scope creep beyond the documented plan.
 
 In every stop case: write a handoff per

@@ -9,8 +9,9 @@ Every session runs as **repeated rounds**: select a batch of work sized by the
 effort level → complete it (verify, commit, PR at the boundary) → immediately
 select the next batch. Completing a batch is never a stop condition — kickoff
 means the loop continues until a real stop condition (below) is hit. Effort
-levels size the **batch chosen per round**, not the session total; the session
-runs as many rounds as its context allows.
+levels size the **batch chosen per round**, not the session total; context
+compression between tasks or rounds is allowed when state is durable and does
+not end the session.
 
 ```
 /kickoff [type] [effort] [focus]
@@ -27,8 +28,9 @@ agents cannot estimate time reliably, so levels are defined by how much work is
 selected per round, not how long it takes. Each round's batch is a **minimum,
 not a ceiling**: finish the batch fully before moving on, but keep going to the
 next round rather than stopping. A session that stops while actionable scoped
-work remains (other than via context exhaustion or a documented blocker) has
-failed — silently ending after one round is not a kickoff.
+work remains (other than via a documented blocker or forced runtime
+termination after durable state is saved) has failed — silently ending after
+one round is not a kickoff.
 
 Audits are deliberately **not** a session type: `/audit <scale> [focus]` is a
 single-purpose skill that already covers them. A `work` session may still *owe*
@@ -47,14 +49,22 @@ the session's goal.
    type — its triggers require the artifact or a recorded deferral.
 4. **Docs freshness:** update the docs a session type's output invalidates, in
    the same commit — per the cadence doc's freshness table.
-5. **Stop conditions:** stop only when the type's scope is exhausted (no
+5. **Context continuity:** context compression between tasks or rounds is
+   allowed and expected on long sessions. Before each task/round boundary,
+   leave durable state in commits, roadmap/status docs, handoffs/session
+   notes, or other persistent files — including explicit todo/done/next-step
+   lists — so compression cannot lose work. If compression occurs, resume
+   from those artifacts and continue. Never stop merely because context is
+   nearly exhausted, and never let one task span a compression boundary.
+6. **Stop conditions:** stop only when the type's scope is exhausted (no
    actionable items remain in scope), work is blocked on something only the
-   user can provide, or context is exhausted — never merely because a round's
-   batch is done. Always end with a handoff per
+   user can provide, or the runtime cannot continue (forced termination) —
+   never merely because a round's batch is done or context is nearly
+   exhausted. Always end with a handoff per
    [`handoff-template.md`](handoff-template.md) saved to `docs/reports/`,
    listing produced artifacts, completed-vs-remaining work so the next session
    resumes without re-surveying, and any deferrals.
-6. **Git:** follow [`../decisions/branching-strategy.md`](../decisions/branching-strategy.md)
+7. **Git:** follow [`../decisions/branching-strategy.md`](../decisions/branching-strategy.md)
    and the kickoff prompt's batching rules — local conventional commits per
    increment, PRs at coherent boundaries, never push to `main`.
 
@@ -62,8 +72,8 @@ the session's goal.
 
 Roadmap execution. Canonical procedure:
 [`agent-kickoff-prompt.md`](agent-kickoff-prompt.md) — follow it exactly,
-including its startup procedure, autonomy rules, token-economy rules,
-per-round loop, and stop conditions.
+including its startup procedure, autonomy rules, token-economy and
+context-continuity rules, per-round loop, and stop conditions.
 
 | Effort | Batch size per round |
 |---|---|
@@ -112,9 +122,10 @@ what remains open, and which decisions are unblocked.
 
 **Stop conditions:** the scoped questions are answered or explicitly deferred
 (no questions remain in scope); remaining questions need access only the user
-has; or context is exhausted — a completed round's batch is not a stop.
-Handoff must list answered vs. deferred questions and the next questions in
-priority order so the next session resumes without re-surveying.
+has; or the runtime cannot continue after durable state is saved — a completed
+round's batch is not a stop. Handoff must list answered vs. deferred questions
+and the next questions in priority order so the next session resumes without
+re-surveying.
 
 ## `plan` — planning-and-reconciliation sessions
 
@@ -161,9 +172,9 @@ decision candidates, and known-unknowns. This is the session type for the
 
 **Stop conditions:** planning docs are consistent with verified code state for
 the scoped area and no further drift is detectable (or the remaining drift
-requires user judgment); context exhaustion is a normal stop — handoff lists
-verified-unchanged vs. updated vs. blocked items and the next planning surface
-to check.
+requires user judgment); forced runtime termination is a stop only after
+durable state is saved — handoff lists verified-unchanged vs. updated vs.
+blocked items and the next planning surface to check.
 
 ## Choosing a session type
 

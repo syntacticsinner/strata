@@ -31,14 +31,18 @@ Run an autonomous Strata session.
    requires the artifact or an explicit recorded deferral.
 5. **Run rounds until a stop condition:** kickoff is a loop, not a single
    pass. Each round selects a batch sized by the effort level, completes it
-   (verify, commit, PR at the boundary), then selects the next batch. A
-   finished batch is never a stop condition — stop only when the type's scope
-   is exhausted, work is blocked on the user, or context is exhausted.
+   (verify, commit, PR at the boundary), then selects the next batch. Leave
+   durable resume state at task/round boundaries so context compression cannot
+   lose work. A finished batch is never a stop condition, and context
+   compression between tasks or rounds is not a stop condition — stop only
+   when the type's scope is exhausted, work is blocked on the user, or the
+   runtime cannot continue after durable state is saved.
 6. **On stop**, produce the handoff per the type's stop conditions, including
    produced artifacts, completed-vs-remaining work (the next batch to
    select), and any deferrals.
 
-Done means: a real stop condition was hit after one or more completed rounds —
-not merely one batch finished — required artifacts (notes, decision records,
-doc updates, reports) are committed, and the handoff is saved to
-`docs/reports/` so the next kickoff resumes the loop without re-surveying.
+Done means: a real stop condition (not context compression) was hit after one
+or more completed rounds — not merely one batch finished — required artifacts
+(notes, decision records, doc updates, reports) are committed, and the handoff
+is saved to `docs/reports/` so the next kickoff resumes the loop without
+re-surveying.
