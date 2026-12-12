@@ -71,6 +71,9 @@ Each decision record should contain:
 | [`taint-analysis.md`](taint-analysis.md) | Accepted | 2026-12-10 | Documented-subset taint: unmodeled `DefValue::None` definitions as sources flowing to recorded uses (`tainted_use` facts) |
 | [`fact-entity-id-relativization.md`](fact-entity-id-relativization.md) | Proposed | 2026-12-11 | Fact-store entity ids stored analysis-root-relative via `relativize_entity_id` at write time (verification-audit F1 fix) |
 | [`tsconfig-package-extends.md`](tsconfig-package-extends.md) | Proposed | 2026-12-12 | tsconfig `extends` package specifiers resolve via bounded `node_modules` lookup |
+| [`null-analysis.md`](null-analysis.md) | Accepted | 2026-12-12 | Definitely-null must-analysis over CFG null literals (`null_use` facts; first 2D/D6 item-4 slice) |
+| [`keyset-cursor-tokens.md`](keyset-cursor-tokens.md) | Accepted | 2026-12-12 | Opaque `sk:`/`rk:` keyset cursor tokens for `search`/`reach` pagination, stable under inserts |
+| [`effect-analysis.md`](effect-analysis.md) | Accepted | 2026-12-12 | Vocabulary-based I/O/allocation/lock effect summaries with file-local propagation (`function_effects` facts; first 2D/D6 item-5 slice) |
 
 ## Creating a decision record
 
