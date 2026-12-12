@@ -350,8 +350,12 @@ canonical `function:{file}::{entity}` id, stamped by
 `FunctionGraph::assign_function_id` in all eight CFG lowerings and
 propagated through `interprocedural_summaries` as
 `InterproceduralSummary::entity` → `function_summary` fact payloads +
-`--json` output. Scoped variable identity, statement/expression ids,
-result source ranges, and unsupported-construct diagnostics remain.)*
+`--json` output. The CLI relativizes `function_id` against the analysis
+base (`strata analyze` canonicalized root, current directory for direct
+runs) so summary entities join with repo-relative `entities`/`call_edge`
+ids (AUDIT-DF-004, resolved 2026-12-12). Scoped variable identity,
+statement/expression ids, result source ranges, and
+unsupported-construct diagnostics remain.)*
 
 #### D3. Expression-use recording
 
