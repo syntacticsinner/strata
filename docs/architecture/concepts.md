@@ -23,7 +23,7 @@ Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 
 
 ## Predicate vocabulary
 
-`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 3) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any`/`all`/`not` nest other ops. Catalog:
+`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 4) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any`/`all`/`not` nest other ops. Catalog:
 
 | op | payload | checks |
 | --- | --- | --- |
@@ -47,8 +47,9 @@ Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 
 | `any` | `predicates` | at least one nested predicate matches |
 | `all` | `predicates` | every nested predicate matches (v3) |
 | `not` | `predicate` | the nested predicate does not match (v3) |
+| `dataflow_evidence` | `analysis`, `min` (default 1) | entity has at least `min` persisted data-flow findings of the `analysis` fact family — `dead_store`, `unused_variable`, `unreachable_block`, `dead_branch`, `tainted_use` (v4). Evidence comes from stored analysis facts: `strata concepts --db`, `strata query --db`, and `strata analyze` (which runs `--with-dataflow` before classification) populate `EntityProfile::dataflow`; runs without a store leave it empty and the predicate never matches. Function entities match on the leaf name of the fact's `function` field; file entities aggregate all functions' counts |
 
-Reserved for future vocabulary versions (not yet implemented): type/effect predicates and data-flow evidence predicates.
+Reserved for future vocabulary versions (not yet implemented): type/effect predicates and definition-level scope conditioning.
 
 ## Overview
 

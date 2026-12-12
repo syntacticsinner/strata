@@ -218,6 +218,14 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.build_variant_sources = counts.variant_sources;
     }
 
+    // Opt-in data-flow pass runs before concept classification so
+    // `--with-dataflow` findings are visible to `dataflow_evidence`
+    // predicates in the same invocation (2F/F2); without the flag,
+    // classification still sees data-flow facts already in the store.
+    if opts.with_dataflow {
+        run_dataflow(root, opts, &mut summary);
+    }
+
     // Concept classification (builtin + config + --definitions).
     if !engine_disabled(config, "concepts") {
         let mut definition_paths = opts.extra_definitions.to_vec();
@@ -226,7 +234,10 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
             definition_paths.extend(c.concept_definition_paths());
         }
         let definitions = concepts::load_definitions_filtered(&definition_paths, disabled)?;
-        let (classifications, entity_variants) = concepts::classify_repository(root, &definitions)?;
+        let evidence =
+            concepts::load_dataflow_evidence(store, root, &variant).map_err(io::Error::other)?;
+        let (classifications, entity_variants) =
+            concepts::classify_repository(root, &definitions, &evidence)?;
         concepts::store_classifications(
             store,
             &classifications,
@@ -242,9 +253,6 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     // Opt-in expensive passes.
     if opts.with_callgraph && !engine_disabled(config, "callgraph") {
         run_callgraph(root, store, &variant, config, &mut summary)?;
-    }
-    if opts.with_dataflow {
-        run_dataflow(root, opts, &mut summary);
     }
     summary.analysis_profile = opts.profile.map(|p| p.name());
 
