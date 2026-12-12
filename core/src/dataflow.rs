@@ -73,6 +73,7 @@ pub const ANALYSES: &[&str] = &[
     "null-analysis",
     "interprocedural-summaries",
     "effect-analysis",
+    "uninitialized-uses",
 ];
 
 /// A source position: zero-based row and column.
@@ -1022,6 +1023,126 @@ pub fn unreachable_blocks(func: &FunctionGraph) -> Vec<UnreachableBlock> {
             block: b.id,
         })
         .collect()
+}
+
+/// An uninitialized-use analysis result (roadmap 2.2 additional
+/// analyses; capability catalog X1): a use of a function-local
+/// variable that is not definitely assigned at that program point.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UninitializedUse {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use (zero-based row/col).
+    pub use_pos: SourcePos,
+    /// `true` when no definition of the variable may reach the use —
+    /// the variable is uninitialized on every path (a definite
+    /// finding). `false` when some definition may reach but the
+    /// variable is not assigned on every path — a possible
+    /// uninitialized use (e.g. assigned only inside one `if` arm).
+    pub definite: bool,
+}
+
+/// Run uninitialized-use analysis over a function CFG — the
+/// definite-assignment slice of roadmap 2.2 / capability catalog X1.
+///
+/// A use is reported only when its variable is *local*: bound by at
+/// least one definition somewhere in this graph. Uses of globals,
+/// imports, type names, `this`/`super` roots, and names captured
+/// from enclosing scopes (which have no definition in a deferred
+/// context's graph) are never reported. Two result classes:
+///
+/// - `definite` — no definition of the variable may reach the use
+///   (reaching definitions is empty), so the variable is
+///   uninitialized on every path. This is the strong direction of a
+///   may-analysis and should be rare.
+/// - possible (`definite == false`) — some definition may reach but
+///   the variable is not in the must-analysis assigned set at the
+///   use point, so at least one path reaches the use unassigned.
+///
+/// Variable identity is by name, matching the rest of this module;
+/// unreachable blocks are excluded. Parameter bindings count as
+/// definitions (frontends emit them at entry), so parameters are
+/// never reported. Language-level approximations apply: JS `var`
+/// hoisting is not modeled (a use textually before the declaration
+/// reports even though the binding exists), Python `global`
+/// declarations are not distinguished from locals, and shadowed
+/// same-named bindings merge.
+pub fn uninitialized_uses(func: &FunctionGraph) -> Vec<UninitializedUse> {
+    // Local variables: names bound by at least one definition in
+    // this graph.
+    let mut locals = BTreeSet::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for def in &stmt.defs {
+                locals.insert(def.variable.clone());
+            }
+        }
+    }
+    if locals.is_empty() {
+        return Vec::new();
+    }
+
+    let reachable = reachable_blocks(func);
+
+    // May-reach per use: `reaching_definitions` reports, for every
+    // use, the definitions of that variable that may reach it. An
+    // empty set means the variable is uninitialized on every path —
+    // the definite class.
+    let mut no_reaching: HashSet<(String, usize, usize)> = HashSet::new();
+    for r in reaching_definitions(func) {
+        if r.reaching.is_empty() {
+            no_reaching.insert((r.variable, r.use_pos.row, r.use_pos.col));
+        }
+    }
+
+    // Must-analysis: `available_variables` gives, per block, the
+    // variables defined on every path to block entry; walking
+    // statements refines that to each use point (uses are observed
+    // before the statement's own definitions, matching the CFG
+    // contract).
+    let mut avail_in: Vec<BTreeSet<String>> = vec![BTreeSet::new(); func.blocks.len()];
+    for a in available_variables(func) {
+        avail_in[a.block] = a.available_in;
+    }
+
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut assigned = avail_in[block.id].clone();
+        for stmt in &block.statements {
+            for u in &stmt.uses {
+                if !locals.contains(&u.variable) {
+                    continue;
+                }
+                let key = (u.variable.clone(), u.pos.row, u.pos.col);
+                let definite = no_reaching.contains(&key);
+                if definite || !assigned.contains(&u.variable) {
+                    results.push(UninitializedUse {
+                        function: func.name.clone(),
+                        variable: u.variable.clone(),
+                        use_pos: u.pos,
+                        definite,
+                    });
+                }
+            }
+            for def in &stmt.defs {
+                assigned.insert(def.variable.clone());
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        (a.use_pos.row, a.use_pos.col, &a.variable).cmp(&(
+            b.use_pos.row,
+            b.use_pos.col,
+            &b.variable,
+        ))
+    });
+    results
 }
 
 /// Available-variables results for one basic block: variables defined
@@ -6566,6 +6687,190 @@ mod tests {
             ..Default::default()
         };
         assert!(unreachable_blocks(&func).is_empty());
+    }
+
+    /// A use before any definition of a local variable is a definite
+    /// uninitialized use.
+    #[test]
+    fn uninitialized_uses_flags_definite_use_before_def() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![use_("x", 0)], vec![]),
+                    stmt(vec![], vec![def(1, "x", 1)]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        let results = uninitialized_uses(&func);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].variable, "x");
+        assert_eq!(results[0].use_pos.row, 0);
+        assert!(results[0].definite);
+    }
+
+    /// A variable defined before the use on every path is not
+    /// reported.
+    #[test]
+    fn uninitialized_uses_clean_when_defined_first() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        assert!(uninitialized_uses(&func).is_empty());
+    }
+
+    /// A variable defined on only one arm of a diamond is a possible
+    /// (not definite) uninitialized use at the join — some definition
+    /// may reach, but not on every path.
+    #[test]
+    fn uninitialized_uses_flags_possible_use_at_join() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 1)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        let results = uninitialized_uses(&func);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].variable, "x");
+        assert!(!results[0].definite);
+    }
+
+    /// Uses of names with no definition anywhere in the graph
+    /// (globals, imports, `this`/`super` roots, captured outer
+    /// names) are not local bindings and are never reported.
+    #[test]
+    fn uninitialized_uses_ignores_non_local_names() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![use_("g", 0), use_("this", 0)], vec![]),
+                    stmt(vec![], vec![def(1, "x", 1)]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        assert!(uninitialized_uses(&func).is_empty());
+    }
+
+    /// Uses inside unreachable blocks are not reported even when no
+    /// definition reaches them.
+    #[test]
+    fn uninitialized_uses_ignores_unreachable_blocks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        assert!(uninitialized_uses(&func).is_empty());
+    }
+
+    /// A loop-carried use sees the back-edge definition: `x` used at
+    /// the loop head is not reported because the body defines it on
+    /// every iteration after the first — but the first-iteration path
+    /// still lacks a definition, so the use is a *possible*
+    /// uninitialized use.
+    #[test]
+    fn uninitialized_uses_loop_head_is_possible() {
+        // 0 -> 1 (head); 1 -> 2 (body), 3 (exit); 2 -> 1; 3 uses x.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![2, 3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 2)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        let results = uninitialized_uses(&func);
+        // Head use: possible (first iteration has no def). Exit use:
+        // also possible (zero-iteration path skips the body def).
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| !r.definite));
+        assert!(results.iter().all(|r| r.variable == "x"));
     }
 
     /// A guard that evaluates to `false` under constant propagation

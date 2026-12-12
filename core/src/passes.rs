@@ -248,6 +248,7 @@ pub static PASSES: &[AnalysisPass] = &[
             "state-mutation effects not classified (needs the LT2 effect model)",
         ],
     },
+    dataflow_pass("dataflow.uninitialized-uses", &["uninitialized_use"]),
     callgraph_pass("callgraph.rust"),
     callgraph_pass("callgraph.python"),
     callgraph_pass("callgraph.go"),
