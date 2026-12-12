@@ -592,6 +592,14 @@ Add module/class/namespace entities where frontends can identify them reliably.
 
 #### F2. Predicate vocabulary v1
 
+*(Variant/config applicability landed 2026-12-12 as vocabulary v2:
+`EntityProfile::variant` carries the entity's recorded `Variant`
+(constraints, not possible values — agnostic entities have `None`),
+`build_profiles` attaches the `entity_variants` map by canonical entity
+id, and `variant_contains` matches rendered atoms
+(`platform:…`/`build-type:…`/`cfg:…`/`version:lang=…`). Definition-level
+scope conditioning and concept discovery remain open.)*
+
 Catalog predicates and version the vocabulary:
 
 - entity/location

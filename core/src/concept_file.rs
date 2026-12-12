@@ -96,7 +96,7 @@ fn default_version() -> u32 {
 /// removed, or change meaning; existing files keep working as long as
 /// they only use ops from their version. See the predicate catalog in
 /// `docs/architecture/concepts.md`.
-pub const PREDICATE_VOCABULARY_VERSION: u32 = 1;
+pub const PREDICATE_VOCABULARY_VERSION: u32 = 2;
 
 /// Highest concept-definition `version` this loader understands.
 /// Files declaring a newer version are rejected at parse time rather
@@ -156,6 +156,7 @@ enum PredicateSpec {
     EntryPoint,
     Calls { pattern: String },
     CalledBy { pattern: String },
+    VariantContains { pattern: String },
     Any { predicates: Vec<PredicateSpec> },
 }
 
@@ -177,6 +178,7 @@ impl PredicateSpec {
             PredicateSpec::EntryPoint => Predicate::EntryPoint,
             PredicateSpec::Calls { pattern } => Predicate::Calls(pattern),
             PredicateSpec::CalledBy { pattern } => Predicate::CalledBy(pattern),
+            PredicateSpec::VariantContains { pattern } => Predicate::VariantContains(pattern),
             PredicateSpec::Any { predicates } => Predicate::Any(
                 predicates
                     .into_iter()
@@ -362,6 +364,26 @@ predicates = [
         assert_eq!(cs.len(), 1);
         assert_eq!(cs[0].verdict, Verdict::Match);
         assert_eq!(cs[0].concept_version, 1);
+    }
+
+    #[test]
+    fn parses_variant_contains_op() {
+        // 2F/F2 vocabulary v2: variant/config applicability predicate.
+        let def = parse_text(
+            "win-entry.toml",
+            r##"
+name = "win-entry"
+version = 1
+applies_to = ["function"]
+min_supporting = 0
+
+[[required]]
+op = "variant_contains"
+pattern = "platform:windows"
+"##,
+        )
+        .unwrap();
+        assert!(matches!(def.required[0], Predicate::VariantContains(_)));
     }
 
     #[test]
