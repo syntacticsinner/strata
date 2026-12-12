@@ -115,6 +115,8 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
     eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
     eprintln!("  findings <facts.db> --variant-diff   group findings by stored variant; report config-conditional findings (X6)");
+    eprintln!("  findings <facts.db> --base <git-ref> [--with-dataflow] [--with-callgraph]");
+    eprintln!("                           diff findings vs a store analyzed at a git ref (temp worktree + analyze; X34)");
     eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
     eprintln!("  ingest <tool> <file> [--db <facts.db>] [--json]");
     eprintln!("                           import external-tool diagnostics as diagnostic facts (tools: rustc — --error-format=json JSONL; ruff — --output-format=json; eslint — -f json; X5)");
@@ -3903,6 +3905,12 @@ fn main() -> ExitCode {
                     },
                     "--sarif" => opts.sarif = true,
                     "--variant-diff" => opts.variant_diff = true,
+                    "--base" => match args.next() {
+                        Some(v) => opts.base = Some(v),
+                        None => usage(),
+                    },
+                    "--with-dataflow" => opts.with_dataflow = true,
+                    "--with-callgraph" => opts.with_callgraph = true,
                     "--json" => opts.json = true,
                     _ => usage(),
                 }
