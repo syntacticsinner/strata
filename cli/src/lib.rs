@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod diff;
 pub mod entities;
 pub mod facts;
+pub mod findings;
 pub mod summaries;
 
 use std::path::Path;

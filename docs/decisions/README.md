@@ -74,6 +74,8 @@ Each decision record should contain:
 | [`null-analysis.md`](null-analysis.md) | Accepted | 2026-12-12 | Definitely-null must-analysis over CFG null literals (`null_use` facts; first 2D/D6 item-4 slice) |
 | [`keyset-cursor-tokens.md`](keyset-cursor-tokens.md) | Accepted | 2026-12-12 | Opaque `sk:`/`rk:` keyset cursor tokens for `search`/`reach` pagination, stable under inserts |
 | [`effect-analysis.md`](effect-analysis.md) | Accepted | 2026-12-12 | Vocabulary-based I/O/allocation/lock effect summaries with file-local propagation (`function_effects` facts; first 2D/D6 item-5 slice) |
+| [`uninitialized-use-analysis.md`](uninitialized-use-analysis.md) | Accepted | 2026-12-12 | CFG-generic definite-assignment analysis over `reaching_definitions` (`uninitialized_use` facts; capability X1 first slice) |
+| [`finding-baselines.md`](finding-baselines.md) | Accepted | 2026-12-12 | Position-independent `FindingKey` identity + multiset baseline diff; `strata findings` list/record/baseline modes with nonzero-exit CI gate (capability X3 first slice) |
 
 ## Creating a decision record
 

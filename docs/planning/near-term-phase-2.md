@@ -756,8 +756,9 @@ Define and version payload schemas:
 - `strata-query-result/1` — realized as `strata-result/1` (G1)
 - `strata-diagnostics/1` — done (2026-12-11): `strata diagnostics`
   emits the envelope from stored `diagnostic` facts
-- `strata-build-model/1` — schema defined (2026-12-11); blocked on
-  `core::build::project` (canonical `BuildProject`)
+- `strata-build-model/1` — done: `strata build-model <path> [--json]`
+  emits the schema (`cli::buildmodel::BUILD_MODEL_SCHEMA`) over the
+  canonical `BuildProject` (`core::build::project`)
 
 #### G3. Plugin request context
 

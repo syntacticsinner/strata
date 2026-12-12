@@ -26,7 +26,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, concepts, corpus, dataflow, diagnostics, diff,
-    discover_config, engine_disabled, engine_disabled_quiet, entities, facts, summaries,
+    discover_config, engine_disabled, engine_disabled_quiet, entities, facts, findings, summaries,
 };
 
 fn usage() -> ! {
@@ -108,6 +108,10 @@ fn usage() -> ! {
         "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
     eprintln!("                           structured fact query over stored facts (2E); --cursor continues a --limit page");
+    eprintln!("  findings <facts.db> [--type T]... [--function F] [--json]");
+    eprintln!("  findings <facts.db> --record <baseline.json>   write current findings as a strata-findings-baseline/1 file");
+    eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
+    eprintln!("                           finding-level view + baselines over analysis facts (X3)");
     eprintln!(
         "  diagnostics <facts.db> [--kind K] [--producer P] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
@@ -3853,6 +3857,35 @@ fn main() -> ExitCode {
                     format!("error opening fact store {db}: {e}"),
                 ),
             }
+        }
+        Some("findings") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = findings::FindingsOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--type" => match args.next() {
+                        Some(v) => opts.types.push(v),
+                        None => usage(),
+                    },
+                    "--function" => match args.next() {
+                        Some(v) => opts.function = Some(v),
+                        None => usage(),
+                    },
+                    "--record" => match args.next() {
+                        Some(v) => opts.record = Some(v),
+                        None => usage(),
+                    },
+                    "--baseline" => match args.next() {
+                        Some(v) => opts.baseline = Some(v),
+                        None => usage(),
+                    },
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            findings::run(&db, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {
