@@ -3056,20 +3056,29 @@ fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> Sum
 /// operands under an environment seeded with the parameter cells, so
 /// `fn f(x) { x + 1 }` summarizes its return only when `x` is a
 /// proven constant.
-pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSummarySet {
+/// Generic over the graph container so callers holding
+/// `(FunctionGraph, Variant)` pairs can pass `&[&FunctionGraph]`
+/// without cloning every graph (AUDIT-DF-002).
+pub fn interprocedural_summaries<G>(graphs: &[G]) -> InterproceduralSummarySet
+where
+    G: std::borrow::Borrow<FunctionGraph>,
+{
     // Eligible graphs and resolution indexes. `full` maps entity-ish
     // labels (`Type::method`) to graph indices; `leaf` maps bare
     // function names for path/receiver-call fallback.
     let eligible: Vec<usize> = graphs
         .iter()
         .enumerate()
-        .filter(|(_, g)| has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<'))
+        .filter(|(_, g)| {
+            let g = g.borrow();
+            has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<')
+        })
         .map(|(i, _)| i)
         .collect();
     let mut full: HashMap<String, Vec<usize>> = HashMap::new();
     let mut leaf: HashMap<String, Vec<usize>> = HashMap::new();
     for &i in &eligible {
-        let g = &graphs[i];
+        let g = graphs[i].borrow();
         full.entry(summary_label(g)).or_default().push(i);
         leaf.entry(g.name.clone()).or_default().push(i);
     }
@@ -3101,7 +3110,7 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
     };
 
     for &gi in &eligible {
-        for block in &graphs[gi].blocks {
+        for block in &graphs[gi].borrow().blocks {
             for stmt in &block.statements {
                 for rec in &stmt.calls {
                     let target = match resolve(&rec.callee) {
@@ -3116,7 +3125,7 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
                         }
                     };
                     *call_sites.entry(target).or_insert(0) += 1;
-                    let g = &graphs[target];
+                    let g = graphs[target].borrow();
                     // Effective argument list: a receiver call on a
                     // receiver-first method maps the receiver onto
                     // the first parameter; every other form aligns
@@ -3142,7 +3151,7 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
 
     let mut summaries = Vec::with_capacity(eligible.len());
     for &i in &eligible {
-        let g = &graphs[i];
+        let g = graphs[i].borrow();
         // Seed the constant environment with proven-constant
         // parameters only; unknown/overdefined parameters stay absent
         // (top), which the `x = x` parameter definitions fold to
