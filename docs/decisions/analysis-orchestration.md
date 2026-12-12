@@ -26,6 +26,11 @@ engines (LT4 ordering: unused/unreachable → taint → bounded interprocedural
 - **Pass graph:** `PASSES` gains explicit `depends_on` edges (pass names)
   alongside the existing `invalidation_deps`. The scheduler topologically
   orders passes; cycles are a contract error, not a runtime surprise.
+  *(First slice landed 2026-12-12: `AnalysisPass::depends_on` plus
+  `core::passes::pass_order`/`order_passes` (Kahn topological sort,
+  `PassGraphError::{UnknownDependency,Cycle}`); the only edge today is
+  `concepts → entities`, matching the existing `producer=entities`
+  invalidation coupling. `strata passes` text/JSON expose the field.)*
 - **Profiles:** named selections, not a fast/slow toggle —
   `editor` (low latency, partial results), `cli` (balanced),
   `ci` (reproducible/baseline-comparable), `corpus` (max measurable

@@ -4541,7 +4541,7 @@ fn main() -> ExitCode {
                 println!("{} analysis passes", strata_core::passes::PASSES.len());
                 for p in strata_core::passes::PASSES {
                     println!(
-                        "  {:<36} v{}  scope={:?} precision={:?} outputs={}",
+                        "  {:<36} v{}  scope={:?} precision={:?} outputs={} deps={}",
                         p.name,
                         p.version,
                         p.scope,
@@ -4550,6 +4550,11 @@ fn main() -> ExitCode {
                             "(report)".to_string()
                         } else {
                             p.outputs.join(",")
+                        },
+                        if p.depends_on.is_empty() {
+                            "-".to_string()
+                        } else {
+                            p.depends_on.join(",")
                         }
                     );
                 }

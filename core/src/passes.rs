@@ -5,10 +5,13 @@
 //! run is described by an [`AnalysisPass`] record: stable name and
 //! contract version, required inputs, produced fact types, entity
 //! scope, precision profile, assumptions, resource budget, cache-key
-//! inputs, invalidation dependencies, determinism level, and known
-//! limitations. [`PASSES`] is the in-process registry; it is the
-//! contract future schedulers, cache layers, and corpus runners
-//! consume — the registry matters more than any deployment shape.
+//! inputs, invalidation dependencies, ordering dependencies
+//! (`depends_on`), determinism, and known limitations. [`PASSES`] is
+//! the in-process registry; it is the contract future schedulers,
+//! cache layers, and corpus runners consume — the registry matters
+//! more than any deployment shape. [`pass_order`] topologically
+//! orders the registry over `depends_on` edges; a cycle or an
+//! unresolvable edge is a contract error.
 //!
 //! This first slice registers the passes that exist today: the
 //! `dataflow.*` analyses, the `callgraph.*` language frontends,
@@ -89,6 +92,11 @@ pub struct AnalysisPass {
     /// Invalidation dependencies: producer/source scopes whose
     /// changes invalidate this pass's facts.
     pub invalidation_deps: &'static [&'static str],
+    /// Ordering dependencies: names of registered passes whose
+    /// outputs this pass consumes. Distinct from `invalidation_deps`
+    /// (deletion scope): `depends_on` determines run order for a
+    /// scheduler — see [`pass_order`].
+    pub depends_on: &'static [&'static str],
     /// Determinism guarantee.
     pub determinism: Determinism,
     /// Known limitations.
@@ -124,6 +132,7 @@ const fn dataflow_pass(name: &'static str, outputs: &'static [&'static str]) -> 
         },
         cache_key_inputs: DF_CACHE,
         invalidation_deps: &["producer=dataflow.<analysis>", "source=<file>"],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: DF_LIMITS,
     }
@@ -152,6 +161,7 @@ const fn callgraph_pass(name: &'static str) -> AnalysisPass {
         },
         cache_key_inputs: DF_CACHE,
         invalidation_deps: &["producer=callgraph.<lang>", "source=<file>"],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: &[
             "no type information",
@@ -200,6 +210,7 @@ pub static PASSES: &[AnalysisPass] = &[
             "producer=dataflow.interprocedural-summaries",
             "source=<file>",
         ],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: &[
             "context-insensitive; no path or call-site sensitivity",
@@ -232,6 +243,7 @@ pub static PASSES: &[AnalysisPass] = &[
         },
         cache_key_inputs: DF_CACHE,
         invalidation_deps: &["producer=entities", "source=<file>"],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: &[
             "references record occurrences as written; resolution to entities is unmodeled",
@@ -259,6 +271,11 @@ pub static PASSES: &[AnalysisPass] = &[
             "producer=entities",
             "concept definitions",
         ],
+        // Concept profiles are built from the same entity extraction
+        // the `entities` pass performs, and `producer=entities`
+        // invalidation already couples them — record the ordering
+        // edge so a scheduler runs entities first.
+        depends_on: &["entities"],
         determinism: Determinism::Deterministic,
         limitations: &[
             "heuristic verdicts; human overrides via `strata confirm`",
@@ -279,6 +296,7 @@ pub static PASSES: &[AnalysisPass] = &[
         },
         cache_key_inputs: &["both revisions' sources", "concept definitions"],
         invalidation_deps: &["producer=diff", "source=<file>"],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: &["report-only; no persisted facts"],
     },
@@ -296,6 +314,7 @@ pub static PASSES: &[AnalysisPass] = &[
         },
         cache_key_inputs: &["repository tree"],
         invalidation_deps: &["producer=version-detection", "source=<file>"],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: &["declaration detection only; no version-gated semantics"],
     },
@@ -313,6 +332,7 @@ pub static PASSES: &[AnalysisPass] = &[
         },
         cache_key_inputs: &["repository tree"],
         invalidation_deps: &["producer=dependency-detection", "source=<file>"],
+        depends_on: &[],
         determinism: Determinism::Deterministic,
         limitations: &[
             "versions and provenance only; no dependency-graph resolution",
@@ -324,6 +344,94 @@ pub static PASSES: &[AnalysisPass] = &[
 /// Look up a registered pass by name.
 pub fn pass(name: &str) -> Option<&'static AnalysisPass> {
     PASSES.iter().find(|p| p.name == name)
+}
+
+/// Contract violations in the `depends_on` pass graph (2D/D1). The
+/// registry is a contract, so a bad edge is a registry bug surfaced
+/// as an error rather than a runtime condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassGraphError {
+    /// A `depends_on` entry names no registered pass.
+    UnknownDependency {
+        /// Pass carrying the bad edge.
+        pass: &'static str,
+        /// The unresolvable dependency name.
+        dependency: &'static str,
+    },
+    /// `depends_on` edges contain a cycle; lists the passes still
+    /// unordered when the sort stalled, sorted by name.
+    Cycle { passes: Vec<&'static str> },
+}
+
+impl std::fmt::Display for PassGraphError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownDependency { pass, dependency } => {
+                write!(f, "pass {pass} depends on unregistered pass {dependency}")
+            }
+            Self::Cycle { passes } => {
+                write!(f, "depends_on cycle among passes: {}", passes.join(", "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for PassGraphError {}
+
+/// Topologically order the registered passes by `depends_on` edges
+/// (2D/D1 pass-graph contract; [`docs/decisions/analysis-orchestration.md`](../../docs/decisions/analysis-orchestration.md) §1).
+/// Deterministic: passes with no pending dependencies are emitted in
+/// registry order. Returns the first contract violation — an unknown
+/// dependency name or a dependency cycle.
+pub fn pass_order() -> Result<Vec<&'static AnalysisPass>, PassGraphError> {
+    order_passes(PASSES)
+}
+
+fn order_passes(passes: &[AnalysisPass]) -> Result<Vec<&AnalysisPass>, PassGraphError> {
+    for p in passes {
+        for &dep in p.depends_on {
+            if !passes.iter().any(|q| q.name == dep) {
+                return Err(PassGraphError::UnknownDependency {
+                    pass: p.name,
+                    dependency: dep,
+                });
+            }
+        }
+    }
+    let mut indegree = vec![0usize; passes.len()];
+    let mut dependents = vec![Vec::new(); passes.len()];
+    for (i, p) in passes.iter().enumerate() {
+        for &dep in p.depends_on {
+            let d = passes.iter().position(|q| q.name == dep).unwrap();
+            indegree[i] += 1;
+            dependents[d].push(i);
+        }
+    }
+    // Kahn's algorithm; the ready queue starts in registry order so
+    // the result is deterministic.
+    let mut ready: std::collections::VecDeque<usize> =
+        (0..passes.len()).filter(|&i| indegree[i] == 0).collect();
+    let mut order = Vec::with_capacity(passes.len());
+    while let Some(i) = ready.pop_front() {
+        order.push(&passes[i]);
+        for &j in &dependents[i] {
+            indegree[j] -= 1;
+            if indegree[j] == 0 {
+                ready.push_back(j);
+            }
+        }
+    }
+    if order.len() != passes.len() {
+        let mut remaining: Vec<&'static str> = passes
+            .iter()
+            .zip(indegree.iter())
+            .filter(|(_, &d)| d > 0)
+            .map(|(p, _)| p.name)
+            .collect();
+        remaining.sort_unstable();
+        return Err(PassGraphError::Cycle { passes: remaining });
+    }
+    Ok(order)
 }
 
 #[cfg(test)]
@@ -365,5 +473,69 @@ mod tests {
             );
             assert!(p.version >= 1);
         }
+    }
+
+    fn test_pass(name: &'static str, depends_on: &'static [&'static str]) -> AnalysisPass {
+        AnalysisPass {
+            name,
+            version: 1,
+            inputs: &["in"],
+            outputs: &[],
+            scope: PassScope::File,
+            precision: Precision::SyntaxDirected,
+            assumptions: &["a"],
+            resource_budget: ResourceBudget {
+                max_input_bytes: None,
+                note: "test",
+            },
+            cache_key_inputs: &["k"],
+            invalidation_deps: &["i"],
+            depends_on,
+            determinism: Determinism::Deterministic,
+            limitations: &["l"],
+        }
+    }
+
+    #[test]
+    fn pass_order_covers_registry_and_orders_dependencies() {
+        // 2D/D1 pass-graph contract: the registry must be acyclic
+        // with resolvable edges, and `entities` precedes `concepts`.
+        let order = pass_order().expect("registry pass graph is valid");
+        assert_eq!(order.len(), PASSES.len());
+        let pos = |n: &str| order.iter().position(|p| p.name == n).unwrap();
+        assert!(pos("entities") < pos("concepts"));
+    }
+
+    #[test]
+    fn pass_order_is_deterministic() {
+        let names = |o: &[&AnalysisPass]| o.iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names(&pass_order().unwrap()), names(&pass_order().unwrap()));
+    }
+
+    #[test]
+    fn pass_order_rejects_unknown_dependency() {
+        let passes = [test_pass("a", &["ghost"]), test_pass("b", &[])];
+        assert_eq!(
+            order_passes(&passes).unwrap_err(),
+            PassGraphError::UnknownDependency {
+                pass: "a",
+                dependency: "ghost"
+            }
+        );
+    }
+
+    #[test]
+    fn pass_order_rejects_cycles() {
+        let passes = [
+            test_pass("a", &["b"]),
+            test_pass("b", &["a"]),
+            test_pass("c", &[]),
+        ];
+        assert_eq!(
+            order_passes(&passes).unwrap_err(),
+            PassGraphError::Cycle {
+                passes: vec!["a", "b"]
+            }
+        );
     }
 }

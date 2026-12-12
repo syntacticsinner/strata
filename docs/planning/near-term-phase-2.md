@@ -333,7 +333,7 @@ Define metadata for each pass:
 - cache key
 - invalidation dependencies
 
-Start with an in-process registry; do not build a distributed scheduler yet. *(Landed: `core::passes` `AnalysisPass`/`PASSES` + `strata passes [--json]`; CLI consumers — `dataflow --analysis` validation/usage, `analyze --with-dataflow`, `dataflow --json` `pass` metadata — derive from `core::dataflow::ANALYSES`/`PASSES`, 2026-12-11.)*
+Start with an in-process registry; do not build a distributed scheduler yet. *(Landed: `core::passes` `AnalysisPass`/`PASSES` + `strata passes [--json]`; CLI consumers — `dataflow --analysis` validation/usage, `analyze --with-dataflow`, `dataflow --json` `pass` metadata — derive from `core::dataflow::ANALYSES`/`PASSES`, 2026-12-11. Pass-graph slice landed 2026-12-12: `AnalysisPass::depends_on` ordering edges + `core::passes::pass_order` topological sort with `PassGraphError` contract errors — today only `concepts → entities`; the scheduler itself remains open per [`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md) §1.)*
 
 #### D2. CFG identity improvements
 
