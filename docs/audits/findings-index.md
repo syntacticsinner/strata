@@ -56,29 +56,30 @@ This index provides a centralized view of all audit findings, their status, and 
 
 ## Summary statistics
 
-**Total findings:** 37
-**Open:** 2
-**In progress:** 2
-**Resolved:** 30
+**Total findings:** 40
+**Open:** 3
+**In progress:** 3
+**Resolved:** 31
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3
 
 **By type:**
-- Observed defects: 3
-- Risks: 3
-- Gaps: 10
-- Design questions: 0
+- Observed defects: 8
+- Risks: 4
+- Gaps (incl. theoretical): 2
+- Observed gaps: 15
+- Improvement opportunities: 6
+- Observed inefficiencies: 1
+- Design questions: 1
 - Missing evidence: 0
-- Improvement opportunities: 7
-- Observed gaps (analyzer limitations): 4
 - Positive observations: 3
 
 **By impact:**
 - Critical: 0
-- High: 3
-- Medium: 7
-- Low: 12 (includes one Low–Medium)
+- High: 5
+- Medium: 11
+- Low: 21 (includes latent and Low–Medium variants)
 - N/A: 3
 
 ## Adding findings
