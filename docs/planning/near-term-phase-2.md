@@ -236,7 +236,7 @@ Existing research suggests the largest usage gaps are JavaScript/TypeScript, Jav
 
 Recommended order (all three landed 2026-12-11 at Tier 1–3-lite; remaining work is depth, not selection):
 
-1. **TypeScript + JavaScript ecosystem depth** — *landed:* `frontends::ts` Tier 1–2 (`.ts`/`.tsx`/`.mts`/`.cts`) + `ts::cfg` + `TsProject` call graph via the shared `ModuleProject`; package.json `exports`/`imports` conditional maps, workspaces, and lockfile version detection modeled. *Landed (2026-12-11): `core::build::tsconfig` — JSONC-tolerant tsconfig/jsconfig parser with `extends` chain merging (cycle-guarded; relative/absolute specs resolved on disk, package specifiers recorded-not-resolved), a typed `compilerOptions` model (target/lib/types/module/moduleResolution/paths/baseUrl/rootDirs/strictness/emit flags), effective `include`/`exclude`/`files`/`references`, `strata tsconfig <file|dir>` gated on `build-model`, and `compilerOptions.target`/`lib` wired into `core::versions` detection.* *Remaining:* package-specifier `extends` resolution (`@tsconfig/*` via `node_modules`), module-resolution evaluation for import edges, optional compiler-backed TypeScript producer for type-aware resolution (do not make Node/TypeScript tooling a prerequisite), `node_modules` boundary policy, and a TS/JS monorepo fixture.
+1. **TypeScript + JavaScript ecosystem depth** — *landed:* `frontends::ts` Tier 1–2 (`.ts`/`.tsx`/`.mts`/`.cts`) + `ts::cfg` + `TsProject` call graph via the shared `ModuleProject`; package.json `exports`/`imports` conditional maps, workspaces, and lockfile version detection modeled. *Landed (2026-12-11): `core::build::tsconfig` — JSONC-tolerant tsconfig/jsconfig parser with `extends` chain merging (cycle-guarded; relative/absolute specs resolved on disk, package specifiers resolved via bounded `node_modules` ancestor lookup per [`../decisions/tsconfig-package-extends.md`](../decisions/tsconfig-package-extends.md) (Proposed, implemented 2026-12-12)), a typed `compilerOptions` model (target/lib/types/module/moduleResolution/paths/baseUrl/rootDirs/strictness/emit flags), effective `include`/`exclude`/`files`/`references`, `strata tsconfig <file|dir>` gated on `build-model`, and `compilerOptions.target`/`lib` wired into `core::versions` detection.* *Remaining:* module-resolution evaluation for import edges, optional compiler-backed TypeScript producer for type-aware resolution (do not make Node/TypeScript tooling a prerequisite), and a TS/JS monorepo fixture.
 
 2. **C/C++ depth** — *landed:* `frontends::cpp` Tier 1–2 + `cpp::cfg` + `CppProject` call graph, `compile_commands.json` import driving preprocessor-variant derivation and include-dir resolution. *Remaining:* optional libclang/Clang-tooling-backed tier evaluation, preprocessor/macro expansion strategy.
 
@@ -519,10 +519,13 @@ Missing:
 
 - scope/config conditioning
 - concept discovery
-- concept-definition version migration
 - fuller relationship semantics (relations v1 is downgrade-only; no ontology/hierarchy)
 
-(builtin override/disable landed 2026-12-11 via `[concepts] disable` + override dispute surfacing — see F5.)
+(concept-definition version gating landed 2026-12-12: `version` above
+`CONCEPT_DEFINITION_VERSION` (=1) is rejected at parse time —
+[`../core/src/concept_file.rs`](../../core/src/concept_file.rs); builtin
+override/disable landed 2026-12-11 via `[concepts] disable` + override
+dispute surfacing — see F5.)
 
 ### Planned work
 
@@ -659,12 +662,12 @@ Define and version payload schemas:
 
 Extend requests with:
 
-- project root/repo identity
-- selected entity/query
-- variant/configuration
-- analysis profile
-- supported payload versions
-- trust level
+- project root/repo identity — done (`PluginContext.project_root`)
+- selected entity/query — done (`--entity` flag on `plugin run`, 2026-12-12)
+- variant/configuration — done (`PluginContext.variant` from `strata.toml`/`--variant` defaults)
+- analysis profile — done (`--profile` flag on `plugin run`, 2026-12-12)
+- supported payload versions — done (`PluginContext.supported_payloads`)
+- trust level — done (`PluginContext.trust_level` from the manifest)
 
 #### G4. Plugin trust levels
 
@@ -831,4 +834,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-11
+2026-12-12

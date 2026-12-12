@@ -19,12 +19,17 @@
 //!   `/abs/path`) resolve against the config file's directory —
 //!   candidates are the literal path, `<path>.json`, and
 //!   `<path>/tsconfig.json`. Non-relative specifiers are package
-//!   lookups (`@tsconfig/node18/tsconfig.json`, `tsconfig/bases`) that
-//!   would search `node_modules`; per the node_modules boundary policy
-//!   they are recorded unresolved, never followed. Missing relative
-//!   targets are recorded unresolved (tsc errors; we degrade to the
-//!   child's own settings). Circular extends are detected via a
-//!   canonical-path stack and skipped with a note.
+//!   lookups (`@tsconfig/node18/tsconfig.json`, `tsconfig/bases`)
+//!   resolved through `node_modules`: ancestors of the config
+//!   directory are probed (bounded at eight levels, stopping after a
+//!   `.git` root) for `node_modules/<spec>`, `<spec>.json`, and
+//!   `<spec>/tsconfig.json` — the nearest hit wins, matching tsc's
+//!   node resolution closely enough for config inheritance
+//!   (decision: `docs/decisions/tsconfig-package-extends.md`). Only
+//!   the referenced file is read; `node_modules` is never scanned.
+//!   Missing targets are recorded unresolved (tsc errors; we degrade
+//!   to the child's own settings). Circular extends are detected via
+//!   a canonical-path stack and skipped with a note.
 //! - **Merge semantics**: bases merge left-to-right, then the child —
 //!   later entries win. `compilerOptions` merge key-by-key (child key
 //!   overrides base). Top-level `include`/`exclude`/`files`/
@@ -92,13 +97,14 @@ pub struct TsConfig {
 pub struct ExtendRef {
     /// The specifier as written (`"./base.json"`, `"@tsconfig/node18"`).
     pub spec: String,
-    /// Resolved config file for relative/absolute specs; `None` for
-    /// package specifiers and missing targets. A resolved entry may
-    /// still carry `note = "circular extends"` when the merge skipped
-    /// it to break a cycle.
+    /// Resolved config file for relative/absolute specs and
+    /// `node_modules` package lookups; `None` for missing targets. A
+    /// resolved entry may still carry `note = "circular extends"`
+    /// when the merge skipped it to break a cycle.
     pub resolved: Option<PathBuf>,
-    /// Resolution/merge note: `"package specifier — node_modules
-    /// resolution unmodeled"`, `"extends target not found"`, or
+    /// Resolution/merge note: `"package specifier not found under
+    /// node_modules"`, `"package specifier with '..' segments is not
+    /// resolvable"`, `"extends target not found"`, or
     /// `"circular extends"`.
     pub note: Option<String>,
 }
@@ -397,7 +403,8 @@ fn extends_specs(value: &Option<serde_json::Value>) -> Vec<String> {
 
 /// Resolve one extends specifier. Relative/absolute specs resolve
 /// against `dir` with `.json`/`tsconfig.json` fallbacks; anything else
-/// is a package specifier left unresolved (node_modules boundary).
+/// is a package specifier resolved through `node_modules` lookup (see
+/// [`resolve_package_extends`]).
 fn resolve_extends(spec: &str, dir: &Path) -> (Option<PathBuf>, Option<String>) {
     let is_relative = spec.starts_with("./")
         || spec.starts_with("../")
@@ -406,10 +413,7 @@ fn resolve_extends(spec: &str, dir: &Path) -> (Option<PathBuf>, Option<String>) 
         || spec.starts_with('/')
         || (cfg!(windows) && spec.as_bytes().get(1) == Some(&b':'));
     if !is_relative {
-        return (
-            None,
-            Some("package specifier — node_modules resolution unmodeled".to_string()),
-        );
+        return resolve_package_extends(spec, dir);
     }
     let base = Path::new(spec);
     let base = if base.is_absolute() {
@@ -428,6 +432,54 @@ fn resolve_extends(spec: &str, dir: &Path) -> (Option<PathBuf>, Option<String>) 
         }
     }
     (None, Some("extends target not found".to_string()))
+}
+
+/// Resolve a package-style `extends` specifier through `node_modules`
+/// lookup (decision:
+/// `docs/decisions/tsconfig-package-extends.md`). Walks `dir`'s
+/// ancestors bounded at eight levels — stopping after the directory
+/// containing `.git`, matching `compile_commands` discovery — probing
+/// `<anc>/node_modules/<spec>`, `<spec>.json`, and
+/// `<spec>/tsconfig.json` in order; the nearest hit wins. Specs with
+/// `..` segments are rejected so lookups cannot escape `node_modules`.
+/// Only the referenced config file is read — `node_modules` contents
+/// are never scanned or indexed.
+fn resolve_package_extends(spec: &str, dir: &Path) -> (Option<PathBuf>, Option<String>) {
+    // Split on both separators: on Windows `\` is a path separator, so
+    // a spec like `..\..\x` must not slip past the `..` guard.
+    if spec.split(['/', '\\']).any(|seg| seg == "..") {
+        return (
+            None,
+            Some("package specifier with '..' segments is not resolvable".to_string()),
+        );
+    }
+    let abs = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for (i, anc) in abs.ancestors().enumerate() {
+        if i > 8 {
+            break;
+        }
+        if !anc.is_dir() {
+            continue;
+        }
+        let nm = anc.join("node_modules");
+        let spec_path = Path::new(spec);
+        for candidate in [
+            nm.join(spec_path),
+            nm.join(format!("{spec}.json")),
+            nm.join(spec_path).join("tsconfig.json"),
+        ] {
+            if candidate.is_file() {
+                return (Some(candidate), None);
+            }
+        }
+        if anc.join(".git").exists() {
+            break;
+        }
+    }
+    (
+        None,
+        Some("package specifier not found under node_modules".to_string()),
+    )
 }
 
 /// Parse one config file's raw (unmerged) shape.
@@ -693,6 +745,69 @@ mod tests {
     }
 
     #[test]
+    fn package_specifier_extends_resolves_via_node_modules() {
+        // tsconfig-package-extends decision: non-relative specs walk
+        // ancestor node_modules dirs (bounded, .git-stopped) probing
+        // <spec>, <spec>.json, and <spec>/tsconfig.json.
+        let dir = fixture_dir("pkgextends");
+        let nm = dir.join("node_modules").join("@tsconfig").join("node18");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(
+            nm.join("tsconfig.json"),
+            r#"{"compilerOptions": {"target": "ES2022", "lib": ["es2022"]}}"#,
+        )
+        .unwrap();
+        // A second package reachable only via the `<spec>/tsconfig.json`
+        // fallback (bare package name, no subpath).
+        let bare = dir
+            .join("node_modules")
+            .join("tsconfig-bases")
+            .join("strict");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(
+            bare.join("tsconfig.json"),
+            r#"{"compilerOptions": {"strict": true}}"#,
+        )
+        .unwrap();
+        let path = dir.join("tsconfig.json");
+        fs::write(
+            &path,
+            r#"{"extends": ["@tsconfig/node18/tsconfig.json", "tsconfig-bases/strict", "@scope/missing/tsconfig.json"],
+                "compilerOptions": {"target": "ESNext"}}"#,
+        )
+        .unwrap();
+        let cfg = parse_tsconfig(&path).unwrap();
+        // Both package specs resolved; the missing one records a note.
+        assert_eq!(cfg.extends.len(), 3);
+        assert!(cfg.extends[0].resolved.is_some());
+        assert!(cfg.extends[0]
+            .resolved
+            .as_ref()
+            .unwrap()
+            .ends_with("tsconfig.json"));
+        assert!(cfg.extends[1].resolved.is_some());
+        assert!(cfg.extends[2].resolved.is_none());
+        assert!(cfg.extends[2]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("node_modules"));
+        // Merged settings: child target wins; lib/strict inherited.
+        assert_eq!(cfg.compiler_options.target.as_deref(), Some("ESNext"));
+        assert_eq!(cfg.compiler_options.lib, vec!["es2022"]);
+        assert_eq!(cfg.compiler_options.strict, Some(true));
+        // Provenance points into the node_modules configs.
+        let lib_src = cfg.field_sources.get("compilerOptions.lib").unwrap();
+        assert!(lib_src.ends_with("node18/tsconfig.json"), "{lib_src:?}");
+        let strict_src = cfg.field_sources.get("compilerOptions.strict").unwrap();
+        assert!(
+            strict_src.ends_with("strict/tsconfig.json"),
+            "{strict_src:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn field_sources_track_origin_files() {
         // AUDIT-BUILD-002: inherited relative paths resolve against
         // the config file they came from — field_sources records
@@ -738,6 +853,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing source for {key}"));
             assert_eq!(canon(src), canon(&path), "field {key}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_specifier_with_backslash_dotdot_is_rejected() {
+        // On Windows `\` is a path separator, so `..\x` must trip the
+        // same guard as `../x` — the split covers both separators.
+        let dir = fixture_dir("pkgextends-guard");
+        let path = dir.join("tsconfig.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"extends": "..\\evil/tsconfig.json"}"#).unwrap();
+        let cfg = parse_tsconfig(&path).unwrap();
+        assert!(cfg.extends[0].resolved.is_none());
+        assert!(cfg.extends[0].note.as_deref().unwrap().contains(".."));
         let _ = fs::remove_dir_all(&dir);
     }
 

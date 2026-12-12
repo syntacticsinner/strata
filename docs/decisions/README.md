@@ -70,6 +70,7 @@ Each decision record should contain:
 | [`interval-analysis.md`](interval-analysis.md) | Accepted | 2026-12-10 | Integer-interval abstract interpretation (`interval-analysis`) feeds `interval_bound` facts and interval-guided branch pruning |
 | [`taint-analysis.md`](taint-analysis.md) | Accepted | 2026-12-10 | Documented-subset taint: unmodeled `DefValue::None` definitions as sources flowing to recorded uses (`tainted_use` facts) |
 | [`fact-entity-id-relativization.md`](fact-entity-id-relativization.md) | Proposed | 2026-12-11 | Fact-store entity ids stored analysis-root-relative via `relativize_entity_id` at write time (verification-audit F1 fix) |
+| [`tsconfig-package-extends.md`](tsconfig-package-extends.md) | Proposed | 2026-12-12 | tsconfig `extends` package specifiers resolve via bounded `node_modules` lookup |
 
 ## Creating a decision record
 
@@ -112,4 +113,4 @@ Decision records are based on the technical blueprint and subsequent implementat
 
 ## Last updated
 
-2026-12-10
+2026-12-12

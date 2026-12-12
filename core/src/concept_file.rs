@@ -32,8 +32,10 @@
 //! `entry_point`, `stage_depends_on_any`, `stage_required_by_any`).
 //!
 //! `name`, `applies_to`, and `min_supporting` are required; `version`
-//! defaults to 1 and the predicate lists and `source_links`/`assumptions`/
-//! `relations` default to empty. `[[relations]]` tables declare
+//! defaults to 1 and must not exceed [`CONCEPT_DEFINITION_VERSION`]
+//! (newer files are rejected loudly), and the predicate lists and
+//! `source_links`/`assumptions`/`relations` default to empty.
+//! `[[relations]]` tables declare
 //! concept-to-concept relations (`subconcept_of`,
 //! `mutually_exclusive_with`, `alternative_to`, `requires`) applied as a
 //! `classify` post-pass (planning 2F/F4). Unknown keys are errors
@@ -95,6 +97,13 @@ fn default_version() -> u32 {
 /// they only use ops from their version. See the predicate catalog in
 /// `docs/architecture/concepts.md`.
 pub const PREDICATE_VOCABULARY_VERSION: u32 = 1;
+
+/// Highest concept-definition `version` this loader understands.
+/// Files declaring a newer version are rejected at parse time rather
+/// than silently misinterpreted — when the format revs, older hosts
+/// must fail loudly the same way `deny_unknown_fields` does for
+/// unknown keys (planning 2F: versioned and migrated definitions).
+pub const CONCEPT_DEFINITION_VERSION: u32 = 1;
 
 /// The on-disk shape of one concept definition file.
 #[derive(Debug, Deserialize)]
@@ -190,6 +199,15 @@ pub fn parse_text(origin: &str, text: &str) -> Result<ConceptDefinition, Concept
         return Err(ConceptFileError::Parse {
             path: PathBuf::from(origin),
             source: "concept name must not be empty".to_string(),
+        });
+    }
+    if file.version > CONCEPT_DEFINITION_VERSION {
+        return Err(ConceptFileError::Parse {
+            path: PathBuf::from(origin),
+            source: format!(
+                "concept '{}' declares version {} but this Strata supports up to version {CONCEPT_DEFINITION_VERSION} — upgrade Strata or downgrade the definition",
+                file.name, file.version
+            ),
         });
     }
     if file.applies_to.is_empty() {
@@ -288,7 +306,7 @@ mod tests {
 
     const ENTRY_POINT: &str = r##"
 name = "entry-point"
-version = 2
+version = 1
 applies_to = ["function"]
 min_supporting = 1
 
@@ -326,7 +344,7 @@ predicates = [
     fn parses_definition_and_classifies() {
         let def = parse_text("entry-point.toml", ENTRY_POINT).unwrap();
         assert_eq!(def.name, "entry-point");
-        assert_eq!(def.version, 2);
+        assert_eq!(def.version, 1);
         assert_eq!(def.applies_to, vec!["function".to_string()]);
         assert_eq!(def.min_supporting, 1);
         assert_eq!(def.required.len(), 1);
@@ -343,7 +361,21 @@ predicates = [
         let cs = classify(&[def], &[p]);
         assert_eq!(cs.len(), 1);
         assert_eq!(cs[0].verdict, Verdict::Match);
-        assert_eq!(cs[0].concept_version, 2);
+        assert_eq!(cs[0].concept_version, 1);
+    }
+
+    #[test]
+    fn unsupported_definition_version_errors() {
+        // 2F versioning: files declaring a version newer than
+        // CONCEPT_DEFINITION_VERSION fail loudly instead of being
+        // silently misread.
+        let err = parse_text(
+            "future.toml",
+            "name = \"f\"\nversion = 99\napplies_to = [\"file\"]\nmin_supporting = 0\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConceptFileError::Parse { .. }));
+        assert!(err.to_string().contains("version 99"));
     }
 
     #[test]

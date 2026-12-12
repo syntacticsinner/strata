@@ -258,7 +258,18 @@ fn collect_canonical_build_entities(
             let kind = ev["kind"].as_str().unwrap_or("edge").to_string();
             let from = ev["from"].as_str().unwrap_or("").to_string();
             let to = ev["to"].as_str().unwrap_or("").to_string();
-            push("edge", format!("edge:{key}:{kind}:{from}->{to}"), &ev);
+            // `conditions` participate in edge identity: same
+            // (kind, from, to) edges under different configuration
+            // constraints must not collide (AUDIT-BUILD-007).
+            let conditions = match &ev["conditions"] {
+                serde_json::Value::Null => String::new(),
+                other => format!(":{other}"),
+            };
+            push(
+                "edge",
+                format!("edge:{key}:{kind}:{from}->{to}{conditions}"),
+                &ev,
+            );
         }
         for pkg in &p.packages {
             let kind = serde_json::to_value(pkg.kind)
@@ -287,10 +298,16 @@ fn collect_canonical_build_entities(
                 .ok()
                 .and_then(|d| d.as_str().map(str::to_string))
                 .unwrap_or_default();
+            // Rewrite the expression through the same replacements as
+            // the payload so absolute paths can't leak into the record
+            // id (AUDIT-BUILD-009).
+            let mut expr = serde_json::Value::String(v.expression.clone());
+            rewrite_entity_strings(&mut expr, &replacements);
+            let expr = expr.as_str().unwrap_or_default().to_string();
             let value = serde_json::to_value(v).unwrap_or_default();
             push(
                 "variant-source",
-                format!("variant-source:{key}:{dim}:{}", v.expression),
+                format!("variant-source:{key}:{dim}:{expr}"),
                 &value,
             );
         }
@@ -613,5 +630,76 @@ mod tests {
         assert!(diff_ac.changes.is_empty(), "{:?}", diff_ac.changes);
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn canonical_edge_ids_include_conditions() {
+        // AUDIT-BUILD-007: edges sharing (kind, from, to) but differing
+        // only in conditions must produce distinct record ids.
+        use strata_core::build::project::{BuildEdge, BuildProject, BuildProjectKind, EdgeKind};
+        use strata_core::variant::Variant;
+
+        let root = fixture("vertical-slice");
+        let mut proj = BuildProject::new(
+            BuildProjectKind::Make,
+            format!("make:{}", root.display()),
+            root.clone(),
+            None,
+            None,
+        );
+        for conditions in [None, Some(Variant::platform("windows"))] {
+            proj.edges.push(BuildEdge {
+                kind: EdgeKind::DependsOn,
+                from: "build-target:x:lib:a".to_string(),
+                to: "build-target:x:lib:b".to_string(),
+                conditions,
+            });
+        }
+        let mut snap = SemanticSnapshot::default();
+        collect_canonical_build_entities(&[proj], &root, &mut snap);
+        let ids: Vec<&str> = snap
+            .build_entities
+            .iter()
+            .filter(|e| e.family == "edge")
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn canonical_variant_source_id_rewrites_expression_paths() {
+        // AUDIT-BUILD-009: absolute paths inside a VariantSource
+        // expression must be rewritten before the record id is
+        // formatted, matching the payload rewrite.
+        use strata_core::build::project::{
+            BuildProject, BuildProjectKind, VariantDimension, VariantSource,
+        };
+        use strata_core::variant::Variant;
+
+        let root = fixture("vertical-slice");
+        let root_str = root.canonicalize().unwrap().display().to_string();
+        let mut proj = BuildProject::new(
+            BuildProjectKind::Make,
+            format!("make:{root_str}"),
+            root.clone(),
+            None,
+            None,
+        );
+        proj.variants.push(VariantSource {
+            dimension: VariantDimension::Custom,
+            expression: format!("cfg({})", root.join("x").display()),
+            variant: Variant::agnostic(),
+            origin: root.join("Makefile").display().to_string(),
+        });
+        let mut snap = SemanticSnapshot::default();
+        collect_canonical_build_entities(&[proj], &root, &mut snap);
+        let record = snap
+            .build_entities
+            .iter()
+            .find(|e| e.family == "variant-source")
+            .expect("variant-source record");
+        assert!(!record.id.contains(&root_str), "{}", record.id);
+        assert!(!record.data.contains(&root_str), "{}", record.id);
     }
 }
