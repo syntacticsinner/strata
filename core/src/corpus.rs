@@ -105,6 +105,19 @@ pub struct CorpusBaseline {
     /// Peak memory usage in bytes, when measurable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
+    /// Semantic-artifact cache hits during extraction (2H/H3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hits: Option<u64>,
+    /// Semantic-artifact cache misses during extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_misses: Option<u64>,
+    /// Entity profiles built for concept classification
+    /// (`--with-concepts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concept_profiles: Option<u64>,
+    /// Concept classifications produced (`--with-concepts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concept_classifications: Option<u64>,
     /// ISO-8601 date the baseline was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<String>,
@@ -138,6 +151,18 @@ pub struct BaselineDelta {
     /// Change in peak memory (bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<i64>,
+    /// Change in semantic-artifact cache hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hits: Option<i64>,
+    /// Change in semantic-artifact cache misses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_misses: Option<i64>,
+    /// Change in concept-classification profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concept_profiles: Option<i64>,
+    /// Change in concept classifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concept_classifications: Option<i64>,
 }
 
 impl CorpusBaseline {
@@ -158,6 +183,13 @@ impl CorpusBaseline {
             facts: diff(self.facts, previous.facts),
             runtime_ms: diff(self.runtime_ms, previous.runtime_ms),
             memory_bytes: diff(self.memory_bytes, previous.memory_bytes),
+            cache_hits: diff(self.cache_hits, previous.cache_hits),
+            cache_misses: diff(self.cache_misses, previous.cache_misses),
+            concept_profiles: diff(self.concept_profiles, previous.concept_profiles),
+            concept_classifications: diff(
+                self.concept_classifications,
+                previous.concept_classifications,
+            ),
         }
     }
 }
@@ -412,6 +444,10 @@ repo = "https://example.com/x.git"
             facts: Some(900),
             runtime_ms: Some(10_000),
             memory_bytes: Some(1 << 20),
+            cache_hits: Some(40),
+            cache_misses: Some(60),
+            concept_profiles: Some(200),
+            concept_classifications: Some(800),
             recorded_at: None,
         };
         let current = CorpusBaseline {
@@ -422,6 +458,10 @@ repo = "https://example.com/x.git"
             facts: Some(950),
             runtime_ms: Some(12_000),
             memory_bytes: None,
+            cache_hits: Some(55),
+            cache_misses: Some(45),
+            concept_profiles: None, // run without --with-concepts
+            concept_classifications: None,
             recorded_at: None,
         };
         let d = current.delta_vs(&previous);
@@ -432,5 +472,9 @@ repo = "https://example.com/x.git"
         assert_eq!(d.facts, Some(50));
         assert_eq!(d.runtime_ms, Some(2_000));
         assert_eq!(d.memory_bytes, None);
+        assert_eq!(d.cache_hits, Some(15));
+        assert_eq!(d.cache_misses, Some(-15));
+        assert_eq!(d.concept_profiles, None);
+        assert_eq!(d.concept_classifications, None);
     }
 }

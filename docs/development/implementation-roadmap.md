@@ -487,3 +487,5 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 2026-12-12 (D2 CFG identity first slice — `FunctionGraph::function_id` carries the canonical `function:{file}::{entity}` id via `FunctionGraph::assign_function_id`, stamped in all eight CFG lowerings (deferred contexts keep `None`) and propagated through `interprocedural_summaries` as `InterproceduralSummary::entity` → `function_summary` fact payloads + `--json` output; per `decisions/analysis-orchestration.md` §2)
 
 2026-12-12 (D5 profiles first slice — `core::profiles` defines the named profiles `editor`/`cli`/`ci`/`corpus`/`deep` per `decisions/analysis-orchestration.md` §1; `strata analyze --profile <name>` selects the profile's `--with-dataflow` analysis set (only `editor` narrows today) and records `analysis-profile=<name>` in fact provenance `configuration`)
+
+2026-12-12 (2H/H4 baseline schema extension — `CorpusBaseline`/`BaselineDelta` gain cache hit/miss and concept-classification profile/classification fields so `strata corpus run --baselines` regression diffs cover the H3 metrics gaps; optional serde fields keep older baseline JSON readable)

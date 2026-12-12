@@ -817,8 +817,10 @@ Store baselines in docs or a dedicated corpus directory once format is decided. 
 *(Regression comparison landed 2026-12-12: `CorpusBaseline::delta_vs` computes
 per-metric `current - previous` deltas; `strata corpus run --baselines` attaches
 `baseline_delta` to each entry (serialized in `--json`) and renders a `vs-base:`
-suffix in text output. Only the seven `CorpusBaseline` fields participate —
-cache counters and concept metrics are not yet in the baseline schema.)*
+suffix in text output. The baseline schema now also carries semantic-artifact
+cache hit/miss counters and concept-classification profile/classification
+counts (populated when `--with-concepts` runs); verdict distributions and
+per-analysis fact maps remain full-metrics-only.)*
 
 ### Acceptance criteria
 
