@@ -21,9 +21,9 @@ This document describes the concept system for representing higher-level roles, 
 
 Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 relations, scope/configuration conditioning, concept discovery, and builtin override/disable. Per-concept test suites exist as TOML case files evaluated by `core::concept_suite` (`tests/fixtures/concept-suites/`); version-migration tracking is still proposed. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
-## Predicate vocabulary v1
+## Predicate vocabulary
 
-`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 2) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any` nests other ops. Catalog:
+`core::concept_file::PREDICATE_VOCABULARY_VERSION` (= 3) versions the `op` tags accepted in definition files. Each op maps 1:1 onto a `Predicate` variant; `any`/`all`/`not` nest other ops. Catalog:
 
 | op | payload | checks |
 | --- | --- | --- |
@@ -38,12 +38,15 @@ Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 
 | `stage_required_by_any` | — | entity's stage is required by another stage |
 | `stage_depends_on` | `pattern` | entity's stage depends on a stage matching `pattern` |
 | `stage_required_by` | `pattern` | entity's stage is required by a stage matching `pattern` |
+| `stage_name_contains` | `pattern` | at least one of the entity's build-stage names contains `pattern` (v3) |
 | `generated` | — | entity is generated code |
 | `entry_point` | — | entity is a pipeline entry point |
 | `calls` | `pattern` | entity calls a function matching `pattern` (call-graph evidence) |
 | `called_by` | `pattern` | entity is called by a function matching `pattern` |
 | `variant_contains` | `pattern` | entity's variant constraints contain `pattern` — rendered atoms `platform:…`, `build-type:…`, `cfg:…`, `version:lang=…` (v2; entities without variant evidence never match) |
 | `any` | `predicates` | at least one nested predicate matches |
+| `all` | `predicates` | every nested predicate matches (v3) |
+| `not` | `predicate` | the nested predicate does not match (v3) |
 
 Reserved for future vocabulary versions (not yet implemented): type/effect predicates and data-flow evidence predicates.
 

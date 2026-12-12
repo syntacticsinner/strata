@@ -597,8 +597,10 @@ Add module/class/namespace entities where frontends can identify them reliably.
 (constraints, not possible values — agnostic entities have `None`),
 `build_profiles` attaches the `entity_variants` map by canonical entity
 id, and `variant_contains` matches rendered atoms
-(`platform:…`/`build-type:…`/`cfg:…`/`version:lang=…`). Definition-level
-scope conditioning and concept discovery remain open.)*
+(`platform:…`/`build-type:…`/`cfg:…`/`version:lang=…`). Vocabulary v3
+(2026-12-12) added the `all`/`not` combinators and `stage_name_contains`
+direct stage-name matching. Definition-level scope conditioning, data-flow
+evidence predicates, and concept discovery remain open.)*
 
 Catalog predicates and version the vocabulary:
 

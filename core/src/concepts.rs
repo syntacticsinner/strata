@@ -195,6 +195,15 @@ pub enum Predicate {
     CalledBy(String),
     /// At least one sub-predicate matches.
     Any(Vec<Predicate>),
+    /// Every sub-predicate matches (vocabulary v3). Useful inside
+    /// `any` groups, where sibling ops are otherwise disjunctive.
+    All(Vec<Predicate>),
+    /// The sub-predicate does not match (vocabulary v3).
+    Not(Box<Predicate>),
+    /// At least one of the entity's build-stage names contains
+    /// `pattern` (case-insensitive) — direct stage-name evidence,
+    /// complementing the dependency-relation stage predicates.
+    StageNameContains(String),
     /// The entity's recorded variant constraints contain `pattern`
     /// (case-insensitive) — variant/config applicability evidence
     /// (planning 2F/F2). Matches against rendered atoms
@@ -293,6 +302,36 @@ impl Predicate {
                     format!("any of: {}", all_descs.join("; "))
                 };
                 (matched, desc)
+            }
+            Predicate::All(subs) => {
+                let mut unmatched_descs = Vec::new();
+                let mut all_descs = Vec::new();
+                let mut matched = true;
+                for sub in subs {
+                    let (m, d) = sub.evaluate(profile);
+                    matched &= m;
+                    if !m {
+                        unmatched_descs.push(d.clone());
+                    }
+                    all_descs.push(d);
+                }
+                let desc = if matched {
+                    format!("all of: {}", all_descs.join("; "))
+                } else {
+                    format!("all of (failed: {})", unmatched_descs.join("; "))
+                };
+                (matched, desc)
+            }
+            Predicate::Not(sub) => {
+                let (m, d) = sub.evaluate(profile);
+                (!m, format!("not ({d})"))
+            }
+            Predicate::StageNameContains(pat) => {
+                let hit = profile
+                    .stages
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&pat.to_lowercase()));
+                (hit, format!("build stage name contains \"{pat}\""))
             }
             Predicate::VariantContains(pat) => {
                 let hit = profile
@@ -893,6 +932,44 @@ mod tests {
         // No variant evidence never matches.
         let p2 = transformer_profile();
         let (m, _) = Predicate::VariantContains("cfg:".to_string()).evaluate(&p2);
+        assert!(!m);
+    }
+
+    #[test]
+    fn v3_combinators_and_stage_name_predicate() {
+        let mut p = transformer_profile();
+        p.stages = vec!["build".to_string(), "test-all".to_string()];
+        p.source = "no markers here".to_string();
+        p.doc.clear();
+
+        // `all` requires every sub-predicate.
+        let all = Predicate::All(vec![
+            Predicate::StageNameContains("test".to_string()),
+            Predicate::Not(Box::new(Predicate::SourceContains("unsafe".to_string()))),
+        ]);
+        let (m, _) = all.evaluate(&p);
+        assert!(m);
+
+        // `not` inverts; a failing `all` arm reports the failure.
+        let (m, desc) = Predicate::Not(Box::new(Predicate::Generated)).evaluate(&p);
+        assert!(m);
+        assert!(desc.contains("not"));
+        let all_fail = Predicate::All(vec![
+            Predicate::StageNameContains("test".to_string()),
+            Predicate::Not(Box::new(Predicate::SourceContains("markers".to_string()))),
+        ]);
+        let (m, desc) = all_fail.evaluate(&p);
+        assert!(!m);
+        assert!(desc.contains("failed"));
+
+        // Stage-name matching is case-insensitive substring.
+        let (m, _) = Predicate::StageNameContains("TEST-ALL".to_string()).evaluate(&p);
+        assert!(m);
+        let (m, _) = Predicate::StageNameContains("deploy".to_string()).evaluate(&p);
+        assert!(!m);
+        // No stage evidence never matches.
+        let p2 = transformer_profile();
+        let (m, _) = Predicate::StageNameContains("build".to_string()).evaluate(&p2);
         assert!(!m);
     }
 
