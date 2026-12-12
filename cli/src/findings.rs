@@ -18,11 +18,17 @@
 //! - `--variant-diff`: group findings by the canonical variant each
 //!   fact was stored under and report configuration-conditional
 //!   findings (capability X6 first slice).
+//! - `--base <git-ref>`: materialize a fact store at a git revision —
+//!   temporary `git worktree` + `strata analyze` — and diff findings
+//!   against it (capability X34 first slice). `--with-dataflow` and
+//!   `--with-callgraph` forward the opt-in `analyze` passes so the
+//!   base store's finding coverage can match the current store's;
+//!   `--definitions`/`--profile`/`--variant` are not forwarded.
 
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::FactStore;
@@ -33,7 +39,7 @@ use strata_core::findings::{
 use strata_core::result::ResultEnvelope;
 use strata_core::variant::Variant;
 
-use crate::cli_error;
+use crate::{analyze, cli_error, discover_config};
 
 /// Parsed `strata findings` options, produced by the binary's argument
 /// parser and consumed by [`run`].
@@ -55,6 +61,15 @@ pub struct FindingsOptions {
     /// Report findings grouped by stored variant, flagging
     /// configuration-conditional findings (`--variant-diff`, X6).
     pub variant_diff: bool,
+    /// Git ref whose findings to diff against (`--base`, X34): a
+    /// temporary worktree + `analyze` produces the base store.
+    pub base: Option<String>,
+    /// Run dataflow analyses in the base store (`--with-dataflow`,
+    /// only valid with `--base`).
+    pub with_dataflow: bool,
+    /// Run call graphs in the base store (`--with-callgraph`, only
+    /// valid with `--base`).
+    pub with_callgraph: bool,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -157,6 +172,28 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             "error: --compare cannot be combined with --record or --baseline",
         );
     }
+    if opts.base.is_some()
+        && (opts.record.is_some()
+            || opts.baseline.is_some()
+            || opts.compare.is_some()
+            || opts.sarif
+            || opts.variant_diff)
+    {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --base cannot be combined with --record, --baseline, --compare, --sarif, or --variant-diff",
+        );
+    }
+    if (opts.with_dataflow || opts.with_callgraph) && opts.base.is_none() {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --with-dataflow/--with-callgraph require --base",
+        );
+    }
     let store = match FactStore::open(Path::new(db_path)) {
         Ok(s) => s,
         Err(e) => {
@@ -216,6 +253,9 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
         };
         if let Some(other_path) = &opts.compare {
             return run_compare(other_path, opts, &keys, out);
+        }
+        if let Some(base_ref) = &opts.base {
+            return run_base(base_ref, opts, &keys, out);
         }
         run_text_modes(db_path, opts, &keys, out)
     }
@@ -353,6 +393,164 @@ fn run_compare(
         let _ = writeln!(
             out,
             "{} new, {} resolved, {} unchanged (vs {other_path})",
+            diff.new.len(),
+            diff.resolved.len(),
+            diff.unchanged
+        );
+        if !diff.new.is_empty() {
+            let _ = writeln!(out, "new findings:");
+            for k in &diff.new {
+                let _ = writeln!(out, "  {}", key_line(k));
+            }
+        }
+        if !diff.resolved.is_empty() {
+            let _ = writeln!(out, "resolved findings:");
+            for k in &diff.resolved {
+                let _ = writeln!(out, "  {}", key_line(k));
+            }
+        }
+    }
+    if diff.new.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Run `git <args>` in the current directory; returns trimmed stdout.
+fn git(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// `--base <git-ref>` mode (X34 first slice): resolve the ref, check
+/// out a temporary detached worktree, run `analyze` into a scratch
+/// store (forwarding `--with-dataflow`/`--with-callgraph`), collect
+/// its findings under the same filters, and diff. `new` = findings
+/// the change introduces; exits `FAILURE` on any, matching
+/// `--baseline`/`--compare`.
+fn run_base(
+    base_ref: &str,
+    opts: &FindingsOptions,
+    keys: &[FindingKey],
+    out: &mut dyn Write,
+) -> ExitCode {
+    let sha = match git(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{base_ref}^{{commit}}"),
+    ]) {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => {
+            return cli_error(
+                opts.json,
+                "base_error",
+                ErrorClass::Usage,
+                format!(
+                    "error: `{base_ref}` does not resolve to a commit (run from a git worktree)"
+                ),
+            );
+        }
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "base_error",
+                ErrorClass::Internal,
+                format!("error resolving git ref {base_ref}: {e}"),
+            );
+        }
+    };
+
+    // Scratch dir: worktree + scratch fact store, removed on all
+    // exits below.
+    let tmp = std::env::temp_dir().join(format!(
+        "strata-findings-base-{}-{}",
+        std::process::id(),
+        &sha[..sha.len().min(12)]
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    if let Err(e) = fs::create_dir_all(&tmp) {
+        return cli_error(
+            opts.json,
+            "base_error",
+            ErrorClass::Internal,
+            format!("error creating scratch dir {}: {e}", tmp.display()),
+        );
+    }
+    let worktree = tmp.join("wt");
+    let wt_s = worktree.to_string_lossy().to_string();
+    let base_db = tmp.join("facts.db");
+    let base_db_s = base_db.to_string_lossy().to_string();
+
+    let result = (|| -> Result<Vec<FindingKey>, String> {
+        git(&["worktree", "add", "--detach", &wt_s, &sha])?;
+        let store = FactStore::open(&base_db).map_err(|e| e.to_string())?;
+        let cfg = discover_config(&worktree);
+        analyze::run(
+            &worktree,
+            &store,
+            &analyze::AnalyzeOptions {
+                variant: None,
+                extra_definitions: &[],
+                config: cfg.as_ref(),
+                with_callgraph: opts.with_callgraph,
+                with_dataflow: opts.with_dataflow,
+                dataflow_db: Some(base_db_s.as_str()),
+                profile: None,
+            },
+        )
+        .map_err(|e| format!("analyze at {base_ref} ({sha}): {e}"))?;
+        collect(&store, opts)
+    })();
+
+    // Always detach the worktree and drop the scratch dir.
+    let _ = git(&["worktree", "remove", "--force", &wt_s]);
+    let _ = fs::remove_dir_all(&tmp);
+
+    let base_keys = match result {
+        Ok(k) => k,
+        Err(e) => {
+            return cli_error(opts.json, "base_error", ErrorClass::Internal, e);
+        }
+    };
+    let diff = diff_findings(keys, &base_keys);
+    let label = format!("{base_ref} ({})", &sha[..sha.len().min(12)]);
+    let request = serde_json::json!({
+        "base": base_ref,
+        "resolved": sha,
+        "types": opts.types,
+        "function": opts.function,
+        "with_dataflow": opts.with_dataflow,
+        "with_callgraph": opts.with_callgraph,
+    });
+    if opts.json {
+        let env = ResultEnvelope::new(
+            "findings",
+            request,
+            serde_json::json!({
+                "base": label,
+                "new": diff.new,
+                "resolved": diff.resolved,
+                "unchanged": diff.unchanged,
+            }),
+        );
+        let _ = writeln!(out, "{}", env.to_json_string_pretty());
+    } else {
+        let _ = writeln!(
+            out,
+            "{} new, {} resolved, {} unchanged (vs base {label})",
             diff.new.len(),
             diff.resolved.len(),
             diff.unchanged

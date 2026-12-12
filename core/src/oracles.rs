@@ -409,6 +409,177 @@ fn file_exists(
     Ok(())
 }
 
+/// Whether `version` is a plausible version/spec string for
+/// `ecosystem`. Deliberately permissive — only obviously
+/// unsatisfiable records flag (X7 spec-satisfiability remainder).
+fn spec_plausible(ecosystem: &str, version: &str) -> bool {
+    let v = version.trim();
+    if v.is_empty() {
+        return false;
+    }
+    match ecosystem {
+        "cargo" => cargo_req_plausible(v),
+        "npm" => npm_spec_plausible(v),
+        "python" => python_spec_plausible(v),
+        "go" => go_version_plausible(v),
+        _ => true,
+    }
+}
+
+/// Cargo version req: comma-separated `[op] version` clauses where
+/// the body is digits/dots with optional pre-release/build suffixes
+/// and `*`/`x` wildcards.
+fn cargo_req_plausible(v: &str) -> bool {
+    if v == "*" {
+        return true;
+    }
+    v.split(',').all(|clause| {
+        let c = clause.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let body = c.trim_start_matches(|ch| "=^~<>!".contains(ch)).trim();
+        !body.is_empty()
+            && body
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ".*xX+-_".contains(ch))
+            && body
+                .chars()
+                .any(|ch| ch.is_ascii_digit() || ch == '*' || ch == 'x' || ch == 'X')
+    })
+}
+
+/// npm spec: semver ranges and dist-tags, skipping non-semver
+/// references (URLs, git/file/workspace/patch aliases) that are
+/// satisfiable by other means.
+fn npm_spec_plausible(v: &str) -> bool {
+    let lower = v.to_lowercase();
+    if lower.contains("://")
+        || [
+            "git",
+            "git+",
+            "file:",
+            "link:",
+            "workspace:",
+            "portal:",
+            "patch:",
+            "npm:",
+            "github:",
+            "gitlab:",
+            "bitbucket:",
+            "http:",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    if !v
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || ".*xX^~<>=!|,+- _".contains(c))
+    {
+        return false;
+    }
+    // A digit/wildcard makes it a range; a pure identifier is a
+    // dist-tag (`latest`, `next`, ...).
+    v.chars()
+        .any(|c| c.is_ascii_digit() || c == '*' || c == 'x' || c == 'X')
+        || v.chars()
+            .all(|c| c.is_ascii_alphabetic() || "._-".contains(c))
+}
+
+/// Python spec (requirements.txt-style): strip any `;` environment
+/// marker, skip direct references (`@`, URLs), then validate
+/// PEP 440-ish comma-separated clauses.
+fn python_spec_plausible(v: &str) -> bool {
+    let spec = v.split(';').next().unwrap_or("").trim();
+    if spec.is_empty() {
+        return v.trim() == "*";
+    }
+    if spec.contains("://") || spec.contains('@') {
+        return true;
+    }
+    spec.split(',').all(|clause| {
+        let c = clause.trim();
+        if c.is_empty() {
+            return false;
+        }
+        // `===` arbitrary equality accepts any string.
+        if let Some(body) = c.strip_prefix("===") {
+            return !body.trim().is_empty();
+        }
+        let body = c.trim_start_matches(|ch| "=!<>~".contains(ch)).trim();
+        !body.is_empty()
+            && body
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ".*!+_-".contains(ch))
+            && (body == "*" || body.chars().any(|ch| ch.is_ascii_digit() || ch == '*'))
+    })
+}
+
+/// Go module version: `vMAJOR.MINOR.PATCH` with optional
+/// pre-release/build suffixes (covers pseudo-versions).
+fn go_version_plausible(v: &str) -> bool {
+    let Some(rest) = v.strip_prefix('v') else {
+        return false;
+    };
+    // Core `N.N.N` before any `-`/`+` suffix.
+    let core_end = rest.find(['-', '+']).unwrap_or(rest.len());
+    let core = &rest[..core_end];
+    let mut parts = core.split('.');
+    let core_ok = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    }) && parts.next().is_none();
+    core_ok
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+}
+
+/// `dependency_spec_sanity`: `dependency_version` facts whose `version`
+/// cannot be a plausible spec for their ecosystem (X7
+/// spec-satisfiability remainder).
+fn dependency_spec_sanity(
+    store: &FactStore,
+    findings: &mut Vec<OracleFinding>,
+) -> Result<(), String> {
+    for fact in store
+        .query_by_type("dependency_version")
+        .map_err(|e| e.to_string())?
+    {
+        let Fact::DependencyVersion {
+            name,
+            version,
+            ecosystem,
+            source_file,
+            ..
+        } = &fact
+        else {
+            continue;
+        };
+        if !spec_plausible(ecosystem, version) {
+            findings.push(finding(
+                Diagnostic::new(
+                    DiagnosticKind::AnalysisFinding,
+                    Severity::Warning,
+                    format!(
+                        "dependency spec `{version}` for {ecosystem} package \
+                         `{name}` is not a plausible version spec"
+                    ),
+                    source_file.clone(),
+                    0,
+                    0,
+                    ORACLE_PRODUCER,
+                ),
+                vec![fact_ref(&fact, "dependency_version")],
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Run every consistency oracle over `store`'s facts and return the
 /// resulting findings (diagnostic + premise `derived_from` links),
 /// sorted for deterministic output. When `fs_root` is `Some`,
@@ -424,6 +595,7 @@ pub fn run_oracles(
     entity_file_anchor(store, &anchored, &mut findings)?;
     call_edge_file_anchor(store, &anchored, &mut findings)?;
     build_edge_endpoint(store, &ids, &mut findings)?;
+    dependency_spec_sanity(store, &mut findings)?;
     if let Some(root) = fs_root {
         file_exists(store, root, &mut findings)?;
     }
@@ -598,6 +770,66 @@ mod tests {
             .diagnostic
             .message
             .contains("build-target:make:app:custom:missing"));
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn spec_plausibility_per_ecosystem() {
+        // cargo
+        assert!(spec_plausible("cargo", "1.2.3"));
+        assert!(spec_plausible("cargo", "^1.2, >=1.0.0, <2.0.0"));
+        assert!(spec_plausible("cargo", "*"));
+        assert!(spec_plausible("cargo", "1.0.0-alpha.1+build"));
+        assert!(!spec_plausible("cargo", "unknown"));
+        assert!(!spec_plausible("cargo", ""));
+        // npm
+        assert!(spec_plausible("npm", "^1.2.3"));
+        assert!(spec_plausible("npm", "latest"));
+        assert!(spec_plausible("npm", "1.2.3 - 2.0.0"));
+        assert!(spec_plausible("npm", "git+https://example.com/x.git"));
+        assert!(!spec_plausible("npm", "???"));
+        // python
+        assert!(spec_plausible("python", "==1.2.3"));
+        assert!(spec_plausible("python", ">=3.9,<3.12"));
+        assert!(spec_plausible("python", "==2.0; python_version >= '3.6'"));
+        assert!(spec_plausible("python", "pkg @ https://example.com/x.whl"));
+        assert!(spec_plausible("python", "*"));
+        assert!(!spec_plausible("python", "!!!"));
+        // go
+        assert!(spec_plausible("go", "v1.2.3"));
+        assert!(spec_plausible("go", "v0.0.0-20200101000000-abcdef123456"));
+        assert!(spec_plausible("go", "v2.0.0+incompatible"));
+        assert!(!spec_plausible("go", "1.2.3"));
+        assert!(!spec_plausible("go", "v1.2"));
+        // unknown ecosystems pass through
+        assert!(spec_plausible("crates-io", "whatever"));
+    }
+
+    #[test]
+    fn implausible_dependency_spec_is_flagged() {
+        let (_dir, store) = temp_store("depspec");
+        store
+            .insert(&Fact::DependencyVersion {
+                name: "serde".into(),
+                version: "unknown".into(),
+                ecosystem: "cargo".into(),
+                source_file: "Cargo.lock".into(),
+                provenance: prov(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::DependencyVersion {
+                name: "serde".into(),
+                version: "1.0.0".into(),
+                ecosystem: "cargo".into(),
+                source_file: "Cargo.lock".into(),
+                provenance: prov(),
+            })
+            .unwrap();
+        let diags = run_oracles(&store, None).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].diagnostic.message.contains("unknown"));
+        assert!(diags[0].derived_from[0].starts_with("fact:dependency_version:"));
         let _ = std::fs::remove_dir_all(&_dir);
     }
 
