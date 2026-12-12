@@ -271,7 +271,7 @@ strata/
 ├── README.md              # Project overview and quick start
 ├── AGENTS.md              # Instructions for AI agents
 ├── .devin/                # Agent tooling config (Devin CLI)
-│   ├── config.json        #   Permission presets (allow reads/verify cmds, deny destructive)
+│   ├── config.json        #   Permission presets (allow git/gh/cargo workflows + utilities, deny destructive)
 │   ├── hooks.v1.json      #   Lifecycle hooks (destructive-command block, session context)
 │   ├── hooks/             #   Hook scripts (Python: destructive block, session ctx, verify reminder)
 │   ├── evals/              #   Skill trigger-eval CSVs
@@ -509,3 +509,5 @@ Update this document when:
 2026-12-11 (strata diff canonical build-model domain: `SemanticSnapshot.build_entities` carries `BuildEntityRecord` family-prefixed entities — units/targets/edges/packages/commands/variants/diagnostics — collected from discovered `BuildProject`s in `cli::diff` and diffed via `core::diff::diff_domain("build-model", ...)`; `strata diff` now reports canonical build changes across all nine lowered build systems, not just Makefile targets)
 
 2026-12-12 (`reference` facts + corpus metrics + build-graph reach: `Fact::Reference` (`kind`/`text`/`file_path`/`position`) persisted by `strata entities --db` from `SemanticFile::references` — `text` indexed under the `name` column, completing the 2E/E2 candidate families; `cli::corpus` `EntryMetrics` gained `cache_hits`/`cache_misses` (semantic-artifact cache counters via `semantic_file_and_diagnostics_cached_hit`) and opt-in `concepts` metrics (`--with-concepts` — profile/classification counts + verdict histogram); `cli::buildmodel::reachable_build` powers `strata reach --build [--dependencies]` — kind-agnostic BFS over persisted `build_edge` `from`→`to` adjacency with `build_target` name seeds, dependents default / dependencies forward, same depth/limit/cursor/JSON surface as call-graph reach; `core::passes` `entities` outputs updated to include `reference`)
+
+2026-12-12 (`.devin` guardrails rework: `hooks/block_destructive.py` rewritten as token-aware command analysis — blocks force-push variants/remote ref deletion, `git reset --hard` except `ORIG_HEAD`/`@{u}` undo, worktree-discarding checkout/switch/restore, `git clean -f` outside `target/`, unmerged `git branch -D` (verified via `merge-base --is-ancestor`), `stash drop/clear`, `rm -r`/`find -delete` outside `target/`+`/tmp`, `filter-branch`/`filter-repo`, `reflog expire`; `config.json` allow-list expanded to the git/gh write operations kickoff sessions need (commit/push/PR create+merge, etc.) plus routine utilities; nuanced denies moved from `config.json` into the hook so sanctioned escapes still work)

@@ -66,7 +66,7 @@ directory names under `.devin/skills/`.
 | `report` | Implemented | Produce a milestone/mission report in `docs/reports/` | `docs/reports/README.md` | For major missions only; routine work uses handoff |
 | `handoff` | Implemented | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Saves `docs/reports/handoff-*.md`; commits only that file |
 | `pr` | Implemented | Create a PR via `gh` following repo conventions | `docs/decisions/branching-strategy.md`, `.github/PULL_REQUEST_TEMPLATE.md` | Does not merge; release-plz owns versions/tags |
-| `kickoff` | Implemented | Run an autonomous session at a chosen type (`work`/`research`/`plan`) and effort level | `docs/development/agent-session-types.md`, `agent-kickoff-prompt.md`, `agent-cadence.md` | Thin invoker — session-types doc stays canonical; added 2026-12-11 |
+| `kickoff` | Implemented | Run an autonomous session at a chosen type (`work`/`research`/`plan`) and effort level — loops rounds of effort-sized batches until a stop condition | `docs/development/agent-session-types.md`, `agent-kickoff-prompt.md`, `agent-cadence.md` | Thin invoker — session-types doc stays canonical; added 2026-12-11; rounds model 2026-12-12 |
 
 ### Phase 0.1–0.2 — build and CI workflows (implemented 2026-12-11)
 
@@ -112,8 +112,8 @@ added the following under `.devin/`:
 
 | File | Purpose |
 |---|---|
-| `config.json` | Permission presets: auto-approve read-only inspection and the `cargo build/test/clippy/fmt/check/metadata/tree/doc` verification commands plus `gh`/`git` read operations; deny `sudo`, force-push, `git reset --hard`, `git clean -f`, `git branch -D`, `git tag -d`, and writes to `.env*` files |
-| `hooks.v1.json` + `hooks/` | Lifecycle hooks: `PreToolUse` on `exec`/`write_to_process` runs `hooks/block_destructive.py` (blocks force-push, hard resets, `rm -rf` outside `target/`+`/tmp`, `sudo`, device writes — fails open); `PostToolUse` on `edit`/`write` runs `hooks/remind_verify.py` (once-per-turn fmt/test reminder after `.rs` edits); `SessionStart` runs `hooks/session_context.py` injecting branch/dirty-count/last-commit context |
+| `config.json` | Permission presets: auto-approve read-only inspection, the `cargo build/test/clippy/fmt/check/metadata/tree/doc` verification commands, the git/gh write operations session types need (add/commit/branch/push/PR create+merge, etc.), and routine file/shell utilities; deny `sudo`, force-push variants, `git tag -d`, and writes to `.env*` files. Nuanced blocks (hard resets, `rm -r`, branch `-D`, restores) live in the hook so sanctioned escapes still work |
+| `hooks.v1.json` + `hooks/` | Lifecycle hooks: `PreToolUse` on `exec`/`write_to_process` runs `hooks/block_destructive.py` (token-aware command analysis: blocks force-push/remote ref deletion, `git reset --hard` except `ORIG_HEAD`/`@{u}` undo, worktree-discarding checkout/switch/restore, `git clean -f` outside `target/`, unmerged `git branch -D`, `stash drop/clear`, `rm -r`/`find -delete` outside `target/`+`/tmp`, `sudo`, `filter-branch`/`filter-repo`, `reflog expire`, device writes — fails open); `PostToolUse` on `edit`/`write` runs `hooks/remind_verify.py` (once-per-turn fmt/test reminder after `.rs` edits); `SessionStart` runs `hooks/session_context.py` injecting branch/dirty-count/last-commit context |
 | `agents/researcher.md`, `agents/reviewer.md` | Custom subagent profiles: read-only codebase research and read-only code review (the `agent:` frontmatter field can bind skills to them) |
 | `../environment.yaml` | Devin snapshot-setup blueprint (Rust toolchain + clippy/rustfmt + `cargo fetch`); **not yet verified** via `devin cloud drs build` |
 | `evals/` | Trigger-eval CSVs per skill (`<skill>.csv`: query, should_trigger, split, notes) — 8 rows each covering explicit/implicit/negative cases; unexecuted, expand on observed misfires |
@@ -204,4 +204,4 @@ still plans, not descriptions of implemented functionality.
 
 ## Last updated
 
-2026-12-11
+2026-12-12

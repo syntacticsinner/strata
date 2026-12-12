@@ -34,6 +34,7 @@ dist/
 # Temporary
 *.tmp
 *.temp
+__pycache__/
 
 # Strata analysis output (strata analyze default store)
 /.strata/

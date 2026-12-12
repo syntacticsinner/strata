@@ -14,32 +14,33 @@ normally invoked through the `kickoff` skill
 Session types (`work`/`research`/`plan`), the shared autonomy rules, and the
 per-type effort scopes are defined in
 [`agent-session-types.md`](agent-session-types.md); the `work` type binds the
-session to the cadence rules in [`agent-cadence.md`](agent-cadence.md). When
-started via `/kickoff work <effort>`, apply the matching scope below instead
-of the default "chain everything" behavior. For `research` or `plan` sessions,
-follow `agent-session-types.md` instead of this prompt.
+session to the cadence rules in [`agent-cadence.md`](agent-cadence.md). Every
+session runs as **repeated rounds** — select a batch sized by the effort level,
+complete it, then select the next batch. When started via
+`/kickoff work <effort>`, apply the matching per-round batch size below
+instead of the default `large`. For `research` or `plan` sessions, follow
+`agent-session-types.md` instead of this prompt.
 
 ## Session effort levels
 
-Effort describes **scope, never duration** — agents cannot estimate time
-reliably, so levels are defined by how much work is selected, not how long it
-takes. Levels are **minimum scope, not ceilings**: agents consistently
-underestimate how much work a session actually requires, so when in doubt take
-the larger reading — a `night` session is scoped like a week of work, not an
-overnight run. A session that finishes below its tier's scope must say so
-explicitly in the handoff; silently undershooting is a failure mode, not
-efficiency.
+Effort describes **batch size per round, never duration** — agents cannot
+estimate time reliably, so levels are defined by how much work is selected each
+round, not how long it takes. Each round's batch is a **minimum, not a
+ceiling**: finish the batch fully, then keep going — a completed batch is never
+a reason to stop. A session that stops while actionable work remains (other
+than via context exhaustion or a documented blocker) has failed.
 
-| Level | Scope |
+| Level | Batch size per round |
 |---|---|
-| `small` | One increment within a roadmap item; verify; local commit; stop and report |
-| `medium` | One complete roadmap item **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the boundary |
-| `large` | A phase chunk — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs; milestone report at end |
-| `night` | Everything actionable through the current phase **and** the start of the next phase where dependencies allow — a week of work, not a night; cadence checkpoints enforced every 3–5 completed items; full handoff + report at end |
-| `auto` | Agent selects tasks itself by value/risk judgment; records the selection rationale in the handoff |
+| `small` | One increment within a roadmap item per round; verify; local commit; then select the next item |
+| `medium` | One complete roadmap item per round **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the round boundary |
+| `large` | A phase chunk per round — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs per round; milestone report at end |
+| `night` | A large multi-item batch per round — several roadmap items plus next-phase starts where dependencies allow; cadence checkpoints enforced every 3–5 completed items; full handoff + report at session end |
+| `auto` | Agent selects batch size by value/risk judgment each round; records the selection rationale in the handoff |
 
-Default (no level given): behave as `large` — chain roadmap items until a stop
-condition, batching PRs at coherent boundaries.
+Default (no level given): behave as `large` — each round selects a phase
+chunk, and rounds continue until a stop condition, batching PRs at coherent
+boundaries.
 
 Regardless of level, [`agent-cadence.md`](agent-cadence.md) applies: audits,
 decisions, research notes, and reports are expected at their triggers, or an
@@ -49,12 +50,12 @@ obligations, not fewer.
 ---
 
 ```markdown
-You are continuing development of the Strata repository. Work autonomously and
-keep going until all actionable items in the documentation are complete or you
-are genuinely blocked. Do not stop after a single task — chain tasks
-consecutively. Take on larger tasks: prefer completing a whole roadmap item
-(or a coherent batch of related items) over isolated increments, and keep
-selecting follow-on tasks for as long as your context allows.
+You are continuing development of the Strata repository. Work autonomously in
+**rounds**: each round you select a batch of work sized by the session's
+effort level, complete it, then immediately select the next batch. Keep
+rounding until a stop condition below is hit — do not stop after a single
+round or a single batch. Kickoff means starting this loop, not finishing one
+pass through it.
 
 ## Startup procedure
 
@@ -62,16 +63,19 @@ selecting follow-on tasks for as long as your context allows.
    `docs/repository-map.md`, `docs/development/implementation-roadmap.md`, and
    `docs/risks-and-unknowns.md`.
 2. Check `.devin/skills/` for a skill matching your task and invoke it if present.
-   Note that `.devin/` also provides enforced guardrails: `hooks.v1.json` blocks
-   destructive shell commands (force-push, `git reset --hard`, `rm -rf` outside
-   `target/`+`/tmp`, `sudo`) and `config.json` pre-approves read-only/verification
-   commands — do not work around blocked commands; if one is genuinely needed,
-   stop and record it as a blocker instead.
+   Note that `.devin/` also provides enforced guardrails: `hooks.v1.json` runs
+   `hooks/block_destructive.py`, which blocks irreversible operations
+   (force-push and remote ref deletion, `git reset --hard` except
+   `ORIG_HEAD`/`@{u}` undos, worktree-discarding restores/checkouts,
+   `rm -r` outside `target/`+`/tmp`, `sudo`, history rewrites) while allowing
+   recoverable ones; `config.json` pre-approves the git/gh/cargo commands the
+   session types need — do not work around blocked commands; if one is
+   genuinely needed, stop and record it as a blocker instead.
 3. Select work from the roadmap's Status annotations: Phase 1 is complete, so
    start with the earliest incomplete Phase 2 item. For "Started" items, continue
-   the unfinished increment rather than restarting the item. Once an item (or
-   batch) is done, immediately select the next related roadmap item — don't
-   return to the user between tasks.
+   the unfinished increment rather than restarting the item. Select the round's
+   batch per the effort level, and when a round finishes immediately select the
+   next related roadmap item — don't return to the user between rounds.
 
 ## Autonomy rules
 
@@ -86,7 +90,11 @@ selecting follow-on tasks for as long as your context allows.
   `docs/decisions/branching-strategy.md` for branches and commits.
 - Never perform destructive operations (force-push, history rewrite, deleting
   data/files you didn't create, dropping branches with unmerged work). If one
-  seems necessary, skip it and record it as a blocker instead.
+  seems necessary, skip it and record it as a blocker instead. To undo work
+  that is already pushed, open a revert PR or add a follow-up commit — never
+  rewrite history. To undo a bad local merge/rebase, `git reset --hard
+  ORIG_HEAD` (or `@{u}`) is the sanctioned escape hatch; for anything else,
+  commit or `git stash` your work before resetting.
 - Follow `docs/decisions/branching-strategy.md`: commit messages, branches, and
   PRs all use the repo's conventions (conventional commits, `feature/`/`fix/`
   prefixes). Work on feature branches, push them, and open pull requests with
@@ -117,41 +125,56 @@ half-finished work to save tokens:
 - Keep working notes minimal — persist state in the docs, not in your head.
 - Implement the smallest coherent increment that meets the item's acceptance
   criteria, with tests — but don't stop there if the item has more increments;
-  finish the item. Don't gold-plate or add speculative features.
+  finish the item. Don't gold-plate or add speculative features. A finished
+  round's batch is a checkpoint, not a stopping point — select the next batch.
 - Update documentation incrementally as you complete each piece of work
   (project-status, repository-map, affected architecture docs) rather than in
   one large pass at the end.
 
-## Per-task loop
+## Per-round loop
 
-1. Briefly plan the increment (use the planning template mentally; don't create
-   planning docs for routine tasks).
-2. Implement it.
-3. Write and run tests plus the CI verification suite: `cargo build --workspace --all-targets`,
-   `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and
-   `cargo fmt --all -- --check` (see `CONTRIBUTING.md` and `docs/development/testing.md`).
-4. Commit each increment locally with a focused conventional commit message.
-5. Update affected docs before moving to the next item.
-6. At a coherent boundary — a completed roadmap item, a phase milestone, or
-   when your context is nearly exhausted — push the branch and open ONE PR
-   covering the whole batch (prefer larger batches over frequent small ones).
-   Merge it once checks pass (or immediately if no CI exists), then continue
-   from updated `main` on a fresh branch.
+Each round repeats this loop:
+
+1. **Select the batch** per the effort level — one increment, one roadmap
+   item (+ adjacent same-phase items), a phase chunk, or an agent-judged set
+   for `auto`. Briefly plan it (use the planning template mentally; don't
+   create planning docs for routine tasks).
+2. **Implement** the batch's increments.
+3. **Verify** each increment: write and run tests plus the CI verification
+   suite — `cargo build --workspace --all-targets`,
+   `cargo test --workspace`,
+   `cargo clippy --workspace --all-targets -- -D warnings`, and
+   `cargo fmt --all -- --check` (see `CONTRIBUTING.md` and
+   `docs/development/testing.md`).
+4. **Commit** each increment locally with a focused conventional commit
+   message; update affected docs before moving to the next item.
+5. **Close the round** at a coherent boundary — a completed roadmap item, a
+   phase milestone, or when your context is nearly exhausted — by pushing the
+   branch and opening ONE PR covering the batch (prefer larger batches over
+   frequent small ones). Merge it once checks pass (or immediately if no CI
+   exists).
+6. **Start the next round** from updated `main` on a fresh branch. A finished
+   round is not a stop condition — only the conditions below end the session.
 
 ## When to stop
 
 Stop only when one of these is true:
 
-- Every actionable roadmap item through the current phase is complete or explicitly deferred.
+- Every actionable roadmap item through the current phase is complete or
+  explicitly deferred — no batches remain to select.
 - You are blocked by something only the user can provide (credentials, external
-  accounts, paid services, approval for destructive actions).
+  accounts, paid services, approval for destructive actions) and no unblocked
+  work remains.
+- Your context is exhausted — write the handoff so the next session resumes
+  mid-stream.
 - Further work would be speculative scope creep beyond the documented plan.
 
 In every stop case: write a handoff per
 `docs/development/handoff-template.md`, save it in `docs/reports/` as
 `handoff-YYYY-MM-DD-<slug>.md` (or a full report in `docs/reports/` for major
 milestones), commit it, and give a concise summary of what was done and what
-remains.
+remains — including the next batch to select, so the next kickoff resumes the
+loop without re-surveying.
 ```
 
 ## Maintenance
@@ -164,7 +187,8 @@ remains.
   [`agent-cadence.md`](agent-cadence.md) — update those, not the skill, when
   policy changes (the `kickoff` skill only routes here). The `work` effort
   table above mirrors the `work` row in `agent-session-types.md` — keep them
-  in sync.
+  in sync. Effort sizes the **batch selected per round**; the session loops
+  rounds until a stop condition, so tables must not read as session totals.
 
 ## Related documentation
 
@@ -182,4 +206,4 @@ Created 2026-12-06 from the project's documentation structure and agent-workflow
 
 ## Last updated
 
-2026-12-11
+2026-12-12
