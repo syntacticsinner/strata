@@ -302,6 +302,126 @@ struct CallEvidence {
     called_by: BTreeSet<String>,
 }
 
+/// Data-flow finding evidence loaded from persisted analysis facts
+/// (planning 2F/F2 data-flow evidence predicates). Two views of the
+/// same counts: per `(repo-relative file, function leaf name)` for
+/// function entities, and per repo-relative file aggregated over all
+/// its functions (including entity-less deferred contexts) for file
+/// entities. Keys of the inner maps are fact-family names
+/// (`dead_store`, `unused_variable`, `unreachable_block`,
+/// `dead_branch`, `tainted_use`).
+#[derive(Default)]
+pub struct DataflowEvidence {
+    /// `(repo-relative file, function leaf name)` -> family -> count.
+    pub functions: BTreeMap<(String, String), BTreeMap<String, usize>>,
+    /// Repo-relative file -> family -> count (all functions summed).
+    pub files: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+/// Fact families counted as data-flow *findings* for concept evidence.
+/// Informational analyses (`reaching_definition`, `liveness`,
+/// `available_*`, `constant_propagation`, `interval_bound`,
+/// `use_def_chain`, `function_summary`) are not findings and are not
+/// counted.
+const DATAFLOW_FINDING_FAMILIES: &[&str] = &[
+    "dead_store",
+    "unused_variable",
+    "unreachable_block",
+    "dead_branch",
+    "tainted_use",
+];
+
+/// Repo-relative path for a fact's provenance `source`, or `None` when
+/// the source is outside the repository root. Data-flow facts record
+/// the analyzed file path as passed to `strata dataflow` — absolute
+/// under `strata analyze`, invocation-relative otherwise — so relative
+/// sources are resolved against the repo root (the common case: runs
+/// from the repository root). Sources recorded from other working
+/// directories may fail to resolve and are skipped.
+fn fact_source_rel(repo_root: &Path, source: &str) -> Option<String> {
+    let p = Path::new(source);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo_root.join(p)
+    };
+    let canon = abs.canonicalize().ok()?;
+    let rel = canon.strip_prefix(repo_root).ok()?;
+    Some(path_to_string(rel))
+}
+
+/// Load persisted data-flow finding facts into [`DataflowEvidence`]
+/// for concept classification (2F/F2). Facts are read through
+/// [`FactStore::query_by_type_for_configuration`] so only rows whose
+/// variant constraints the invocation `variant` satisfies contribute
+/// (agnostic rows match every configuration). Function matching uses
+/// the leaf name of the fact's `function` field, mirroring call-edge
+/// evidence; same-named functions in one file merge their counts.
+pub fn load_dataflow_evidence(
+    store: &FactStore,
+    repo_root: &Path,
+    variant: &Variant,
+) -> io::Result<DataflowEvidence> {
+    let mut out = DataflowEvidence::default();
+    let Ok(root) = repo_root.canonicalize() else {
+        return Ok(out);
+    };
+    for family in DATAFLOW_FINDING_FAMILIES {
+        let facts = store
+            .query_by_type_for_configuration(family, variant)
+            .map_err(io::Error::other)?;
+        for fact in facts {
+            let (source, function) = match &fact {
+                Fact::DeadStore {
+                    function,
+                    provenance,
+                    ..
+                }
+                | Fact::UnusedVariable {
+                    function,
+                    provenance,
+                    ..
+                }
+                | Fact::UnreachableBlock {
+                    function,
+                    provenance,
+                    ..
+                }
+                | Fact::DeadBranch {
+                    function,
+                    provenance,
+                    ..
+                }
+                | Fact::TaintedUse {
+                    function,
+                    provenance,
+                    ..
+                } => (provenance.source.clone(), function.clone()),
+                _ => continue,
+            };
+            let Some(rel) = fact_source_rel(&root, &source) else {
+                continue;
+            };
+            *out.files
+                .entry(rel.clone())
+                .or_default()
+                .entry((*family).to_string())
+                .or_default() += 1;
+            let leaf = function
+                .rsplit("::")
+                .next()
+                .unwrap_or(&function)
+                .to_string();
+            *out.functions
+                .entry((rel, leaf))
+                .or_default()
+                .entry((*family).to_string())
+                .or_default() += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// Repo-relative path for a canonicalized file, or `None` when outside
 /// the repository root.
 fn repo_rel_path(repo_root: &Path, file: &Path) -> Option<String> {
@@ -661,8 +781,10 @@ fn collect_call_evidence(
 }
 
 /// Build entity profiles for every scanned file and every function symbol
-/// in parsed Rust/Python files.
-pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
+/// in parsed Rust/Python files. `dataflow` supplies persisted analysis
+/// findings for the data-flow evidence predicates (2F/F2); pass
+/// [`DataflowEvidence::default`] when no fact store is available.
+pub fn build_profiles(ctx: &ProjectContext, dataflow: &DataflowEvidence) -> Vec<EntityProfile> {
     let mut call_evidence = rust_call_evidence(ctx);
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
@@ -685,6 +807,8 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
         agg.calls.extend(ev.calls.iter().cloned());
         agg.called_by.extend(ev.called_by.iter().cloned());
     }
+    // File-level data-flow aggregation is already computed by
+    // `load_dataflow_evidence` (`files` sums every function's counts).
 
     let mut profiles = Vec::new();
     for file in &ctx.repo.files {
@@ -739,6 +863,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 file: rel.clone(),
                 range: None,
             }),
+            dataflow: dataflow.files.get(&rel).cloned().unwrap_or_default(),
         });
 
         // Function, module, and type-container entities for parsed
@@ -765,10 +890,14 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                 .to_string();
             // Call evidence is keyed by function name; only function
             // entities carry it (module/class call aggregation is a
-            // possible later refinement).
+            // possible later refinement). Data-flow evidence keys on
+            // the same leaf name for function entities only.
             let is_function = sym.kind == SymbolKind::Function;
             let fn_ev = is_function
                 .then(|| call_evidence.get(&(rel.clone(), sym.name.clone())))
+                .flatten();
+            let fn_df = is_function
+                .then(|| dataflow.functions.get(&(rel.clone(), sym.name.clone())))
                 .flatten();
 
             profiles.push(EntityProfile {
@@ -802,6 +931,7 @@ pub fn build_profiles(ctx: &ProjectContext) -> Vec<EntityProfile> {
                         end_col: sym.range.end_col,
                     }),
                 }),
+                dataflow: fn_df.cloned().unwrap_or_default(),
             });
         }
     }
@@ -1083,12 +1213,16 @@ pub fn run_suites(suite_path: &Path, definition_paths: &[PathBuf]) -> io::Result
 
 /// Run classification over `root` and return all classifications plus
 /// the per-entity build [`Variant`]s used to tag stored facts.
+/// `evidence` supplies persisted data-flow findings for the
+/// `dataflow_evidence` predicates (2F/F2) — pass
+/// [`DataflowEvidence::default`] when no fact store is consulted.
 pub fn classify_repository(
     root: &Path,
     definitions: &[ConceptDefinition],
+    evidence: &DataflowEvidence,
 ) -> io::Result<(Vec<Classification>, BTreeMap<String, Variant>)> {
     let ctx = load_context(root)?;
-    let profiles = build_profiles(&ctx);
+    let profiles = build_profiles(&ctx, evidence);
     let classifications = concepts::classify(definitions, &profiles);
     let variants = entity_variants(&ctx);
     Ok((classifications, variants))
@@ -1104,7 +1238,10 @@ pub fn export_entities(
     definitions: &[ConceptDefinition],
 ) -> io::Result<serde_json::Value> {
     let ctx = load_context(root)?;
-    let profiles = build_profiles(&ctx);
+    // Export is a source-level snapshot: no fact store is consulted,
+    // so data-flow evidence stays empty (2F/F2 predicates never match
+    // in exported profiles).
+    let profiles = build_profiles(&ctx, &DataflowEvidence::default());
     let classifications = concepts::classify(definitions, &profiles);
     Ok(serde_json::json!({
         "schema": "strata-entities/1",
@@ -1395,14 +1532,17 @@ pub struct QueryResult {
 /// When `overrides` is provided, recorded human verdict overrides are
 /// applied to the live classifications before filtering, so
 /// `--verdict`/`--concept` see the effective verdicts (2F/F5).
+/// `evidence` supplies persisted data-flow findings for the
+/// `dataflow_evidence` predicates (2F/F2).
 pub fn query_repository(
     root: &Path,
     filter: &QueryFilter,
     definitions: &[ConceptDefinition],
     overrides: Option<&OverrideMap>,
+    evidence: &DataflowEvidence,
 ) -> io::Result<Vec<QueryResult>> {
     let ctx = load_context(root)?;
-    let profiles = build_profiles(&ctx);
+    let profiles = build_profiles(&ctx, evidence);
     let mut classifications = concepts::classify(definitions, &profiles);
     if let Some(o) = overrides {
         apply_overrides(&mut classifications, o);
@@ -1769,7 +1909,12 @@ mod tests {
 
     #[test]
     fn classifies_fixture_entities() {
-        let (cs, _) = classify_repository(&fixture(), &concepts::builtin_definitions()).unwrap();
+        let (cs, _) = classify_repository(
+            &fixture(),
+            &concepts::builtin_definitions(),
+            &DataflowEvidence::default(),
+        )
+        .unwrap();
 
         // The Rust transform function is the clearest data transformer.
         let c = verdict_of(&cs, "function:app/src/lib.rs::transform_record");
@@ -1802,7 +1947,12 @@ mod tests {
 
     #[test]
     fn evidence_is_explainable() {
-        let (cs, _) = classify_repository(&fixture(), &concepts::builtin_definitions()).unwrap();
+        let (cs, _) = classify_repository(
+            &fixture(),
+            &concepts::builtin_definitions(),
+            &DataflowEvidence::default(),
+        )
+        .unwrap();
         let c = verdict_of(&cs, "function:app/src/lib.rs::transform_record");
         // Required evidence names the matched role predicate.
         assert!(c
@@ -1819,7 +1969,7 @@ mod tests {
     #[test]
     fn stage_evidence_links_report_to_transform() {
         let ctx = load_context(&fixture()).unwrap();
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
         let report = profiles
             .iter()
             .find(|p| p.entity.id == "file:scripts/report.py")
@@ -1844,8 +1994,14 @@ mod tests {
             verdict: Some(Verdict::Match),
             entity_kind: None,
         };
-        let results =
-            query_repository(&fixture(), &filter, &concepts::builtin_definitions(), None).unwrap();
+        let results = query_repository(
+            &fixture(),
+            &filter,
+            &concepts::builtin_definitions(),
+            None,
+            &DataflowEvidence::default(),
+        )
+        .unwrap();
         assert_eq!(results.len(), 4);
 
         let transform = results
@@ -1866,8 +2022,14 @@ mod tests {
             verdict: Some(Verdict::Match),
             entity_kind: Some("function".to_string()),
         };
-        let results =
-            query_repository(&fixture(), &filter, &concepts::builtin_definitions(), None).unwrap();
+        let results = query_repository(
+            &fixture(),
+            &filter,
+            &concepts::builtin_definitions(),
+            None,
+            &DataflowEvidence::default(),
+        )
+        .unwrap();
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
@@ -1877,7 +2039,7 @@ mod tests {
     #[test]
     fn call_graph_evidence_reaches_profiles() {
         let ctx = load_context(&fixture()).unwrap();
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
 
         // transform_record calls format_name (resolved crate path).
         let transform = profiles
@@ -1928,7 +2090,7 @@ mod tests {
         .unwrap();
 
         let ctx = load_context(&dir).unwrap();
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
 
         let main = profiles
             .iter()
@@ -1972,7 +2134,7 @@ mod tests {
         std::fs::write(dir.join("sample.py"), "class Greeter:\n    pass\n").unwrap();
 
         let ctx = load_context(&dir).unwrap();
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
 
         for id in [
             "class:sample.rs::Point",
@@ -1998,7 +2160,7 @@ mod tests {
         // import binding; fmt.Println stays unresolved.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/go-sample");
         let ctx = load_context(&dir).unwrap();
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
 
         let main = profiles
             .iter()
@@ -2025,7 +2187,7 @@ mod tests {
     #[test]
     fn python_module_docstring_is_file_doc() {
         let ctx = load_context(&fixture()).unwrap();
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
         let report = profiles
             .iter()
             .find(|p| p.entity.id == "file:scripts/report.py")
@@ -2096,7 +2258,7 @@ mod tests {
 
         // build_profiles attaches the same variants to EntityProfiles
         // for variant- applicability predicates (2F/F2).
-        let profiles = build_profiles(&ctx);
+        let profiles = build_profiles(&ctx, &DataflowEvidence::default());
         let gated = profiles
             .iter()
             .find(|p| p.entity.id == "function:gated.rs::gated")
@@ -2164,7 +2326,7 @@ mod tests {
 
         let defs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/concept-defs");
         let defs = load_definitions(&[defs_dir]).unwrap();
-        let (cs, _) = classify_repository(&dir, &defs).unwrap();
+        let (cs, _) = classify_repository(&dir, &defs, &DataflowEvidence::default()).unwrap();
 
         let counter = cs
             .iter()
@@ -2223,5 +2385,114 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dataflow_evidence_flows_from_fact_store_to_profiles() {
+        // 2F/F2: persisted analysis findings become profile evidence.
+        let root = fixture();
+        let store = FactStore::open(Path::new(":memory:")).unwrap();
+        let prov = |src: &Path| strata_core::fact_store::Provenance {
+            source: src.display().to_string(),
+            producer: "dead-stores".to_string(),
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::DeadStore {
+                analysis: "dead-stores".to_string(),
+                function: "transform_record".to_string(),
+                variable: "tmp".to_string(),
+                row: 3,
+                col: 4,
+                provenance: prov(&root.join("app/src/lib.rs")),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::UnusedVariable {
+                analysis: "unused-variables".to_string(),
+                function: "format_name".to_string(),
+                variable: "x".to_string(),
+                row: 1,
+                col: 2,
+                provenance: prov(&root.join("app/src/format.rs")),
+            })
+            .unwrap();
+        // A fact sourced outside the repo root is skipped.
+        store
+            .insert(&Fact::DeadStore {
+                analysis: "dead-stores".to_string(),
+                function: "elsewhere".to_string(),
+                variable: "y".to_string(),
+                row: 0,
+                col: 0,
+                provenance: prov(Path::new("/nonexistent/outside.rs")),
+            })
+            .unwrap();
+
+        let evidence = load_dataflow_evidence(&store, &root, &Variant::default()).unwrap();
+        let key = ("app/src/lib.rs".to_string(), "transform_record".to_string());
+        assert_eq!(
+            evidence
+                .functions
+                .get(&key)
+                .and_then(|m| m.get("dead_store")),
+            Some(&1)
+        );
+        assert_eq!(
+            evidence
+                .files
+                .get("app/src/lib.rs")
+                .and_then(|m| m.get("dead_store")),
+            Some(&1)
+        );
+        assert_eq!(
+            evidence
+                .functions
+                .get(&("app/src/format.rs".to_string(), "format_name".to_string()))
+                .and_then(|m| m.get("unused_variable")),
+            Some(&1)
+        );
+
+        let ctx = load_context(&root).unwrap();
+        let profiles = build_profiles(&ctx, &evidence);
+        let func = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:app/src/lib.rs::transform_record")
+            .unwrap();
+        assert_eq!(func.dataflow.get("dead_store"), Some(&1));
+        let file = profiles
+            .iter()
+            .find(|p| p.entity.id == "file:app/src/lib.rs")
+            .unwrap();
+        assert_eq!(file.dataflow.get("dead_store"), Some(&1));
+        // Functions without findings carry no evidence.
+        let other = profiles
+            .iter()
+            .find(|p| p.entity.id == "function:app/src/main.rs::main")
+            .unwrap();
+        assert!(other.dataflow.is_empty());
+
+        // A file-defined concept gated on the predicate classifies on it.
+        let def = concept_file::parse_text(
+            "smelly.toml",
+            r##"
+name = "has-dead-store"
+version = 1
+applies_to = ["function"]
+min_supporting = 0
+
+[[required]]
+op = "dataflow_evidence"
+analysis = "dead_store"
+min = 1
+"##,
+        )
+        .unwrap();
+        let cs = concepts::classify(&[def], &profiles);
+        let hit = cs
+            .iter()
+            .find(|c| c.entity.id == "function:app/src/lib.rs::transform_record")
+            .expect("classification for transform_record");
+        assert_eq!(hit.verdict, Verdict::Match);
     }
 }

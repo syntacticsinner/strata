@@ -30,7 +30,7 @@ use strata_core::diff::{
 use strata_core::entity::{EntityKey, EntityKind};
 use strata_core::semantic_model::Symbol as SemanticSymbol;
 
-use crate::concepts::{build_profiles, load_context, semantic_file_for};
+use crate::concepts::{build_profiles, load_context, semantic_file_for, DataflowEvidence};
 
 /// Canonical entity id for a semantic-model symbol (`core::entity`).
 /// Function/module/class symbols map to their dedicated kinds; all
@@ -108,7 +108,7 @@ pub fn snapshot_repository_with_definitions(
     // profiles built for this snapshot's context. File-defined concepts
     // participate via the revision's own `[concepts] paths` plus any
     // caller-supplied definition paths (2F/F7).
-    let profiles = build_profiles(&ctx);
+    let profiles = build_profiles(&ctx, &DataflowEvidence::default());
     let mut definition_paths: Vec<PathBuf> = extra_paths.to_vec();
     if let Some(cfg) = &ctx.config {
         definition_paths.extend(cfg.concept_definition_paths());
