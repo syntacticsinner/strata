@@ -308,6 +308,10 @@ Implemented analyses:
 - effect analysis (file-local call-effect classification into
   Io/Allocation/Lock kinds via per-language callee vocabularies —
   `function_effects` facts; [`../decisions/effect-analysis.md`](../decisions/effect-analysis.md))
+- uninitialized-use analysis (uses with no reaching definition —
+  `uninitialized_use` facts, definite vs possible; CFG-generic first
+  slice of capability X1 —
+  [`../decisions/uninitialized-use-analysis.md`](../decisions/uninitialized-use-analysis.md))
 
 Current limitations:
 

@@ -15,7 +15,7 @@ use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
     constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
     interprocedural_summaries, interval_analysis, liveness, null_analysis, reaching_definitions,
-    taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
+    taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
@@ -1296,6 +1296,65 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
         if !json {
             let _ = writeln!(out, "{} definitely-null uses", total);
+        }
+    } else if analysis == "uninitialized-uses" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in &graphs {
+            let stored_variant = variant.merge(graph_variant);
+            let facts = uninitialized_uses(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  {} '{}' at {}:{}",
+                        if f.definite {
+                            "uninitialized"
+                        } else {
+                            "possibly uninitialized"
+                        },
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                    );
+                }
+                if let Some(s) = &store {
+                    let fact = Fact::UninitializedUse {
+                        analysis: analysis.clone(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        definite: f.definite,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error storing fact: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} uninitialized uses", total);
         }
     } else if analysis == "interprocedural-summaries" {
         // File-scope analysis: join call-site evidence across all

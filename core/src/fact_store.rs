@@ -595,6 +595,27 @@ pub enum Fact {
         call_context: Vec<String>,
         provenance: Provenance,
     },
+    /// An uninitialized-use analysis result: a use of a
+    /// function-local variable that is not definitely assigned at
+    /// that program point (roadmap 2.2; see
+    /// `dataflow::uninitialized_uses` for the documented subset).
+    UninitializedUse {
+        /// Analysis that produced this fact
+        /// (`uninitialized-uses`).
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// `true` when no definition may reach the use (uninitialized
+        /// on every path); `false` when a definition may reach but
+        /// the variable is not assigned on every path.
+        definite: bool,
+        provenance: Provenance,
+    },
     /// An available-expressions analysis result for one basic block:
     /// compound expressions computed on every path to block entry/exit.
     AvailableExpressions {
@@ -1758,6 +1779,26 @@ impl FactStore {
                     "variable": variable,
                     "use": { "row": use_row, "col": use_col },
                     "call_context": call_context
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::UninitializedUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                definite,
+                provenance,
+            } => (
+                "uninitialized_use",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "definite": definite
                 })
                 .to_string(),
                 provenance,
@@ -3912,6 +3953,30 @@ impl FactStore {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    provenance,
+                })
+            }
+            "uninitialized_use" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse uninitialized_use fact: {}", e))?;
+                Ok(Fact::UninitializedUse {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    // Rows predating the field read back as definite —
+                    // the conservative (stronger) classification.
+                    definite: value["definite"].as_bool().unwrap_or(true),
                     provenance,
                 })
             }
@@ -7309,6 +7374,48 @@ mod tests {
                 assert_eq!(variable, "x");
                 assert_eq!((*use_row, *use_col), (5, 9));
                 assert_eq!(call_context, &["consume".to_string()]);
+            }
+            other => panic!("unexpected fact variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uninitialized_use_fact_roundtrips() {
+        let store = temp_store();
+        let fact = Fact::UninitializedUse {
+            analysis: "uninitialized-uses".to_string(),
+            function: "f".to_string(),
+            variable: "x".to_string(),
+            use_row: 5,
+            use_col: 9,
+            definite: false,
+            provenance: Provenance {
+                source: "src/lib.c".to_string(),
+                producer: "c-dataflow".to_string(),
+                configuration: None,
+                assumptions: vec![],
+                ..Default::default()
+            },
+        };
+        store.insert(&fact).unwrap();
+
+        let rows = store.query_by_type("uninitialized_use").unwrap();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Fact::UninitializedUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                definite,
+                ..
+            } => {
+                assert_eq!(analysis, "uninitialized-uses");
+                assert_eq!(function, "f");
+                assert_eq!(variable, "x");
+                assert_eq!((*use_row, *use_col), (5, 9));
+                assert!(!*definite);
             }
             other => panic!("unexpected fact variant: {other:?}"),
         }

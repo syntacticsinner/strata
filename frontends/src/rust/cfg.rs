@@ -2352,7 +2352,14 @@ fn is_variable_use(node: &Node, source: &str) -> bool {
     }
     // Non-head path segments (`b` in `a::b`) are preceded by `::`.
     if let Some(prev) = node.prev_sibling() {
-        if node_text(&prev, source) == "::" {
+        let t = node_text(&prev, source);
+        if t == "::" {
+            return false;
+        }
+        // Field/method names (`x.f`, `x.m()`) inside macro token
+        // trees are flat tokens; outside them they parse as
+        // `field_identifier` and never reach this check.
+        if t == "." {
             return false;
         }
     }
@@ -2363,6 +2370,11 @@ fn is_variable_use(node: &Node, source: &str) -> bool {
             return text != "self";
         }
         if t == "!" {
+            return false;
+        }
+        // Inside macro token trees a `name:` identifier is a
+        // struct-literal field name (or label), not a variable read.
+        if t == ":" {
             return false;
         }
     }
@@ -3407,6 +3419,28 @@ fn f() -> i32 {
             !dead.iter().any(|d| d.variable == "x"),
             "unexpected dead stores: {dead:?}"
         );
+    }
+
+    /// `let x;` deferred initialization: a read before the first
+    /// assignment is a definite uninitialized use.
+    #[test]
+    fn uninitialized_use_before_assignment_is_definite() {
+        use strata_core::dataflow::uninitialized_uses;
+
+        let src = r#"
+fn f() -> i32 {
+    let x;
+    let y = x;
+    x = 1;
+    y
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let results = uninitialized_uses(&g);
+        assert_eq!(results.len(), 1, "results: {results:?}");
+        assert_eq!(results[0].variable, "x");
+        assert!(results[0].definite);
     }
 
     #[test]

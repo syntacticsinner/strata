@@ -23,7 +23,7 @@ the brainstorm's top recommendations:
 
 | ID | Direction | Cluster | Status | Cheapest probe | Hard dependency / main risk |
 |---|---|---|---|---|---|
-| X1 | Definite-assignment / uninitialized-variable analysis | Depth | Proposed | Rust lowering only; measure on self + corpus | None — same shape as existing analyses; per-language lowering ×8 |
+| X1 | Definite-assignment / uninitialized-variable analysis | Depth | Implemented (CFG-generic first slice, 2026-12-12 — [`../decisions/uninitialized-use-analysis.md`](../decisions/uninitialized-use-analysis.md)) | All eight languages via `reaching_definitions`; self-scan baseline ~188 findings/80 files dominated by documented lowering gaps (destructuring `let` + `?`, token-tree closures, match def propagation) | None — same shape as existing analyses; per-language lowering ×8 |
 | X2 | Project-level dead-code/orphan detection | Breadth | Proposed | `entities` + call graphs on one corpus project | Entry-point model; `reference` facts (landed) |
 | X3 | Finding baselines ("new findings only" CI gate) | Lifecycle | Proposed | Record/compare `dataflow` fact sets across two runs | Fact-store diff machinery (landed) |
 | X4 | SARIF export for findings | Lifecycle | Proposed | Emitter over `diagnostic` + analysis facts | Diagnostics v2 `rule_id` preferred |

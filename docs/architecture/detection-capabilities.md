@@ -81,6 +81,12 @@ non-comparison guards do not refine; loop bounds are typically
 Out of scope today: maybe-null uses, Rust `Option`/`None` payload
 reasoning, null-vs-undefined distinction, field/element nullness.
 
+## Implemented: initialization reasoning (first slice)
+
+| Defect class | Analysis | Fact | Limits |
+|---|---|---|---|
+| Use of a binding with no reaching definition on some path | `uninitialized-uses` | `uninitialized_use` | May-analysis over `reaching_definitions`: `uninitialized` (no path carries a def) vs `possibly uninitialized` (some paths do); only names defined in the function are reported; CFG-generic across all eight languages; residual false positives from documented lowering approximations (destructuring `let` + `?`, closures inside macro token trees, match-expression def propagation — see [`../decisions/uninitialized-use-analysis.md`](../decisions/uninitialized-use-analysis.md)) |
+
 ## Implemented: taint-style provenance (documented subset)
 
 | Capability | Analysis | Fact | Limits |
