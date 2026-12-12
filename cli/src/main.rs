@@ -74,9 +74,9 @@ fn usage() -> ! {
     eprintln!("  callers <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!(
-        "  reach <facts.db> <entity> [--callees] [--depth N] [--limit N] [--cursor N] [--json]"
+        "  reach <facts.db> <entity> [--build] [--callees|--dependencies] [--depth N] [--limit N] [--cursor N] [--json]"
     );
-    eprintln!("                           bounded transitive call-graph reachability (2E/E5)");
+    eprintln!("                           bounded transitive reachability: call graph by default, build graph with --build (2E/E5)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
     eprintln!("  concepts suites <dir|file.toml> [--definitions <path>]... [--json]");
@@ -87,7 +87,7 @@ fn usage() -> ! {
     eprintln!("                           record a human concept verdict override (2F/F5)");
     eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
     eprintln!("  entities <dir> [--db <path>] [--cache <dir>] [--variant JSON] [--json]");
-    eprintln!("                           extract canonical semantic entities (files, symbols, imports) as facts");
+    eprintln!("                           extract canonical semantic entities (files, symbols, imports, references) as facts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--db <facts.db>] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code (--db applies recorded concept overrides)");
     eprintln!("  diff <dir-a> <dir-b> [--json] [--definitions <path>]...   semantic diff between two project revisions");
@@ -95,7 +95,7 @@ fn usage() -> ! {
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
-    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--baselines DIR] [--json]");
+    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
     eprintln!("  search <facts.db> <query> [--limit N] [--cursor N] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
@@ -2607,12 +2607,16 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut callers = true;
+            let mut build_graph = false;
+            let mut dependencies = false;
             let mut depth = 8usize;
             let mut limit = 100usize;
             let mut offset = 0usize;
             let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
+                    "--build" => build_graph = true,
+                    "--dependencies" => dependencies = true,
                     "--callees" => callers = false,
                     "--depth" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
                         Some(n) => depth = n,
@@ -2630,6 +2634,15 @@ fn main() -> ExitCode {
                     _ => usage(),
                 }
             }
+            // `--dependencies` is the build-graph forward direction;
+            // `--callees` names the call-graph direction and is a usage
+            // error in build mode to keep the vocabulary unambiguous.
+            if dependencies && !build_graph {
+                usage();
+            }
+            if build_graph && !callers {
+                usage();
+            }
             let store = match FactStore::open(Path::new(&db)) {
                 Ok(s) => s,
                 Err(e) => {
@@ -2641,17 +2654,44 @@ fn main() -> ExitCode {
                     );
                 }
             };
-            match store.reachable_page(&entity, callers, depth, limit, offset) {
+            // (direction label, forward?) for each graph mode.
+            let (direction, forward) = if build_graph {
+                (
+                    if dependencies {
+                        "dependencies"
+                    } else {
+                        "dependents"
+                    },
+                    dependencies,
+                )
+            } else {
+                (if callers { "callers" } else { "callees" }, !callers)
+            };
+            let result = if build_graph {
+                buildmodel::reachable_build(&store, &entity, forward, depth).map(|all| {
+                    let total = all.len();
+                    let hits: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+                    let next = (offset + hits.len() < total).then_some(offset + hits.len());
+                    (hits, next)
+                })
+            } else {
+                store
+                    .reachable_page(&entity, callers, depth, limit, offset)
+                    .map_err(std::io::Error::other)
+            };
+            match result {
                 Ok((hits, next_offset)) => {
                     if json {
                         let values: Vec<serde_json::Value> = hits
                             .iter()
                             .map(|h| serde_json::json!({"entity": h.entity, "depth": h.depth}))
                             .collect();
+                        let graph = if build_graph { "build" } else { "call" };
                         let doc = serde_json::json!({
                             "db": db,
+                            "graph": graph,
                             "entity": entity,
-                            "direction": if callers { "callers" } else { "callees" },
+                            "direction": direction,
                             "max_depth": depth,
                             "results": values,
                         });
@@ -2659,8 +2699,9 @@ fn main() -> ExitCode {
                             "reach",
                             serde_json::json!({
                                 "db": db,
+                                "graph": graph,
                                 "entity": entity,
-                                "direction": if callers { "callers" } else { "callees" },
+                                "direction": direction,
                                 "max_depth": depth,
                                 "limit": limit,
                                 "cursor": offset,
@@ -2676,15 +2717,18 @@ fn main() -> ExitCode {
                         });
                         println!("{}", env.to_json_string_pretty());
                     } else {
-                        println!(
-                            "{} {} of {entity} (depth <= {depth})",
-                            hits.len(),
-                            if callers {
-                                "transitive callers"
+                        let noun = if build_graph {
+                            if dependencies {
+                                "transitive build dependencies"
                             } else {
-                                "transitive callees"
+                                "transitive build dependents"
                             }
-                        );
+                        } else if callers {
+                            "transitive callers"
+                        } else {
+                            "transitive callees"
+                        };
+                        println!("{} {} of {entity} (depth <= {depth})", hits.len(), noun);
                         for h in &hits {
                             println!("  depth {:<3} {}", h.depth, h.entity);
                         }
@@ -2944,6 +2988,7 @@ fn main() -> ExitCode {
                             "entities": summary.entities,
                             "symbols": summary.symbols,
                             "imports": summary.imports,
+                            "references": summary.references,
                             "calls": summary.calls,
                         });
                         let env = ResultEnvelope::new(
@@ -2964,8 +3009,12 @@ fn main() -> ExitCode {
                     } else {
                         println!("{} files", summary.files);
                         println!(
-                            "{} entities, {} symbols, {} imports, {} call sites",
-                            summary.entities, summary.symbols, summary.imports, summary.calls
+                            "{} entities, {} symbols, {} imports, {} references, {} call sites",
+                            summary.entities,
+                            summary.symbols,
+                            summary.imports,
+                            summary.references,
+                            summary.calls
                         );
                         if let Some(p) = &db_path {
                             println!("facts stored in {p}");
@@ -4057,6 +4106,7 @@ fn main() -> ExitCode {
             let mut baselines_dir: Option<PathBuf> = None;
             let mut with_callgraph = false;
             let mut with_dataflow = false;
+            let mut with_concepts = false;
             let args_vec: Vec<String> = args.by_ref().collect();
             let mut args_vec = args_vec;
             // `strata corpus run <manifest>` selects the runner; flags
@@ -4072,6 +4122,7 @@ fn main() -> ExitCode {
                     "--strict" => strict = true,
                     "--with-callgraph" => with_callgraph = true,
                     "--with-dataflow" => with_dataflow = true,
+                    "--with-concepts" => with_concepts = true,
                     "--checkout-dir" => {
                         i += 1;
                         match args_vec.get(i) {
@@ -4107,6 +4158,7 @@ fn main() -> ExitCode {
                     only,
                     with_callgraph,
                     with_dataflow,
+                    with_concepts,
                     baselines_dir,
                 };
                 let report = match corpus::run(path, &opts) {
@@ -4132,6 +4184,7 @@ fn main() -> ExitCode {
                             "manifest": path.display().to_string(),
                             "with_callgraph": with_callgraph,
                             "with_dataflow": with_dataflow,
+                            "with_concepts": with_concepts,
                         }),
                         serde_json::to_value(&report).unwrap_or_default(),
                     )
@@ -4169,8 +4222,22 @@ fn main() -> ExitCode {
                                     .as_ref()
                                     .map(|d| format!(" dfacts={}", d.facts_total))
                                     .unwrap_or_default();
+                                let cc = m
+                                    .concepts
+                                    .as_ref()
+                                    .map(|c| {
+                                        format!(
+                                            " verdicts={}",
+                                            c.verdicts
+                                                .iter()
+                                                .map(|(k, v)| format!("{k}:{v}"))
+                                                .collect::<Vec<_>>()
+                                                .join(",")
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 println!(
-                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}",
+                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}{}",
                                     e.project,
                                     e.status,
                                     e.checkout,
@@ -4183,6 +4250,7 @@ fn main() -> ExitCode {
                                     m.runtime_ms,
                                     cg,
                                     df,
+                                    cc,
                                 );
                             }
                             None => {

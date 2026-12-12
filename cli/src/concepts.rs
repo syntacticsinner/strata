@@ -928,6 +928,22 @@ pub(crate) fn semantic_file_and_diagnostics_cached(
     language: Language,
     cache: Option<&strata_core::cache::ContentCache>,
 ) -> Option<(SemanticFile, Vec<strata_core::diagnostics::Diagnostic>)> {
+    semantic_file_and_diagnostics_cached_hit(abs, language, cache)
+        .map(|(sf, diags, _hit)| (sf, diags))
+}
+
+/// [`semantic_file_and_diagnostics_cached`] that also reports whether
+/// the result came from the cache (`true`) or a fresh parse (`false`).
+/// Corpus metrics use the flag for cache hit-rate baselines (2H/H3).
+pub(crate) fn semantic_file_and_diagnostics_cached_hit(
+    abs: &Path,
+    language: Language,
+    cache: Option<&strata_core::cache::ContentCache>,
+) -> Option<(
+    SemanticFile,
+    Vec<strata_core::diagnostics::Diagnostic>,
+    bool,
+)> {
     let cache_key = cache.and_then(|_| {
         let bytes = std::fs::read(abs).ok()?;
         let name = abs.file_name()?.to_str()?;
@@ -939,7 +955,7 @@ pub(crate) fn semantic_file_and_diagnostics_cached(
     });
     if let (Some(c), Some(k)) = (cache, &cache_key) {
         if let Some(entry) = c.get_entry::<SemanticCacheEntry>("semantic", k) {
-            return Some((entry.semantic_file, entry.diagnostics));
+            return Some((entry.semantic_file, entry.diagnostics, true));
         }
     }
     let (sf, diags) = semantic_file_and_diagnostics_for(abs, language)?;
@@ -953,7 +969,7 @@ pub(crate) fn semantic_file_and_diagnostics_cached(
             },
         );
     }
-    Some((sf, diags))
+    Some((sf, diags, false))
 }
 
 /// Whether a file is a pipeline entry point.

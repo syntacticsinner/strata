@@ -9,7 +9,10 @@
 //! - one `symbol` fact per declaration, with a canonical
 //!   [`EntityKey`] id (`#<row>` disambiguation on name collisions,
 //!   matching `strata concepts`),
-//! - one `import` fact per normalized import declaration.
+//! - one `import` fact per normalized import declaration,
+//! - one `reference` fact per non-declaration name occurrence
+//!   (call targets and import targets, per
+//!   [`SemanticFile::references`]).
 //!
 //! Facts are stored per file with `source` = repo-relative path, so
 //! rerunning replaces that file's prior entity facts rather than
@@ -24,7 +27,9 @@ use strata_core::config::ProjectConfig;
 use strata_core::entity::{EntityKey, EntityKind};
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
 use strata_core::scan::{self, Language};
-use strata_core::semantic_model::{SemanticFile, SymbolKind, TextRange, SEMANTIC_SCHEMA_VERSION};
+use strata_core::semantic_model::{
+    ReferenceKind, SemanticFile, SymbolKind, TextRange, SEMANTIC_SCHEMA_VERSION,
+};
 use strata_core::variant::Variant;
 use strata_frontends::c::CFile;
 use strata_frontends::cpp::CppFile;
@@ -47,6 +52,8 @@ pub struct EntitiesSummary {
     pub symbols: usize,
     /// `import` facts.
     pub imports: usize,
+    /// `reference` facts (non-declaration name occurrences).
+    pub references: usize,
     /// Total call sites seen (recorded on `semantic_entity` facts).
     pub calls: usize,
 }
@@ -93,6 +100,7 @@ pub fn extract_entities(
         let rel = file.path.clone();
         let call_count: usize = sf.calls.iter().map(|c| c.calls.len()).sum();
         summary.calls += call_count;
+        summary.references += sf.references().len();
 
         if let Some(store) = store {
             // Replace-on-rerun: drop this file's prior entity facts.
@@ -355,12 +363,101 @@ fn entity_facts(
         ));
     }
 
+    // Non-declaration name occurrences (2E/E2 `reference` facts):
+    // call targets and import targets as written, with source
+    // positions — the raw material for future reference/usage queries.
+    for reference in sf.references() {
+        let Some(fact_variant) = base_variant.merge(&extra_variant(&reference.range)) else {
+            continue;
+        };
+        facts.push((
+            Fact::Reference {
+                kind: match reference.kind {
+                    ReferenceKind::Call => "call",
+                    ReferenceKind::Import => "import",
+                }
+                .to_string(),
+                text: reference.text,
+                file_path: rel.to_string(),
+                row: reference.range.start_row,
+                col: reference.range.start_col,
+                provenance: provenance.clone(),
+            },
+            fact_variant,
+        ));
+    }
+
     facts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strata_core::semantic_model::{CallSite, Callee, FunctionCalls, Symbol};
+
+    #[test]
+    fn entity_facts_include_reference_facts() {
+        let range = TextRange {
+            start_byte: 0,
+            end_byte: 10,
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 10,
+        };
+        let mut sf = SemanticFile::empty(Language::Python);
+        sf.symbols.push(Symbol {
+            name: "f".to_string(),
+            kind: SymbolKind::Function,
+            range,
+            detail: String::new(),
+            container: None,
+            signature: String::new(),
+        });
+        sf.calls.push(FunctionCalls {
+            name: "f".to_string(),
+            container: None,
+            range,
+            calls: vec![CallSite {
+                callee: Callee::Path("g".to_string()),
+                range: TextRange {
+                    start_row: 3,
+                    start_col: 4,
+                    ..range
+                },
+            }],
+        });
+        let prov = Provenance {
+            source: "a.py".to_string(),
+            producer: PRODUCER.to_string(),
+            ..Default::default()
+        };
+        let agnostic = Variant::agnostic();
+        let facts = entity_facts(
+            "a.py",
+            &sf,
+            1,
+            &prov,
+            &agnostic,
+            &Variant::agnostic(),
+            &|_| Variant::agnostic(),
+        );
+        let refs: Vec<_> = facts
+            .iter()
+            .filter_map(|(f, _)| match f {
+                Fact::Reference {
+                    kind,
+                    text,
+                    file_path,
+                    row,
+                    col,
+                    ..
+                } => Some((kind.as_str(), text.as_str(), file_path.as_str(), *row, *col)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs, vec![("call", "g", "a.py", 3, 4)]);
+    }
 
     #[test]
     fn entity_kind_mapping() {
