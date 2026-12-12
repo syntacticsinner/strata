@@ -73,7 +73,11 @@ describes the **size of each round's batch, never duration** — agents cannot
 estimate time reliably. Sessions run as repeated rounds: select a batch, complete
 it, select the next — a completed batch is never a stop condition. Each round's
 batch is a minimum, not a ceiling; a session that stops while actionable scoped
-work remains (other than context exhaustion or a documented blocker) has failed.
+work remains (other than via a documented blocker or forced runtime
+termination after durable state is saved) has failed. Context compression
+between tasks or rounds is allowed when resume state is durable and
+in-progress tasks are checkpointed; it is not a stop condition and must not be
+used to size or limit rounds.
 
 | Level | Batch size per round |
 |---|---|

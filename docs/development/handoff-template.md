@@ -61,6 +61,23 @@ A good handoff enables the next person to continue efficiently without rereading
 **Configuration changes:**
 - [Config file] — [what changed, why]
 
+### Resume State
+
+**Current position:**
+- Active task/increment: [what was in progress, or "none"]
+- Exact next action: [the next concrete step]
+- Todo/done state: [checklist or concise list of completed and open items]
+
+**Durable state already written:**
+- [ ] Roadmap/status docs updated through [item or round]
+- [ ] Session notes/handoff updated
+- [ ] Deferrals/blockers recorded
+
+**Compression safety:**
+- [ ] Current task is checkpointed at a verifiable boundary
+- [ ] No in-progress task is expected to span context compression
+- [ ] Next agent should reread [files/docs] before continuing
+
 ### What Remains
 
 **Unfinished work:**
@@ -207,6 +224,23 @@ Implemented Python frontend using Tree-sitter for parsing and a simple name reso
 - `tree-sitter` — Rust bindings for Tree-sitter
 - `tree-sitter-python` — Python grammar for Tree-sitter
 
+### Resume State
+
+**Current position:**
+- Active task/increment: none — Python frontend Tier 1–2 is complete
+- Exact next action: Plan the Tier 3 cross-file resolution increment
+- Todo/done state: Tier 1–2 implementation done; Tier 3 and annotation refinement open
+
+**Durable state already written:**
+- [x] Roadmap/status docs updated through Python frontend Tier 1–2
+- [x] Session notes/handoff updated
+- [x] Deferrals/blockers recorded
+
+**Compression safety:**
+- [x] Current task is checkpointed at a verifiable boundary
+- [x] No in-progress task is expected to span context compression
+- [x] Next agent should reread `docs/architecture/frontend-model.md` before continuing
+
 ### What Remains
 
 **Unfinished work:**
@@ -311,6 +345,7 @@ feature/python-frontend-tier-1-2
 3. **Highlight unknowns:** Explicitly state what you're uncertain about
 4. **Keep it concise:** Focus on what the next person actually needs
 5. **Update as you go:** Don't wait until the end to start the handoff notes
+6. **Preserve resume state:** Record todos, dones, and the exact next action so context compression or handoff cannot lose progress
 
 ## Related documentation
 
@@ -323,4 +358,4 @@ This document is based on collaboration best practices. It is a handoff template
 
 ## Last updated
 
-2026-12-08
+2026-12-12
