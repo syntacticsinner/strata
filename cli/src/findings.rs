@@ -38,13 +38,19 @@ pub struct FindingsOptions {
     pub record: Option<String>,
     /// Baseline path to compare against (`--baseline`).
     pub baseline: Option<String>,
+    /// Emit a SARIF 2.1.0 log over finding + diagnostic facts
+    /// (`--sarif`, capability X4) instead of the text/JSON listing.
+    pub sarif: bool,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
 
-/// Collect the sorted finding keys of every finding-type fact in the
-/// store, honoring the type/function filters.
-fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<FindingKey>, String> {
+/// Collect `(fact_type, Fact)` pairs for every finding-type fact in
+/// the store, honoring the type/function filters.
+fn fact_pairs(
+    store: &FactStore,
+    opts: &FindingsOptions,
+) -> Result<Vec<(String, strata_core::fact_store::Fact)>, String> {
     let types: Vec<&str> = if opts.types.is_empty() {
         FINDING_FACT_TYPES.to_vec()
     } else {
@@ -62,16 +68,26 @@ fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<FindingKey>,
             })
             .collect::<Result<_, _>>()?
     };
-    let mut keys = Vec::new();
+    let mut pairs = Vec::new();
     for t in types {
         for fact in store.query_by_type(t).map_err(|e| e.to_string())? {
             if let Some(k) = finding_key(&fact, t) {
                 if opts.function.as_deref().is_none_or(|f| k.function == f) {
-                    keys.push(k);
+                    pairs.push((t.to_string(), fact));
                 }
             }
         }
     }
+    Ok(pairs)
+}
+
+/// Collect the sorted finding keys of every finding-type fact in the
+/// store, honoring the type/function filters.
+fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<FindingKey>, String> {
+    let mut keys: Vec<FindingKey> = fact_pairs(store, opts)?
+        .iter()
+        .filter_map(|(t, f)| finding_key(f, t))
+        .collect();
     keys.sort();
     Ok(keys)
 }
@@ -94,6 +110,14 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             "error: --record and --baseline are mutually exclusive",
         );
     }
+    if opts.sarif && (opts.record.is_some() || opts.baseline.is_some()) {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --sarif cannot be combined with --record or --baseline",
+        );
+    }
     let store = match FactStore::open(Path::new(db_path)) {
         Ok(s) => s,
         Err(e) => {
@@ -105,10 +129,60 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             );
         }
     };
-    let keys = match collect(&store, opts) {
-        Ok(k) => k,
-        Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
-    };
+    if opts.sarif {
+        // SARIF export covers finding facts plus stored diagnostics
+        // (parse errors etc.) — the full "results" surface SARIF
+        // consumers like code-scanning UIs expect (X4 first slice).
+        let mut pairs = match fact_pairs(&store, opts) {
+            Ok(p) => p,
+            Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
+        };
+        match store.query_by_type("diagnostic") {
+            Ok(facts) => {
+                for fact in facts {
+                    pairs.push(("diagnostic".to_string(), fact));
+                }
+            }
+            Err(e) => {
+                return cli_error(
+                    opts.json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error querying diagnostics: {e}"),
+                );
+            }
+        }
+        let doc = strata_core::sarif::sarif_log(
+            pairs.iter().map(|(t, f)| (t.as_str(), f)),
+            env!("CARGO_PKG_VERSION"),
+        );
+        match serde_json::to_string_pretty(&doc) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => cli_error(
+                opts.json,
+                "sarif_error",
+                ErrorClass::Internal,
+                format!("error serializing SARIF log: {e}"),
+            ),
+        }
+    } else {
+        let keys = match collect(&store, opts) {
+            Ok(k) => k,
+            Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
+        };
+        run_text_modes(db_path, opts, &keys, out)
+    }
+}
+
+fn run_text_modes(
+    db_path: &str,
+    opts: &FindingsOptions,
+    keys: &[FindingKey],
+    out: &mut dyn Write,
+) -> ExitCode {
     let request = serde_json::json!({
         "db": db_path,
         "types": opts.types,
@@ -118,7 +192,7 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
     });
 
     if let Some(path) = &opts.record {
-        let baseline = FindingBaseline::record(keys);
+        let baseline = FindingBaseline::record(keys.to_vec());
         let text = match baseline.to_json() {
             Ok(t) => t,
             Err(e) => {
@@ -178,7 +252,7 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
                 );
             }
         };
-        let diff = baseline.diff(&keys);
+        let diff = baseline.diff(keys);
         if opts.json {
             let env = ResultEnvelope::new(
                 "findings",
@@ -229,7 +303,7 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(out, "{} finding(s) in {db_path}:", keys.len());
-        for k in &keys {
+        for k in keys {
             let _ = writeln!(out, "  {}", key_line(k));
         }
     }
@@ -351,6 +425,42 @@ mod tests {
         assert!(text.contains("1 new"), "{text}");
         assert!(text.contains("dead_store f y"), "{text}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sarif_mode_emits_log_document() {
+        let (dir, store) = temp_store("sarif");
+        store.insert(&dead_store("f", "x")).unwrap();
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &FindingsOptions {
+                sarif: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["version"], "2.1.0");
+        let results = doc["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["ruleId"], "dead_store");
+        // --sarif is mutually exclusive with baseline modes.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &FindingsOptions {
+                sarif: true,
+                record: Some("x.json".into()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
         let _ = fs::remove_dir_all(&dir);
     }
 }

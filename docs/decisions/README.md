@@ -76,6 +76,7 @@ Each decision record should contain:
 | [`effect-analysis.md`](effect-analysis.md) | Accepted | 2026-12-12 | Vocabulary-based I/O/allocation/lock effect summaries with file-local propagation (`function_effects` facts; first 2D/D6 item-5 slice) |
 | [`uninitialized-use-analysis.md`](uninitialized-use-analysis.md) | Accepted | 2026-12-12 | CFG-generic definite-assignment analysis over `reaching_definitions` (`uninitialized_use` facts; capability X1 first slice) |
 | [`finding-baselines.md`](finding-baselines.md) | Accepted | 2026-12-12 | Position-independent `FindingKey` identity + multiset baseline diff; `strata findings` list/record/baseline modes with nonzero-exit CI gate (capability X3 first slice) |
+| [`sarif-export.md`](sarif-export.md) | Accepted | 2026-12-12 | SARIF 2.1.0 log emitter over finding + diagnostic facts via `strata findings --sarif`; fact-type/`diagnostic.<kind>` ruleIds, `FindingKey` partial fingerprints (capability X4 first slice) |
 
 ## Creating a decision record
 
