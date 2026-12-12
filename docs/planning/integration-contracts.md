@@ -465,7 +465,7 @@ Rules for agent-facing APIs:
 
 ### Current state (updated 2026-12-09)
 
-Analyses still run independently via CLI commands, but `core::passes` now defines the pass-metadata contract (`AnalysisPass`: name/version, inputs, outputs, scope, precision, assumptions, advisory resource budget, cache-key inputs, invalidation dependencies, determinism, limitations) with an in-process `PASSES` registry covering all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, and `deps` passes — exposed via `strata passes [--json]`. Caching exists for dataflow CFGs and call graphs (`ContentCache`, version-salted keys), artifact caching covers `strata entities --cache` semantic files, and invalidation is producer/source scoped (`delete_for_source`/`delete_for_source_and_variant` plus replace-on-rerun). No scheduler, dependency graph between passes, or cancellation exists yet.
+Analyses still run independently via CLI commands, but `core::passes` now defines the pass-metadata contract (`AnalysisPass`: name/version, inputs, outputs, scope, precision, assumptions, advisory resource budget, cache-key inputs, invalidation dependencies, determinism, limitations) with an in-process `PASSES` registry covering all `dataflow.*`, `callgraph.*`, `entities`, `concepts`, `diff`, `versions`, and `deps` passes — exposed via `strata passes [--json]`. Caching exists for dataflow CFGs and call graphs (`ContentCache`, version-salted keys), artifact caching covers `strata entities --cache` semantic files, and invalidation is producer/source scoped (`delete_for_source`/`delete_for_source_and_variant` plus replace-on-rerun). `AnalysisPass` also carries `depends_on` ordering edges (pass names) with `core::passes::pass_order` performing the topological sort and rejecting unknown dependencies/cycles as contract errors — today the only edge is `concepts → entities`. No scheduler or cancellation exists yet.
 
 ### Proposed contract
 
@@ -480,6 +480,7 @@ Before adding many analyses, define an analysis-pass contract:
 - resource budget
 - cache key inputs
 - invalidation dependencies
+- ordering dependencies between passes
 - determinism level
 - limitations/assumptions
 

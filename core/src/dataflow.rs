@@ -26,6 +26,7 @@
 //! responsibility to exclude when emitting uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -448,11 +449,35 @@ pub struct FunctionGraph {
     /// literal parameter name `self` triggers receiver mapping.
     #[serde(default, skip_serializing_if = "is_false")]
     pub receiver_param: bool,
+    /// Canonical entity id (`function:{file}::{entity}`) for graphs
+    /// that name a real callable — the D2 stable-identity slice
+    /// (`docs/decisions/analysis-orchestration.md` §2). `None` for
+    /// deferred contexts (closures, lambdas, async blocks) and
+    /// frontends that cannot name an entity; stamped by
+    /// [`FunctionGraph::assign_function_id`] at lowering time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_id: Option<String>,
     /// Conditional edges with their guard expressions. Empty for
     /// graphs whose frontend does not annotate branches yet;
     /// `#[serde(default)]` keeps pre-guard payloads deserializable.
     #[serde(default)]
     pub branches: Vec<BranchGuard>,
+}
+
+impl FunctionGraph {
+    /// Stamp the canonical entity id (`function:{file}::{entity}`)
+    /// onto this graph — the D2 stable-identity slice. Deferred
+    /// contexts (`<closure@…>`/`<lambda@…>`/`<func_literal@…>` names)
+    /// and empty names keep `None`: they have no call-graph entity.
+    /// The entity qualifier is the recorded `qualifier`
+    /// (`Type::method`) when present, else the bare `name`.
+    pub fn assign_function_id(&mut self, file: &Path) {
+        if self.name.is_empty() || self.name.starts_with('<') {
+            return;
+        }
+        let entity = self.qualifier.clone().unwrap_or_else(|| self.name.clone());
+        self.function_id = Some(crate::entity::function_entity_id(file, &entity));
+    }
 }
 
 /// One reaching-definitions result: which definitions of `variable`
@@ -2882,6 +2907,15 @@ pub struct InterproceduralSummary {
     /// Function label: the frontend-recorded entity qualifier
     /// (`Type::method`) or bare name.
     pub function: String,
+    /// Canonical entity id (`function:{file}::{entity}`) when the
+    /// frontend stamped `FunctionGraph::function_id` — the stable
+    /// identity call-graph endpoints and `entities` facts share.
+    /// `None` for graphs without a call-graph entity. The CLI
+    /// relativizes the file portion against the analysis base
+    /// (`strata analyze` root / current directory) before emitting
+    /// or storing, matching `call_edge` endpoint convention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
     /// Per-parameter cells aligned with `FunctionGraph::params`.
     pub params: Vec<SummaryParam>,
     /// Joined return-value cell across all recorded exits.
@@ -3174,6 +3208,7 @@ where
         }
         summaries.push(InterproceduralSummary {
             function: summary_label(g),
+            entity: g.function_id.clone(),
             params,
             returns: return_summary(g, &seed),
             call_sites: call_sites.get(&i).copied().unwrap_or(0),
@@ -6147,5 +6182,42 @@ mod tests {
         };
         let set = interprocedural_summaries(&[bare]);
         assert!(set.summaries.is_empty());
+    }
+
+    #[test]
+    fn assign_function_id_stamps_entity_and_skips_deferred() {
+        let mut f = FunctionGraph {
+            name: "f".to_string(),
+            ..Default::default()
+        };
+        f.assign_function_id(Path::new("src/lib.rs"));
+        assert_eq!(f.function_id.as_deref(), Some("function:src/lib.rs::f"));
+        let mut m = FunctionGraph {
+            name: "m".to_string(),
+            qualifier: Some("Type::m".to_string()),
+            ..Default::default()
+        };
+        m.assign_function_id(Path::new("src/lib.rs"));
+        assert_eq!(
+            m.function_id.as_deref(),
+            Some("function:src/lib.rs::Type::m")
+        );
+        let mut l = FunctionGraph {
+            name: "<lambda@1:1>".to_string(),
+            ..Default::default()
+        };
+        l.assign_function_id(Path::new("src/lib.rs"));
+        assert!(l.function_id.is_none());
+    }
+
+    #[test]
+    fn summaries_carry_function_id_as_entity() {
+        let mut callee = identity_callee();
+        callee.assign_function_id(Path::new("src/lib.rs"));
+        let set = interprocedural_summaries(&[callee]);
+        assert_eq!(
+            set.summaries[0].entity.as_deref(),
+            Some("function:src/lib.rs::callee")
+        );
     }
 }

@@ -125,7 +125,7 @@ fn usage() -> ! {
   --format json|text      output format; json is an alias for --json (text is default)"
     );
     eprintln!(
-        "  analyze <dir> [--db <facts.db>] [--variant JSON] [--definitions <path>]... [--with-dataflow] [--with-callgraph] [--json]"
+        "  analyze <dir> [--db <facts.db>] [--variant JSON] [--definitions <path>]... [--with-dataflow] [--with-callgraph] [--profile editor|cli|ci|corpus|deep] [--json]"
     );
     eprintln!("                           run the repository-level analysis suite (entities, concepts, versions, deps) into a fact store (default <dir>/.strata/facts.db)");
     eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
@@ -2335,6 +2335,8 @@ fn main() -> ExitCode {
                     cache_dir,
                     analysis,
                     variant,
+                    profile: None,
+                    entity_base: None,
                     json,
                 },
                 &mut std::io::stdout(),
@@ -4362,6 +4364,7 @@ fn main() -> ExitCode {
             let mut variant = configured_variant(Path::new(&path));
             let mut with_dataflow = false;
             let mut with_callgraph = false;
+            let mut profile: Option<strata_core::profiles::AnalysisProfile> = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--db" => match args.next() {
@@ -4374,6 +4377,13 @@ fn main() -> ExitCode {
                     },
                     "--definitions" => match args.next() {
                         Some(p) => definition_paths.push(PathBuf::from(p)),
+                        None => usage(),
+                    },
+                    "--profile" => match args
+                        .next()
+                        .and_then(|p| strata_core::profiles::AnalysisProfile::parse(&p))
+                    {
+                        Some(p) => profile = Some(p),
                         None => usage(),
                     },
                     "--with-dataflow" => with_dataflow = true,
@@ -4408,6 +4418,7 @@ fn main() -> ExitCode {
                             with_callgraph,
                             with_dataflow,
                             dataflow_db: Some(db.as_str()),
+                            profile,
                         },
                     ) {
                         Ok(summary) => {
@@ -4436,6 +4447,7 @@ fn main() -> ExitCode {
                                     "call_edges": summary.call_edges,
                                     "dataflow_runs": summary.dataflow_runs,
                                     "dataflow_failures": summary.dataflow_failures,
+                                    "analysis_profile": summary.analysis_profile,
                                 });
                                 let env = ResultEnvelope::new(
                                     "analyze",
@@ -4485,6 +4497,9 @@ fn main() -> ExitCode {
                                         summary.dataflow_runs, summary.dataflow_failures
                                     );
                                 }
+                                if let Some(p) = summary.analysis_profile {
+                                    println!("  analysis profile: {p}");
+                                }
                                 println!("facts stored in {db}");
                                 for l in analyze::limitations(with_dataflow, with_callgraph) {
                                     eprintln!("note: {l}");
@@ -4527,7 +4542,7 @@ fn main() -> ExitCode {
                 println!("{} analysis passes", strata_core::passes::PASSES.len());
                 for p in strata_core::passes::PASSES {
                     println!(
-                        "  {:<36} v{}  scope={:?} precision={:?} outputs={}",
+                        "  {:<36} v{}  scope={:?} precision={:?} outputs={} deps={}",
                         p.name,
                         p.version,
                         p.scope,
@@ -4536,6 +4551,11 @@ fn main() -> ExitCode {
                             "(report)".to_string()
                         } else {
                             p.outputs.join(",")
+                        },
+                        if p.depends_on.is_empty() {
+                            "-".to_string()
+                        } else {
+                            p.depends_on.join(",")
                         }
                     );
                 }

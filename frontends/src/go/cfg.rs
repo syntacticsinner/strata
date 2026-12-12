@@ -109,6 +109,9 @@ pub fn function_graphs_with_variants(file: &GoFile) -> Vec<(FunctionGraph, Varia
         }
     }
     graphs.reverse();
+    for (graph, _) in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
     graphs
 }
 
@@ -176,6 +179,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         qualifier,
         receiver_param: func.kind() == "method_declaration",
         branches: b.branches,
+        function_id: None,
     }
 }
 
@@ -2332,5 +2336,19 @@ mod tests {
         assert_eq!(done_rets.len(), 1);
         assert!(done_rets[0].unit);
         assert!(done_rets[0].expr.is_none());
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str("package p\n\ntype T struct{}\n\nfunc (t T) M() {}\n\nfunc f() {}\n");
+        let graphs = function_graphs(&f);
+        assert_eq!(
+            graph_for(&graphs, "f").function_id.as_deref(),
+            Some("function:t.go::f")
+        );
+        assert_eq!(
+            graph_for(&graphs, "M").function_id.as_deref(),
+            Some("function:t.go::T::M")
+        );
     }
 }

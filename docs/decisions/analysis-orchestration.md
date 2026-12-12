@@ -26,6 +26,11 @@ engines (LT4 ordering: unused/unreachable → taint → bounded interprocedural
 - **Pass graph:** `PASSES` gains explicit `depends_on` edges (pass names)
   alongside the existing `invalidation_deps`. The scheduler topologically
   orders passes; cycles are a contract error, not a runtime surprise.
+  *(First slice landed 2026-12-12: `AnalysisPass::depends_on` plus
+  `core::passes::pass_order`/`order_passes` (Kahn topological sort,
+  `PassGraphError::{UnknownDependency,Cycle}`); the only edge today is
+  `concepts → entities`, matching the existing `producer=entities`
+  invalidation coupling. `strata passes` text/JSON expose the field.)*
 - **Profiles:** named selections, not a fast/slow toggle —
   `editor` (low latency, partial results), `cli` (balanced),
   `ci` (reproducible/baseline-comparable), `corpus` (max measurable
@@ -33,6 +38,11 @@ engines (LT4 ordering: unused/unreachable → taint → bounded interprocedural
   precision, caching, and budgets explicitly and are recorded in fact
   provenance (`configuration` or a dedicated field — decide at
   implementation).
+  *(First slice landed 2026-12-12: `core::profiles` defines the five
+  profiles; `strata analyze --profile <name>` selects the profile's
+  `--with-dataflow` analysis set — only `editor` narrows today — and
+  records `analysis-profile=<name>` in fact provenance `configuration`.
+  Pass-set/precision/budget selection and the scheduler remain open.)*
 - **Execution:** a dependency-aware in-process runner that (a) checks the
   content-addressed caches declared by `cache_key_inputs`, (b) runs passes
   in dependency order, (c) records per-pass status (`ok`/`skipped`/
@@ -44,6 +54,13 @@ engines (LT4 ordering: unused/unreachable → taint → bounded interprocedural
   `invalidation_deps` determines *deletion scope* — keep them distinct.
 
 ### 2. CFG identity prerequisite (D2, minimal slice)
+
+*(Landed 2026-12-12: `FunctionGraph::function_id` carries the canonical
+`EntityKey` id — `function:{file}::{qualified}` — stamped by
+`FunctionGraph::assign_function_id` in all eight CFG lowerings;
+`interprocedural_summaries` propagates it as `InterproceduralSummary::entity`
+into `function_summary` fact payloads and `--json` output. Scoped variable
+identity, statement/expression ids, and result source ranges remain open.)*
 
 Before interprocedural summaries: `FunctionGraph` gains a stable
 `function_id` field carrying the canonical `EntityKey` id
@@ -188,4 +205,4 @@ exists yet; this record proposes the contract and first analysis choice.
 
 ## Last updated
 
-2026-12-09
+2026-12-12

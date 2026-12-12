@@ -100,7 +100,11 @@ pub fn function_graphs(file: &JsFile) -> Vec<FunctionGraph> {
 /// agnostic; the pairing keeps the CLI uniform with constrained
 /// languages.
 pub fn function_graphs_with_variants(file: &JsFile) -> Vec<(FunctionGraph, Variant)> {
-    graphs_for(file.tree.root_node(), &file.source)
+    let mut graphs = graphs_for(file.tree.root_node(), &file.source);
+    for (graph, _) in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
+    graphs
 }
 
 /// Lower every function-like node under `root` into a
@@ -2576,5 +2580,13 @@ mod tests {
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
         assert_eq!(g.params, vec!["<param0>", "<param1>", "c"]);
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str("function f() { return 1; }\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.function_id.as_deref(), Some("function:t.js::f"));
     }
 }

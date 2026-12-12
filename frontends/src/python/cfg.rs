@@ -121,6 +121,9 @@ pub fn function_graphs(file: &PythonFile) -> Vec<FunctionGraph> {
         }
     }
     graphs.reverse();
+    for graph in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
     graphs
 }
 
@@ -3092,5 +3095,24 @@ def f(x):
         assert_eq!(all_calls(inner).len(), 1);
         assert_eq!(all_calls(outer).len(), 1);
         assert_eq!(all_calls(outer)[0].callee, "inner");
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str(
+            "class A:\n    def m(self, x):\n        return x\n\ndef f(y):\n    return y\n",
+        );
+        let graphs = function_graphs(&f);
+        assert_eq!(
+            graph_for(&graphs, "f").function_id.as_deref(),
+            Some("function:t.py::f")
+        );
+        assert_eq!(
+            graph_for(&graphs, "m").function_id.as_deref(),
+            Some("function:t.py::A::m")
+        );
+        // Deferred contexts (lambdas) have no call-graph entity.
+        let lam = parse_str("g = lambda x: x\n");
+        assert!(function_graphs(&lam)[0].function_id.is_none());
     }
 }

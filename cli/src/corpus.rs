@@ -277,6 +277,10 @@ pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, S
                 facts: m.dataflow.as_ref().map(|d| d.facts_total),
                 runtime_ms: Some(m.runtime_ms),
                 memory_bytes: m.memory_bytes,
+                cache_hits: Some(m.cache_hits),
+                cache_misses: Some(m.cache_misses),
+                concept_profiles: m.concepts.as_ref().map(|c| c.profiles),
+                concept_classifications: m.concepts.as_ref().map(|c| c.classifications),
                 recorded_at: Some(jiff::Timestamp::now().to_string()),
             });
             // Regression deltas (2H/H4): current metrics minus the
@@ -325,6 +329,10 @@ pub fn format_baseline_delta(d: &BaselineDelta) -> String {
     push("call_edges", d.call_edges);
     push("resolved", d.resolved_call_edges);
     push("facts", d.facts);
+    push("cache_hits", d.cache_hits);
+    push("cache_misses", d.cache_misses);
+    push("concept_profiles", d.concept_profiles);
+    push("classifications", d.concept_classifications);
     push("runtime_ms", d.runtime_ms);
     if let Some(mb) = d.memory_bytes {
         parts.push(format!("memory={:+.1}MiB", mb as f64 / (1 << 20) as f64));

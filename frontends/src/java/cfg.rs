@@ -107,6 +107,9 @@ pub fn function_graphs(file: &JavaFile) -> Vec<FunctionGraph> {
         }
     }
     graphs.reverse();
+    for graph in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
     graphs
 }
 
@@ -2320,5 +2323,14 @@ mod tests {
             .expect("lambda graph");
         assert_eq!(lambda.params, vec!["q".to_string()]);
         assert_eq!(lambda.qualifier, None);
+        assert!(lambda.function_id.is_none());
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str("class T {\n    int m(int p) { return p; }\n}\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "m");
+        assert_eq!(g.function_id.as_deref(), Some("function:T.java::T::m"));
     }
 }

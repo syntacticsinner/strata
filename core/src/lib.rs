@@ -23,6 +23,7 @@ pub mod fact_store;
 pub mod graph;
 pub mod passes;
 pub mod plugin;
+pub mod profiles;
 pub mod result;
 pub mod scan;
 pub mod semantic_model;

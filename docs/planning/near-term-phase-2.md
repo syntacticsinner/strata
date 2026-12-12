@@ -333,7 +333,7 @@ Define metadata for each pass:
 - cache key
 - invalidation dependencies
 
-Start with an in-process registry; do not build a distributed scheduler yet. *(Landed: `core::passes` `AnalysisPass`/`PASSES` + `strata passes [--json]`; CLI consumers — `dataflow --analysis` validation/usage, `analyze --with-dataflow`, `dataflow --json` `pass` metadata — derive from `core::dataflow::ANALYSES`/`PASSES`, 2026-12-11.)*
+Start with an in-process registry; do not build a distributed scheduler yet. *(Landed: `core::passes` `AnalysisPass`/`PASSES` + `strata passes [--json]`; CLI consumers — `dataflow --analysis` validation/usage, `analyze --with-dataflow`, `dataflow --json` `pass` metadata — derive from `core::dataflow::ANALYSES`/`PASSES`, 2026-12-11. Pass-graph slice landed 2026-12-12: `AnalysisPass::depends_on` ordering edges + `core::passes::pass_order` topological sort with `PassGraphError` contract errors — today only `concepts → entities`; the scheduler itself remains open per [`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md) §1.)*
 
 #### D2. CFG identity improvements
 
@@ -344,6 +344,18 @@ Before interprocedural analysis:
 - add stable statement/expression IDs
 - preserve source ranges for results
 - record unsupported constructs as diagnostics
+
+*(Minimal slice landed 2026-12-12: `FunctionGraph::function_id` carries the
+canonical `function:{file}::{entity}` id, stamped by
+`FunctionGraph::assign_function_id` in all eight CFG lowerings and
+propagated through `interprocedural_summaries` as
+`InterproceduralSummary::entity` → `function_summary` fact payloads +
+`--json` output. The CLI relativizes `function_id` against the analysis
+base (`strata analyze` canonicalized root, current directory for direct
+runs) so summary entities join with repo-relative `entities`/`call_edge`
+ids (AUDIT-DF-004, resolved 2026-12-12). Scoped variable identity,
+statement/expression ids, result source ranges, and
+unsupported-construct diagnostics remain.)*
 
 #### D3. Expression-use recording
 
@@ -392,6 +404,16 @@ Add named profiles rather than a single deep mode:
 - `fast`: current approximations
 - `balanced`: bounded context/path sensitivity
 - `deep`: user-selected functions or questions only
+
+*(First slice landed 2026-12-12 per
+[`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md)
+§1: `core::profiles` defines the five named profiles — `editor`, `cli`,
+`ci`, `corpus`, `deep` — and `strata analyze --profile <name>` selects
+their data-flow analysis set (only `editor` narrows today, to the fast
+intraprocedural subset) while recording `analysis-profile=<name>` in
+fact provenance `configuration`. Pass-set/precision/budget distinctions
+land as expensive passes arrive; path/context sensitivity remains
+unimplemented.)*
 
 #### D6. Additional analyses, prioritized
 
@@ -799,8 +821,10 @@ Store baselines in docs or a dedicated corpus directory once format is decided. 
 *(Regression comparison landed 2026-12-12: `CorpusBaseline::delta_vs` computes
 per-metric `current - previous` deltas; `strata corpus run --baselines` attaches
 `baseline_delta` to each entry (serialized in `--json`) and renders a `vs-base:`
-suffix in text output. Only the seven `CorpusBaseline` fields participate —
-cache counters and concept metrics are not yet in the baseline schema.)*
+suffix in text output. The baseline schema now also carries semantic-artifact
+cache hit/miss counters and concept-classification profile/classification
+counts (populated when `--with-concepts` runs); verdict distributions and
+per-analysis fact maps remain full-metrics-only.)*
 
 ### Acceptance criteria
 

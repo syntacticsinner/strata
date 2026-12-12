@@ -67,7 +67,11 @@ pub fn function_graphs(file: &TsFile) -> Vec<FunctionGraph> {
 /// agnostic; the pairing keeps the CLI uniform with constrained
 /// languages.
 pub fn function_graphs_with_variants(file: &TsFile) -> Vec<(FunctionGraph, Variant)> {
-    graphs_for(file.tree.root_node(), &file.source)
+    let mut graphs = graphs_for(file.tree.root_node(), &file.source);
+    for (graph, _) in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
+    graphs
 }
 
 #[cfg(test)]
@@ -268,5 +272,13 @@ mod tests {
         let m = graph_for(&graphs, "method");
         assert_eq!(m.qualifier.as_deref(), Some("K::method"));
         assert_eq!(m.params, vec!["x"]);
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str("function f(x: number): number { return x; }\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.function_id.as_deref(), Some("function:t.ts::f"));
     }
 }

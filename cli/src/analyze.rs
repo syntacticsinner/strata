@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use strata_core::config::ProjectConfig;
 use strata_core::deps;
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
+use strata_core::profiles::AnalysisProfile;
 use strata_core::variant::Variant;
 use strata_core::{capabilities, versions};
 
@@ -74,6 +75,8 @@ pub struct AnalyzeSummary {
     pub dataflow_runs: usize,
     /// `dataflow::<analysis>` runs that failed (`--with-dataflow`).
     pub dataflow_failures: usize,
+    /// Analysis profile selected via `--profile` (2D/D5), when given.
+    pub analysis_profile: Option<&'static str>,
 }
 
 /// Options for [`run`], grouped to keep the signature readable.
@@ -94,6 +97,11 @@ pub struct AnalyzeOptions<'a> {
     /// Fact-store path handed to the per-file dataflow runs so they
     /// store into the same database `analyze` writes to.
     pub dataflow_db: Option<&'a str>,
+    /// Analysis profile (`--profile`, roadmap 2D/D5) selecting the
+    /// `--with-dataflow` analysis set and recorded in fact provenance.
+    /// `None` runs every shipped analysis (the `cli`/`corpus`/`deep`
+    /// profile sets today).
+    pub profile: Option<AnalysisProfile>,
 }
 
 /// Limitations surfaced in the result envelope for the passes `analyze`
@@ -115,9 +123,11 @@ pub fn limitations(with_dataflow: bool, with_callgraph: bool) -> Vec<&'static st
 
 /// Data-flow analyses `--with-dataflow` runs per file — the full set
 /// `strata dataflow --analysis` accepts (`core::dataflow::ANALYSES`,
-/// mirrored by the `dataflow.*` entries in `core::passes::PASSES`).
-fn dataflow_analyses() -> &'static [&'static str] {
-    strata_core::dataflow::ANALYSES
+/// mirrored by the `dataflow.*` entries in `core::passes::PASSES`),
+/// narrowed to the profile's selection when `--profile` is given
+/// (2D/D5; only `editor` narrows today).
+fn dataflow_analyses(profile: Option<AnalysisProfile>) -> &'static [&'static str] {
+    profile.map_or(strata_core::dataflow::ANALYSES, |p| p.dataflow_analyses())
 }
 
 /// File extensions `strata dataflow` supports.
@@ -236,6 +246,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     if opts.with_dataflow {
         run_dataflow(root, opts, &mut summary);
     }
+    summary.analysis_profile = opts.profile.map(|p| p.name());
 
     Ok(summary)
 }
@@ -293,8 +304,10 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
         Err(_) => return,
     };
     // Honor per-analysis `dataflow.<name>` engine gates, matching
-    // `strata dataflow --analysis <name>`.
-    let analyses: Vec<&str> = dataflow_analyses()
+    // `strata dataflow --analysis <name>`; the profile narrows the
+    // candidate set first (2D/D5).
+    let profile_name = opts.profile.map(|p| p.name().to_string());
+    let analyses: Vec<&str> = dataflow_analyses(opts.profile)
         .iter()
         .copied()
         .filter(|a| {
@@ -307,6 +320,10 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
         return;
     }
     let db_path = opts.dataflow_db.map(str::to_string);
+    // `function_id` entity ids relativize against the canonicalized
+    // analyze root — the same base `run_callgraph` uses — so
+    // `function_summary` entities match `entities`/`call_edge` ids.
+    let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for file in &repo.files {
         let supported = file
             .absolute_path
@@ -324,6 +341,8 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
                     cache_dir: None,
                     analysis: (*analysis).to_string(),
                     variant: opts.variant.cloned().unwrap_or_default(),
+                    profile: profile_name.clone(),
+                    entity_base: Some(rel_base.clone()),
                     json: false,
                 },
                 &mut std::io::sink(),
