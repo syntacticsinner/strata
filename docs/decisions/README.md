@@ -80,6 +80,7 @@ Each decision record should contain:
 | [`external-finding-ingestion.md`](external-finding-ingestion.md) | Accepted | 2026-12-12 | rustc `--error-format=json` + ruff `--output-format=json` + eslint `-f json` → `diagnostic` facts via `strata ingest <tool>`; per-tool certainty authority (compiler `Certain`, linters `Likely`), per-input replace-on-rerun (capability X5) |
 | [`model-consistency-oracles.md`](model-consistency-oracles.md) | Accepted | 2026-12-12 | Store-internal consistency checks (`entity_file_anchor`/`call_edge_file_anchor`/`build_edge_endpoint`) emitting `strata-oracles` diagnostics via `strata oracles [--store]` (capability X7 first slice) |
 | [`variant-differential-findings.md`](variant-differential-findings.md) | Accepted | 2026-12-12 | Per-variant finding grouping via `FactStore::query_by_type_with_variants` + `core::findings::variant_diff`; `strata findings --variant-diff` reports config-conditional findings (capability X6 first slice) |
+| [`finding-explanation-surfaces.md`](finding-explanation-surfaces.md) | Accepted | 2026-12-12 | `strata explain` provenance/derivation endpoint, `strata explain-debt` per-family provenance coverage, `strata clusters` taint root-cause grouping (capabilities X27/X35/X29 first slices) |
 
 ## Creating a decision record
 

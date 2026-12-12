@@ -7,12 +7,14 @@
 pub mod analyze;
 pub mod buildmodel;
 pub mod calls;
+pub mod clusters;
 pub mod concepts;
 pub mod corpus;
 pub mod dataflow;
 pub mod diagnostics;
 pub mod diff;
 pub mod entities;
+pub mod explain;
 pub mod facts;
 pub mod findings;
 pub mod ingest;

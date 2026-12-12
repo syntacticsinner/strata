@@ -798,6 +798,54 @@ pub enum Fact {
     },
 }
 
+impl Fact {
+    /// The fact's provenance/evidence envelope (every variant carries
+    /// one).
+    pub fn provenance(&self) -> &Provenance {
+        match self {
+            Fact::File { provenance, .. }
+            | Fact::Symbol { provenance, .. }
+            | Fact::SemanticEntity { provenance, .. }
+            | Fact::Import { provenance, .. }
+            | Fact::Reference { provenance, .. }
+            | Fact::BuildTarget { provenance, .. }
+            | Fact::BuildProject { provenance, .. }
+            | Fact::CanonicalTarget { provenance, .. }
+            | Fact::BuildEdge { provenance, .. }
+            | Fact::PackageDependency { provenance, .. }
+            | Fact::BuildUnit { provenance, .. }
+            | Fact::BuildCommand { provenance, .. }
+            | Fact::VariantSourceFact { provenance, .. }
+            | Fact::GeneratedArtifact { provenance, .. }
+            | Fact::ReachingDefinition { provenance, .. }
+            | Fact::Liveness { provenance, .. }
+            | Fact::UseDefChain { provenance, .. }
+            | Fact::AvailableVariables { provenance, .. }
+            | Fact::AvailableDefinitions { provenance, .. }
+            | Fact::DeadStore { provenance, .. }
+            | Fact::UnusedVariable { provenance, .. }
+            | Fact::UnreachableBlock { provenance, .. }
+            | Fact::DeadBranch { provenance, .. }
+            | Fact::ConstantPropagation { provenance, .. }
+            | Fact::IntervalBound { provenance, .. }
+            | Fact::TaintedUse { provenance, .. }
+            | Fact::NullUse { provenance, .. }
+            | Fact::UninitializedUse { provenance, .. }
+            | Fact::AvailableExpressions { provenance, .. }
+            | Fact::FunctionSummary { provenance, .. }
+            | Fact::FunctionEffects { provenance, .. }
+            | Fact::CallEdge { provenance, .. }
+            | Fact::CallCandidate { provenance, .. }
+            | Fact::LanguageVersion { provenance, .. }
+            | Fact::DependencyVersion { provenance, .. }
+            | Fact::LanguageCapability { provenance, .. }
+            | Fact::ConceptClassification { provenance, .. }
+            | Fact::ConceptOverride { provenance, .. }
+            | Fact::Diagnostic { provenance, .. } => provenance,
+        }
+    }
+}
+
 /// An entity reachable through call edges, with its minimum hop
 /// depth (roadmap 2E/E5 graph projections).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -25,9 +25,9 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
-    analyze, buildmodel, calls, cli_error, concepts, corpus, dataflow, diagnostics, diff,
-    discover_config, engine_disabled, engine_disabled_quiet, entities, facts, findings, ingest,
-    oracles, summaries,
+    analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, diagnostics, diff,
+    discover_config, engine_disabled, engine_disabled_quiet, entities, explain, facts, findings,
+    ingest, oracles, summaries,
 };
 
 fn usage() -> ! {
@@ -124,6 +124,12 @@ fn usage() -> ! {
     eprintln!("                           read diagnostic facts as a strata-diagnostics/1 payload (2G/G2)");
     eprintln!("  oracles <facts.db> [--store] [--root <dir>] [--json]");
     eprintln!("                           run model consistency oracles; --store persists findings as diagnostic facts, --root enables filesystem-existence checks (X7)");
+    eprintln!("  explain <facts.db> [--type T]... [--function F] [--subject S] [--json]");
+    eprintln!("                           render finding provenance/derivation envelopes (X27)");
+    eprintln!("  explain-debt <facts.db> [--json]");
+    eprintln!("                           per-fact-family provenance-field coverage report (X35)");
+    eprintln!("  clusters <facts.db> [--json]");
+    eprintln!("                           root-cause clusters of tainted_use findings by source definition (X29)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -3935,6 +3941,57 @@ fn main() -> ExitCode {
                 }
             }
             oracles::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("explain") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = explain::ExplainOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--type" => match args.next() {
+                        Some(v) => opts.types.push(v),
+                        None => usage(),
+                    },
+                    "--function" => match args.next() {
+                        Some(v) => opts.function = Some(v),
+                        None => usage(),
+                    },
+                    "--subject" => match args.next() {
+                        Some(v) => opts.subject = Some(v),
+                        None => usage(),
+                    },
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            explain::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("explain-debt") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = explain::ExplainDebtOptions::default();
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            explain::run_debt(&db, &opts, &mut std::io::stdout())
+        }
+        Some("clusters") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = clusters::ClustersOptions::default();
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            clusters::run(&db, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {
