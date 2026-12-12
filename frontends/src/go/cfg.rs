@@ -868,7 +868,7 @@ impl<'a> CfgBuilder<'a> {
                     let mut ac = alias.walk();
                     for target in alias.named_children(&mut ac) {
                         let (u, d) = self.assign_target_parts(target, false);
-                        if !u.is_empty() || !d.is_empty() {
+                        if !u.is_empty() || !d.is_empty() || !self.pending_calls.is_empty() {
                             self.emit(Statement {
                                 uses: u,
                                 defs: d,

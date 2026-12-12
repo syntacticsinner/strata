@@ -157,7 +157,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         for def in &mut defs {
             def.value = Some(DefValue::Var(def.variable.clone()));
         }
-        if !uses.is_empty() || !defs.is_empty() {
+        if !uses.is_empty() || !defs.is_empty() || !b.pending_calls.is_empty() {
             b.emit(Statement {
                 uses,
                 defs,
@@ -1410,7 +1410,7 @@ impl<'a> CfgBuilder<'a> {
 
                 ..Default::default()
             });
-        } else if !uses.is_empty() {
+        } else if !uses.is_empty() || !self.pending_calls.is_empty() {
             self.emit(Statement {
                 uses,
                 ..Default::default()

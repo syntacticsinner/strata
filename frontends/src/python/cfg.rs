@@ -164,7 +164,11 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
                 first.value = Some(DefValue::Var(first.variable.clone()));
             }
             let expr_uses = b.expr_uses_of(param);
-            if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+            if !uses.is_empty()
+                || !defs.is_empty()
+                || !expr_uses.is_empty()
+                || !b.pending_calls.is_empty()
+            {
                 b.emit(Statement {
                     uses,
                     expr_uses,
@@ -180,7 +184,7 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
     if let Some(ret) = func.child_by_field_name("return_type") {
         let uses = b.uses_of(ret);
         let expr_uses = b.expr_uses_of(ret);
-        if !uses.is_empty() || !expr_uses.is_empty() {
+        if !uses.is_empty() || !expr_uses.is_empty() || !b.pending_calls.is_empty() {
             b.emit(Statement {
                 uses,
                 expr_uses,
@@ -224,7 +228,11 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         for param in params.named_children(&mut cursor) {
             let (uses, defs) = b.param_parts(param);
             let expr_uses = b.expr_uses_of(param);
-            if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+            if !uses.is_empty()
+                || !defs.is_empty()
+                || !expr_uses.is_empty()
+                || !b.pending_calls.is_empty()
+            {
                 b.emit(Statement {
                     uses,
                     expr_uses,
@@ -244,7 +252,11 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         let uses = b.uses_of(body);
         let expr_uses = b.expr_uses_of(body);
         let defs = b.walrus_defs_of(body);
-        if !uses.is_empty() || !expr_uses.is_empty() || !defs.is_empty() {
+        if !uses.is_empty()
+            || !expr_uses.is_empty()
+            || !defs.is_empty()
+            || !b.pending_calls.is_empty()
+        {
             b.emit(Statement {
                 uses,
                 expr_uses,
@@ -443,7 +455,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 // an undecorated statement (bodies stay unanalyzed).
                 let uses = self.decorator_uses(node);
                 let expr_uses = self.decorator_expr_uses(node);
-                if !uses.is_empty() || !expr_uses.is_empty() {
+                if !uses.is_empty() || !expr_uses.is_empty() || !self.pending_calls.is_empty() {
                     self.emit(Statement {
                         uses,
                         expr_uses,
@@ -565,7 +577,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         // The annotation (`x: T = ...`) evaluates before the value.
         if let Some(ty) = node.child_by_field_name("type") {
             let uses = self.uses_of(ty);
-            if !uses.is_empty() {
+            if !uses.is_empty() || !self.pending_calls.is_empty() {
                 self.emit(Statement {
                     uses,
                     expr_uses: vec![],
@@ -803,7 +815,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         if let Some(left) = node.child_by_field_name("left") {
             let (uses, defs) = self.lhs_parts(left);
             let expr_uses = self.expr_uses_of(left);
-            if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+            if !uses.is_empty()
+                || !defs.is_empty()
+                || !expr_uses.is_empty()
+                || !self.pending_calls.is_empty()
+            {
                 self.emit(Statement {
                     uses,
                     expr_uses,
@@ -1039,7 +1055,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             }
         }
 
-        if !uses.is_empty() || !expr_uses.is_empty() || !defs.is_empty() {
+        if !uses.is_empty()
+            || !expr_uses.is_empty()
+            || !defs.is_empty()
+            || !self.pending_calls.is_empty()
+        {
             self.emit(Statement {
                 uses,
                 expr_uses,
@@ -1089,7 +1109,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
                 }
             }
         }
-        if !uses.is_empty() || !expr_uses.is_empty() || !defs.is_empty() {
+        if !uses.is_empty()
+            || !expr_uses.is_empty()
+            || !defs.is_empty()
+            || !self.pending_calls.is_empty()
+        {
             self.emit(Statement {
                 uses,
                 expr_uses,
@@ -1208,7 +1232,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             uses.extend(self.uses_of(args));
             expr_uses.extend(self.expr_uses_of(args));
         }
-        if !uses.is_empty() || !expr_uses.is_empty() || !defs.is_empty() {
+        if !uses.is_empty()
+            || !expr_uses.is_empty()
+            || !defs.is_empty()
+            || !self.pending_calls.is_empty()
+        {
             self.emit(Statement {
                 uses,
                 expr_uses,
@@ -1222,7 +1250,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             for stmt in body.named_children(&mut cursor) {
                 let uses = self.class_stmt_uses(stmt);
                 let expr_uses = self.expr_uses_of(stmt);
-                if !uses.is_empty() || !expr_uses.is_empty() {
+                if !uses.is_empty() || !expr_uses.is_empty() || !self.pending_calls.is_empty() {
                     self.emit(Statement {
                         uses,
                         expr_uses,
