@@ -76,18 +76,21 @@ dropping `version_group` and giving each crate its own tag template.
 - Requires the repo Actions setting "Allow GitHub Actions to create and
   approve pull requests" (one-time, repo settings).
 - Dependabot/audit workflows add minor CI surface area.
-- `main` branch protection requires the CI checks with up-to-date
-  branches, and blocks force pushes/deletions; `enforce_admins` is
-  off so the owner retains a bypass. PR review requirements are left
-  to convention (solo project) — revisit if collaborators join.
-  The `cargo deny` and `unused dependencies` jobs added to `ci.yml`
-  must likewise be added to the required-checks list in repo settings
-  to take effect (one-time, same place as the Actions PR-approval
-  setting).
+- `main` branch protection requires all four CI checks
+  (`build, test, clippy, fmt`, `conventional PR title`,
+  `cargo deny`, `unused dependencies`) with up-to-date branches, and
+  blocks force pushes/deletions; `enforce_admins` is off so the owner
+  retains a bypass. PR review requirements are left to convention
+  (solo project) — revisit if collaborators join. Merge methods are
+  restricted to squash so PR titles always become the commit subjects
+  release-plz parses, and head branches auto-delete on merge.
+- The release-plz action requires `GITHUB_TOKEN` in the step `env`
+  (added 2026-12-12 after every run failed without it — see
+  `docs/audits/2026-12-12-github-repo-hardening-audit.md`, GH-001).
 - `ci.yml` no longer ignores docs-only changes on `pull_request` so
   required checks always report; `push` to `main` keeps the
   `paths-ignore` optimization.
 
 ## Last updated
 
-2026-12-10
+2026-12-12
