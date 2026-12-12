@@ -480,6 +480,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 
 2026-12-12
 
+2026-12-12 (2G/G1 remainder — keyset cursors for `strata search`/`reach`/`reach --build`: `FactStore::search_keyset_page`/`reachable_keyset_page`/`reachable_build_keyset_page` resume strictly after `SearchCursor {rank,id}`/`ReachCursor {depth,entity}` positions in the deterministic orderings (subquery-wrapped FTS rank; grouped-CTE depth/entity), emitted as `sk:`/`rk:` `page.cursor` tokens; `--cursor` also accepts legacy integer offsets via the unchanged `*_page` offset variants)
+
 2026-12-12 (2D/D6 item 4 first slice — `null_analysis` definitely-null reasoning: `ConstValue::Null` records `None`/`null`/`undefined`/`nil`/`null_literal`/`null`/`nullptr` literals in `Definition.value` across all eight CFG lowerings; a forward must-analysis (Var copies inherit, other defs kill, joins intersect) reports `null_use` facts with taint-style `call_context`; `Null` is falsy for `branch_pruning`, `!null` folds under constant propagation, interval analysis maps it to `Top`; maybe-null tracking and Rust `Option` remain out of scope)
 
 2026-12-12 (tsconfig `extends` package specifiers (`@tsconfig/*`) resolve via bounded `node_modules` ancestor lookup — [`decisions/tsconfig-package-extends.md`](../decisions/tsconfig-package-extends.md), Proposed)

@@ -707,7 +707,7 @@ Missing:
 - persistent/streaming protocol
 - remaining payload catalog entries (`strata-diagnostics/1`,
   `strata-build-model/1`, deferred `strata-change-plan/1`)
-- cursor pagination beyond `strata facts` (keyset cursors landed there; `search`/`reach` orderings not yet cursor-stable)
+- cursor pagination beyond `strata facts` (keyset cursors landed there and, 2026-12-12, for `strata search`/`reach`/`reach --build` — `sk:`/`rk:` tokens; legacy integer offsets still accepted)
 - per-command payload normalization inside `strata-result/1` `results`
 - watch/incremental mode
 

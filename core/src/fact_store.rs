@@ -765,6 +765,30 @@ pub struct ReachableEntity {
     pub depth: usize,
 }
 
+/// Keyset cursor for [`FactStore::search_keyset_page`] — the
+/// `(rank, id)` position of the last returned row in the deterministic
+/// `ORDER BY rank, id` ordering. `rank` is the FTS5 bm25 score
+/// (deterministic for a fixed query and index state).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchCursor {
+    /// FTS5 rank of the last returned row.
+    pub rank: f64,
+    /// Fact rowid of the last returned row.
+    pub id: i64,
+}
+
+/// Keyset cursor for [`FactStore::reachable_keyset_page`] and
+/// [`FactStore::reachable_build_keyset_page`] — the `(depth, entity)`
+/// position of the last returned row in the deterministic
+/// `ORDER BY depth, entity` ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachCursor {
+    /// Depth of the last returned row.
+    pub depth: usize,
+    /// Entity id of the last returned row.
+    pub entity: String,
+}
+
 /// Filters for [`FactStore::query_exported`] (roadmap 2E storage/query:
 /// structured fact queries without reparsing source).
 ///
@@ -2675,6 +2699,262 @@ impl FactStore {
         Ok((rows, next))
     }
 
+    /// [`FactStore::reachable_page`] with keyset pagination over the
+    /// same deterministic `ORDER BY depth, entity` ordering — stable
+    /// under concurrent inserts, unlike the offset cursor. `after`
+    /// resumes strictly after the given `(depth, entity)` position;
+    /// the returned cursor is the last row's position when the page
+    /// came back full.
+    pub fn reachable_keyset_page(
+        &self,
+        entity: &str,
+        callers: bool,
+        max_depth: usize,
+        max_results: usize,
+        after: Option<&ReachCursor>,
+    ) -> SqliteResult<(Vec<ReachableEntity>, Option<ReachCursor>)> {
+        let (seed_col, next_col, out_col) = if callers {
+            ("callee", "callee", "caller")
+        } else {
+            ("caller", "caller", "callee")
+        };
+        let mut pattern = String::with_capacity(entity.len() + 3);
+        pattern.push_str("%::");
+        for ch in entity.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        // The recursive CTE materializes the reachable set either way
+        // (LIMIT never reduced its cost); the keyset predicate just
+        // filters the grouped rows instead of OFFSET-skipping them.
+        let sql = format!(
+            "WITH RECURSIVE reach(entity, depth) AS (
+                SELECT DISTINCT {out_col}, 1 FROM facts
+                WHERE fact_type = 'call_edge'
+                  AND {out_col} IS NOT NULL
+                  AND ({seed_col} = ?1 OR {seed_col} LIKE ?2 ESCAPE '\\')
+                UNION
+                SELECT DISTINCT f.{out_col}, r.depth + 1 FROM facts f
+                JOIN reach r ON f.{next_col} = r.entity
+                WHERE f.fact_type = 'call_edge'
+                  AND f.{out_col} IS NOT NULL
+                  AND r.depth < ?3
+            )
+            SELECT entity, depth FROM (
+                SELECT entity, MIN(depth) AS depth FROM reach
+                GROUP BY entity
+            )
+            WHERE (?4 IS NULL OR depth > ?4 OR (depth = ?4 AND entity > ?5))
+            ORDER BY depth, entity LIMIT ?6"
+        );
+        let (after_depth, after_entity) = match after {
+            Some(c) => (Some(c.depth as i64), Some(c.entity.as_str())),
+            None => (None, None),
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    entity,
+                    pattern,
+                    max_depth as i64,
+                    after_depth,
+                    after_entity,
+                    max_results as i64
+                ],
+                |row| {
+                    Ok(ReachableEntity {
+                        entity: row.get(0)?,
+                        depth: row.get::<_, i64>(1)? as usize,
+                    })
+                },
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let next = if rows.len() == max_results && max_results > 0 {
+            let last = rows.last().expect("non-empty page");
+            Some(ReachCursor {
+                depth: last.depth,
+                entity: last.entity.clone(),
+            })
+        } else {
+            None
+        };
+        Ok((rows, next))
+    }
+
+    /// [`FactStore::reachable_build_page`] with keyset pagination —
+    /// same `(depth, entity)` cursor convention as
+    /// [`FactStore::reachable_keyset_page`].
+    pub fn reachable_build_keyset_page(
+        &self,
+        entity: &str,
+        forward: bool,
+        max_depth: usize,
+        max_results: usize,
+        after: Option<&ReachCursor>,
+    ) -> SqliteResult<(Vec<ReachableEntity>, Option<ReachCursor>)> {
+        let (from_field, to_field) = if forward {
+            ("from", "to")
+        } else {
+            ("to", "from")
+        };
+        let sql = format!(
+            "WITH RECURSIVE seeds(entity) AS (
+                SELECT ?1
+                UNION
+                SELECT json_extract(f.data, '$.id')
+                FROM facts f
+                WHERE f.fact_type = 'build_target'
+                  AND f.name = ?2
+                  AND json_extract(f.data, '$.id') IS NOT NULL
+            ),
+            reach(entity, depth) AS (
+                SELECT entity, 0 FROM seeds
+                UNION
+                SELECT DISTINCT json_extract(e.data, '$.{to_field}'), r.depth + 1
+                FROM facts e
+                JOIN reach r ON json_extract(e.data, '$.{from_field}') = r.entity
+                WHERE e.fact_type = 'build_edge' AND r.depth < ?3
+            )
+            SELECT entity, depth FROM (
+                SELECT entity, MIN(depth) AS depth FROM reach
+                WHERE depth > 0
+                GROUP BY entity
+            )
+            WHERE (?4 IS NULL OR depth > ?4 OR (depth = ?4 AND entity > ?5))
+            ORDER BY depth, entity LIMIT ?6"
+        );
+        let (after_depth, after_entity) = match after {
+            Some(c) => (Some(c.depth as i64), Some(c.entity.as_str())),
+            None => (None, None),
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    entity,
+                    entity,
+                    max_depth as i64,
+                    after_depth,
+                    after_entity,
+                    max_results as i64
+                ],
+                |row| {
+                    Ok(ReachableEntity {
+                        entity: row.get(0)?,
+                        depth: row.get::<_, i64>(1)? as usize,
+                    })
+                },
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let next = if rows.len() == max_results && max_results > 0 {
+            let last = rows.last().expect("non-empty page");
+            Some(ReachCursor {
+                depth: last.depth,
+                entity: last.entity.clone(),
+            })
+        } else {
+            None
+        };
+        Ok((rows, next))
+    }
+
+    /// [`FactStore::search_page`] with keyset pagination over the
+    /// deterministic `ORDER BY rank, id` ordering — stable under
+    /// concurrent inserts, unlike the offset cursor. `rank` is the
+    /// FTS5 bm25 score, deterministic for a fixed query and index
+    /// state; `after` resumes strictly after the given `(rank, id)`
+    /// position and the returned cursor is the last row's position
+    /// when the page came back full.
+    pub fn search_keyset_page(
+        &self,
+        query: &str,
+        limit: usize,
+        after: Option<SearchCursor>,
+    ) -> SqliteResult<(Vec<ExportedFact>, Option<SearchCursor>)> {
+        self.sync_search_index()?;
+        match self.search_keyset_rows(query, limit, after) {
+            Ok((rows, next)) => Ok((rows, next)),
+            Err(e) => {
+                let safe = sanitize_fts5_query(query);
+                if safe.is_empty() {
+                    return Ok((Vec::new(), None));
+                }
+                self.search_keyset_rows(&safe, limit, after).map_err(|_| e)
+            }
+        }
+    }
+
+    fn search_keyset_rows(
+        &self,
+        query: &str,
+        limit: usize,
+        after: Option<SearchCursor>,
+    ) -> SqliteResult<(Vec<ExportedFact>, Option<SearchCursor>)> {
+        // `rank` is an FTS5 computed column — not selectable in WHERE —
+        // so the match runs in a subquery exposing it as `srank`.
+        let mut stmt = self.conn.prepare(
+            "SELECT t.fact_type, t.data, t.source, t.producer, t.configuration, t.assumptions,
+                    t.variant, t.certainty, t.producer_version, t.revision, t.source_kind,
+                    t.derived_from, t.schema_version, t.srank, t.fid
+             FROM (
+                SELECT f.id AS fid, f.fact_type, f.data, f.source, f.producer, f.configuration,
+                       f.assumptions, f.variant, f.certainty, f.producer_version, f.revision,
+                       f.source_kind, f.derived_from, f.schema_version,
+                       search_fts.rank AS srank
+                FROM facts f
+                JOIN search_fts ON search_fts.rowid = f.id
+                WHERE search_fts MATCH ?1
+             ) t
+             WHERE (?2 IS NULL OR t.srank > ?2 OR (t.srank = ?2 AND t.fid > ?3))
+             ORDER BY t.srank, t.fid
+             LIMIT ?4",
+        )?;
+        let (after_rank, after_id) = match after {
+            Some(c) => (Some(c.rank), Some(c.id)),
+            None => (None, None),
+        };
+        let rows = stmt
+            .query_map(params![query, after_rank, after_id, limit as i64], |row| {
+                let derived_from: Option<String> = row.get(11)?;
+                Ok((
+                    ExportedFact {
+                        fact_type: row.get(0)?,
+                        data: row.get(1)?,
+                        variant: row.get(6)?,
+                        schema_version: row.get(12)?,
+                        provenance: Provenance::from_columns(
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            &row.get::<_, String>(5)?,
+                            row.get(10)?,
+                            row.get(9)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                            derived_from.as_deref(),
+                        ),
+                    },
+                    row.get::<_, f64>(13)?,
+                    row.get::<_, i64>(14)?,
+                ))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let next = if rows.len() == limit && limit > 0 {
+            let (_, rank, id) = rows.last().expect("non-empty page");
+            Some(SearchCursor {
+                rank: *rank,
+                id: *id,
+            })
+        } else {
+            None
+        };
+        let facts = rows.into_iter().map(|(f, _, _)| f).collect();
+        Ok((facts, next))
+    }
+
     /// Call edges where `entity` is the resolved callee, across all
     /// variants. `entity` may be a full canonical entity id
     /// (`function:{file}::{name}`) or an entity suffix (`name`,
@@ -4218,6 +4498,152 @@ mod tests {
         assert_eq!(n3, None);
         // `search` still returns the unpaginated prefix.
         assert_eq!(store.search("needle", 3).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reachable_keyset_page_paginates() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "a.rs".to_string(),
+            producer: "rust-call-graph".to_string(),
+            ..Default::default()
+        };
+        for name in ["a", "b", "c"] {
+            store
+                .insert(&Fact::CallEdge {
+                    caller: "function:a.rs::hub".to_string(),
+                    callee_text: name.to_string(),
+                    callee: Some(format!("function:a.rs::{name}")),
+                    row: 0,
+                    col: 0,
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+
+        let (page1, cursor1) = store
+            .reachable_keyset_page("function:a.rs::hub", false, 8, 2, None)
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        let cursor1 = cursor1.expect("full page yields a cursor");
+        let (page2, cursor2) = store
+            .reachable_keyset_page("function:a.rs::hub", false, 8, 2, Some(&cursor1))
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert!(cursor2.is_none());
+        // Keyset pages cover the same ordered set as the unpaginated walk.
+        let all = store
+            .reachable("function:a.rs::hub", false, 8, 100)
+            .unwrap();
+        let paged: Vec<_> = page1
+            .iter()
+            .chain(page2.iter())
+            .map(|r| r.entity.as_str())
+            .collect();
+        let expected: Vec<_> = all.iter().map(|r| r.entity.as_str()).collect();
+        assert_eq!(paged, expected);
+    }
+
+    #[test]
+    fn reachable_build_keyset_page_paginates() {
+        use crate::build::project::{CanonicalTargetKind, EdgeKind};
+
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "Makefile".to_string(),
+            producer: "build-model".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        let target = |name: &str| CanonicalTarget {
+            id: format!("build-target:test:phony:{name}"),
+            name: name.to_string(),
+            kind: CanonicalTargetKind::Phony,
+            sources: vec![],
+            outputs: vec![],
+            required_features: vec![],
+            conditions: None,
+            commands: vec![],
+        };
+        for name in ["a", "b", "c"] {
+            store
+                .insert(&Fact::CanonicalTarget {
+                    project: "test".to_string(),
+                    target: target(name),
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+        let edge = |from: &str, to: &str| BuildEdge {
+            kind: EdgeKind::DependsOn,
+            from: format!("build-target:test:phony:{from}"),
+            to: format!("build-target:test:phony:{to}"),
+            conditions: None,
+        };
+        for (from, to) in [("a", "b"), ("b", "c")] {
+            store
+                .insert(&Fact::BuildEdge {
+                    project: "test".to_string(),
+                    edge: edge(from, to),
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+
+        let (page1, cursor1) = store
+            .reachable_build_keyset_page("a", true, 8, 1, None)
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].entity, "build-target:test:phony:b");
+        let (page2, cursor2) = store
+            .reachable_build_keyset_page("a", true, 8, 1, cursor1.as_ref())
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].entity, "build-target:test:phony:c");
+        // A full page always emits a cursor; the page after the last
+        // row comes back empty.
+        let (page3, cursor3) = store
+            .reachable_build_keyset_page("a", true, 8, 1, cursor2.as_ref())
+            .unwrap();
+        assert!(page3.is_empty());
+        assert!(cursor3.is_none());
+    }
+
+    #[test]
+    fn search_keyset_page_paginates_ranked_results() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "a.rs".to_string(),
+            producer: "test".to_string(),
+            ..Default::default()
+        };
+        for i in 0..5 {
+            store
+                .insert(&Fact::Symbol {
+                    id: format!("sym{i}"),
+                    name: "needle".to_string(),
+                    kind: "function".to_string(),
+                    file_path: "a.rs".to_string(),
+                    provenance: provenance.clone(),
+                })
+                .unwrap();
+        }
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let (page, next) = store.search_keyset_page("needle", 2, cursor).unwrap();
+            assert!(page.len() <= 2);
+            seen.extend(page.iter().map(|f| f.fact_type.clone()));
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 5);
+        // Keyset pages return the same set as the offset path.
+        let offset_hits = store.search_page("needle", 10, 0).unwrap().0;
+        assert_eq!(offset_hits.len(), 5);
     }
 
     #[test]

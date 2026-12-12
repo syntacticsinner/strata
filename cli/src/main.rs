@@ -10,7 +10,9 @@ use strata_core::build::{
 };
 use strata_core::cache::ContentCache;
 use strata_core::error::{ErrorClass, ErrorEnvelope};
-use strata_core::fact_store::{Certainty, Fact, FactQuery, FactStore, Provenance};
+use strata_core::fact_store::{
+    Certainty, Fact, FactQuery, FactStore, Provenance, ReachCursor, SearchCursor,
+};
 use strata_core::result::{PageInfo, ResultEnvelope, ResultStatus, SnapshotInfo};
 use strata_core::variant::Variant;
 use strata_core::{build, capabilities, config, deps, plugin, scan, versions};
@@ -74,7 +76,7 @@ fn usage() -> ! {
     eprintln!("  callers <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callers of an entity (canonical id or ::suffix)");
     eprintln!("  callees <facts.db> <entity> [--limit N] [--cursor ID] [--json]   print stored callees of an entity (canonical id or ::suffix)");
     eprintln!(
-        "  reach <facts.db> <entity> [--build] [--callees|--dependencies] [--depth N] [--limit N] [--cursor N] [--json]"
+        "  reach <facts.db> <entity> [--build] [--callees|--dependencies] [--depth N] [--limit N] [--cursor CURSOR] [--json]"
     );
     eprintln!("                           bounded transitive reachability: call graph by default, build graph with --build (2E/E5)");
     eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--export <file.json>] [--json]");
@@ -97,7 +99,7 @@ fn usage() -> ! {
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
     eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
-    eprintln!("  search <facts.db> <query> [--limit N] [--cursor N] [--json]");
+    eprintln!("  search <facts.db> <query> [--limit N] [--cursor CURSOR] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!(
         "  facts <facts.db> [--type T] [--producer P] [--function F] [--name N] [--concept C]"
@@ -2613,7 +2615,7 @@ fn main() -> ExitCode {
             let mut dependencies = false;
             let mut depth = 8usize;
             let mut limit = 100usize;
-            let mut offset = 0usize;
+            let mut cursor_raw: Option<String> = None;
             let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -2628,14 +2630,44 @@ fn main() -> ExitCode {
                         Some(n) => limit = n,
                         None => usage(),
                     },
-                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        Some(n) => offset = n,
+                    "--cursor" => match args.next() {
+                        Some(v) => cursor_raw = Some(v),
                         None => usage(),
                     },
                     "--json" => json = true,
                     _ => usage(),
                 }
             }
+            // `rk:<depth>:<entity>` is the keyset cursor emitted in
+            // `page.cursor`; a bare integer is a legacy offset cursor.
+            // No cursor starts on the keyset path.
+            enum ReachCursorArg {
+                First,
+                Offset(usize),
+                Keyset(ReachCursor),
+            }
+            let cursor_arg = match cursor_raw.as_deref() {
+                None => ReachCursorArg::First,
+                Some(v) => {
+                    if let Some(rest) = v.strip_prefix("rk:") {
+                        match rest.split_once(':') {
+                            Some((d, e)) => match (d.parse::<usize>(), e.is_empty()) {
+                                (Ok(depth), false) => ReachCursorArg::Keyset(ReachCursor {
+                                    depth,
+                                    entity: e.to_string(),
+                                }),
+                                _ => usage(),
+                            },
+                            None => usage(),
+                        }
+                    } else {
+                        match v.parse::<usize>() {
+                            Ok(n) => ReachCursorArg::Offset(n),
+                            Err(_) => usage(),
+                        }
+                    }
+                }
+            };
             // `--dependencies` is the build-graph forward direction;
             // `--callees` names the call-graph direction and is a usage
             // error in build mode to keep the vocabulary unambiguous.
@@ -2669,17 +2701,40 @@ fn main() -> ExitCode {
             } else {
                 (if callers { "callers" } else { "callees" }, !callers)
             };
-            let result = if build_graph {
-                store
-                    .reachable_build_page(&entity, forward, depth, limit, offset)
-                    .map_err(std::io::Error::other)
-            } else {
-                store
-                    .reachable_page(&entity, callers, depth, limit, offset)
-                    .map_err(std::io::Error::other)
+            // Keyset is the default path; a legacy integer `--cursor`
+            // keeps the old offset behavior and emits a matching
+            // numeric `page.cursor`.
+            let keyset_after = match &cursor_arg {
+                ReachCursorArg::First => None,
+                ReachCursorArg::Keyset(c) => Some(c.clone()),
+                ReachCursorArg::Offset(_) => None,
+            };
+            let result: Result<_, std::io::Error> = match (&cursor_arg, build_graph) {
+                (ReachCursorArg::Offset(off), true) => store
+                    .reachable_build_page(&entity, forward, depth, limit, *off)
+                    .map(|(h, n)| (h, n.map(|o| o.to_string())))
+                    .map_err(std::io::Error::other),
+                (ReachCursorArg::Offset(off), false) => store
+                    .reachable_page(&entity, callers, depth, limit, *off)
+                    .map(|(h, n)| (h, n.map(|o| o.to_string())))
+                    .map_err(std::io::Error::other),
+                (_, true) => store
+                    .reachable_build_keyset_page(
+                        &entity,
+                        forward,
+                        depth,
+                        limit,
+                        keyset_after.as_ref(),
+                    )
+                    .map(|(h, n)| (h, n.map(|c| format!("rk:{}:{}", c.depth, c.entity))))
+                    .map_err(std::io::Error::other),
+                (_, false) => store
+                    .reachable_keyset_page(&entity, callers, depth, limit, keyset_after.as_ref())
+                    .map(|(h, n)| (h, n.map(|c| format!("rk:{}:{}", c.depth, c.entity))))
+                    .map_err(std::io::Error::other),
             };
             match result {
-                Ok((hits, next_offset)) => {
+                Ok((hits, next_cursor)) => {
                     if json {
                         let values: Vec<serde_json::Value> = hits
                             .iter()
@@ -2703,7 +2758,7 @@ fn main() -> ExitCode {
                                 "direction": direction,
                                 "max_depth": depth,
                                 "limit": limit,
-                                "cursor": offset,
+                                "cursor": cursor_raw,
                             }),
                             doc,
                         )
@@ -2712,7 +2767,7 @@ fn main() -> ExitCode {
                             limit: Some(limit),
                             returned: hits.len(),
                             truncated: hits.len() >= limit,
-                            cursor: next_offset.map(|o| o.to_string()),
+                            cursor: next_cursor,
                         });
                         println!("{}", env.to_json_string_pretty());
                     } else {
@@ -3535,7 +3590,7 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut limit = 20usize;
-            let mut offset = 0usize;
+            let mut cursor_raw: Option<String> = None;
             let mut json = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -3543,28 +3598,72 @@ fn main() -> ExitCode {
                         Some(n) => limit = n,
                         None => usage(),
                     },
-                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        Some(n) => offset = n,
+                    "--cursor" => match args.next() {
+                        Some(v) => cursor_raw = Some(v),
                         None => usage(),
                     },
                     "--json" => json = true,
                     _ => usage(),
                 }
             }
+            // `sk:<rank>:<id>` is the keyset cursor emitted in
+            // `page.cursor`; a bare integer is a legacy offset cursor.
+            // No cursor starts on the keyset path.
+            enum SearchCursorArg {
+                First,
+                Offset(usize),
+                Keyset(SearchCursor),
+            }
+            let cursor_arg = match cursor_raw.as_deref() {
+                None => SearchCursorArg::First,
+                Some(v) => {
+                    if let Some(rest) = v.strip_prefix("sk:") {
+                        match rest.split_once(':') {
+                            Some((r, i)) => match (r.parse::<f64>(), i.parse::<i64>()) {
+                                (Ok(rank), Ok(id)) => {
+                                    SearchCursorArg::Keyset(SearchCursor { rank, id })
+                                }
+                                _ => usage(),
+                            },
+                            None => usage(),
+                        }
+                    } else {
+                        match v.parse::<usize>() {
+                            Ok(n) => SearchCursorArg::Offset(n),
+                            Err(_) => usage(),
+                        }
+                    }
+                }
+            };
             match FactStore::open(Path::new(&db)) {
-                Ok(store) => match store.search_page(&query, limit, offset) {
-                    Ok((hits, next_offset)) => {
-                        if json {
-                            let values: Vec<serde_json::Value> =
-                                hits.iter().map(facts::exported_to_json).collect();
-                            let doc = serde_json::json!({
-                                "db": db,
-                                "query": query,
-                                "results": values,
-                            });
-                            let env = ResultEnvelope::new(
+                Ok(store) => {
+                    let search_result = match &cursor_arg {
+                        SearchCursorArg::Offset(off) => store
+                            .search_page(&query, limit, *off)
+                            .map(|(h, n)| (h, n.map(|o| o.to_string()))),
+                        _ => {
+                            let after = match &cursor_arg {
+                                SearchCursorArg::Keyset(c) => Some(*c),
+                                _ => None,
+                            };
+                            store
+                                .search_keyset_page(&query, limit, after)
+                                .map(|(h, n)| (h, n.map(|c| format!("sk:{}:{}", c.rank, c.id))))
+                        }
+                    };
+                    match search_result {
+                        Ok((hits, next_cursor)) => {
+                            if json {
+                                let values: Vec<serde_json::Value> =
+                                    hits.iter().map(facts::exported_to_json).collect();
+                                let doc = serde_json::json!({
+                                    "db": db,
+                                    "query": query,
+                                    "results": values,
+                                });
+                                let env = ResultEnvelope::new(
                                 "search",
-                                serde_json::json!({"db": db, "query": query, "limit": limit, "cursor": offset}),
+                                serde_json::json!({"db": db, "query": query, "limit": limit, "cursor": cursor_raw}),
                                 doc,
                             )
                             .snapshot(SnapshotInfo::for_path(&db, None))
@@ -3572,35 +3671,36 @@ fn main() -> ExitCode {
                                 limit: Some(limit),
                                 returned: hits.len(),
                                 truncated: hits.len() >= limit,
-                                cursor: next_offset.map(|o| o.to_string()),
+                                cursor: next_cursor,
                             });
-                            println!("{}", env.to_json_string_pretty());
-                        } else {
-                            println!("{} result(s) for \"{query}\"", hits.len());
-                            for h in &hits {
-                                let snippet: String = h
-                                    .data
-                                    .chars()
-                                    .take(120)
-                                    .collect::<String>()
-                                    .split_whitespace()
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                println!(
-                                    "  {:<24} {:<40} {}",
-                                    h.fact_type, h.provenance.source, snippet
-                                );
+                                println!("{}", env.to_json_string_pretty());
+                            } else {
+                                println!("{} result(s) for \"{query}\"", hits.len());
+                                for h in &hits {
+                                    let snippet: String = h
+                                        .data
+                                        .chars()
+                                        .take(120)
+                                        .collect::<String>()
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    println!(
+                                        "  {:<24} {:<40} {}",
+                                        h.fact_type, h.provenance.source, snippet
+                                    );
+                                }
                             }
+                            ExitCode::SUCCESS
                         }
-                        ExitCode::SUCCESS
+                        Err(e) => cli_error(
+                            json,
+                            "analysis_failed",
+                            ErrorClass::AnalysisFailed,
+                            format!("error searching fact store {db}: {e}"),
+                        ),
                     }
-                    Err(e) => cli_error(
-                        json,
-                        "analysis_failed",
-                        ErrorClass::AnalysisFailed,
-                        format!("error searching fact store {db}: {e}"),
-                    ),
-                },
+                }
                 Err(e) => cli_error(
                     json,
                     "store_error",
