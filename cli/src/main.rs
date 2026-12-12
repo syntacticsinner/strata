@@ -2668,12 +2668,9 @@ fn main() -> ExitCode {
                 (if callers { "callers" } else { "callees" }, !callers)
             };
             let result = if build_graph {
-                buildmodel::reachable_build(&store, &entity, forward, depth).map(|all| {
-                    let total = all.len();
-                    let hits: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
-                    let next = (offset + hits.len() < total).then_some(offset + hits.len());
-                    (hits, next)
-                })
+                store
+                    .reachable_build_page(&entity, forward, depth, limit, offset)
+                    .map_err(std::io::Error::other)
             } else {
                 store
                     .reachable_page(&entity, callers, depth, limit, offset)
@@ -4236,8 +4233,13 @@ fn main() -> ExitCode {
                                         )
                                     })
                                     .unwrap_or_default();
+                                let delta = e
+                                    .baseline_delta
+                                    .as_ref()
+                                    .map(corpus::format_baseline_delta)
+                                    .unwrap_or_default();
                                 println!(
-                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}{}",
+                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}{}{}",
                                     e.project,
                                     e.status,
                                     e.checkout,
@@ -4251,6 +4253,7 @@ fn main() -> ExitCode {
                                     cg,
                                     df,
                                     cc,
+                                    delta,
                                 );
                             }
                             None => {

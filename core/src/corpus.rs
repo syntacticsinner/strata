@@ -110,6 +110,58 @@ pub struct CorpusBaseline {
     pub recorded_at: Option<String>,
 }
 
+/// Per-metric change between a corpus run and its prior baseline
+/// (roadmap 2H/H4): `current - previous`. `None` means the metric was
+/// absent on at least one side (e.g. a run without `--with-dataflow`
+/// cannot delta `facts`). Signed `i64` because coverage metrics can
+/// legitimately shrink.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaselineDelta {
+    /// Change in scanned source files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<i64>,
+    /// Change in extracted symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<i64>,
+    /// Change in recorded call edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_edges: Option<i64>,
+    /// Change in resolved call edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_call_edges: Option<i64>,
+    /// Change in stored data-flow facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<i64>,
+    /// Change in wall-clock runtime (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_ms: Option<i64>,
+    /// Change in peak memory (bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<i64>,
+}
+
+impl CorpusBaseline {
+    /// Delta of `self` (the current run) against `previous`. Each
+    /// field is `None` when either side lacks the metric.
+    pub fn delta_vs(&self, previous: &CorpusBaseline) -> BaselineDelta {
+        let diff = |cur: Option<u64>, prev: Option<u64>| -> Option<i64> {
+            match (cur, prev) {
+                (Some(c), Some(p)) => Some(c as i64 - p as i64),
+                _ => None,
+            }
+        };
+        BaselineDelta {
+            files: diff(self.files, previous.files),
+            symbols: diff(self.symbols, previous.symbols),
+            call_edges: diff(self.call_edges, previous.call_edges),
+            resolved_call_edges: diff(self.resolved_call_edges, previous.resolved_call_edges),
+            facts: diff(self.facts, previous.facts),
+            runtime_ms: diff(self.runtime_ms, previous.runtime_ms),
+            memory_bytes: diff(self.memory_bytes, previous.memory_bytes),
+        }
+    }
+}
+
 /// A parsed corpus manifest.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CorpusManifest {
@@ -346,5 +398,39 @@ repo = "https://example.com/x.git"
             Err(CorpusError::Version(2))
         ));
         assert!(CorpusManifest::parse("version = [").is_err());
+    }
+
+    #[test]
+    fn baseline_delta_subtracts_present_metrics() {
+        // Roadmap 2H/H4: deltas are current - previous per metric;
+        // missing on either side -> None.
+        let previous = CorpusBaseline {
+            files: Some(100),
+            symbols: Some(500),
+            call_edges: Some(50),
+            resolved_call_edges: Some(40),
+            facts: Some(900),
+            runtime_ms: Some(10_000),
+            memory_bytes: Some(1 << 20),
+            recorded_at: None,
+        };
+        let current = CorpusBaseline {
+            files: Some(110),
+            symbols: Some(480),
+            call_edges: None, // run without --with-callgraph
+            resolved_call_edges: None,
+            facts: Some(950),
+            runtime_ms: Some(12_000),
+            memory_bytes: None,
+            recorded_at: None,
+        };
+        let d = current.delta_vs(&previous);
+        assert_eq!(d.files, Some(10));
+        assert_eq!(d.symbols, Some(-20));
+        assert_eq!(d.call_edges, None);
+        assert_eq!(d.resolved_call_edges, None);
+        assert_eq!(d.facts, Some(50));
+        assert_eq!(d.runtime_ms, Some(2_000));
+        assert_eq!(d.memory_bytes, None);
     }
 }

@@ -305,9 +305,11 @@ Implemented analyses:
 Current limitations:
 
 - variable identity is by name
-- analyses are intraprocedural
+- analyses are intraprocedural, except the file-local
+  `interprocedural-summaries` slice (below)
 - no path/context sensitivity
-- interprocedural coverage is constant summaries only (context-insensitive, Rust-populated `CallRecord`s)
+- interprocedural coverage is constant summaries only (context-insensitive,
+  file-local, Rust-populated `CallRecord`s/`ReturnValue`s/`params`)
 - taint tracking covers only the documented unmodeled-source subset
   (`call_context` sink attribution populated by the Rust lowering only)
 - no effect/resource analyses
@@ -360,6 +362,18 @@ Requirements:
 - context-insensitive first
 - unresolved calls produce unknown/overdefined results
 - results carry provenance and limitations
+
+*(First slice landed 2026-12-12: `dataflow::interprocedural_summaries` computes
+context-insensitive parameter/return constant summaries over a file's
+`FunctionGraph` set — `SummaryCell` lattice {unknown, const, overdefined, unit},
+call-site evidence joined across resolved callees (exact label then unique-leaf
+fallback; ambiguous matches contribute to no function), returns evaluated under
+parameter-constant seeds via `const_envs_seeded`. Persisted as `function_summary`
+facts by `strata dataflow --analysis interprocedural-summaries [--db]`; registered
+as `dataflow.interprocedural-summaries` (`Precision::InterproceduralFlow`, file
+scope). Rust-only today — the only frontend populating `params`/`calls`/
+`returns`; scope and variant-blindness are stated assumptions. Gaps recorded in
+`docs/audits/2026-12-12-night-session-4-batch-audit.md`.)*
 
 #### D5. Path/context profiles
 
@@ -770,6 +784,12 @@ Measure:
 #### H4. Baselines
 
 Store baselines in docs or a dedicated corpus directory once format is decided. Do not commit huge repositories; pin external revisions and record hashes.
+
+*(Regression comparison landed 2026-12-12: `CorpusBaseline::delta_vs` computes
+per-metric `current - previous` deltas; `strata corpus run --baselines` attaches
+`baseline_delta` to each entry (serialized in `--json`) and renders a `vs-base:`
+suffix in text output. Only the seven `CorpusBaseline` fields participate —
+cache counters and concept metrics are not yet in the baseline schema.)*
 
 ### Acceptance criteria
 

@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use strata_core::cache::ContentCache;
-use strata_core::corpus::{CorpusBaseline, CorpusEntry, CorpusManifest};
+use strata_core::corpus::{BaselineDelta, CorpusBaseline, CorpusEntry, CorpusManifest};
 use strata_core::dataflow::{self, FunctionGraph};
 use strata_core::scan::{self, Language, ScanOptions};
 
@@ -109,6 +109,10 @@ pub struct EntryRun {
     /// Prior baseline metrics loaded from `--baselines`, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_baseline: Option<CorpusBaseline>,
+    /// Current-vs-prior metric deltas (roadmap 2H/H4), computed when
+    /// both a prior baseline file and current metrics exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_delta: Option<BaselineDelta>,
 }
 
 /// Metrics collected for one corpus entry.
@@ -275,6 +279,12 @@ pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, S
                 memory_bytes: m.memory_bytes,
                 recorded_at: Some(jiff::Timestamp::now().to_string()),
             });
+            // Regression deltas (2H/H4): current metrics minus the
+            // prior baseline, per metric, `None` where either side is
+            // absent.
+            if let (Some(prev), Some(b)) = (&run.previous_baseline, &baseline) {
+                run.baseline_delta = Some(b.delta_vs(prev));
+            }
             if let (Some(b), Some(m)) = (&baseline, run.metrics.clone()) {
                 let file = BaselineFile {
                     project: run.project.clone(),
@@ -298,6 +308,32 @@ pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, S
         checkout_dir: checkout_dir.display().to_string(),
         entries,
     })
+}
+
+/// Render a [`BaselineDelta`] as a compact ` name=±N` suffix for the
+/// `corpus run` text report (roadmap 2H/H4). Metrics absent on either
+/// side are omitted; an all-`None` delta renders empty.
+pub fn format_baseline_delta(d: &BaselineDelta) -> String {
+    let mut parts = Vec::new();
+    let mut push = |name: &str, v: Option<i64>| {
+        if let Some(v) = v {
+            parts.push(format!("{name}={v:+}"));
+        }
+    };
+    push("files", d.files);
+    push("symbols", d.symbols);
+    push("call_edges", d.call_edges);
+    push("resolved", d.resolved_call_edges);
+    push("facts", d.facts);
+    push("runtime_ms", d.runtime_ms);
+    if let Some(mb) = d.memory_bytes {
+        parts.push(format!("memory={:+.1}MiB", mb as f64 / (1 << 20) as f64));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" vs-base: {}", parts.join(" "))
+    }
 }
 
 /// Filesystem slug matching [`CorpusEntry::slug`] for report rows.
@@ -348,6 +384,7 @@ fn run_entry(
         error: None,
         metrics: None,
         previous_baseline: None,
+        baseline_delta: None,
     };
 
     // Resolve the scan root.
@@ -1022,6 +1059,55 @@ mod tests {
         assert!(concepts.classifications > 0);
         assert!(!concepts.verdicts.is_empty());
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn run_reports_baseline_deltas_on_second_run() {
+        // Roadmap 2H/H4: the first `--baselines` run records a
+        // baseline; the second loads it and reports per-metric
+        // deltas on the entry.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let tag = format!(
+            "strata-corpus-baseline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let manifest_path = std::env::temp_dir().join(format!("{tag}.toml"));
+        let baselines_dir = std::env::temp_dir().join(&tag);
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"c-sample\"\npath = \"{}\"\nlanguages = [\"c\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let opts = RunOptions {
+            baselines_dir: Some(baselines_dir.clone()),
+            ..Default::default()
+        };
+
+        let first = run(&manifest_path, &opts).unwrap();
+        assert!(first.entries[0].baseline_delta.is_none());
+        let second = run(&manifest_path, &opts).unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+        let _ = std::fs::remove_dir_all(&baselines_dir);
+
+        let delta = second.entries[0]
+            .baseline_delta
+            .as_ref()
+            .expect("second run reports baseline deltas");
+        // Same fixture, same scanner: deterministic counters do not
+        // move; runtime may.
+        assert_eq!(delta.files, Some(0));
+        assert_eq!(delta.symbols, Some(0));
+        assert!(delta.runtime_ms.is_some());
     }
 
     #[test]

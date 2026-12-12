@@ -13,8 +13,8 @@ use strata_core::build::compile_commands;
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
-    constant_propagation, dead_stores, interval_analysis, liveness, reaching_definitions,
-    taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
+    constant_propagation, dead_stores, interprocedural_summaries, interval_analysis, liveness,
+    reaching_definitions, taint_analysis, unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
@@ -1189,6 +1189,70 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
         if !json {
             let _ = writeln!(out, "{} tainted uses", total);
+        }
+    } else if analysis == "interprocedural-summaries" {
+        // File-scope analysis: join call-site evidence across all
+        // function graphs lowered from this file (roadmap 2D/D4).
+        // Summaries are context-insensitive and variant-agnostic by
+        // design, so facts are tagged with the base `--variant` only.
+        let graph_set: Vec<strata_core::dataflow::FunctionGraph> =
+            graphs.iter().map(|(g, _)| g.clone()).collect();
+        let set = interprocedural_summaries(&graph_set);
+        if json {
+            for s in &set.summaries {
+                json_functions.push(serde_json::json!({
+                    "function": s.function,
+                    "params": s.params,
+                    "returns": s.returns,
+                    "call_sites": s.call_sites,
+                    "unresolved_calls": set.unresolved_calls,
+                    "ambiguous_calls": set.ambiguous_calls,
+                }));
+                json_total += 1;
+            }
+        } else {
+            for s in &set.summaries {
+                let _ = writeln!(out, "function {}", s.function);
+                for p in &s.params {
+                    let _ = writeln!(out, "  param {} = {}", p.name, p.cell.label());
+                }
+                let _ = writeln!(
+                    out,
+                    "  returns {} ({} call site{})",
+                    s.returns.label(),
+                    s.call_sites,
+                    if s.call_sites == 1 { "" } else { "s" }
+                );
+            }
+            let _ = writeln!(
+                out,
+                "{} function summaries; {} unresolved call{}, {} ambiguous call{}",
+                set.summaries.len(),
+                set.unresolved_calls,
+                if set.unresolved_calls == 1 { "" } else { "s" },
+                set.ambiguous_calls,
+                if set.ambiguous_calls == 1 { "" } else { "s" },
+            );
+        }
+        if let Some(s) = &store {
+            for summary in &set.summaries {
+                let fact = Fact::FunctionSummary {
+                    analysis: analysis.clone(),
+                    function: summary.function.clone(),
+                    summary: summary.clone(),
+                    unresolved_calls: set.unresolved_calls,
+                    ambiguous_calls: set.ambiguous_calls,
+                    provenance: provenance.clone(),
+                };
+                if let Err(e) = s.insert_with_variant(&fact, &variant) {
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error storing fact: {e}"),
+                    );
+                }
+            }
         }
     } else {
         let mut total = 0usize;
