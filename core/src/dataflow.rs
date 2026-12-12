@@ -417,6 +417,10 @@ pub struct BranchGuard {
     pub guard: Expr,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// A function lowered to a control-flow graph.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionGraph {
@@ -438,6 +442,12 @@ pub struct FunctionGraph {
     /// contexts and ambiguous cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
+    /// `true` when `params[0]` is an implicit receiver binding that
+    /// receiver calls (`recv.m(...)`) map onto — Go method receivers
+    /// and self-style first parameters. When `false`, only the
+    /// literal parameter name `self` triggers receiver mapping.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub receiver_param: bool,
     /// Conditional edges with their guard expressions. Empty for
     /// graphs whose frontend does not annotate branches yet;
     /// `#[serde(default)]` keeps pre-guard payloads deserializable.
@@ -3108,11 +3118,14 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
                     *call_sites.entry(target).or_insert(0) += 1;
                     let g = &graphs[target];
                     // Effective argument list: a receiver call on a
-                    // `self`-first method maps the receiver onto the
-                    // first parameter; every other form aligns
+                    // receiver-first method maps the receiver onto
+                    // the first parameter; every other form aligns
                     // positionally.
                     let mut effective: Vec<Option<&Expr>> = Vec::with_capacity(g.params.len());
-                    if rec.method && g.params.first().map(String::as_str) == Some("self") {
+                    if rec.method
+                        && (g.receiver_param
+                            || g.params.first().map(String::as_str) == Some("self"))
+                    {
                         effective.push(rec.receiver.as_ref());
                     }
                     effective.extend(rec.args.iter().map(|a| a.as_ref()));
