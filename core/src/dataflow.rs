@@ -352,10 +352,17 @@ pub struct CallRecord {
 /// for interprocedural constant summaries (roadmap 2D/D4).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ReturnValue {
-    /// Summarized operand expression; `None` when the return has no
-    /// value or the operand could not be summarized — consumers must
-    /// treat `None` as "not a known constant".
+    /// Summarized operand expression; `None` when the operand could
+    /// not be summarized — consumers must treat `None` as "not a
+    /// known constant" (see [`ReturnValue::unit`]).
     pub expr: Option<Expr>,
+    /// `true` when this exit yields no value at all (bare `return`,
+    /// `return;`, C#/Java-style void exits). Distinguishes unit
+    /// exits from exits whose value exists but could not be
+    /// summarized — the latter poison the return cell rather than
+    /// counting as `Unit`.
+    #[serde(default)]
+    pub unit: bool,
     /// Source position of the return/tail expression.
     pub pos: SourcePos,
 }
@@ -2988,8 +2995,14 @@ fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> Sum
         for stmt in &block.statements {
             for rv in &stmt.returns {
                 saw_any = true;
+                if rv.unit {
+                    saw_unit = true;
+                    continue;
+                }
                 match &rv.expr {
-                    None => saw_unit = true,
+                    // A value exit whose operand could not be
+                    // summarized is not a unit exit.
+                    None => poisoned = true,
                     Some(e) => match e.eval(&env) {
                         Some(c) => match &agreed {
                             None => agreed = Some(c),
@@ -5852,7 +5865,23 @@ mod tests {
 
     fn return_stmt(expr: Option<Expr>) -> Statement {
         Statement {
-            returns: vec![ReturnValue { expr, pos: pos(0) }],
+            returns: vec![ReturnValue {
+                expr,
+                unit: false,
+                pos: pos(0),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A bare `return`/`return;` — a unit exit.
+    fn unit_return_stmt() -> Statement {
+        Statement {
+            returns: vec![ReturnValue {
+                expr: None,
+                unit: true,
+                pos: pos(0),
+            }],
             ..Default::default()
         }
     }
@@ -5985,7 +6014,7 @@ mod tests {
             entry: 0,
             blocks: vec![BasicBlock {
                 id: 0,
-                statements: vec![return_stmt(None)],
+                statements: vec![unit_return_stmt()],
                 successors: vec![],
             }],
             ..Default::default()
@@ -6012,17 +6041,30 @@ mod tests {
                 id: 0,
                 statements: vec![
                     return_stmt(Some(Expr::Const(ConstValue::Int(7)))),
-                    return_stmt(None),
+                    unit_return_stmt(),
                 ],
                 successors: vec![],
             }],
             ..Default::default()
         };
-        let set = interprocedural_summaries(&[void_fn, silent, mixed]);
+        // `return g()` — a value exit whose operand cannot be
+        // summarized is Overdefined, not Unit.
+        let opaque = FunctionGraph {
+            name: "opaque".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![return_stmt(None)],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[void_fn, silent, mixed, opaque]);
         let by_name = |n: &str| set.summaries.iter().find(|s| s.function == n).unwrap();
         assert_eq!(by_name("void_fn").returns, SummaryCell::Unit);
         assert_eq!(by_name("silent").returns, SummaryCell::Unknown);
         assert_eq!(by_name("mixed").returns, SummaryCell::Overdefined);
+        assert_eq!(by_name("opaque").returns, SummaryCell::Overdefined);
     }
 
     #[test]

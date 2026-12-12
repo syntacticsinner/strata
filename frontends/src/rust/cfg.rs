@@ -335,6 +335,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
             // An expression body is the closure's return value.
             let rv = ReturnValue {
                 expr: expr_summary(body, source),
+                unit: false,
                 pos: pos_of(&body),
             };
             b.emit(Statement {
@@ -1552,6 +1553,9 @@ impl<'a> CfgBuilder<'a> {
         // against the pre-operand environment.
         let rv = ReturnValue {
             expr: operand.and_then(|o| expr_summary(o, self.source)),
+            // No operand is a unit exit (`return`/`return;`); an
+            // unsummarizable operand stays a value exit.
+            unit: operand.is_none(),
             pos: pos_of(&node),
         };
         self.emit(Statement {
@@ -2679,6 +2683,7 @@ fn record_tail_return(b: &mut CfgBuilder, body: Node, source: &str) {
     let Some(tail) = tail else { return };
     let rv = ReturnValue {
         expr: expr_summary(tail, source),
+        unit: false,
         pos: pos_of(&tail),
     };
     b.emit(Statement {
