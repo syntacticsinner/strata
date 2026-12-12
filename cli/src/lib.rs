@@ -16,6 +16,7 @@ pub mod entities;
 pub mod facts;
 pub mod findings;
 pub mod ingest;
+pub mod oracles;
 pub mod summaries;
 
 use std::path::Path;

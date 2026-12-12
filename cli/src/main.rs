@@ -27,7 +27,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, concepts, corpus, dataflow, diagnostics, diff,
     discover_config, engine_disabled, engine_disabled_quiet, entities, facts, findings, ingest,
-    summaries,
+    oracles, summaries,
 };
 
 fn usage() -> ! {
@@ -112,14 +112,17 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> [--type T]... [--function F] [--json]");
     eprintln!("  findings <facts.db> --record <baseline.json>   write current findings as a strata-findings-baseline/1 file");
     eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
+    eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
     eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
     eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
     eprintln!("  ingest <tool> <file> [--db <facts.db>] [--json]");
-    eprintln!("                           import external-tool diagnostics as diagnostic facts (tools: rustc — rustc --error-format=json JSONL; X5)");
+    eprintln!("                           import external-tool diagnostics as diagnostic facts (tools: rustc — --error-format=json JSONL; ruff — --output-format=json; eslint — -f json; X5)");
     eprintln!(
         "  diagnostics <facts.db> [--kind K] [--producer P] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
     eprintln!("                           read diagnostic facts as a strata-diagnostics/1 payload (2G/G2)");
+    eprintln!("  oracles <facts.db> [--store] [--json]");
+    eprintln!("                           run model consistency oracles; --store persists findings as diagnostic facts (X7)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -3885,6 +3888,10 @@ fn main() -> ExitCode {
                         Some(v) => opts.baseline = Some(v),
                         None => usage(),
                     },
+                    "--compare" => match args.next() {
+                        Some(v) => opts.compare = Some(v),
+                        None => usage(),
+                    },
                     "--sarif" => opts.sarif = true,
                     "--json" => opts.json = true,
                     _ => usage(),
@@ -3908,6 +3915,20 @@ fn main() -> ExitCode {
                 }
             }
             ingest::run(&tool, &file, &opts, &mut std::io::stdout())
+        }
+        Some("oracles") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = oracles::OraclesOptions::default();
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--store" => opts.store = true,
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            oracles::run(&db, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {

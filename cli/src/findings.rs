@@ -13,6 +13,8 @@
 //!   `strata-findings-baseline/1` JSON file.
 //! - `--baseline <path>`: diff current findings against a recorded
 //!   baseline; exits `FAILURE` when new findings appear (CI gate).
+//! - `--compare <facts.db>`: diff current findings against the findings
+//!   of a second live fact store (X3 remainder); same exit semantics.
 
 use std::fs;
 use std::io::Write;
@@ -21,7 +23,9 @@ use std::process::ExitCode;
 
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::FactStore;
-use strata_core::findings::{finding_key, FindingBaseline, FindingKey, FINDING_FACT_TYPES};
+use strata_core::findings::{
+    diff_findings, finding_key, FindingBaseline, FindingKey, FINDING_FACT_TYPES,
+};
 use strata_core::result::ResultEnvelope;
 
 use crate::cli_error;
@@ -38,6 +42,8 @@ pub struct FindingsOptions {
     pub record: Option<String>,
     /// Baseline path to compare against (`--baseline`).
     pub baseline: Option<String>,
+    /// Second fact store to diff findings against (`--compare`, X3).
+    pub compare: Option<String>,
     /// Emit a SARIF 2.1.0 log over finding + diagnostic facts
     /// (`--sarif`, capability X4) instead of the text/JSON listing.
     pub sarif: bool,
@@ -110,12 +116,20 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             "error: --record and --baseline are mutually exclusive",
         );
     }
-    if opts.sarif && (opts.record.is_some() || opts.baseline.is_some()) {
+    if opts.sarif && (opts.record.is_some() || opts.baseline.is_some() || opts.compare.is_some()) {
         return cli_error(
             opts.json,
             "usage",
             ErrorClass::Usage,
-            "error: --sarif cannot be combined with --record or --baseline",
+            "error: --sarif cannot be combined with --record, --baseline, or --compare",
+        );
+    }
+    if opts.compare.is_some() && (opts.record.is_some() || opts.baseline.is_some()) {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --compare cannot be combined with --record or --baseline",
         );
     }
     let store = match FactStore::open(Path::new(db_path)) {
@@ -173,7 +187,81 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             Ok(k) => k,
             Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
         };
+        if let Some(other_path) = &opts.compare {
+            return run_compare(other_path, opts, &keys, out);
+        }
         run_text_modes(db_path, opts, &keys, out)
+    }
+}
+
+/// `--compare <db>` mode: diff this store's findings against a second
+/// live store's findings (same type/function filters applied to both).
+/// `new` = present here but not there; `resolved` = the reverse.
+/// Exits `FAILURE` when new findings appear, matching `--baseline`.
+fn run_compare(
+    other_path: &str,
+    opts: &FindingsOptions,
+    keys: &[FindingKey],
+    out: &mut dyn Write,
+) -> ExitCode {
+    let other = match FactStore::open(Path::new(other_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error opening fact store {other_path}: {e}"),
+            );
+        }
+    };
+    let other_keys = match collect(&other, opts) {
+        Ok(k) => k,
+        Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
+    };
+    let diff = diff_findings(keys, &other_keys);
+    let request = serde_json::json!({
+        "compare": other_path,
+        "types": opts.types,
+        "function": opts.function,
+    });
+    if opts.json {
+        let env = ResultEnvelope::new(
+            "findings",
+            request,
+            serde_json::json!({
+                "compare": other_path,
+                "new": diff.new,
+                "resolved": diff.resolved,
+                "unchanged": diff.unchanged,
+            }),
+        );
+        let _ = writeln!(out, "{}", env.to_json_string_pretty());
+    } else {
+        let _ = writeln!(
+            out,
+            "{} new, {} resolved, {} unchanged (vs {other_path})",
+            diff.new.len(),
+            diff.resolved.len(),
+            diff.unchanged
+        );
+        if !diff.new.is_empty() {
+            let _ = writeln!(out, "new findings:");
+            for k in &diff.new {
+                let _ = writeln!(out, "  {}", key_line(k));
+            }
+        }
+        if !diff.resolved.is_empty() {
+            let _ = writeln!(out, "resolved findings:");
+            for k in &diff.resolved {
+                let _ = writeln!(out, "  {}", key_line(k));
+            }
+        }
+    }
+    if diff.new.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -424,6 +512,71 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("1 new"), "{text}");
         assert!(text.contains("dead_store f y"), "{text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_mode_diffs_two_live_stores() {
+        let dir = std::env::temp_dir().join(format!("strata-findings-cmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_a = dir.join("a.db");
+        let db_b = dir.join("b.db");
+        let store_a = FactStore::open(&db_a).unwrap();
+        store_a.insert(&dead_store("f", "x")).unwrap();
+        drop(store_a);
+        let store_b = FactStore::open(&db_b).unwrap();
+        store_b.insert(&dead_store("f", "y")).unwrap();
+        drop(store_b);
+
+        // a has {f:x}, b has {f:y}: from a's perspective f:x is
+        // resolved and f:y is new -> FAILURE.
+        let mut out = Vec::new();
+        let code = run(
+            &db_a.to_string_lossy(),
+            &FindingsOptions {
+                compare: Some(db_b.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1 new"), "{text}");
+        assert!(text.contains("dead_store f y"), "{text}");
+        assert!(text.contains("dead_store f x"), "{text}"); // resolved list
+
+        // Identical stores -> SUCCESS.
+        let store_a = FactStore::open(&db_a).unwrap();
+        store_a.insert(&dead_store("f", "y")).unwrap();
+        drop(store_a);
+        let store_b = FactStore::open(&db_b).unwrap();
+        store_b.insert(&dead_store("f", "x")).unwrap();
+        drop(store_b);
+        let mut out = Vec::new();
+        let code = run(
+            &db_a.to_string_lossy(),
+            &FindingsOptions {
+                compare: Some(db_b.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // --compare is mutually exclusive with --record/--baseline/--sarif.
+        let mut out = Vec::new();
+        let code = run(
+            &db_a.to_string_lossy(),
+            &FindingsOptions {
+                compare: Some(db_b.to_string_lossy().to_string()),
+                sarif: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
 
         let _ = fs::remove_dir_all(&dir);
     }
