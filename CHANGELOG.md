@@ -13,6 +13,12 @@ notes or docs.
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/syntacticsinner/strata/compare/v0.1.0...v0.1.1) - 2026-12-12
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.1.0](https://github.com/syntacticsinner/strata/releases/tag/v0.1.0) - 2026-12-12
 
 ### Added
