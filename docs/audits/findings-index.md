@@ -51,25 +51,34 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-DF-004 | `function_summary.entity` (and `--json` output) embedded unrelativized lowering paths — absolute paths under `strata analyze --with-dataflow` — so summary entities could not join with repo-relative `entities`/`call_edge` ids | cli/src/dataflow.rs, cli/src/analyze.rs | Observed defect | Medium | Certain on analyze path | Resolved | 2026-12-12: `DataflowOptions::entity_base` + post-lowering `relativize_entity_id` (analyze passes canonicalized root, direct runs use cwd); regression test `analyze_dataflow_function_ids_are_repo_relative`; found by orchestration-slices batch audit |
 | AUDIT-DF-005 | `assign_function_id`'s `'<'`-prefix guard treats deferred contexts as entity-less by naming convention (`<kind@…>`), not a structural flag — a convention violation would silently mis-stamp identity | core/src/dataflow.rs, frontends/src/*/cfg.rs | Risk (latent) | Low | Low | Resolved | 2026-12-12: `FunctionGraph::deferred` flag set structurally at graph construction in all eight lowerings (closures/lambdas/async blocks/func literals/anonymous declarators); `assign_function_id` and `summary_scope` eligibility check the flag, not the name; regression coverage in `assign_function_id_stamps_entity_and_skips_deferred` |
 | AUDIT-DF-006 | `constant_propagation_interprocedural` seeds any single-call/single-unsummarized-def statement without checking the call is the whole RHS — wrapped calls (`-f()`, `f() as T`, `f()?`, `f().await`, `&f()`) inherit the callee's raw `Const` return, producing wrong constants | core/src/dataflow.rs, all eight CFG lowerings | Observed defect | Medium | Medium (casts/`?`/unary around calls are common) | Resolved | 2026-12-12: `Definition::rhs_is_call` flag set structurally by each lowering only for bare-call RHS (parens/TS value wrappers unwrap); consumer gates seeding on it; regression `iprop_skips_unflagged_wrapped_call` + live repro re-run |
+| GH-001 | release-plz has never succeeded — all 30 runs fail with `GITHUB_TOKEN is undefined`; workflow omits the required `env: GITHUB_TOKEN`; no releases or tags exist | .github/workflows/release-plz.yml | Observed defect | High | Certain | Resolved | 2026-12-12: fix merged in #270; release-plz run succeeded, `v0.1.0` tag + GitHub release cut |
+| GH-002 | `cargo deny` and `unused dependencies` CI jobs are not required status checks on `main` — only `build, test, clippy, fmt` + `conventional PR title` are | GitHub branch protection, .github/workflows/ci.yml | Observed gap | Medium | Medium | Resolved | 2026-12-12: both jobs added to required status checks via branch-protection API |
+| GH-003 | Dependabot alerts and security updates are disabled — only weekly `cargo audit` cron + non-required cargo-deny cover advisories | Repo security settings, .github/dependabot.yml | Observed gap | Medium | Medium | Resolved | 2026-12-12: vulnerability alerts + automated security fixes enabled via API |
+| GH-004 | Merge-commit and rebase-merge enabled despite squash-only conventional-commit convention — non-conventional commits could reach `main` and degrade release-plz output | Repo merge settings, release-plz flow | Risk | Medium | Low–Medium | Resolved | 2026-12-12: merge-commit and rebase-merge disabled; squash-only |
+| GH-005 | `delete_branch_on_merge` off — 14 stale remote branches from merged PRs | Repo settings | Improvement opportunity | Low | Certain | Resolved | 2026-12-12: auto-delete enabled; existing stale branches left for manual pruning |
+| GH-006 | No `SECURITY.md` or code of conduct — community health 71%; private vulnerability reporting is enabled | Repo root, community profile | Improvement opportunity | Low | N/A | Resolved | 2026-12-12: `SECURITY.md` merged in #270, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1) merged in #272 |
+| GH-007 | GitHub Actions pinned to major-version tags, not commit SHAs | .github/workflows/* | Improvement opportunity | Low | Low | Resolved | 2026-12-12: SHA pinning merged in #270 |
+| GH-008 | `machete` job hardcodes `core cli frontends` — a new workspace member would silently skip unused-dep checks | .github/workflows/ci.yml | Improvement opportunity | Low | Low | Resolved | 2026-12-12: merged in #270; verified by `unused dependencies` check passing on #270/#271/#272 |
+| GH-009 | Community profile "documentation" link points to `/tree/master/docs` — `master` doesn't exist (default is `main`) | GitHub community profile settings | Observed gap | Low | Certain | Wontfix | Field is auto-detected and not editable for personal repos (community page only offers CoC/security policy/issue templates); cosmetic only |
 
-*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md), [2026-12-12-night-session-2-batch-audit.md](2026-12-12-night-session-2-batch-audit.md), [2026-12-12-night-session-3-batch-audit.md](2026-12-12-night-session-3-batch-audit.md), [2026-12-12-night-session-4-batch-audit.md](2026-12-12-night-session-4-batch-audit.md), [2026-12-12-d4-frontend-summaries-audit.md](2026-12-12-d4-frontend-summaries-audit.md), [2026-12-12-orchestration-slices-batch-audit.md](2026-12-12-orchestration-slices-batch-audit.md), [2026-12-12-d4-consumer-v3-batch-audit.md](2026-12-12-d4-consumer-v3-batch-audit.md)*
+*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md), [2026-12-12-night-session-2-batch-audit.md](2026-12-12-night-session-2-batch-audit.md), [2026-12-12-night-session-3-batch-audit.md](2026-12-12-night-session-3-batch-audit.md), [2026-12-12-night-session-4-batch-audit.md](2026-12-12-night-session-4-batch-audit.md), [2026-12-12-d4-frontend-summaries-audit.md](2026-12-12-d4-frontend-summaries-audit.md), [2026-12-12-orchestration-slices-batch-audit.md](2026-12-12-orchestration-slices-batch-audit.md), [2026-12-12-d4-consumer-v3-batch-audit.md](2026-12-12-d4-consumer-v3-batch-audit.md), [2026-12-12-github-repo-hardening-audit.md](2026-12-12-github-repo-hardening-audit.md)*
 
 ## Summary statistics
 
-**Total findings:** 40
+**Total findings:** 49
 **Open:** 3
 **In progress:** 3
-**Resolved:** 31
-**Wontfix:** 0
+**Resolved:** 39
+**Wontfix:** 1
 **Deferred:** 0
 **N/A (positive observations):** 3
 
 **By type:**
-- Observed defects: 8
-- Risks: 4
+- Observed defects: 9
+- Risks: 5
 - Gaps (incl. theoretical): 2
-- Observed gaps: 15
-- Improvement opportunities: 6
+- Observed gaps: 18
+- Improvement opportunities: 10
 - Observed inefficiencies: 1
 - Design questions: 1
 - Missing evidence: 0
@@ -77,9 +86,9 @@ This index provides a centralized view of all audit findings, their status, and 
 
 **By impact:**
 - Critical: 0
-- High: 5
-- Medium: 11
-- Low: 21 (includes latent and Low–Medium variants)
+- High: 6
+- Medium: 13
+- Low: 27 (includes latent and Low–Medium variants)
 - N/A: 3
 
 ## Adding findings
@@ -129,6 +138,7 @@ Findings should be prioritized by:
 | 2026-12-12-night-session-4-batch-audit.md | Change-level audit of night session batch 4 (interprocedural summaries, baseline deltas, reachable_build bound) | Change-level audit | 2026-12-12 | 2 | Devin |
 | 2026-12-12-d4-frontend-summaries-audit.md | Change-level audit of D4 frontend summary-evidence batch | Change-level audit | 2026-12-12 | 1 | Devin |
 | 2026-12-12-orchestration-slices-batch-audit.md | Change-level audit of orchestration slices (D2 function_id, D5 profiles, D1 pass graph, H4 baseline schema) | Change-level audit | 2026-12-12 | 2 | Devin |
+| 2026-12-12-github-repo-hardening-audit.md | GitHub repo hardening audit (CI workflows, release automation, repo security settings) | Subsystem audit | 2026-12-12 | 9 | Devin |
 
 ## Example entry
 
