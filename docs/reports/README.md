@@ -71,6 +71,7 @@ The eight exploratory dreaming reports form one deliberate arc: runs 1–6 expan
 ## Capability extension brainstorm (2026-12-12)
 
 - [Capability extension brainstorm](capability-extension-brainstorm-2026-12-12.md) — wild ideation on deeper/complex analytical extensions; distilled catalog at [`../planning/capability-extensions.md`](../planning/capability-extensions.md)
+- [Defect-detection capability survey](defect-detection-survey-2026-12-12.md) — survey consolidating detectable defect/error classes into [`../architecture/detection-capabilities.md`](../architecture/detection-capabilities.md)
 
 ## Maintenance
 

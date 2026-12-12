@@ -305,6 +305,9 @@ Implemented analyses:
   `null_use` facts; maybe-null/`Option` out of scope)
 - interprocedural summaries (context-insensitive file-local
   param/return constant summaries — `function_summary` facts)
+- effect analysis (file-local call-effect classification into
+  Io/Allocation/Lock kinds via per-language callee vocabularies —
+  `function_effects` facts; [`../decisions/effect-analysis.md`](../decisions/effect-analysis.md))
 
 Current limitations:
 
@@ -319,7 +322,10 @@ Current limitations:
   `ReturnValue`s/`params`)
 - taint tracking covers only the documented unmodeled-source subset
   (`call_context` sink attribution populated by all eight CFG lowerings)
-- no effect/resource analyses
+- effect analysis is a file-local name-vocabulary first slice
+  (`function_effects` facts are informational, not findings); cross-file
+  propagation, state-mutation effects, and resource-lifecycle findings
+  (e.g. acquire-without-release) remain open
 - no unified scheduler (the `editor`/`cli`/`ci`/`corpus`/`deep` profiles
   first slice landed via `core::profiles` + `strata analyze --profile`;
   pass-set/precision/budget distinctions remain open)

@@ -92,6 +92,14 @@ uncertainty evidence, **not** vulnerability findings. No source/sink
 name tables, sanitizers, field/index tracking, or interprocedural
 flow yet ([`../decisions/taint-analysis.md`](../decisions/taint-analysis.md)).
 
+## Implemented: call-effect classification (first slice)
+
+| Capability | Analysis | Fact | Limits |
+|---|---|---|---|
+| Per-function I/O, allocation, and lock/synchronization call effects | `effect-analysis` | `function_effects` | File-local, context-insensitive; per-language callee-name vocabularies (heuristic — same-named callees can false-positive); state-mutation effects unclassified; informational fact, not a `dataflow_evidence` finding family |
+
+Decisions: [`../decisions/effect-analysis.md`](../decisions/effect-analysis.md).
+
 ## Implemented: architecture, change, and ecosystem findings
 
 | What is found/explained | Mechanism | Output |
@@ -125,9 +133,12 @@ skipped" into a first-class, queryable answer.
 Per [`../planning/near-term-phase-2.md`](../planning/near-term-phase-2.md) §2D
 and [`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md):
 
-1. **Resource/effect summaries** (D6 item 5, next): I/O, allocation,
-   locks, state changes — enables lifecycle/leak/findings like
-   "acquired but never released on path P" and effect-aware reasoning.
+1. **Resource/effect summaries** (D6 item 5, in progress): the
+   file-local `effect-analysis` first slice landed 2026-12-12
+   (Io/Allocation/Lock classification, `function_effects` facts);
+   remaining: cross-file propagation, state-mutation effects, and
+   lifecycle/leak findings like "acquired but never released on path P"
+   and effect-aware reasoning.
 2. **Bounded symbolic execution** (D6 item 6): path-condition
    feasibility for user-selected questions — unreachable-path and
    constraint-violation findings with explicit bounds.
