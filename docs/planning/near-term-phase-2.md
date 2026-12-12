@@ -353,8 +353,11 @@ propagated through `interprocedural_summaries` as
 `--json` output. The CLI relativizes `function_id` against the analysis
 base (`strata analyze` canonicalized root, current directory for direct
 runs) so summary entities join with repo-relative `entities`/`call_edge`
-ids (AUDIT-DF-004, resolved 2026-12-12). Scoped variable identity,
-statement/expression ids, result source ranges, and
+ids (AUDIT-DF-004, resolved 2026-12-12). Statement/expression identity is
+positional `(block, statement, def)` — the stability guarantee is now
+documented in `core::dataflow`'s module docs, and deferred contexts are
+marked structurally via `FunctionGraph::deferred` (AUDIT-DF-005, resolved
+2026-12-12). Scoped variable identity, result source ranges, and
 unsupported-construct diagnostics remain.)*
 
 #### D3. Expression-use recording
@@ -400,8 +403,9 @@ resolved: the summaries CLI arm passes graph references, no clones.)*
 *(Consumer slice landed 2026-12-12 per
 [`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md)
 §3: `constant_propagation_interprocedural` seeds `value: None` definitions
-paired with exactly one recorded call and one such def per statement (the
-`x = f()` shape) from resolved callees' `Const` return cells; seeds key on
+flagged `rhs_is_call` (bare-call RHS only, set structurally per lowering —
+AUDIT-DF-006) paired with exactly one recorded call and one such def per
+statement, from resolved callees' `Const` return cells; seeds key on
 `(block, statement, def)` position so cloned defs in branch leaves meet
 correctly. `strata analyze --with-dataflow --profile deep|corpus` selects the
 mode with an `interprocedural mode` provenance assumption; all other profiles
@@ -597,8 +601,10 @@ Add module/class/namespace entities where frontends can identify them reliably.
 (constraints, not possible values — agnostic entities have `None`),
 `build_profiles` attaches the `entity_variants` map by canonical entity
 id, and `variant_contains` matches rendered atoms
-(`platform:…`/`build-type:…`/`cfg:…`/`version:lang=…`). Definition-level
-scope conditioning and concept discovery remain open.)*
+(`platform:…`/`build-type:…`/`cfg:…`/`version:lang=…`). Vocabulary v3
+(2026-12-12) added the `all`/`not` combinators and `stage_name_contains`
+direct stage-name matching. Definition-level scope conditioning, data-flow
+evidence predicates, and concept discovery remain open.)*
 
 Catalog predicates and version the vocabulary:
 

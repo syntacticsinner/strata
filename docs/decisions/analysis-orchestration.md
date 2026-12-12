@@ -59,8 +59,12 @@ engines (LT4 ordering: unused/unreachable → taint → bounded interprocedural
 `EntityKey` id — `function:{file}::{qualified}` — stamped by
 `FunctionGraph::assign_function_id` in all eight CFG lowerings;
 `interprocedural_summaries` propagates it as `InterproceduralSummary::entity`
-into `function_summary` fact payloads and `--json` output. Scoped variable
-identity, statement/expression ids, and result source ranges remain open.)*
+into `function_summary` fact payloads and `--json` output. Statement/
+expression identity is positional `(block, statement, def)` — documented
+as the stability guarantee in `core::dataflow`'s module docs (2026-12-12);
+`FunctionGraph::deferred` now marks entity-less contexts structurally
+(AUDIT-DF-005). Scoped variable identity and result source ranges remain
+open.)*
 
 Before interprocedural summaries: `FunctionGraph` gains a stable
 `function_id` field carrying the canonical `EntityKey` id
@@ -93,9 +97,12 @@ interprocedural analysis:
   (profile-gated, `deep`/`corpus`) that seeds call results from summaries;
   default `cli` profile stays intraprocedural.
   *(Landed 2026-12-12: `core::dataflow::constant_propagation_interprocedural`
-  seeds `value: None` definitions paired with exactly one recorded call and
-  exactly one such def per statement — the `x = f()` shape — from resolved
-  callees' `SummaryCell::Const` return cells; seeds key on
+  seeds `value: None` definitions flagged `rhs_is_call` — set by each CFG
+  lowering only when the assignment RHS is exactly one call — paired with
+  exactly one recorded call and exactly one such def per statement, from
+  resolved callees' `SummaryCell::Const` return cells; wrapped calls
+  (`-f()`, `f() as T`, `f()?`) never inherit the raw return (AUDIT-DF-006).
+  Seeds key on
   `(block, statement, def)` position so cloned `Definition`s in branch
   leaves meet correctly. `strata analyze --with-dataflow --profile deep|corpus`
   selects the mode and records an `interprocedural mode` provenance

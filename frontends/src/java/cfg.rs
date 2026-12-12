@@ -215,6 +215,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         blocks: b.blocks,
         params,
         qualifier,
+        deferred: func.kind() == "lambda_expression",
         branches: b.branches,
         ..Default::default()
     }
@@ -305,6 +306,7 @@ impl<'a> CfgBuilder<'a> {
             variable: variable.to_string(),
             pos,
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -537,6 +539,7 @@ impl<'a> CfgBuilder<'a> {
                 node.child_by_field_name("right"),
             ) {
                 if l.kind() == "identifier" {
+                    defs[0].rhs_is_call = is_bare_call(r);
                     if let Some(value) = rhs_value(r, self.source) {
                         defs[0].value = Some(value);
                     }
@@ -1128,6 +1131,7 @@ impl<'a> CfgBuilder<'a> {
                     if name.kind() == "identifier" {
                         let text = node_text(&name, self.source).to_string();
                         let mut d = self.def(&text, pos_of(&name));
+                        d.rhs_is_call = is_bare_call(value);
                         if let Some(v) = rhs_value(value, self.source) {
                             d.value = Some(v);
                         }
@@ -1297,6 +1301,7 @@ impl<'a> CfgBuilder<'a> {
                         // summarized RHS for constant propagation
                         // (single-declarator declarations only).
                         if let Some(value) = decl.child_by_field_name("value") {
+                            d.rhs_is_call = is_bare_call(value);
                             if let Some(v) = rhs_value(value, self.source) {
                                 d.value = Some(v);
                             }
@@ -1760,6 +1765,22 @@ fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
 /// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
 /// unary `-`/`!`/`+` fold where possible; everything else (calls,
 /// floats, `null`, strings with interpolation) is `None`.
+/// `true` when `node` is exactly one call — `f(...)`, `o.f(...)`,
+/// or `new T(...)` — the `x = f()` shape. Parentheses unwrap;
+/// casts (`(T) e`), `x++`, ternaries, and every other wrapper stay
+/// `false`. Feeds [`Definition::rhs_is_call`] for the
+/// interprocedural constant-propagation consumer (AUDIT-DF-006).
+fn is_bare_call(node: Node) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .is_some_and(is_bare_call),
+        "method_invocation" | "object_creation_expression" => true,
+        _ => false,
+    }
+}
+
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
     match node.kind() {
         "parenthesized_expression" => node

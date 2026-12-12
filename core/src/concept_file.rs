@@ -96,7 +96,7 @@ fn default_version() -> u32 {
 /// removed, or change meaning; existing files keep working as long as
 /// they only use ops from their version. See the predicate catalog in
 /// `docs/architecture/concepts.md`.
-pub const PREDICATE_VOCABULARY_VERSION: u32 = 2;
+pub const PREDICATE_VOCABULARY_VERSION: u32 = 3;
 
 /// Highest concept-definition `version` this loader understands.
 /// Files declaring a newer version are rejected at parse time rather
@@ -158,6 +158,9 @@ enum PredicateSpec {
     CalledBy { pattern: String },
     VariantContains { pattern: String },
     Any { predicates: Vec<PredicateSpec> },
+    All { predicates: Vec<PredicateSpec> },
+    Not { predicate: Box<PredicateSpec> },
+    StageNameContains { pattern: String },
 }
 
 impl PredicateSpec {
@@ -185,6 +188,16 @@ impl PredicateSpec {
                     .map(PredicateSpec::into_predicate)
                     .collect(),
             ),
+            PredicateSpec::All { predicates } => Predicate::All(
+                predicates
+                    .into_iter()
+                    .map(PredicateSpec::into_predicate)
+                    .collect(),
+            ),
+            PredicateSpec::Not { predicate } => {
+                Predicate::Not(Box::new(predicate.into_predicate()))
+            }
+            PredicateSpec::StageNameContains { pattern } => Predicate::StageNameContains(pattern),
         }
     }
 }
@@ -384,6 +397,36 @@ pattern = "platform:windows"
         )
         .unwrap();
         assert!(matches!(def.required[0], Predicate::VariantContains(_)));
+    }
+
+    #[test]
+    fn parses_v3_combinator_and_stage_ops() {
+        // 2F/F2 vocabulary v3: `all`/`not` combinators and direct
+        // stage-name matching.
+        let def = parse_text(
+            "v3.toml",
+            r##"
+name = "v3-concept"
+version = 1
+applies_to = ["function"]
+min_supporting = 0
+
+[[required]]
+op = "all"
+predicates = [
+  { op = "stage_name_contains", pattern = "test" },
+  { op = "not", predicate = { op = "generated" } },
+]
+"##,
+        )
+        .unwrap();
+        match &def.required[0] {
+            Predicate::All(subs) => {
+                assert!(matches!(subs[0], Predicate::StageNameContains(_)));
+                assert!(matches!(subs[1], Predicate::Not(_)));
+            }
+            other => panic!("expected all, got {other:?}"),
+        }
     }
 
     #[test]

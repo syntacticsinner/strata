@@ -180,6 +180,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         receiver_param: func.kind() == "method_declaration",
         branches: b.branches,
         function_id: None,
+        deferred: func.kind() == "func_literal",
     }
 }
 
@@ -295,6 +296,7 @@ impl<'a> CfgBuilder<'a> {
             variable: variable.to_string(),
             pos,
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -463,6 +465,7 @@ impl<'a> CfgBuilder<'a> {
                 if single_identifier(l) {
                     if let Some(expr) = single_expression(r) {
                         defs[0].value = rhs_value(expr, self.source);
+                        defs[0].rhs_is_call = is_bare_call(expr);
                     }
                 }
             }
@@ -1219,6 +1222,7 @@ impl<'a> CfgBuilder<'a> {
                     if names.len() == 1 && defs.len() == def_start + 1 {
                         if let Some(expr) = single_expression(value) {
                             defs[def_start].value = rhs_value(expr, self.source);
+                            defs[def_start].rhs_is_call = is_bare_call(expr);
                         }
                     }
                 }
@@ -1482,6 +1486,22 @@ fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_calls(child, source, out);
+    }
+}
+
+/// `true` when `node` is exactly one call expression — the `x = f()`
+/// shape. Parentheses unwrap; conversions share `call_expression`
+/// but resolve to no summary, and `go`/`defer`/`<-ch`/index
+/// expressions stay `false`. Feeds [`Definition::rhs_is_call`] for
+/// the interprocedural constant-propagation consumer (AUDIT-DF-006).
+fn is_bare_call(node: Node) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .is_some_and(is_bare_call),
+        "call_expression" => true,
+        _ => false,
     }
 }
 

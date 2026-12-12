@@ -24,6 +24,27 @@
 //! share a name in different scopes are conflated. Field accesses,
 //! type names, and other non-local bindings are the frontend's
 //! responsibility to exclude when emitting uses.
+//!
+//! ## Identity and positions (roadmap 2D/D2)
+//!
+//! - Function identity: [`FunctionGraph::function_id`] carries the
+//!   canonical `function:{file}::{entity}` id for real callables;
+//!   [`FunctionGraph::deferred`] marks entity-less contexts (closures,
+//!   lambdas, async blocks, function literals) structurally.
+//! - Statement identity is positional and stable within one lowering:
+//!   `(block index, statement index)` locates a statement, and each
+//!   statement's `uses`/`expr_uses`/`defs`/`calls`/`returns` vectors
+//!   are source-ordered. Consumers needing finer keys — e.g. the
+//!   interprocedural constant-propagation seeds — use
+//!   `(block, statement, def)` positions because lowerings clone
+//!   `Definition`s into branch leaves.
+//! - [`DefId`] identifies a definition *site* within a function —
+//!   unique per graph, assigned by the frontend, and shared by cloned
+//!   copies of the same site. It is not a cross-run stable key;
+//!   [`SourcePos`] is the portable position key (call-graph edges
+//!   match [`CallRecord`]s by position).
+//! - Variable identity remains name-based (see above); scoped variable
+//!   identity is open roadmap work.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -294,6 +315,15 @@ pub struct Definition {
     /// destructuring bindings, call results, and arithmetic all land
     /// here.
     pub value: Option<DefValue>,
+    /// `true` when this definition's right-hand side is exactly one
+    /// call expression (parentheses unwrapped) — the `x = f()` shape.
+    /// Set structurally by each lowering at the assignment site
+    /// (AUDIT-DF-006); the interprocedural constant-propagation
+    /// consumer seeds call results only for flagged defs, so wrapped
+    /// calls (`-f()`, `f() as T`, `f()?`) never inherit the callee's
+    /// raw return constant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rhs_is_call: bool,
 }
 
 /// A variable use at a program point.
@@ -457,6 +487,13 @@ pub struct FunctionGraph {
     /// [`FunctionGraph::assign_function_id`] at lowering time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_id: Option<String>,
+    /// `true` for deferred contexts — closures, lambdas, async
+    /// blocks, function literals — which have no call-graph entity.
+    /// Set structurally by each lowering at graph construction
+    /// (AUDIT-DF-005); [`FunctionGraph::assign_function_id`] leaves
+    /// `function_id` unset for these graphs regardless of `name`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deferred: bool,
     /// Conditional edges with their guard expressions. Empty for
     /// graphs whose frontend does not annotate branches yet;
     /// `#[serde(default)]` keeps pre-guard payloads deserializable.
@@ -467,12 +504,13 @@ pub struct FunctionGraph {
 impl FunctionGraph {
     /// Stamp the canonical entity id (`function:{file}::{entity}`)
     /// onto this graph — the D2 stable-identity slice. Deferred
-    /// contexts (`<closure@…>`/`<lambda@…>`/`<func_literal@…>` names)
-    /// and empty names keep `None`: they have no call-graph entity.
-    /// The entity qualifier is the recorded `qualifier`
-    /// (`Type::method`) when present, else the bare `name`.
+    /// contexts ([`FunctionGraph::deferred`]: closures, lambdas,
+    /// async blocks, function literals) and empty names keep `None`:
+    /// they have no call-graph entity. The entity qualifier is the
+    /// recorded `qualifier` (`Type::method`) when present, else the
+    /// bare `name`.
     pub fn assign_function_id(&mut self, file: &Path) {
-        if self.name.is_empty() || self.name.starts_with('<') {
+        if self.deferred || self.name.is_empty() {
             return;
         }
         let entity = self.qualifier.clone().unwrap_or_else(|| self.name.clone());
@@ -3141,7 +3179,7 @@ where
         .enumerate()
         .filter(|(_, g)| {
             let g = g.borrow();
-            has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<')
+            has_summary_evidence(g) && !g.name.is_empty() && !g.deferred
         })
         .map(|(i, _)| i)
         .collect();
@@ -3312,20 +3350,21 @@ where
 /// `deep`/`corpus` analysis profiles.
 ///
 /// Computes [`interprocedural_summaries`] over `graphs`, then seeds
-/// each function's constant environment at definitions the frontend
-/// left unsummarized ([`Definition::value`] `None`) when the
-/// statement pairs *exactly one* recorded call with *exactly one*
-/// such definition whose variable the statement does not read — the
-/// `x = f()` shape. The seed is the resolved callee summary's
-/// `returns` cell, and only `SummaryCell::Const` seeds: unknown,
-/// overdefined, and unit returns leave the definition `Overdefined`,
-/// matching unresolved-call semantics.
+/// each function's constant environment at definitions flagged
+/// [`Definition::rhs_is_call`] — the frontend-attested `x = f()`
+/// shape — when the statement pairs *exactly one* recorded call with
+/// *exactly one* such definition whose variable the statement does
+/// not read. The seed is the resolved callee summary's `returns`
+/// cell, and only `SummaryCell::Const` seeds: unknown, overdefined,
+/// and unit returns leave the definition `Overdefined`, matching
+/// unresolved-call semantics.
 ///
 /// Calls inside larger expressions are deliberately not attributed:
-/// the def→call link is positional, not syntactic, so only the
-/// unambiguous single-call/single-def shape is used. `x = x + f()`,
-/// multi-call statements, destructuring, and defs whose variable is
-/// read by the statement all stay `Overdefined`.
+/// `rhs_is_call` is set only when the right-hand side is exactly one
+/// call (parentheses unwrapped), so `x = x + f()`, `x = -f()`,
+/// `x = f() as T`, `x = f()?`, multi-call statements,
+/// destructuring, and defs whose variable is read by the statement
+/// all stay `Overdefined`.
 ///
 /// Seeds key on `(block, statement, def)` position rather than
 /// [`DefId`] because lowerings clone `Definition`s into multiple
@@ -3367,6 +3406,7 @@ where
                         }
                         let def = &stmt.defs[0];
                         if def.value.is_some()
+                            || !def.rhs_is_call
                             || stmt.uses.iter().any(|u| u.variable == def.variable)
                         {
                             continue;
@@ -3405,6 +3445,7 @@ mod tests {
             variable: var.to_string(),
             pos: pos(row),
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -4375,6 +4416,16 @@ mod tests {
             variable: var.to_string(),
             pos: pos(row),
             value,
+            rhs_is_call: false,
+        }
+    }
+
+    /// A `value: None` definition the frontend flagged as a bare-call
+    /// RHS (`x = f()`) — the shape the interprocedural consumer seeds.
+    fn call_rhs_def(id: usize, var: &str, row: usize) -> Definition {
+        Definition {
+            rhs_is_call: true,
+            ..def_val(id, var, row, None)
         }
     }
 
@@ -6366,10 +6417,22 @@ mod tests {
         );
         let mut l = FunctionGraph {
             name: "<lambda@1:1>".to_string(),
+            deferred: true,
             ..Default::default()
         };
         l.assign_function_id(Path::new("src/lib.rs"));
         assert!(l.function_id.is_none());
+        // The `deferred` flag — not the display name — decides:
+        // a non-deferred graph keeps its id even with a `<…>` name.
+        let mut odd = FunctionGraph {
+            name: "<custom>".to_string(),
+            ..Default::default()
+        };
+        odd.assign_function_id(Path::new("src/lib.rs"));
+        assert_eq!(
+            odd.function_id.as_deref(),
+            Some("function:src/lib.rs::<custom>")
+        );
     }
 
     #[test]
@@ -6426,7 +6489,7 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 statements: vec![
-                    call_def_stmt("two", vec![], vec![def_val(1, "x", 0, None)]),
+                    call_def_stmt("two", vec![], vec![call_rhs_def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
                 ],
                 successors: vec![],
@@ -6454,8 +6517,32 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 statements: vec![
-                    call_def_stmt("two", vec![use_("x", 0)], vec![def_val(1, "x", 0, None)]),
+                    call_def_stmt("two", vec![use_("x", 0)], vec![call_rhs_def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let per_graph = constant_propagation_interprocedural(&[callee, caller]);
+        assert!(per_graph[1].is_empty());
+    }
+
+    #[test]
+    fn iprop_skips_unflagged_wrapped_call() {
+        // AUDIT-DF-006: `y = -f()` lowers to one call record and one
+        // `value: None` def, but the RHS is not a bare call — the
+        // frontend leaves `rhs_is_call` unset and the consumer must
+        // not inherit the callee's raw return constant.
+        let callee = const_callee("five", 5);
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    call_def_stmt("five", vec![], vec![def_val(1, "y", 0, None)]),
+                    stmt(vec![use_("y", 1)], vec![]),
                 ],
                 successors: vec![],
             }],
@@ -6478,7 +6565,7 @@ mod tests {
                     call_def_stmt(
                         "two",
                         vec![],
-                        vec![def_val(1, "a", 0, None), def_val(2, "b", 0, None)],
+                        vec![call_rhs_def(1, "a", 0), call_rhs_def(2, "b", 0)],
                     ),
                     stmt(vec![use_("a", 1), use_("b", 1)], vec![]),
                 ],
@@ -6493,7 +6580,7 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 statements: vec![
-                    call_def_stmt("missing", vec![], vec![def_val(1, "x", 0, None)]),
+                    call_def_stmt("missing", vec![], vec![call_rhs_def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
                 ],
                 successors: vec![],
@@ -6515,7 +6602,7 @@ mod tests {
         // meets them to Overdefined rather than picking one.
         let f = const_callee("f", 2);
         let h = const_callee("h", 5);
-        let x_def = || def_val(1, "x", 0, None);
+        let x_def = || call_rhs_def(1, "x", 0);
         let caller = FunctionGraph {
             name: "caller".to_string(),
             entry: 0,

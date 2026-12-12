@@ -284,6 +284,7 @@ mod tests {
                         variable: "x".to_string(),
                         pos: SourcePos { row: 0, col: 0 },
                         value: None,
+                        rhs_is_call: false,
                     }],
 
                     expr_uses: Vec::new(),

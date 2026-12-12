@@ -174,7 +174,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     let name = name_node
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_else(|| "<anonymous>".to_string());
-    build_function_inner(
+    let mut graph = build_function_inner(
         source,
         func,
         name,
@@ -183,7 +183,10 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         // C has no qualified entity names; the graph label is the
         // bare declared name.
         None,
-    )
+    );
+    // A nameless declarator has no call-graph entity.
+    graph.deferred = name_node.is_none();
+    graph
 }
 
 /// Build a [`FunctionGraph`] for a C++ `lambda_expression`: parameters
@@ -244,6 +247,7 @@ pub(crate) fn build_lambda_graph(source: &str, lambda: Node) -> FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        deferred: true,
         branches: b.branches,
         ..Default::default()
     }
@@ -458,6 +462,7 @@ impl<'a> CfgBuilder<'a> {
             variable: variable.to_string(),
             pos,
             value: None,
+            rhs_is_call: false,
         }
     }
 
@@ -846,6 +851,7 @@ impl<'a> CfgBuilder<'a> {
             ) {
                 if l.kind() == "identifier" {
                     defs[0].value = rhs_value(r, self.source);
+                    defs[0].rhs_is_call = is_bare_call(r);
                 }
             }
         }
@@ -941,6 +947,7 @@ impl<'a> CfgBuilder<'a> {
         };
         let mut d = def;
         d.value = rhs_value(node, self.source);
+        d.rhs_is_call = is_bare_call(node);
         emitted.set(emitted.get() + 1);
         vec![d]
     }
@@ -959,6 +966,7 @@ impl<'a> CfgBuilder<'a> {
         if emitted.get() == before && self.current.is_some() {
             let mut d = def;
             d.value = rhs_value(node, self.source);
+            d.rhs_is_call = is_bare_call(node);
             emitted.set(emitted.get() + 1);
             self.emit(Statement {
                 uses: vec![],
@@ -1737,6 +1745,7 @@ impl<'a> CfgBuilder<'a> {
             if let Some(value) = declarator.child_by_field_name("value") {
                 if !structured_value(value) {
                     def.value = rhs_value(value, self.source);
+                    def.rhs_is_call = is_bare_call(value);
                 }
             }
         }
@@ -2259,6 +2268,22 @@ fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
 /// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
 /// unary `-`/`+` on integer literals negates; everything else (calls,
 /// floats, `sizeof`, casts) is `None`.
+/// `true` when `node` is exactly one call expression — the `x = f()`
+/// shape, shared by C and C++ (which reuse this lowering). Casts
+/// (`(T) f()`), `-f()`, `f() + 1`, and every other wrapper stay
+/// `false`. Feeds [`Definition::rhs_is_call`] for the
+/// interprocedural constant-propagation consumer (AUDIT-DF-006).
+fn is_bare_call(node: Node) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => node
+            .named_children(&mut node.walk())
+            .next()
+            .is_some_and(is_bare_call),
+        "call_expression" => true,
+        _ => false,
+    }
+}
+
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
     match node.kind() {
         "parenthesized_expression" => node
