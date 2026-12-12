@@ -61,15 +61,15 @@ L–XL complexity; each unlocks a cluster of dependent ideas:
 
 | ID | Direction | Status | Cheapest probe | Dependency |
 |---|---|---|---|---|
-| X27 | `strata explain <finding>` derivation-tree endpoint | Proposed | Render `derived_from` chain for one `null_use` fact | Provenance envelope (landed) |
+| X27 | `strata explain <finding>` derivation-tree endpoint | Implemented (first slice, 2026-12-12 — [`../decisions/finding-explanation-surfaces.md`](../decisions/finding-explanation-surfaces.md)) | `strata explain <db> [--type/--function/--subject]` renders each matching finding's provenance envelope (variant/producer/source/certainty/assumptions/`derived_from`) via `Fact::provenance()` + `query_by_type_with_variants` | `derived_from` resolution deferred — no producer populates links yet |
 | X28 | Suppression mechanism (`strata.toml` rule/entity suppressions + expiry) | Proposed | Config schema + filter in `strata dataflow` | Diagnostics v2 `rule_id` |
-| X29 | Finding clustering by root cause | Speculative | Group `tainted_use` by source `DefId` | Taint source identity (landed) |
+| X29 | Finding clustering by root cause | Implemented (first slice, 2026-12-12 — [`../decisions/finding-explanation-surfaces.md`](../decisions/finding-explanation-surfaces.md)) | `core::findings::taint_source_clusters` + `strata clusters <db>` group `tainted_use` sinks by `(function, def_id)` source identity | Multi-family clustering; union-find across shared sources deferred |
 | X30 | Coverage maps as facts (`CoverageGap` per scope) | Proposed | Emit coverage diagnostics on one frontend | diagnostics-model decision acceptance |
 | X31 | Finding calibration labels → per-analysis precision | Research needed | Label 50 corpus findings by hand | Corpus baselines (landed) |
 | X32 | Counterfactual impact query (signature change → affected set) | Proposed | Compose call graph + reach + variants on fixture | ≈ P2 breakage surface; B16 test mapping |
 | X33 | Watch/incremental daemon mode | Speculative | File-watcher → `delete_for_source` re-run loop | Scheduler; invalidation granularity |
 | X34 | PR/CI integration (`diff --base`, findings-delta comments) | Proposed | Findings diff over two fact stores | X3 baselines |
-| X35 | Finding "explanation debt" metric | Proposed | Count provenance fields per fact family | Provenance envelope (landed) |
+| X35 | Finding "explanation debt" metric | Implemented (first slice, 2026-12-12 — [`../decisions/finding-explanation-surfaces.md`](../decisions/finding-explanation-surfaces.md)) | `core::explain::provenance_debt` + `strata explain-debt <db>` count populated provenance fields per fact family via `export_facts` | Field-presence only; correctness of links unmeasured |
 
 ## Evaluation harnesses
 

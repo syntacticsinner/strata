@@ -19,6 +19,7 @@ pub mod diagnostics;
 pub mod diff;
 pub mod entity;
 pub mod error;
+pub mod explain;
 pub mod fact_store;
 pub mod findings;
 pub mod graph;

@@ -206,6 +206,75 @@ pub struct VariantDiff {
     pub conditional: Vec<ConditionalFinding>,
 }
 
+/// One root-cause cluster: `tainted_use` findings that share a source
+/// definition (capability X29 first slice).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RootCauseCluster {
+    /// Function containing the source definition.
+    pub function: String,
+    /// CFG-local source definition id — unique per function only, so
+    /// `function` + `def_id` is the cluster identity.
+    pub def_id: usize,
+    /// Variable the source definition binds.
+    pub variable: String,
+    /// Source definition position (0-based row/col).
+    pub row: usize,
+    pub col: usize,
+    /// Member finding keys — the sinks this source may taint.
+    pub members: Vec<FindingKey>,
+}
+
+/// Cluster `tainted_use` facts by shared source definition (X29 first
+/// slice). `facts` pairs each fact with its stored type discriminator;
+/// non-`tainted_use` and non-finding facts are ignored. A finding with
+/// several sources appears in each corresponding cluster. Clusters are
+/// sorted by `(function, def_id)`; members are sorted deduplicated
+/// keys.
+pub fn taint_source_clusters<'a>(
+    facts: impl Iterator<Item = (&'a Fact, &'a str)>,
+) -> Vec<RootCauseCluster> {
+    // (function, def_id) -> cluster under construction
+    let mut clusters: BTreeMap<(String, usize), RootCauseCluster> = BTreeMap::new();
+    let mut members: BTreeMap<(String, usize), BTreeSet<FindingKey>> = BTreeMap::new();
+    for (fact, fact_type) in facts {
+        let Fact::TaintedUse {
+            function, sources, ..
+        } = fact
+        else {
+            continue;
+        };
+        let Some(key) = finding_key(fact, fact_type) else {
+            continue;
+        };
+        for source in sources {
+            let id = (function.clone(), source.def_id);
+            clusters
+                .entry(id.clone())
+                .or_insert_with(|| RootCauseCluster {
+                    function: function.clone(),
+                    def_id: source.def_id,
+                    variable: source.variable.clone(),
+                    row: source.pos.row,
+                    col: source.pos.col,
+                    members: Vec::new(),
+                });
+            members.entry(id).or_default().insert(key.clone());
+        }
+    }
+    let mut out: Vec<RootCauseCluster> = clusters
+        .into_iter()
+        .map(|(id, mut c)| {
+            c.members = members
+                .remove(&id)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+            c
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.function, a.def_id).cmp(&(&b.function, b.def_id)));
+    out
+}
+
 /// Compute the variant differential over `(finding key, canonical
 /// variant)` pairs — one pair per finding fact instance; duplicates
 /// collapse (presence, not count, drives the differential).
