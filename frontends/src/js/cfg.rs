@@ -66,13 +66,13 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition,
-    Expr, ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
+    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
 
-use super::{function_name, is_function_like, node_text, JsFile};
+use super::{declared_name, function_name, is_function_like, node_text, JsFile};
 
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
@@ -139,12 +139,24 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
     b.current = Some(entry);
 
     // Parameters are entry definitions; default values are uses.
-    if let Some(params) = func.child_by_field_name("parameters") {
-        b.param_bindings(params);
+    // Names (with `<paramN>` placeholders for destructured patterns)
+    // are recorded on the graph for interprocedural summaries
+    // (2D/D4) — one entry per formal parameter so call arguments
+    // stay positionally aligned.
+    let mut params = Vec::new();
+    if let Some(plist) = func.child_by_field_name("parameters") {
+        params = b.param_bindings(plist);
     }
     // Arrow shorthand `x => ...`: a bare `parameter` field.
     if let Some(param) = func.child_by_field_name("parameter") {
-        let (uses, defs) = b.pattern_parts(param);
+        params
+            .push(param_name(param, source).unwrap_or_else(|| format!("<param{}>", params.len())));
+        let (uses, mut defs) = b.pattern_parts(param);
+        // `x = x` keeps the incoming environment value so
+        // interprocedural summary seeds reach return expressions.
+        for def in &mut defs {
+            def.value = Some(DefValue::Var(def.variable.clone()));
+        }
         if !uses.is_empty() || !defs.is_empty() {
             b.emit(Statement {
                 uses,
@@ -158,15 +170,28 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         if body.kind() == "statement_block" {
             b.gen_node(body);
         } else {
-            // Expression-bodied arrow: `x => x + 1`.
+            // Expression-bodied arrow: `x => x + 1` — the body is an
+            // implicit return value for interprocedural summaries.
             b.gen_effect_expr(body);
+            let rv = ReturnValue {
+                expr: expr_summary(body, source),
+                unit: false,
+                pos: pos_of(&body),
+            };
+            b.emit(Statement {
+                returns: vec![rv],
+                ..Default::default()
+            });
         }
     }
 
+    let qualifier = scope_qualifier(func, source).map(|c| format!("{c}::{name}"));
     FunctionGraph {
         name,
         entry,
         blocks: b.blocks,
+        params,
+        qualifier,
         branches: b.branches,
         ..Default::default()
     }
@@ -212,6 +237,9 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// Call records gathered while computing a statement's uses,
+    /// drained into [`Statement::calls`] by [`Self::emit`].
+    pending_calls: Vec<CallRecord>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -226,6 +254,7 @@ impl<'a> CfgBuilder<'a> {
             label_targets: HashMap::new(),
             pending_label: None,
             branches: Vec::new(),
+            pending_calls: Vec::new(),
         }
     }
 
@@ -251,7 +280,10 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Append a statement to the current block, if the path is live.
-    fn emit(&mut self, stmt: Statement) {
+    /// Call records gathered while computing the statement's uses
+    /// attach here; on a dead path they are discarded with it.
+    fn emit(&mut self, mut stmt: Statement) {
+        stmt.calls = std::mem::take(&mut self.pending_calls);
         if let Some(c) = self.current {
             self.blocks[c].statements.push(stmt);
         }
@@ -327,7 +359,8 @@ impl<'a> CfgBuilder<'a> {
             "do_statement" => self.gen_do(node),
             "switch_statement" => self.gen_switch(node),
             "try_statement" => self.gen_try(node),
-            "return_statement" | "throw_statement" => {
+            "return_statement" => self.gen_return(node),
+            "throw_statement" => {
                 self.emit_expr_stmt(node);
                 self.current = None;
             }
@@ -397,7 +430,7 @@ impl<'a> CfgBuilder<'a> {
     fn emit_reads(&mut self, node: Node) {
         let uses = self.node_uses(node);
         let expr_uses = self.expr_uses_in(node);
-        if uses.is_empty() && expr_uses.is_empty() {
+        if uses.is_empty() && expr_uses.is_empty() && self.pending_calls.is_empty() {
             return;
         }
         self.emit(Statement {
@@ -407,6 +440,31 @@ impl<'a> CfgBuilder<'a> {
 
             ..Default::default()
         });
+    }
+
+    /// `return [expr]`: emits the operand's uses plus a
+    /// [`ReturnValue`] marker for interprocedural summaries — a bare
+    /// `return` is a unit exit, an unsummarizable operand a value
+    /// exit. The path dies after.
+    fn gen_return(&mut self, node: Node) {
+        let operand = node
+            .named_children(&mut node.walk())
+            .find(|c| c.kind() != "comment");
+        let rv = ReturnValue {
+            expr: operand.and_then(|e| expr_summary(e, self.source)),
+            unit: operand.is_none(),
+            pos: pos_of(&node),
+        };
+        let uses = self.node_uses(node);
+        let expr_uses = self.expr_uses_in(node);
+        self.emit(Statement {
+            uses,
+            expr_uses,
+            returns: vec![rv],
+
+            ..Default::default()
+        });
+        self.current = None;
     }
 
     /// Compound expressions read inside an expression subtree —
@@ -456,7 +514,11 @@ impl<'a> CfgBuilder<'a> {
                     defs[0].value = rhs_value(value, self.source);
                 }
             }
-            if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+            if !uses.is_empty()
+                || !defs.is_empty()
+                || !expr_uses.is_empty()
+                || !self.pending_calls.is_empty()
+            {
                 self.emit(Statement {
                     uses,
                     expr_uses,
@@ -562,9 +624,11 @@ impl<'a> CfgBuilder<'a> {
             self.current = Some(arm_b);
             let mut d = self.def(node_text(&target, self.source), pos_of(&target));
             d.value = rhs_value(arm, self.source);
+            let uses = self.node_uses(arm);
+            let expr_uses = self.expr_uses_in(arm);
             self.emit(Statement {
-                uses: self.node_uses(arm),
-                expr_uses: self.expr_uses_in(arm),
+                uses,
+                expr_uses,
                 defs: vec![d],
 
                 ..Default::default()
@@ -743,12 +807,27 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Definitions for one `formal_parameters` node: every bound name
-    /// is a definition; default values contribute uses.
-    fn param_bindings(&mut self, params: Node) {
+    /// is a definition; default values contribute uses. Returns the
+    /// parameter names in order for [`FunctionGraph::params`] —
+    /// `<paramN>` placeholders keep positional alignment for
+    /// destructured patterns (`function f({a, b}, c)`). Bound names
+    /// also get `x = x` self-summaries so interprocedural summary
+    /// seeds reach return expressions.
+    fn param_bindings(&mut self, params: Node) -> Vec<String> {
+        let mut names = Vec::new();
         let mut cursor = params.walk();
         for param in params.named_children(&mut cursor) {
-            let (uses, defs) = self.pattern_parts(param);
-            if !uses.is_empty() || !defs.is_empty() {
+            if param.kind() == "comment" {
+                continue;
+            }
+            names.push(
+                param_name(param, self.source).unwrap_or_else(|| format!("<param{}>", names.len())),
+            );
+            let (uses, mut defs) = self.pattern_parts(param);
+            for def in &mut defs {
+                def.value = Some(DefValue::Var(def.variable.clone()));
+            }
+            if !uses.is_empty() || !defs.is_empty() || !self.pending_calls.is_empty() {
                 self.emit(Statement {
                     uses,
                     defs,
@@ -756,6 +835,7 @@ impl<'a> CfgBuilder<'a> {
                 });
             }
         }
+        names
     }
 
     /// `if (cond) cons [else alt]`.
@@ -916,7 +996,7 @@ impl<'a> CfgBuilder<'a> {
             // `for (const k of xs)` / `for (k of xs)` / destructuring:
             // the left side binds each iteration.
             let (uses, defs) = self.for_left_parts(left);
-            if !uses.is_empty() || !defs.is_empty() {
+            if !uses.is_empty() || !defs.is_empty() || !self.pending_calls.is_empty() {
                 self.emit(Statement {
                     uses,
                     defs,
@@ -1148,7 +1228,7 @@ impl<'a> CfgBuilder<'a> {
             // `catch (e)` binds the parameter in the handler scope.
             if let Some(param) = h.child_by_field_name("parameter") {
                 let (uses, defs) = self.pattern_parts(param);
-                if !uses.is_empty() || !defs.is_empty() {
+                if !uses.is_empty() || !defs.is_empty() || !self.pending_calls.is_empty() {
                     self.emit(Statement {
                         uses,
                         defs,
@@ -1293,7 +1373,11 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
-        if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+        if !uses.is_empty()
+            || !defs.is_empty()
+            || !expr_uses.is_empty()
+            || !self.pending_calls.is_empty()
+        {
             self.emit(Statement {
                 uses,
                 expr_uses,
@@ -1338,9 +1422,11 @@ impl<'a> CfgBuilder<'a> {
     /// `shorthand_property_identifier` nodes count: property names,
     /// `this`/`super`, labels, private fields, and nested function
     /// interiors use distinct node kinds/scopes and are skipped.
-    fn node_uses(&self, node: Node) -> Vec<VariableUse> {
+    /// Call records are gathered alongside for [`Statement::calls`].
+    fn node_uses(&mut self, node: Node) -> Vec<VariableUse> {
         let mut out = Vec::new();
         collect_uses(node, self.source, &mut out);
+        collect_calls(node, self.source, &mut self.pending_calls);
         out
     }
 }
@@ -1600,6 +1686,143 @@ fn def_to_expr(d: DefValue) -> Expr {
         DefValue::Const(c) => Expr::Const(c),
         DefValue::Var(v) => Expr::Var(v),
         DefValue::Expr(e) => e,
+    }
+}
+
+/// Summarize an expression for call arguments, receivers, and return
+/// operands: the [`rhs_value`] leaf summary converted to an [`Expr`]
+/// tree; `None` for unsummarizable expressions.
+fn expr_summary(node: Node, source: &str) -> Option<Expr> {
+    rhs_value(node, source).map(def_to_expr)
+}
+
+/// The bound name of one `formal_parameters` child for
+/// [`FunctionGraph::params`]: plain identifiers, `name = default`
+/// bindings, `...rest`, and TypeScript `x: T`/`x?: T` wrappers;
+/// `None` for destructured patterns and anything unrecognized (the
+/// caller records a `<paramN>` placeholder so positional alignment is
+/// preserved).
+fn param_name(param: Node, source: &str) -> Option<String> {
+    match param.kind() {
+        "identifier" => Some(node_text(&param, source).to_string()),
+        "assignment_pattern" => param
+            .child_by_field_name("left")
+            .and_then(|l| param_name(l, source)),
+        "rest_pattern" => param
+            .named_children(&mut param.walk())
+            .find(|c| c.kind() == "identifier")
+            .map(|c| node_text(&c, source).to_string()),
+        "required_parameter" | "optional_parameter" => param
+            .child_by_field_name("pattern")
+            .or_else(|| param.child_by_field_name("name"))
+            .and_then(|p| param_name(p, source)),
+        _ => None,
+    }
+}
+
+/// The `::`-joined names of enclosing function-like and class/module
+/// scopes for a function-like node — the `container` half of the
+/// entity suffix used by `FunctionCalls`/`Symbol::container` (e.g.
+/// `K::method`, `K::method::inner`). Mirrors the scope stack
+/// [`crate::js::collect_functions`] builds for call sites.
+fn scope_qualifier(func: Node, source: &str) -> Option<String> {
+    let mut scopes = Vec::new();
+    let mut cur = func.parent();
+    while let Some(n) = cur {
+        if is_function_like(n.kind()) {
+            scopes.push(function_name(&n, source));
+        } else {
+            let scope = match n.kind() {
+                "class_declaration"
+                | "class"
+                | "abstract_class_declaration"
+                | "interface_declaration" => declared_name(&n, source).map(str::to_string),
+                "internal_module" | "module" => n.child_by_field_name("name").map(|nm| {
+                    node_text(&nm, source)
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_string()
+                }),
+                _ => None,
+            };
+            if let Some(s) = scope.filter(|s| !s.is_empty()) {
+                scopes.push(s);
+            }
+        }
+        cur = n.parent();
+    }
+    scopes.reverse();
+    if scopes.is_empty() {
+        None
+    } else {
+        Some(scopes.join("::"))
+    }
+}
+
+/// Build a [`CallRecord`] for a `call_expression` node. A
+/// `member_expression` callee (`a.f(...)`, `this.m(...)`) is a method
+/// call whose receiver is summarized separately; every other callee
+/// form is a path call. Parentheses and TypeScript wrappers unwrap
+/// first. Arguments keep positional alignment: unsummarizable
+/// arguments record `None`.
+fn call_record(node: Node, source: &str) -> Option<CallRecord> {
+    let func = unwrap_value(node.child_by_field_name("function")?);
+    let method = func.kind() == "member_expression";
+    let receiver = if method {
+        func.child_by_field_name("object")
+            .and_then(|o| expr_summary(o, source))
+    } else {
+        None
+    };
+    let mut args = Vec::new();
+    if let Some(arglist) = node.child_by_field_name("arguments") {
+        for arg in arglist.named_children(&mut arglist.walk()) {
+            args.push(expr_summary(arg, source));
+        }
+    }
+    Some(CallRecord {
+        callee: node_text(&func, source).to_string(),
+        method,
+        receiver,
+        args,
+        pos: pos_of(&node),
+    })
+}
+
+/// Collect [`CallRecord`]s from an expression subtree: every
+/// `call_expression` node contributes one record, and the walk
+/// descends into it so nested calls (arguments, receivers) are
+/// recorded separately. Traversal scope rules mirror
+/// [`collect_uses`]: nested function-likes lower to their own graphs,
+/// class bodies and type positions are skipped.
+fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
+    match node.kind() {
+        "call_expression" => {
+            if let Some(rec) = call_record(node, source) {
+                out.push(rec);
+            }
+        }
+        k if is_function_like(k) => return,
+        "class_body"
+        | "class_static_block"
+        | "method_definition"
+        | "field_definition"
+        | "public_field_definition"
+        | "type_annotation"
+        | "type_arguments"
+        | "type_parameters"
+        | "implements_clause"
+        | "extends_type_clause"
+        | "type_predicate_annotation"
+        | "asserts_annotation"
+        | "interface_body"
+        | "enum_body"
+        | "comment" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_calls(child, source, out);
     }
 }
 
@@ -2244,5 +2467,114 @@ mod tests {
                 .count(),
             2
         );
+    }
+    fn all_returns(g: &FunctionGraph) -> Vec<&ReturnValue> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.returns.iter())
+            .collect()
+    }
+
+    fn all_calls(g: &FunctionGraph) -> Vec<&CallRecord> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.calls.iter())
+            .collect()
+    }
+
+    #[test]
+    fn params_qualifier_and_calls_recorded() {
+        let f = parse_str(
+            "function add(a, b = 2, ...rest) { return a + b; }\n\
+             class K {\n\tstatic make() { return new K(); }\n\tm(x) { return this.n + x; }\n}\n\
+             function outer() { const h = () => add(1, 2); return h(); }\n",
+        );
+        let graphs = function_graphs(&f);
+
+        let add = graph_for(&graphs, "add");
+        assert_eq!(add.params, vec!["a", "b", "rest"]);
+        assert_eq!(add.qualifier, None);
+
+        let make = graph_for(&graphs, "make");
+        assert_eq!(make.qualifier.as_deref(), Some("K::make"));
+
+        let m = graph_for(&graphs, "m");
+        assert_eq!(m.qualifier.as_deref(), Some("K::m"));
+        assert_eq!(m.params, vec!["x"]);
+
+        // The arrow inherits the enclosing function's container.
+        let h = graphs.iter().find(|g| g.name == "h").expect("arrow graph");
+        assert_eq!(h.qualifier.as_deref(), Some("outer::h"));
+        assert_eq!(h.params, Vec::<String>::new());
+
+        let outer = graph_for(&graphs, "outer");
+        let calls = all_calls(outer);
+        // `add(1, 2)` inside the arrow stays in the arrow's graph;
+        // `h()` is outer's only call.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].callee, "h");
+        let h_calls = all_calls(h);
+        assert_eq!(h_calls.len(), 1);
+        assert_eq!(h_calls[0].callee, "add");
+        assert_eq!(h_calls[0].args.len(), 2);
+    }
+
+    #[test]
+    fn member_call_records_receiver_and_returns() {
+        let f = parse_str(
+            "class K {\n\tm(a) { return a + 1; }\n}\n\
+             function f(k, x) { return k.m(x); }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let calls = all_calls(g);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].method);
+        assert_eq!(calls[0].callee, "k.m");
+        assert!(matches!(
+            calls[0].receiver,
+            Some(Expr::Var(ref v)) if v == "k"
+        ));
+        assert!(matches!(
+            calls[0].args[0],
+            Some(Expr::Var(ref v)) if v == "x"
+        ));
+
+        let rets = all_returns(g);
+        assert_eq!(rets.len(), 1);
+        assert!(!rets[0].unit);
+        // `k.m(x)` is unsummarizable as a value.
+        assert!(rets[0].expr.is_none());
+
+        let m_rets = all_returns(graph_for(&graphs, "m"));
+        assert_eq!(m_rets.len(), 1);
+        assert!(matches!(m_rets[0].expr, Some(Expr::Binary { .. })));
+    }
+
+    #[test]
+    fn arrow_expression_body_is_a_return() {
+        let f = parse_str("const inc = (x) => x + 1;\nconst bare = () => {};\n");
+        let graphs = function_graphs(&f);
+
+        let inc = graph_for(&graphs, "inc");
+        let rets = all_returns(inc);
+        assert_eq!(rets.len(), 1);
+        assert!(!rets[0].unit);
+        assert!(matches!(rets[0].expr, Some(Expr::Binary { .. })));
+
+        let bare = graph_for(&graphs, "bare");
+        // `() => {}` has a statement_block body with no returns.
+        assert!(all_returns(bare).is_empty());
+    }
+
+    #[test]
+    fn destructured_params_get_placeholders() {
+        let f = parse_str("function f({a, b}, [x], c = 1) { return c; }\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.params, vec!["<param0>", "<param1>", "c"]);
     }
 }
