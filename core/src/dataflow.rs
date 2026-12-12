@@ -1460,6 +1460,24 @@ pub(crate) fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) 
     }
 }
 
+/// [`const_transfer`] plus an optional per-definition constant seed
+/// resolved by `(block, statement, def)` position — the
+/// interprocedural constant-propagation consumer seeds call results
+/// this way (2D/D4 consumer slice). Seeds only exist for definitions
+/// the frontend left unsummarized ([`Definition::value`] `None`), so
+/// consulting the seed first cannot override a syntactically known
+/// RHS.
+fn const_transfer_seeded(
+    def: &Definition,
+    env: &HashMap<String, ConstLat>,
+    seed: Option<&ConstLat>,
+) -> ConstLat {
+    if let Some(v) = seed {
+        return v.clone();
+    }
+    const_transfer(def, env)
+}
+
 /// Run constant propagation over a function CFG.
 ///
 /// Forward must-analysis over the per-variable lattice
@@ -1517,15 +1535,22 @@ fn predecessors(func: &FunctionGraph) -> Vec<Vec<usize>> {
 /// Compute per-block constant-propagation environments (the fixpoint
 /// half of [`constant_propagation`]).
 fn const_envs(func: &FunctionGraph) -> ConstEnvs {
-    const_envs_seeded(func, None)
+    const_envs_seeded(func, None, None)
 }
 
 /// [`const_envs`] with an optional seed environment for the entry
 /// block — interprocedural summaries seed parameter constants so
 /// return expressions evaluate under known argument values (2D/D4).
 /// The seed participates in the entry block's `in` environment like
-/// any other predecessor contribution.
-fn const_envs_seeded(func: &FunctionGraph, seed: Option<&HashMap<String, ConstLat>>) -> ConstEnvs {
+/// any other predecessor contribution. `def_seeds` optionally
+/// overrides individual definitions by `(block, statement, def)`
+/// position — the interprocedural constant-propagation consumer uses
+/// it to seed call results (2D/D4 consumer slice).
+fn const_envs_seeded(
+    func: &FunctionGraph,
+    seed: Option<&HashMap<String, ConstLat>>,
+    def_seeds: Option<&HashMap<(usize, usize, usize), ConstLat>>,
+) -> ConstEnvs {
     let preds = predecessors(func);
 
     // Blocks unreachable from the entry never execute: exclude them
@@ -1558,9 +1583,13 @@ fn const_envs_seeded(func: &FunctionGraph, seed: Option<&HashMap<String, ConstLa
                 }
             }
             let mut new_out = new_in.clone();
-            for stmt in &block.statements {
-                for def in &stmt.defs {
-                    new_out.insert(def.variable.clone(), const_transfer(def, &new_out));
+            for (si, stmt) in block.statements.iter().enumerate() {
+                for (di, def) in stmt.defs.iter().enumerate() {
+                    let seed = def_seeds.and_then(|m| m.get(&(block.id, si, di)));
+                    new_out.insert(
+                        def.variable.clone(),
+                        const_transfer_seeded(def, &new_out, seed),
+                    );
                 }
             }
             if new_in != ins[block.id] || new_out != outs[block.id] {
@@ -1579,7 +1608,18 @@ fn const_envs_seeded(func: &FunctionGraph, seed: Option<&HashMap<String, ConstLa
 }
 
 pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
-    let ConstEnvs { ins, reachable, .. } = const_envs(func);
+    const_facts(func, None)
+}
+
+/// Shared result pass for [`constant_propagation`] and
+/// [`constant_propagation_interprocedural`]: replay each reachable
+/// block, recording uses whose variable is a known constant, with
+/// `def_seeds` applied at definition sites when present.
+fn const_facts(
+    func: &FunctionGraph,
+    def_seeds: Option<&HashMap<(usize, usize, usize), ConstLat>>,
+) -> Vec<ConstantFact> {
+    let ConstEnvs { ins, reachable, .. } = const_envs_seeded(func, None, def_seeds);
 
     // Result pass: replay each reachable block, recording uses whose
     // variable is a known constant.
@@ -1589,7 +1629,7 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
             continue;
         }
         let mut env = ins[block.id].clone();
-        for stmt in &block.statements {
+        for (si, stmt) in block.statements.iter().enumerate() {
             for u in &stmt.uses {
                 if let Some(ConstLat::Const(c)) = env.get(&u.variable) {
                     results.push(ConstantFact {
@@ -1600,8 +1640,9 @@ pub fn constant_propagation(func: &FunctionGraph) -> Vec<ConstantFact> {
                     });
                 }
             }
-            for def in &stmt.defs {
-                env.insert(def.variable.clone(), const_transfer(def, &env));
+            for (di, def) in stmt.defs.iter().enumerate() {
+                let seed = def_seeds.and_then(|m| m.get(&(block.id, si, di)));
+                env.insert(def.variable.clone(), const_transfer_seeded(def, &env, seed));
             }
         }
     }
@@ -2930,6 +2971,10 @@ pub struct InterproceduralSummary {
 pub struct InterproceduralSummarySet {
     /// One summary per eligible function graph, in input order.
     pub summaries: Vec<InterproceduralSummary>,
+    /// Input-graph index each summary describes, aligned with
+    /// `summaries` — lets consumers (e.g. the interprocedural
+    /// constant-propagation mode) join summaries back to graphs.
+    pub graph_indices: Vec<usize>,
     /// Call records in scope whose callee resolved to no analyzed
     /// function (external callees, dynamic dispatch, unmodeled
     /// syntax).
@@ -3026,7 +3071,7 @@ impl ParamJoin {
 /// Evaluate every recorded return against the seeded constant
 /// environment and join the exits into one cell.
 fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> SummaryCell {
-    let ConstEnvs { ins, reachable, .. } = const_envs_seeded(func, Some(seed));
+    let ConstEnvs { ins, reachable, .. } = const_envs_seeded(func, Some(seed), None);
     let mut saw_any = false;
     let mut saw_unit = false;
     let mut agreed: Option<ConstValue> = None;
@@ -3074,6 +3119,71 @@ fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> Sum
     }
 }
 
+/// Resolution scope for interprocedural summaries over a graph
+/// slice — shared by [`interprocedural_summaries`] and
+/// [`constant_propagation_interprocedural`].
+struct SummaryScope {
+    /// Input-graph indices eligible for summaries, in input order.
+    eligible: Vec<usize>,
+    /// Entity-ish label (`Type::method`) → graph indices.
+    full: HashMap<String, Vec<usize>>,
+    /// Bare function name → graph indices (path/receiver fallback).
+    leaf: HashMap<String, Vec<usize>>,
+}
+
+/// Build the [`SummaryScope`] for a graph slice.
+fn summary_scope<G>(graphs: &[G]) -> SummaryScope
+where
+    G: std::borrow::Borrow<FunctionGraph>,
+{
+    let eligible: Vec<usize> = graphs
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            let g = g.borrow();
+            has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<')
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut full: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut leaf: HashMap<String, Vec<usize>> = HashMap::new();
+    for &i in &eligible {
+        let g = graphs[i].borrow();
+        full.entry(summary_label(g)).or_default().push(i);
+        leaf.entry(g.name.clone()).or_default().push(i);
+    }
+    SummaryScope {
+        eligible,
+        full,
+        leaf,
+    }
+}
+
+/// Resolve a recorded callee against the summary tables: exact
+/// entity-label match first (`Type::method()`, qualified paths),
+/// then the unique-leaf fallback (`recv.f()`, `f()`). Multiple
+/// candidates at either level are ambiguous — the call contributes
+/// to no function rather than guessing.
+fn resolve_summary_target(
+    full: &HashMap<String, Vec<usize>>,
+    leaf: &HashMap<String, Vec<usize>>,
+    callee: &str,
+) -> Result<usize, &'static str> {
+    let c = callee.trim();
+    if let Some(v) = full.get(c) {
+        return if v.len() == 1 {
+            Ok(v[0])
+        } else {
+            Err("ambiguous")
+        };
+    }
+    match leaf.get(callee_leaf(c)) {
+        Some(v) if v.len() == 1 => Ok(v[0]),
+        Some(_) => Err("ambiguous"),
+        None => Err("unresolved"),
+    }
+}
+
 /// Compute context-insensitive parameter/return constant summaries
 /// over a set of function graphs (roadmap 2D/D4 first slice).
 ///
@@ -3097,25 +3207,11 @@ pub fn interprocedural_summaries<G>(graphs: &[G]) -> InterproceduralSummarySet
 where
     G: std::borrow::Borrow<FunctionGraph>,
 {
-    // Eligible graphs and resolution indexes. `full` maps entity-ish
-    // labels (`Type::method`) to graph indices; `leaf` maps bare
-    // function names for path/receiver-call fallback.
-    let eligible: Vec<usize> = graphs
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| {
-            let g = g.borrow();
-            has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<')
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let mut full: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut leaf: HashMap<String, Vec<usize>> = HashMap::new();
-    for &i in &eligible {
-        let g = graphs[i].borrow();
-        full.entry(summary_label(g)).or_default().push(i);
-        leaf.entry(g.name.clone()).or_default().push(i);
-    }
+    let SummaryScope {
+        eligible,
+        full,
+        leaf,
+    } = summary_scope(graphs);
 
     // param contributions[target graph] -> per-param join state
     let mut joins: HashMap<usize, Vec<ParamJoin>> = HashMap::new();
@@ -3123,31 +3219,11 @@ where
     let mut unresolved_calls = 0usize;
     let mut ambiguous_calls = 0usize;
 
-    // Exact entity-label match first (`Type::method()`, qualified
-    // paths), then the unique-leaf fallback (`recv.f()`, `f()`).
-    // Multiple candidates at either level are ambiguous — the call
-    // contributes to no function rather than guessing.
-    let resolve = |callee: &str| -> Result<usize, &'static str> {
-        let c = callee.trim();
-        if let Some(v) = full.get(c) {
-            return if v.len() == 1 {
-                Ok(v[0])
-            } else {
-                Err("ambiguous")
-            };
-        }
-        match leaf.get(callee_leaf(c)) {
-            Some(v) if v.len() == 1 => Ok(v[0]),
-            Some(_) => Err("ambiguous"),
-            None => Err("unresolved"),
-        }
-    };
-
     for &gi in &eligible {
         for block in &graphs[gi].borrow().blocks {
             for stmt in &block.statements {
                 for rec in &stmt.calls {
-                    let target = match resolve(&rec.callee) {
+                    let target = match resolve_summary_target(&full, &leaf, &rec.callee) {
                         Ok(t) => t,
                         Err("ambiguous") => {
                             ambiguous_calls += 1;
@@ -3217,6 +3293,7 @@ where
 
     InterproceduralSummarySet {
         summaries,
+        graph_indices: eligible,
         unresolved_calls,
         ambiguous_calls,
         assumptions: vec![
@@ -3227,6 +3304,91 @@ where
             "per-function cfg variants are merged; summaries are variant-agnostic within the analyzed scope".to_string(),
         ],
     }
+}
+
+/// Constant propagation with interprocedural call-result seeding —
+/// the consumer half of the 2D/D4 first slice
+/// (`docs/decisions/analysis-orchestration.md` §3), selected by the
+/// `deep`/`corpus` analysis profiles.
+///
+/// Computes [`interprocedural_summaries`] over `graphs`, then seeds
+/// each function's constant environment at definitions the frontend
+/// left unsummarized ([`Definition::value`] `None`) when the
+/// statement pairs *exactly one* recorded call with *exactly one*
+/// such definition whose variable the statement does not read — the
+/// `x = f()` shape. The seed is the resolved callee summary's
+/// `returns` cell, and only `SummaryCell::Const` seeds: unknown,
+/// overdefined, and unit returns leave the definition `Overdefined`,
+/// matching unresolved-call semantics.
+///
+/// Calls inside larger expressions are deliberately not attributed:
+/// the def→call link is positional, not syntactic, so only the
+/// unambiguous single-call/single-def shape is used. `x = x + f()`,
+/// multi-call statements, destructuring, and defs whose variable is
+/// read by the statement all stay `Overdefined`.
+///
+/// Seeds key on `(block, statement, def)` position rather than
+/// [`DefId`] because lowerings clone `Definition`s into multiple
+/// branch leaves (`let x = if c { f() } else { h() }`) — per-position
+/// seeds keep each path's constant separate so the join meets them
+/// correctly.
+///
+/// Returns one fact list per input graph, aligned by index (empty
+/// for graphs with no constant uses), so callers keep per-graph
+/// variant/provenance tagging. Generic over the graph container like
+/// [`interprocedural_summaries`].
+pub fn constant_propagation_interprocedural<G>(graphs: &[G]) -> Vec<Vec<ConstantFact>>
+where
+    G: std::borrow::Borrow<FunctionGraph>,
+{
+    let set = interprocedural_summaries(graphs);
+    let scope = summary_scope(graphs);
+
+    // Proven-constant return cells by input graph index. Only
+    // `Const` returns seed — every other cell keeps the definition
+    // `Overdefined`.
+    let mut returns: HashMap<usize, ConstValue> = HashMap::new();
+    for (s, &gi) in set.summaries.iter().zip(set.graph_indices.iter()) {
+        if let SummaryCell::Const(c) = &s.returns {
+            returns.insert(gi, c.clone());
+        }
+    }
+
+    graphs
+        .iter()
+        .map(|g| {
+            let g = g.borrow();
+            let mut def_seeds: HashMap<(usize, usize, usize), ConstLat> = HashMap::new();
+            if !returns.is_empty() {
+                for block in &g.blocks {
+                    for (si, stmt) in block.statements.iter().enumerate() {
+                        if stmt.calls.len() != 1 || stmt.defs.len() != 1 {
+                            continue;
+                        }
+                        let def = &stmt.defs[0];
+                        if def.value.is_some()
+                            || stmt.uses.iter().any(|u| u.variable == def.variable)
+                        {
+                            continue;
+                        }
+                        let Ok(target) =
+                            resolve_summary_target(&scope.full, &scope.leaf, &stmt.calls[0].callee)
+                        else {
+                            continue;
+                        };
+                        if let Some(c) = returns.get(&target) {
+                            def_seeds.insert((block.id, si, 0), ConstLat::Const(c.clone()));
+                        }
+                    }
+                }
+            }
+            if def_seeds.is_empty() {
+                constant_propagation(g)
+            } else {
+                const_facts(g, Some(&def_seeds))
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -6219,5 +6381,171 @@ mod tests {
             set.summaries[0].entity.as_deref(),
             Some("function:src/lib.rs::callee")
         );
+    }
+
+    // ---- interprocedural constant propagation (2D/D4 consumer) ----
+
+    /// `fn callee() { return <expr> }` — a nullary function whose
+    /// return cell summarizes to a constant.
+    fn const_callee(name: &str, value: i64) -> FunctionGraph {
+        FunctionGraph {
+            name: name.to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![return_stmt(Some(Expr::Const(ConstValue::Int(value))))],
+                successors: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A statement pairing one call record with defs/uses — the
+    /// `x = f()` shape the interprocedural consumer seeds.
+    fn call_def_stmt(callee: &str, uses: Vec<VariableUse>, defs: Vec<Definition>) -> Statement {
+        Statement {
+            uses,
+            calls: vec![CallRecord {
+                callee: callee.to_string(),
+                method: false,
+                receiver: None,
+                args: vec![],
+                pos: pos(0),
+            }],
+            defs,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn iprop_seeds_single_call_single_def() {
+        let callee = const_callee("two", 2);
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    call_def_stmt("two", vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        // Intraprocedural propagation sees only `value: None` — no fact.
+        assert!(constant_propagation(&caller).is_empty());
+        let per_graph = constant_propagation_interprocedural(&[callee, caller]);
+        assert_eq!(per_graph.len(), 2);
+        assert!(per_graph[0].is_empty());
+        assert_eq!(per_graph[1].len(), 1);
+        assert_eq!(per_graph[1][0].variable, "x");
+        assert_eq!(per_graph[1][0].value, ConstValue::Int(2));
+    }
+
+    #[test]
+    fn iprop_skips_def_read_by_statement() {
+        // `x = x + f()` shape: the defined variable is also read, so
+        // the call result is not the definition's whole value.
+        let callee = const_callee("two", 2);
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    call_def_stmt("two", vec![use_("x", 0)], vec![def_val(1, "x", 0, None)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let per_graph = constant_propagation_interprocedural(&[callee, caller]);
+        assert!(per_graph[1].is_empty());
+    }
+
+    #[test]
+    fn iprop_skips_multi_def_and_unresolved() {
+        let callee = const_callee("two", 2);
+        // Two defs in the call statement (destructuring shape) — no seed.
+        let destructure = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    call_def_stmt(
+                        "two",
+                        vec![],
+                        vec![def_val(1, "a", 0, None), def_val(2, "b", 0, None)],
+                    ),
+                    stmt(vec![use_("a", 1), use_("b", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        // Unresolved callee — no summary, no seed.
+        let unresolved = FunctionGraph {
+            name: "other".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    call_def_stmt("missing", vec![], vec![def_val(1, "x", 0, None)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let per_graph =
+            constant_propagation_interprocedural(&[callee.clone(), destructure, unresolved]);
+        assert!(per_graph[0].is_empty());
+        assert!(per_graph[1].is_empty());
+        assert!(per_graph[2].is_empty());
+    }
+
+    #[test]
+    fn iprop_branch_leaves_meet_per_position() {
+        // `let x = if c { f() } else { h() }`: the same cloned DefId
+        // lands in two branch leaves with different call results —
+        // per-position seeds keep the constants separate so the join
+        // meets them to Overdefined rather than picking one.
+        let f = const_callee("f", 2);
+        let h = const_callee("h", 5);
+        let x_def = || def_val(1, "x", 0, None);
+        let caller = FunctionGraph {
+            name: "caller".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![use_("c", 0)], vec![])],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![call_def_stmt("f", vec![], vec![x_def()])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![call_def_stmt("h", vec![], vec![x_def()])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let per_graph = constant_propagation_interprocedural(&[f, h, caller]);
+        // x is Const(2) on one path and Const(5) on the other — the
+        // join is Overdefined, so no constant fact is reported.
+        assert!(per_graph[2].is_empty());
     }
 }

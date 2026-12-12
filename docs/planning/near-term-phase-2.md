@@ -397,6 +397,16 @@ qualifier (free functions only); lambdas/closures record parameters but no
 entity qualifier where the call graph has no entity for them. AUDIT-DF-002
 resolved: the summaries CLI arm passes graph references, no clones.)*
 
+*(Consumer slice landed 2026-12-12 per
+[`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md)
+§3: `constant_propagation_interprocedural` seeds `value: None` definitions
+paired with exactly one recorded call and one such def per statement (the
+`x = f()` shape) from resolved callees' `Const` return cells; seeds key on
+`(block, statement, def)` position so cloned defs in branch leaves meet
+correctly. `strata analyze --with-dataflow --profile deep|corpus` selects the
+mode with an `interprocedural mode` provenance assumption; all other profiles
+and direct `strata dataflow` runs stay intraprocedural.)*
+
 #### D5. Path/context profiles
 
 Add named profiles rather than a single deep mode:
