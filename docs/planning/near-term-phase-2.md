@@ -413,15 +413,15 @@ Implemented (updated 2026-12-11):
 - scoped invalidation (`delete_for_source`/`delete_for_source_and_variant` + replace-on-rerun)
 - content-addressed caches for CFGs, call graphs, and semantic files
 - versioned `PRAGMA user_version` migration registry (E1 done)
-- `semantic_entity`/`symbol`/`import`/`call_candidate` facts (E2 done)
+- `semantic_entity`/`symbol`/`import`/`reference`/`call_candidate` facts (E2 done — `reference` facts landed 2026-12-12, completing the candidate families)
 - `diagnostic` facts from all eight frontends (E3 done)
 - FTS5 `search_fts` index + `strata search` (E4 first slice done)
-- bounded recursive-CTE reachability (`strata reach`, E5 first slice)
+- bounded recursive-CTE reachability (`strata reach` over `call_edge`, plus `strata reach --build` walking persisted `build_edge` facts — E5 first slice, extended 2026-12-12)
 
 Remaining gaps:
 
 - no general normalized entity/symbol *table* (facts exist; a dedicated table is still open)
-- no materialized graph projections (query-time CTEs only)
+- no materialized graph projections (query-time traversal only — call CTE plus in-memory build-edge BFS)
 - finer invalidation scopes beyond file/producer
 - corpus-scale search benchmarks (tokenizer choice open)
 
@@ -718,7 +718,11 @@ The runner exists (2026-12-10): `strata corpus run` checks out pinned
 revisions, applies entry `subdir`/`exclusions`, and records baseline
 metrics (scan/semantic coverage, parse diagnostics, optional call-graph
 and data-flow coverage, timings, memory) persisted via `--baselines`;
-first pilot measurements are in `corpus/baselines/`.
+first pilot measurements are in `corpus/baselines/`. Metrics gaps
+closed 2026-12-12: per-entry semantic-artifact cache hit/miss counters
+and opt-in `--with-concepts` concept-classification-distribution
+metrics (profile/classification counts plus verdict histogram over the
+builtin + `[concepts]`-configured catalog).
 
 ### Planned work
 

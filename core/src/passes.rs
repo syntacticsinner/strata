@@ -188,7 +188,7 @@ pub static PASSES: &[AnalysisPass] = &[
             "source files via language frontends",
             "strata.toml [analysis] enabled",
         ],
-        outputs: &["semantic_entity", "symbol", "import"],
+        outputs: &["semantic_entity", "symbol", "import", "reference"],
         scope: PassScope::Repository,
         precision: Precision::SyntaxDirected,
         assumptions: &["canonical SemanticFile lowering per file"],
@@ -200,7 +200,7 @@ pub static PASSES: &[AnalysisPass] = &[
         invalidation_deps: &["producer=entities", "source=<file>"],
         determinism: Determinism::Deterministic,
         limitations: &[
-            "declarations and imports only; references unmodeled",
+            "references record occurrences as written; resolution to entities is unmodeled",
             "no cross-file resolution",
         ],
     },

@@ -8,6 +8,7 @@
 //! unsupported/over-approximated constructs are queryable like parse
 //! diagnostics.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -16,7 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use strata_core::build::project::{self, BuildProject};
 use strata_core::config::ProjectConfig;
-use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
+use strata_core::fact_store::{Certainty, Fact, FactQuery, FactStore, Provenance, ReachableEntity};
 use strata_core::scan::FileEntry;
 use strata_core::variant::Variant;
 
@@ -357,6 +358,106 @@ pub fn store_diagnostics(
         }
     }
     Ok(stored)
+}
+
+/// `from`/`to` endpoints of a stored `build_edge` payload (a canonical
+/// [`BuildEdge`] plus the injected `project` key). `None` for
+/// malformed rows.
+fn edge_endpoints(data: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(data).ok()?;
+    Some((
+        v["from"].as_str()?.to_string(),
+        v["to"].as_str()?.to_string(),
+    ))
+}
+
+/// Bounded transitive traversal over persisted `build_edge` facts
+/// (roadmap 2E/E5 build-graph projection; `strata reach --build`).
+///
+/// Edges are followed in their stored `from`→`to` direction across all
+/// edge kinds — a kind-agnostic build-graph neighborhood query, not a
+/// depends-on-only closure. `forward = true` walks outgoing edges
+/// (what the entity points at: dependencies, generated artifacts,
+/// consumed inputs); `false` walks incoming edges (what points at it:
+/// dependents, generators, providers). Seeds are the entity string
+/// verbatim plus canonical `build-target` ids whose `name` matches —
+/// users query target names, not `build-target:<project>:...` ids.
+/// Results are sorted by `(depth, entity)` like
+/// [`FactStore::reachable`]; callers apply offset/limit pagination.
+pub fn reachable_build(
+    store: &FactStore,
+    entity: &str,
+    forward: bool,
+    max_depth: usize,
+) -> io::Result<Vec<ReachableEntity>> {
+    let mut seeds: BTreeSet<String> = BTreeSet::from([entity.to_string()]);
+    let target_rows = store
+        .query_exported(&FactQuery {
+            fact_type: Some("build_target".to_string()),
+            ..Default::default()
+        })
+        .map_err(io::Error::other)?;
+    for row in &target_rows {
+        let Ok(v) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
+        };
+        if v["name"].as_str() == Some(entity) {
+            if let Some(id) = v["id"].as_str() {
+                seeds.insert(id.to_string());
+            }
+        }
+    }
+
+    let edge_rows = store
+        .query_exported(&FactQuery {
+            fact_type: Some("build_edge".to_string()),
+            ..Default::default()
+        })
+        .map_err(io::Error::other)?;
+    // forward adjacency: from -> [to]; reverse adjacency: to -> [from].
+    let mut forward_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut reverse_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &edge_rows {
+        let Some((from, to)) = edge_endpoints(&row.data) else {
+            continue;
+        };
+        forward_adj
+            .entry(from.clone())
+            .or_default()
+            .push(to.clone());
+        reverse_adj.entry(to).or_default().push(from);
+    }
+    let adj = if forward { &forward_adj } else { &reverse_adj };
+
+    let mut depth_of: BTreeMap<String, usize> = BTreeMap::new();
+    let mut frontier: Vec<String> = seeds.into_iter().collect();
+    for s in &frontier {
+        depth_of.insert(s.clone(), 0);
+    }
+    let mut depth = 0usize;
+    while depth < max_depth && !frontier.is_empty() {
+        depth += 1;
+        let mut next = Vec::new();
+        for f in &frontier {
+            if let Some(targets) = adj.get(f) {
+                for t in targets {
+                    if !depth_of.contains_key(t) {
+                        depth_of.insert(t.clone(), depth);
+                        next.push(t.clone());
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+
+    let mut out: Vec<ReachableEntity> = depth_of
+        .into_iter()
+        .filter(|(_, d)| *d > 0)
+        .map(|(entity, depth)| ReachableEntity { entity, depth })
+        .collect();
+    out.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.entity.cmp(&b.entity)));
+    Ok(out)
 }
 
 /// Repo-relative `/`-joined form of `file` when it sits under `scope`;
@@ -735,6 +836,42 @@ mod tests {
         );
         assert_eq!(relativize_embedded("/scope/scope", "/scope"), "./scope");
         assert_eq!(relativize_embedded("pre/scope/x", "/scope"), "pre/scope/x");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reachable_build_walks_persisted_edges_both_directions() {
+        // Roadmap 2E/E5 build-graph projection: `strata reach --build`
+        // traverses persisted `build_edge` facts; target names seed the
+        // walk (canonical ids are matched through `build_target` facts).
+        let dir = std::env::temp_dir().join(format!("strata-buildreach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mk = dir.join("Makefile");
+        fs::write(&mk, "a: b\n\t@echo a\nb: c\n\t@echo b\nc:\n\t@echo c\n").unwrap();
+        let model = parse_makefile(&mk).unwrap();
+        let proj = lower_makefile(&model);
+        let entries = vec![(mk.clone(), proj)];
+        let store = FactStore::open(Path::new(":memory:")).unwrap();
+        store_projects(&store, &dir, &entries, &Variant::agnostic(), None).unwrap();
+
+        // Forward (dependencies): a -> b -> c.
+        let fwd = reachable_build(&store, "a", true, 8).unwrap();
+        assert!(fwd.iter().any(|h| h.entity.ends_with(":b") && h.depth == 1));
+        assert!(fwd.iter().any(|h| h.entity.ends_with(":c") && h.depth == 2));
+        // Depth bound truncates the chain.
+        let shallow = reachable_build(&store, "a", true, 1).unwrap();
+        assert!(shallow.iter().all(|h| h.depth <= 1));
+        assert!(shallow.iter().any(|h| h.entity.ends_with(":b")));
+        assert!(!shallow.iter().any(|h| h.entity.ends_with(":c")));
+        // Reverse (dependents): c -> b -> a.
+        let rev = reachable_build(&store, "c", false, 8).unwrap();
+        assert!(rev.iter().any(|h| h.entity.ends_with(":b") && h.depth == 1));
+        assert!(rev.iter().any(|h| h.entity.ends_with(":a") && h.depth == 2));
+        // Unknown entity seeds still return an empty (not error) walk.
+        assert!(reachable_build(&store, "no-such-target", true, 8)
+            .unwrap()
+            .is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

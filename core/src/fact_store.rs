@@ -278,6 +278,23 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// A non-declaration name occurrence (planning 2E/E2 `reference`
+    /// facts): a call target or import target as written, derived from
+    /// [`crate::semantic_model::SemanticFile::references`]. Resolution
+    /// to concrete entities stays a project-layer concern — these facts
+    /// record occurrences, not links.
+    Reference {
+        /// Reference kind: `call` or `import`.
+        kind: String,
+        /// The referent as written (`io::stdin`, `crate::format`, ...).
+        text: String,
+        /// Repo-relative path of the file containing the occurrence.
+        file_path: String,
+        /// Source position of the occurrence (zero-based row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A build target.
     BuildTarget {
         name: String,
@@ -830,6 +847,8 @@ fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
     };
     let str_field = |key: &str| value[key].as_str().map(str::to_string);
     let name = match fact_type {
+        // `reference` facts carry the referent in `text`, not `name`.
+        "reference" => str_field("text"),
         "symbol"
         | "build_target"
         | "build_project"
@@ -1253,6 +1272,24 @@ impl FactStore {
                     "names": names,
                     "level": level,
                     "wildcard": wildcard,
+                    "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::Reference {
+                kind,
+                text,
+                file_path,
+                row,
+                col,
+                provenance,
+            } => (
+                "reference",
+                serde_json::json!({
+                    "kind": kind,
+                    "text": text,
+                    "file_path": file_path,
                     "position": { "row": row, "col": col }
                 })
                 .to_string(),
@@ -2800,6 +2837,25 @@ impl FactStore {
                     names,
                     level: value["level"].as_u64().ok_or("missing level")? as usize,
                     wildcard: value["wildcard"].as_bool().ok_or("missing wildcard")?,
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "reference" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse reference fact: {}", e))?;
+                Ok(Fact::Reference {
+                    kind: value["kind"].as_str().ok_or("missing kind")?.to_string(),
+                    text: value["text"].as_str().ok_or("missing text")?.to_string(),
+                    file_path: value["file_path"]
+                        .as_str()
+                        .ok_or("missing file_path")?
+                        .to_string(),
                     row: value["position"]["row"]
                         .as_u64()
                         .ok_or("missing position row")? as usize,
@@ -5287,6 +5343,68 @@ mod tests {
             }),
             0
         );
+    }
+
+    #[test]
+    fn inserts_and_queries_reference_facts() {
+        // Roadmap 2E/E2: `reference` facts record non-declaration name
+        // occurrences; `text` is indexed under the `name` column.
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "strata entities".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::Reference {
+                kind: "call".to_string(),
+                text: "format".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                row: 3,
+                col: 4,
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Reference {
+                kind: "import".to_string(),
+                text: "std::fmt".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                row: 0,
+                col: 0,
+                provenance,
+            })
+            .unwrap();
+
+        let rows = store
+            .query_exported(&FactQuery {
+                fact_type: Some("reference".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        // `name` indexes the referent text.
+        let by_name = store
+            .query_exported(&FactQuery {
+                name: Some("format".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].fact_type, "reference");
+        // Round-trip through typed deserialization.
+        let facts = store.query_by_type("reference").unwrap();
+        assert!(facts.iter().any(|f| matches!(
+            f,
+            Fact::Reference {
+                kind,
+                text,
+                row: 3,
+                ..
+            } if kind == "call" && text == "format"
+        )));
     }
 
     #[test]

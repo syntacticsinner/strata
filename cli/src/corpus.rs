@@ -22,7 +22,7 @@ use strata_core::corpus::{CorpusBaseline, CorpusEntry, CorpusManifest};
 use strata_core::dataflow::{self, FunctionGraph};
 use strata_core::scan::{self, Language, ScanOptions};
 
-use crate::concepts::semantic_file_and_diagnostics_cached;
+use crate::concepts::semantic_file_and_diagnostics_cached_hit;
 
 /// Load and validate a manifest, returning the manifest plus the
 /// structural problems `CorpusManifest::validate` reports.
@@ -81,6 +81,10 @@ pub struct RunOptions {
     /// analyses, recording per-analysis fact counts. Significantly
     /// slower; intended for baseline runs.
     pub with_dataflow: bool,
+    /// Classify repository entities against the builtin concept
+    /// catalog and record the verdict distribution (2H/H3 concept
+    /// classification metric). Slower still; opt-in.
+    pub with_concepts: bool,
     /// Directory receiving per-project baseline JSON files.
     pub baselines_dir: Option<PathBuf>,
 }
@@ -128,6 +132,15 @@ pub struct EntryMetrics {
     pub callgraph: Option<CallgraphMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataflow: Option<DataflowMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concepts: Option<ConceptMetrics>,
+    /// Semantic-artifact cache hits during extraction (2H/H3 cache
+    /// hit-rate metric; `0` when no cache was used).
+    #[serde(default)]
+    pub cache_hits: u64,
+    /// Semantic-artifact cache misses during extraction.
+    #[serde(default)]
+    pub cache_misses: u64,
     /// Stage name -> elapsed milliseconds.
     pub stages_ms: BTreeMap<String, u64>,
     pub runtime_ms: u64,
@@ -159,6 +172,17 @@ pub struct DataflowMetrics {
     pub facts_by_analysis: BTreeMap<String, u64>,
     /// Total facts across all analyses.
     pub facts_total: u64,
+}
+
+/// Concept-classification metrics (with `--with-concepts`).
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+pub struct ConceptMetrics {
+    /// Entity profiles built for classification.
+    pub profiles: u64,
+    /// Classifications produced (profiles x applicable concepts).
+    pub classifications: u64,
+    /// Verdict counts keyed by `match`/`candidate`/`rejected`.
+    pub verdicts: BTreeMap<String, u64>,
 }
 
 /// Full `corpus run` report.
@@ -495,11 +519,18 @@ fn collect_metrics(
     // --- semantic extraction (entities pass, no fact store) ---
     let t = Instant::now();
     for f in &repo.files {
-        let Some((sf, diags)) =
-            semantic_file_and_diagnostics_cached(&f.absolute_path, f.language, cache)
+        let Some((sf, diags, hit)) =
+            semantic_file_and_diagnostics_cached_hit(&f.absolute_path, f.language, cache)
         else {
             continue;
         };
+        if cache.is_some() {
+            if hit {
+                metrics.cache_hits += 1;
+            } else {
+                metrics.cache_misses += 1;
+            }
+        }
         metrics.files_parsed += 1;
         metrics.symbols += sf.symbols.len() as u64;
         metrics.imports += sf.imports.len() as u64;
@@ -529,6 +560,15 @@ fn collect_metrics(
         metrics
             .stages_ms
             .insert("dataflow".into(), t.elapsed().as_millis() as u64);
+    }
+
+    // --- concept classification distribution (opt-in) ---
+    if opts.with_concepts {
+        let t = Instant::now();
+        metrics.concepts = collect_concepts(root);
+        metrics
+            .stages_ms
+            .insert("concepts".into(), t.elapsed().as_millis() as u64);
     }
 
     metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
@@ -789,6 +829,36 @@ fn collect_dataflow(files: &[scan::FileEntry]) -> DataflowMetrics {
     out
 }
 
+/// Classify the entry's entities against the concept catalog and
+/// record the verdict distribution (2H/H3). Definition resolution
+/// mirrors `strata concepts`: builtins plus `[concepts] paths` /
+/// `disable` from the discovered `strata.toml`. Corpus `exclusions`
+/// are not applied to this pass — the metric covers the
+/// config-scoped project, which may include files the scan metrics
+/// excluded.
+fn collect_concepts(root: &Path) -> Option<ConceptMetrics> {
+    let ctx = crate::concepts::load_context(root).ok()?;
+    let cfg = ctx.config.as_ref();
+    let disabled: &[String] = cfg.map(|c| c.concept_disable.as_slice()).unwrap_or(&[]);
+    let paths: Vec<PathBuf> = cfg
+        .map(|c| c.concept_definition_paths())
+        .unwrap_or_default();
+    let defs = crate::concepts::load_definitions_filtered(&paths, disabled).ok()?;
+    let profiles = crate::concepts::build_profiles(&ctx);
+    let classifications = strata_core::concepts::classify(&defs, &profiles);
+    let mut out = ConceptMetrics {
+        profiles: profiles.len() as u64,
+        classifications: classifications.len() as u64,
+        ..Default::default()
+    };
+    for c in &classifications {
+        *out.verdicts
+            .entry(c.verdict.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+    Some(out)
+}
+
 /// Lower one file to CFG graphs for the supported languages.
 /// Compile-command defines are not applied (metrics measure coverage,
 /// not per-variant precision).
@@ -903,6 +973,55 @@ mod tests {
         let df = m.dataflow.as_ref().expect("dataflow metrics");
         assert!(df.graphs > 0, "expected Java CFG graphs");
         assert!(df.facts_total > 0, "expected Java data-flow facts");
+    }
+
+    #[test]
+    fn collect_metrics_counts_cache_hits_and_concepts() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let entry = CorpusEntry {
+            project: "c-sample".to_string(),
+            repo: None,
+            path: Some(fixture.display().to_string()),
+            revision: None,
+            license: None,
+            languages: vec!["c".to_string()],
+            build_systems: vec![],
+            subdir: None,
+            exclusions: vec![],
+            expected_capabilities: vec![],
+            known_limitations: vec![],
+            enabled: true,
+            baseline: None,
+        };
+        let cache_dir = std::env::temp_dir().join(format!(
+            "strata-corpus-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = ContentCache::open(&cache_dir).unwrap();
+        let opts = RunOptions {
+            with_concepts: true,
+            ..Default::default()
+        };
+
+        let first = collect_metrics(&entry, &fixture, &opts, Some(&cache));
+        assert_eq!(first.cache_hits, 0);
+        assert_eq!(first.cache_misses, first.files_parsed);
+        let second = collect_metrics(&entry, &fixture, &opts, Some(&cache));
+        assert_eq!(second.cache_hits, second.files_parsed);
+        assert_eq!(second.cache_misses, 0);
+
+        let concepts = first.concepts.as_ref().expect("concept metrics");
+        assert!(concepts.profiles > 0);
+        assert!(concepts.classifications > 0);
+        assert!(!concepts.verdicts.is_empty());
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
