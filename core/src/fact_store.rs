@@ -1714,6 +1714,7 @@ impl FactStore {
                     "params": summary.params,
                     "returns": summary.returns,
                     "call_sites": summary.call_sites,
+                    "entity": summary.entity,
                     "unresolved_calls": unresolved_calls,
                     "ambiguous_calls": ambiguous_calls
                 })
@@ -3604,6 +3605,7 @@ impl FactStore {
                         .to_string(),
                     summary: crate::dataflow::InterproceduralSummary {
                         function: function.clone(),
+                        entity: value["entity"].as_str().map(str::to_string),
                         params,
                         returns,
                         call_sites: value["call_sites"].as_u64().ok_or("missing call_sites")?
@@ -5675,6 +5677,7 @@ mod tests {
         };
         let summary = InterproceduralSummary {
             function: "T::m".to_string(),
+            entity: Some("function:t.rs::T::m".to_string()),
             params: vec![
                 SummaryParam {
                     name: "self".to_string(),

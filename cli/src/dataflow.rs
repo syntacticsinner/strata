@@ -1205,6 +1205,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
             for s in &set.summaries {
                 json_functions.push(serde_json::json!({
                     "function": s.function,
+                    "entity": s.entity,
                     "params": s.params,
                     "returns": s.returns,
                     "call_sites": s.call_sites,

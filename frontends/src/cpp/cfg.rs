@@ -110,6 +110,9 @@ fn graphs_with_variant_fn(
         }
     }
     graphs.reverse();
+    for (graph, _) in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
     graphs
 }
 
@@ -485,5 +488,19 @@ int main() { W w(1); return w.compute(0.5) + id<int>(2); }
         let m = graph_for(&graphs, "m");
         assert_eq!(m.qualifier.as_deref(), Some("W::m"));
         assert_eq!(m.params, vec!["a"]);
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str("struct W {\n\tint m(int a) { return a; }\n};\nint f() { return 0; }\n");
+        let graphs = function_graphs(&f);
+        assert_eq!(
+            graph_for(&graphs, "f").function_id.as_deref(),
+            Some("function:t.cpp::f")
+        );
+        assert_eq!(
+            graph_for(&graphs, "m").function_id.as_deref(),
+            Some("function:t.cpp::W::m")
+        );
     }
 }

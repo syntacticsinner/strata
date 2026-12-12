@@ -161,6 +161,9 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
         }
     }
     graphs.reverse();
+    for (graph, _) in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
     graphs
 }
 
@@ -4248,5 +4251,20 @@ fn f() -> i64 {
         assert!(uses.contains(&"Read"), "uses: {uses:?}");
         assert!(uses.contains(&"PermissionsExt"), "uses: {uses:?}");
         assert!(uses.contains(&"String"), "uses: {uses:?}");
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let src = "struct S;\nimpl S {\n    fn m(&self, x: i32) -> i32 { x }\n}\nfn f() {}\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        assert_eq!(
+            graph_for(&graphs, "f").function_id.as_deref(),
+            Some("function:t.rs::f")
+        );
+        assert_eq!(
+            graph_for(&graphs, "m").function_id.as_deref(),
+            Some("function:t.rs::S::m")
+        );
     }
 }

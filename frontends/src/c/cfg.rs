@@ -154,6 +154,9 @@ fn graphs_with_variant_fn(
         }
     }
     graphs.reverse();
+    for (graph, _) in graphs.iter_mut() {
+        graph.assign_function_id(file.path());
+    }
     graphs
 }
 
@@ -3463,5 +3466,13 @@ int f(int n) {
         assert_eq!(rets.len(), 1);
         assert!(rets[0].unit);
         assert!(rets[0].expr.is_none());
+    }
+
+    #[test]
+    fn function_id_records_canonical_entity() {
+        let f = parse_str("int f(int x) { return x; }\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.function_id.as_deref(), Some("function:t.c::f"));
     }
 }
