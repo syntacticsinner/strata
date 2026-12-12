@@ -374,32 +374,53 @@ fn relativize(scope: &Path, file: &str) -> String {
     file.to_string()
 }
 
+/// Bytes that delimit a token inside a serialized string field:
+/// whitespace plus punctuation that cannot continue a path or flag.
+fn is_token_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b',' | b';' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b':' | b'='
+        )
+}
+
 /// Rewrite occurrences of the absolute `scope` path inside `s` to `.`
 /// so `/scope/x` becomes `./x`, `/scope` becomes `.`, and ids like
-/// `make:/scope` become `make:.`. An occurrence only counts when the
-/// following character is `/`, `\`, `:`, or end-of-string, so longer
-/// sibling names (`/scope-other`) are left alone (AUDIT-BUILD-008).
+/// `make:/scope` become `make:.`. An occurrence only counts at a token
+/// boundary on the left — start of string, after a delimiter such as
+/// `:`/`=`/whitespace, or glued to a flag prefix like `-I`/`-isystem`
+/// (compile flags embed absolute paths) — and at a path boundary on
+/// the right. Longer paths that merely contain the scope
+/// (`/mnt/scope/x`), sibling names (`/scope-other`), and relative
+/// paths embedding it (`pre/scope/x`) are left alone (AUDIT-BUILD-008).
 fn relativize_embedded(s: &str, scope: &str) -> String {
     if !s.contains(scope) {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find(scope) {
-        let after = &rest[i + scope.len()..];
-        let boundary = after.is_empty()
-            || after.starts_with('/')
-            || after.starts_with('\\')
-            || after.starts_with(':');
-        out.push_str(&rest[..i]);
-        if boundary {
-            out.push('.');
-        } else {
-            out.push_str(scope);
-        }
-        rest = after;
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(rel) = s[search..].find(scope) {
+        let m = search + rel;
+        let after = &s[m + scope.len()..];
+        let token_start = s[..m]
+            .bytes()
+            .rposition(is_token_boundary)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let prefix = &s[token_start..m];
+        let left_ok = m == token_start
+            || (prefix.starts_with('-') && !prefix.chars().any(|c| matches!(c, '/' | '.' | '\\')));
+        let right_ok = match after.as_bytes().first() {
+            None => true,
+            Some(&b) => matches!(b, b'/' | b'\\') || is_token_boundary(b),
+        };
+        out.push_str(&s[copied..m]);
+        out.push_str(if left_ok && right_ok { "." } else { scope });
+        copied = m + scope.len();
+        search = copied;
     }
-    out.push_str(rest);
+    out.push_str(&s[copied..]);
     out
 }
 
@@ -705,6 +726,15 @@ mod tests {
         assert_eq!(relativize_embedded("/scope/x", "/scope"), "./x");
         assert_eq!(relativize_embedded("/scope", "/scope"), ".");
         assert_eq!(relativize_embedded("make:/scope:t", "/scope"), "make:.:t");
+        // The scope embedded mid-path is a different directory — the
+        // left boundary must reject it, and a scope occurrence that
+        // directly abuts a previous match is not at a `:` boundary.
+        assert_eq!(
+            relativize_embedded("/mnt/scope/x", "/scope"),
+            "/mnt/scope/x"
+        );
+        assert_eq!(relativize_embedded("/scope/scope", "/scope"), "./scope");
+        assert_eq!(relativize_embedded("pre/scope/x", "/scope"), "pre/scope/x");
         let _ = fs::remove_dir_all(&dir);
     }
 }

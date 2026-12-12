@@ -445,7 +445,9 @@ fn resolve_extends(spec: &str, dir: &Path) -> (Option<PathBuf>, Option<String>) 
 /// Only the referenced config file is read — `node_modules` contents
 /// are never scanned or indexed.
 fn resolve_package_extends(spec: &str, dir: &Path) -> (Option<PathBuf>, Option<String>) {
-    if spec.split('/').any(|seg| seg == "..") {
+    // Split on both separators: on Windows `\` is a path separator, so
+    // a spec like `..\..\x` must not slip past the `..` guard.
+    if spec.split(['/', '\\']).any(|seg| seg == "..") {
         return (
             None,
             Some("package specifier with '..' segments is not resolvable".to_string()),
@@ -851,6 +853,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing source for {key}"));
             assert_eq!(canon(src), canon(&path), "field {key}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_specifier_with_backslash_dotdot_is_rejected() {
+        // On Windows `\` is a path separator, so `..\x` must trip the
+        // same guard as `../x` — the split covers both separators.
+        let dir = fixture_dir("pkgextends-guard");
+        let path = dir.join("tsconfig.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"extends": "..\\evil/tsconfig.json"}"#).unwrap();
+        let cfg = parse_tsconfig(&path).unwrap();
+        assert!(cfg.extends[0].resolved.is_none());
+        assert!(cfg.extends[0].note.as_deref().unwrap().contains(".."));
         let _ = fs::remove_dir_all(&dir);
     }
 
