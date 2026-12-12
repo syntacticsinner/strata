@@ -38,18 +38,18 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-BUILD-004 | `lower_compile_commands` artifact target ids derive from output basename/file stem — same-basename entries produce duplicate canonical target ids | core/src/build/project.rs | Observed gap | Low–Medium | Medium | Resolved | 2026-12-11: colliding names get a deterministic `-<entry index>` suffix; same-basename fixture test added |
 | AUDIT-BUILD-005 | `BuildProject::merge` dedups edges on `(kind,from,to)` ignoring `conditions`, targets/commands later-wins by id, and never dedups variants/diagnostics | core/src/build/project.rs | Improvement opportunity | Low (latent) | Medium once merge is CLI-exposed | Resolved | 2026-12-11: edge dedup key now includes `conditions`; variants/diagnostics dedup on full equality; regression tests added |
 | AUDIT-BUILD-006 | Same-kind manifest aliases (`Makefile`/`makefile`/`GNUmakefile`, `build.gradle(.kts)`, `CMakePresets`/`CMakeUserPresets`) lower to `BuildProject`s with identical `<kind>:<root>` ids — duplicate `build_project` facts and colliding canonical target/diff record ids | core/src/build/project.rs, cli/src/buildmodel.rs, cli/src/diff.rs | Observed gap | Medium | Medium-Low | Resolved | 2026-12-12: `store_projects`/`collect_canonical_build_entities` merge same-id projects via `BuildProject::merge` (merged-manifests assumption on the fact); regression test added |
-| AUDIT-BUILD-007 | Synthesized `edge:` diff record id omits `conditions` — same-`(kind,from,to)` edges differing only in conditions collide once any lowering emits them | cli/src/diff.rs | Observed gap | Low (latent) | Medium once conditioned edges land | Open | 2026-12-12: include conditions in the synthesized id before conditional-edge lowerings ship |
-| AUDIT-BUILD-008 | Canonical build facts embed absolute paths — only top-level `manifest`/`root`/diagnostic `file` are relativized; `BuildUnit.root`, compile-command `argv`/`workdir`, target `sources`/`outputs` persist verbatim | cli/src/buildmodel.rs, core/src/build/project.rs | Observed gap | Low–Medium | Certain for compile_commands repos | Open | 2026-12-12: relativize path-bearing nested fields at store time or document the limitation |
-| AUDIT-BUILD-009 | `variant-source` diff record id uses the unrewritten `VariantSource.expression` — absolute paths in future expressions would leak into ids | cli/src/diff.rs | Observed gap | Low (latent) | Low-Medium | Open | 2026-12-12: rewrite expression through replacements before formatting the id |
+| AUDIT-BUILD-007 | Synthesized `edge:` diff record id omits `conditions` — same-`(kind,from,to)` edges differing only in conditions collide once any lowering emits them | cli/src/diff.rs | Observed gap | Low (latent) | Medium once conditioned edges land | Resolved | 2026-12-12: `conditions` (rewritten JSON) now suffixes the synthesized `edge:` record id; regression test `canonical_edge_ids_include_conditions` |
+| AUDIT-BUILD-008 | Canonical build facts embed absolute paths — only top-level `manifest`/`root`/diagnostic `file` are relativized; `BuildUnit.root`, compile-command `argv`/`workdir`, target `sources`/`outputs` persist verbatim | cli/src/buildmodel.rs, core/src/build/project.rs | Observed gap | Low–Medium | Certain for compile_commands repos | Resolved | 2026-12-12: `store_projects`/`store_diagnostics` rewrite scope-absolute paths inside every canonical payload (ids, roots, sources/outputs, argv, expressions) to `.`-relative form via `relativize_embedded`/`relativize_fact_value`; regression test `store_projects_relativizes_nested_paths` |
+| AUDIT-BUILD-009 | `variant-source` diff record id uses the unrewritten `VariantSource.expression` — absolute paths in future expressions would leak into ids | cli/src/diff.rs | Observed gap | Low (latent) | Low-Medium | Resolved | 2026-12-12: expression is rewritten through `replacements` before formatting the record id; regression test `canonical_variant_source_id_rewrites_expression_paths` |
 
 *Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md)*
 
 ## Summary statistics
 
 **Total findings:** 24
-**Open:** 3
+**Open:** 0
 **In progress:** 2
-**Resolved:** 19
+**Resolved:** 22
 **Wontfix:** 0
 **Deferred:** 0
 **N/A (positive observations):** 3

@@ -11,6 +11,8 @@
 use std::io;
 use std::path::Path;
 
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{json, Value};
 use strata_core::build::project::{self, BuildProject};
 use strata_core::config::ProjectConfig;
@@ -146,7 +148,11 @@ pub fn store_projects(
     let merged = merge_alias_entries(entries);
     for (manifests, p) in &merged {
         let manifest = &manifests[0];
-        let mut assumptions = vec![format!("lowered from build project {}", p.id)];
+        // Canonical ids embed the absolute project root
+        // (`<kind>:<root>`); relativize them so fact payloads stay
+        // portable across checkout locations (AUDIT-BUILD-008).
+        let project_id = relativize_embedded(&p.id, &scope_str);
+        let mut assumptions = vec![format!("lowered from build project {project_id}")];
         if manifests.len() > 1 {
             assumptions.push(format!(
                 "merged {} manifests: {}",
@@ -169,11 +175,10 @@ pub fn store_projects(
             certainty: Certainty::Certain,
             ..Default::default()
         };
-        let project_id = p.id.clone();
         store
             .insert_with_variant(
                 &Fact::BuildProject {
-                    id: p.id.clone(),
+                    id: project_id.clone(),
                     kind: p.kind.as_str().to_string(),
                     manifest: relativize(&scope, &manifest.display().to_string()),
                     root: relativize(&scope, &p.root.display().to_string()),
@@ -197,7 +202,7 @@ pub fn store_projects(
                 .insert_with_variant(
                     &Fact::BuildUnit {
                         project: project_id.clone(),
-                        unit: u.clone(),
+                        unit: relativize_fact_value(u, &scope_str),
                         provenance: provenance(),
                     },
                     variant,
@@ -210,7 +215,7 @@ pub fn store_projects(
                 .insert_with_variant(
                     &Fact::CanonicalTarget {
                         project: project_id.clone(),
-                        target: t.clone(),
+                        target: relativize_fact_value(t, &scope_str),
                         provenance: provenance(),
                     },
                     variant,
@@ -223,7 +228,7 @@ pub fn store_projects(
                 .insert_with_variant(
                     &Fact::BuildEdge {
                         project: project_id.clone(),
-                        edge: e.clone(),
+                        edge: relativize_fact_value(e, &scope_str),
                         provenance: provenance(),
                     },
                     variant,
@@ -236,7 +241,7 @@ pub fn store_projects(
                 .insert_with_variant(
                     &Fact::PackageDependency {
                         project: project_id.clone(),
-                        package: pkg.clone(),
+                        package: relativize_fact_value(pkg, &scope_str),
                         provenance: provenance(),
                     },
                     variant,
@@ -249,7 +254,7 @@ pub fn store_projects(
                 .insert_with_variant(
                     &Fact::BuildCommand {
                         project: project_id.clone(),
-                        command: c.clone(),
+                        command: relativize_fact_value(c, &scope_str),
                         provenance: provenance(),
                     },
                     variant,
@@ -262,7 +267,7 @@ pub fn store_projects(
                 .insert_with_variant(
                     &Fact::VariantSourceFact {
                         project: project_id.clone(),
-                        source: v.clone(),
+                        source: relativize_fact_value(v, &scope_str),
                         provenance: provenance(),
                     },
                     variant,
@@ -275,7 +280,10 @@ pub fn store_projects(
         for d in &p.diagnostics {
             let mut diagnostic = d.clone();
             diagnostic.file = relativize(&scope, &d.file);
-            let mut assumptions = vec![format!("lowered from build project {}", p.id)];
+            let mut assumptions = vec![format!(
+                "lowered from build project {}",
+                relativize_embedded(&p.id, &scope_str)
+            )];
             if let Some(c) = cfg {
                 assumptions.push(c.provenance_assumption());
             }
@@ -324,7 +332,10 @@ pub fn store_diagnostics(
         for d in &p.diagnostics {
             let mut diagnostic = d.clone();
             diagnostic.file = relativize(&scope, &d.file);
-            let mut assumptions = vec![format!("lowered from build project {}", p.id)];
+            let mut assumptions = vec![format!(
+                "lowered from build project {}",
+                relativize_embedded(&p.id, &scope_str)
+            )];
             if let Some(c) = cfg {
                 assumptions.push(c.provenance_assumption());
             }
@@ -349,15 +360,78 @@ pub fn store_diagnostics(
 }
 
 /// Repo-relative `/`-joined form of `file` when it sits under `scope`;
-/// otherwise the input verbatim.
+/// the scope itself becomes `.`; otherwise the input verbatim.
 fn relativize(scope: &Path, file: &str) -> String {
     let p = Path::new(file);
     if p.is_absolute() {
         if let Ok(rel) = p.strip_prefix(scope) {
+            if rel.as_os_str().is_empty() {
+                return ".".to_string();
+            }
             return rel.to_string_lossy().replace('\\', "/");
         }
     }
     file.to_string()
+}
+
+/// Rewrite occurrences of the absolute `scope` path inside `s` to `.`
+/// so `/scope/x` becomes `./x`, `/scope` becomes `.`, and ids like
+/// `make:/scope` become `make:.`. An occurrence only counts when the
+/// following character is `/`, `\`, `:`, or end-of-string, so longer
+/// sibling names (`/scope-other`) are left alone (AUDIT-BUILD-008).
+fn relativize_embedded(s: &str, scope: &str) -> String {
+    if !s.contains(scope) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(scope) {
+        let after = &rest[i + scope.len()..];
+        let boundary = after.is_empty()
+            || after.starts_with('/')
+            || after.starts_with('\\')
+            || after.starts_with(':');
+        out.push_str(&rest[..i]);
+        if boundary {
+            out.push('.');
+        } else {
+            out.push_str(scope);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Apply [`relativize_embedded`] to every string in a JSON value.
+fn relativize_json_strings(value: &mut Value, scope: &str) {
+    match value {
+        Value::String(s) => *s = relativize_embedded(s, scope),
+        Value::Array(items) => {
+            for item in items {
+                relativize_json_strings(item, scope);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                relativize_json_strings(v, scope);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Return a copy of `value` with absolute paths under `scope`
+/// rewritten to scope-relative form throughout its serialized fields
+/// (ids, roots, sources/outputs, argv, expressions, ...). Falls back
+/// to the original value if the round-trip fails.
+fn relativize_fact_value<T>(value: &T, scope: &str) -> T
+where
+    T: Serialize + DeserializeOwned + Clone,
+{
+    let mut v = serde_json::to_value(value).unwrap_or(Value::Null);
+    relativize_json_strings(&mut v, scope);
+    serde_json::from_value(v).unwrap_or_else(|_| value.clone())
 }
 
 #[cfg(test)]
@@ -527,6 +601,110 @@ mod tests {
         }
         let facts = store.query_by_type("diagnostic").unwrap();
         assert_eq!(facts.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_projects_relativizes_nested_paths() {
+        // AUDIT-BUILD-008: paths embedded in canonical payloads
+        // (unit roots, target sources, command argv/working_dir, ids)
+        // are rewritten relative to the analysis scope so fact stores
+        // stay portable across checkout locations.
+        use strata_core::build::project::{
+            BuildCommand, BuildUnit, CanonicalTarget, CanonicalTargetKind,
+        };
+        let dir = std::env::temp_dir().join(format!("strata-buildrel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scope = dir.canonicalize().unwrap();
+        let scope_str = scope.display().to_string();
+        let mut proj = BuildProject::new(
+            project::BuildProjectKind::Make,
+            format!("make:{scope_str}"),
+            scope.clone(),
+            None,
+            None,
+        );
+        proj.members.push(BuildUnit {
+            id: format!("build-unit:make:{scope_str}:sub"),
+            name: "sub".to_string(),
+            kind: "subdir".to_string(),
+            root: scope.join("sub"),
+        });
+        proj.targets.push(CanonicalTarget {
+            id: format!("build-target:make:{scope_str}:phony:all"),
+            name: "all".to_string(),
+            kind: CanonicalTargetKind::Phony,
+            sources: vec![scope.join("src/x.c").display().to_string()],
+            outputs: vec![],
+            required_features: vec![],
+            conditions: None,
+            commands: vec![],
+        });
+        proj.commands.push(BuildCommand {
+            id: format!("build-command:make:{scope_str}:0"),
+            tool: "cc".to_string(),
+            argv: vec![
+                "cc".to_string(),
+                format!("-I{}", scope.join("include").display()),
+                scope.join("src/x.c").display().to_string(),
+            ],
+            working_dir: Some(scope_str.clone()),
+            produces: vec![],
+            consumes: vec![],
+            conditions: None,
+        });
+        let store = FactStore::open(Path::new(":memory:")).unwrap();
+        store_projects(
+            &store,
+            &dir,
+            &[(dir.join("Makefile"), proj)],
+            &Variant::agnostic(),
+            None,
+        )
+        .unwrap();
+
+        for f in store.query_by_type("build_unit").unwrap() {
+            let Fact::BuildUnit { project, unit, .. } = f else {
+                panic!("expected build_unit fact");
+            };
+            assert_eq!(project, "make:.");
+            assert_eq!(unit.root, Path::new("./sub"));
+            assert_eq!(unit.id, "build-unit:make:.:sub");
+            assert!(!unit.id.contains(&scope_str));
+        }
+        for f in store.query_by_type("build_target").unwrap() {
+            let Fact::CanonicalTarget {
+                project, target, ..
+            } = f
+            else {
+                panic!("expected canonical target fact");
+            };
+            assert_eq!(project, "make:.");
+            assert_eq!(target.sources, vec!["./src/x.c".to_string()]);
+            assert!(!target.id.contains(&scope_str));
+        }
+        for f in store.query_by_type("build_command").unwrap() {
+            let Fact::BuildCommand {
+                project, command, ..
+            } = f
+            else {
+                panic!("expected build_command fact");
+            };
+            assert_eq!(project, "make:.");
+            assert_eq!(command.working_dir.as_deref(), Some("."));
+            assert_eq!(command.argv[1], "-I./include");
+            assert_eq!(command.argv[2], "./src/x.c");
+            assert!(!command.id.contains(&scope_str));
+        }
+        // Sibling paths that merely share the scope prefix stay put.
+        assert_eq!(
+            relativize_embedded("/scope-other/x", "/scope"),
+            "/scope-other/x"
+        );
+        assert_eq!(relativize_embedded("/scope/x", "/scope"), "./x");
+        assert_eq!(relativize_embedded("/scope", "/scope"), ".");
+        assert_eq!(relativize_embedded("make:/scope:t", "/scope"), "make:.:t");
         let _ = fs::remove_dir_all(&dir);
     }
 }
