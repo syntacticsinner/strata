@@ -401,6 +401,16 @@ Add named profiles rather than a single deep mode:
 - `balanced`: bounded context/path sensitivity
 - `deep`: user-selected functions or questions only
 
+*(First slice landed 2026-12-12 per
+[`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md)
+§1: `core::profiles` defines the five named profiles — `editor`, `cli`,
+`ci`, `corpus`, `deep` — and `strata analyze --profile <name>` selects
+their data-flow analysis set (only `editor` narrows today, to the fast
+intraprocedural subset) while recording `analysis-profile=<name>` in
+fact provenance `configuration`. Pass-set/precision/budget distinctions
+land as expensive passes arrive; path/context sensitivity remains
+unimplemented.)*
+
 #### D6. Additional analyses, prioritized
 
 Recommended order:
