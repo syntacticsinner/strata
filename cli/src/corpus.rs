@@ -889,7 +889,8 @@ fn collect_concepts(root: &Path) -> Option<ConceptMetrics> {
         .map(|c| c.concept_definition_paths())
         .unwrap_or_default();
     let defs = crate::concepts::load_definitions_filtered(&paths, disabled).ok()?;
-    let profiles = crate::concepts::build_profiles(&ctx);
+    let profiles =
+        crate::concepts::build_profiles(&ctx, &crate::concepts::DataflowEvidence::default());
     let classifications = strata_core::concepts::classify(&defs, &profiles);
     let mut out = ConceptMetrics {
         profiles: profiles.len() as u64,

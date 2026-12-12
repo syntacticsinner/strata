@@ -12,6 +12,8 @@
 //! The CLI (`strata concepts`) currently populates profiles from scanned
 //! files, the Rust/Python frontends, and the Makefile build model.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::fact_store::{Certainty, Provenance};
@@ -134,6 +136,15 @@ pub struct EntityProfile {
     /// Source location for navigation from a concept classification down
     /// to code. `None` when the caller cannot locate the entity.
     pub location: Option<EntityLocation>,
+    /// Persisted data-flow analysis findings for this entity, keyed by
+    /// fact family (`dead_store`, `unused_variable`, `unreachable_block`,
+    /// `dead_branch`, `tainted_use`) with finding counts (planning
+    /// 2F/F2 data-flow evidence). Populated only when the caller supplies
+    /// fact-store evidence — `strata concepts --db`, `strata query --db`,
+    /// and `strata analyze` read stored analysis facts; runs without a
+    /// store leave this empty and data-flow predicates never match.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dataflow: BTreeMap<String, usize>,
 }
 
 impl EntityProfile {
@@ -210,6 +221,14 @@ pub enum Predicate {
     /// (`platform:…`, `build-type:…`, `cfg:…`, `version:lang=…`); an
     /// entity with no variant evidence never matches.
     VariantContains(String),
+    /// The entity has at least `min` persisted data-flow findings of
+    /// the `analysis` fact family (vocabulary v4; planning 2F/F2
+    /// data-flow evidence). `analysis` names a finding family such as
+    /// `dead_store`, `unused_variable`, `unreachable_block`,
+    /// `dead_branch`, or `tainted_use`. Requires fact-store evidence in
+    /// the profile (`strata concepts --db`/`query --db`/`analyze`);
+    /// entities without stored analysis facts never match.
+    DataflowEvidence { analysis: String, min: usize },
 }
 
 impl Predicate {
@@ -339,6 +358,13 @@ impl Predicate {
                     .as_ref()
                     .is_some_and(|v| variant_haystack(v).contains(&pat.to_lowercase()));
                 (hit, format!("variant constraints contain \"{pat}\""))
+            }
+            Predicate::DataflowEvidence { analysis, min } => {
+                let count = profile.dataflow.get(analysis).copied().unwrap_or(0);
+                (
+                    count >= *min,
+                    format!("{count} \"{analysis}\" data-flow finding(s), need {min}"),
+                )
             }
         }
     }
@@ -970,6 +996,46 @@ mod tests {
         // No stage evidence never matches.
         let p2 = transformer_profile();
         let (m, _) = Predicate::StageNameContains("build".to_string()).evaluate(&p2);
+        assert!(!m);
+    }
+
+    #[test]
+    fn dataflow_evidence_matches_family_counts() {
+        let mut p = transformer_profile();
+        p.dataflow.insert("dead_store".to_string(), 2);
+        p.dataflow.insert("tainted_use".to_string(), 1);
+
+        // min defaults handled at parse time; evaluate takes the
+        // resolved count threshold.
+        let (m, desc) = Predicate::DataflowEvidence {
+            analysis: "dead_store".to_string(),
+            min: 2,
+        }
+        .evaluate(&p);
+        assert!(m);
+        assert!(desc.contains("dead_store"));
+
+        // Below the threshold does not match.
+        let (m, _) = Predicate::DataflowEvidence {
+            analysis: "dead_store".to_string(),
+            min: 3,
+        }
+        .evaluate(&p);
+        assert!(!m);
+
+        // Unknown family and empty evidence never match.
+        let (m, _) = Predicate::DataflowEvidence {
+            analysis: "unreachable_block".to_string(),
+            min: 1,
+        }
+        .evaluate(&p);
+        assert!(!m);
+        let p2 = transformer_profile();
+        let (m, _) = Predicate::DataflowEvidence {
+            analysis: "dead_store".to_string(),
+            min: 1,
+        }
+        .evaluate(&p2);
         assert!(!m);
     }
 

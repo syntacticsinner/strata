@@ -1606,9 +1606,11 @@ fn ts_value_child(node: Node) -> Option<Node> {
 /// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
 /// unary `-`/`+` on integer literals negates; everything else
 /// (calls, arithmetic, templates, `null`, floats, bigints) is `None`.
-/// `true` when `node` is exactly one call — `f(...)`, `o.f(...)`,
-/// `new F(...)` aside (`new_expression` records no [`CallRecord`]) —
-/// the `x = f()` shape. Parentheses and the TypeScript value wrappers
+/// `true` when `node` is exactly one call — `f(...)`, `o.f(...)` —
+/// the `x = f()` shape. `new F(...)` records a [`CallRecord`] but
+/// stays `false` here: a constructor result is never the plain
+/// function's return constant, so the interprocedural consumer must
+/// not seed it. Parentheses and the TypeScript value wrappers
 /// (`as`/`satisfies`/`!`/instantiation) unwrap since they preserve
 /// the call result; `await`, unary/binary operators, member access,
 /// and every other wrapper stay `false`. Feeds
@@ -1826,16 +1828,45 @@ fn call_record(node: Node, source: &str) -> Option<CallRecord> {
     })
 }
 
+/// Build a [`CallRecord`] for a `new_expression` node (`new F(...)`).
+/// The constructor is the callee; there is no receiver and `method` is
+/// `false`. Arguments keep positional alignment like [`call_record`].
+/// Recorded so constructor call sites contribute `call_context` sinks
+/// for taint analysis and complete call-site evidence; `rhs_is_call`
+/// stays `false` for `new` so interprocedural summaries never seed a
+/// `new` result from a plain function's return constant.
+fn new_record(node: Node, source: &str) -> Option<CallRecord> {
+    let ctor = unwrap_value(node.child_by_field_name("constructor")?);
+    let mut args = Vec::new();
+    if let Some(arglist) = node.child_by_field_name("arguments") {
+        for arg in arglist.named_children(&mut arglist.walk()) {
+            args.push(expr_summary(arg, source));
+        }
+    }
+    Some(CallRecord {
+        callee: node_text(&ctor, source).to_string(),
+        method: false,
+        receiver: None,
+        args,
+        pos: pos_of(&node),
+    })
+}
+
 /// Collect [`CallRecord`]s from an expression subtree: every
-/// `call_expression` node contributes one record, and the walk
-/// descends into it so nested calls (arguments, receivers) are
-/// recorded separately. Traversal scope rules mirror
-/// [`collect_uses`]: nested function-likes lower to their own graphs,
-/// class bodies and type positions are skipped.
+/// `call_expression` and `new_expression` node contributes one record,
+/// and the walk descends into it so nested calls (arguments,
+/// receivers, constructors) are recorded separately. Traversal scope
+/// rules mirror [`collect_uses`]: nested function-likes lower to their
+/// own graphs, class bodies and type positions are skipped.
 fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
     match node.kind() {
         "call_expression" => {
             if let Some(rec) = call_record(node, source) {
+                out.push(rec);
+            }
+        }
+        "new_expression" => {
+            if let Some(rec) = new_record(node, source) {
                 out.push(rec);
             }
         }
@@ -2589,6 +2620,37 @@ mod tests {
         let m_rets = all_returns(graph_for(&graphs, "m"));
         assert_eq!(m_rets.len(), 1);
         assert!(matches!(m_rets[0].expr, Some(Expr::Binary { .. })));
+    }
+
+    #[test]
+    fn new_expression_records_call_record() {
+        let f = parse_str(
+            "class K {\n\tconstructor(x) { this.x = x; }\n}\n\
+             function f(t) { const o = new K(t); return o; }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let calls = all_calls(g);
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].method);
+        assert_eq!(calls[0].callee, "K");
+        assert!(matches!(
+            calls[0].args[0],
+            Some(Expr::Var(ref v)) if v == "t"
+        ));
+
+        // `new K(t)` is not a bare call for `rhs_is_call`: the
+        // constructor result must not be seeded from `K`'s return
+        // constant by the interprocedural consumer.
+        let def = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .find(|d| d.variable == "o")
+            .expect("const o def");
+        assert!(!def.rhs_is_call);
     }
 
     #[test]

@@ -3087,8 +3087,42 @@ fn main() -> ExitCode {
             if engine_disabled(&cfg, "concepts") {
                 return ExitCode::SUCCESS;
             }
+            // `--db` supplies two things: persisted data-flow findings
+            // read into the profiles before classification (2F/F2
+            // `dataflow_evidence` predicates), and — after
+            // classification — the store that receives the new
+            // `concept_classification` facts and recorded human
+            // overrides.
+            let store = match &db_path {
+                Some(p) => match FactStore::open(Path::new(p)) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error opening fact store {p}: {e}"),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let evidence = match &store {
+                Some(s) => match concepts::load_dataflow_evidence(s, Path::new(&path), &variant) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error reading data-flow facts: {e}"),
+                        );
+                    }
+                },
+                None => concepts::DataflowEvidence::default(),
+            };
             let (mut classifications, entity_variants) =
-                match concepts::classify_repository(Path::new(&path), &definitions) {
+                match concepts::classify_repository(Path::new(&path), &definitions, &evidence) {
                     Ok(c) => c,
                     Err(e) => {
                         return cli_error(
@@ -3100,59 +3134,48 @@ fn main() -> ExitCode {
                     }
                 };
             let mut overrides_applied = 0usize;
-            if let Some(p) = &db_path {
-                match FactStore::open(Path::new(p)) {
-                    Ok(store) => {
-                        if let Err(e) = concepts::store_classifications(
-                            &store,
-                            &classifications,
-                            &variant,
-                            &entity_variants,
-                            cfg.as_ref(),
-                            Path::new(&path),
-                        ) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing facts: {e}"),
-                            );
-                        }
-                        // Recorded human overrides are applied to the
-                        // in-memory classifications for display only —
-                        // stored `concept_classification` facts remain
-                        // the inferred verdicts (2F/F5).
-                        match concepts::load_overrides(&store) {
-                            Ok(overrides) => {
-                                let before: Vec<strata_core::concepts::Verdict> =
-                                    classifications.iter().map(|c| c.verdict).collect();
-                                concepts::apply_overrides(&mut classifications, &overrides);
-                                overrides_applied = classifications
-                                    .iter()
-                                    .zip(before.iter())
-                                    .filter(|(c, v)| c.verdict != **v)
-                                    .count();
-                            }
-                            Err(e) => {
-                                return cli_error(
-                                    json,
-                                    "store_error",
-                                    ErrorClass::Internal,
-                                    format!("error reading overrides from {p}: {e}"),
-                                );
-                            }
-                        }
-                        eprintln!("facts stored in {p}");
+            if let Some(store) = &store {
+                let p = db_path.as_deref().unwrap_or_default();
+                if let Err(e) = concepts::store_classifications(
+                    store,
+                    &classifications,
+                    &variant,
+                    &entity_variants,
+                    cfg.as_ref(),
+                    Path::new(&path),
+                ) {
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error storing facts: {e}"),
+                    );
+                }
+                // Recorded human overrides are applied to the
+                // in-memory classifications for display only —
+                // stored `concept_classification` facts remain
+                // the inferred verdicts (2F/F5).
+                match concepts::load_overrides(store) {
+                    Ok(overrides) => {
+                        let before: Vec<strata_core::concepts::Verdict> =
+                            classifications.iter().map(|c| c.verdict).collect();
+                        concepts::apply_overrides(&mut classifications, &overrides);
+                        overrides_applied = classifications
+                            .iter()
+                            .zip(before.iter())
+                            .filter(|(c, v)| c.verdict != **v)
+                            .count();
                     }
                     Err(e) => {
                         return cli_error(
                             json,
                             "store_error",
                             ErrorClass::Internal,
-                            format!("error opening fact store {p}: {e}"),
+                            format!("error reading overrides from {p}: {e}"),
                         );
                     }
                 }
+                eprintln!("facts stored in {p}");
             }
             if let Some(p) = &export_path {
                 match concepts::export_entities(Path::new(&path), &definitions) {
@@ -3293,20 +3316,11 @@ fn main() -> ExitCode {
             }
             // `--db` supplies recorded `concept_override` facts whose
             // human verdicts are applied to the live classifications
-            // before filtering (2F/F5).
-            let overrides = match &db_path {
+            // before filtering (2F/F5), plus persisted data-flow
+            // findings for the `dataflow_evidence` predicates (2F/F2).
+            let store = match &db_path {
                 Some(p) => match FactStore::open(Path::new(p)) {
-                    Ok(store) => match concepts::load_overrides(&store) {
-                        Ok(o) => Some(o),
-                        Err(e) => {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error reading overrides from {p}: {e}"),
-                            );
-                        }
-                    },
+                    Ok(s) => Some(s),
                     Err(e) => {
                         return cli_error(
                             json,
@@ -3318,11 +3332,43 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
+            let overrides = match &store {
+                Some(s) => match concepts::load_overrides(s) {
+                    Ok(o) => Some(o),
+                    Err(e) => {
+                        return cli_error(
+                            json,
+                            "store_error",
+                            ErrorClass::Internal,
+                            format!("error reading overrides: {e}"),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let evidence = match &store {
+                Some(s) => {
+                    let variant = configured_variant(Path::new(&path));
+                    match concepts::load_dataflow_evidence(s, Path::new(&path), &variant) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return cli_error(
+                                json,
+                                "store_error",
+                                ErrorClass::Internal,
+                                format!("error reading data-flow facts: {e}"),
+                            );
+                        }
+                    }
+                }
+                None => concepts::DataflowEvidence::default(),
+            };
             match concepts::query_repository(
                 Path::new(&path),
                 &filter,
                 &definitions,
                 overrides.as_ref(),
+                &evidence,
             ) {
                 Ok(results) => {
                     if json {

@@ -35,6 +35,10 @@
 //! defaults to 1 and must not exceed [`CONCEPT_DEFINITION_VERSION`]
 //! (newer files are rejected loudly), and the predicate lists and
 //! `source_links`/`assumptions`/`relations` default to empty.
+//! `dataflow_evidence` predicates (vocabulary v4) match persisted
+//! data-flow finding counts on the entity profile — they only fire
+//! when the caller supplies fact-store evidence (`strata concepts
+//! --db`, `strata query --db`, `strata analyze`).
 //! `[[relations]]` tables declare
 //! concept-to-concept relations (`subconcept_of`,
 //! `mutually_exclusive_with`, `alternative_to`, `requires`) applied as a
@@ -96,7 +100,7 @@ fn default_version() -> u32 {
 /// removed, or change meaning; existing files keep working as long as
 /// they only use ops from their version. See the predicate catalog in
 /// `docs/architecture/concepts.md`.
-pub const PREDICATE_VOCABULARY_VERSION: u32 = 3;
+pub const PREDICATE_VOCABULARY_VERSION: u32 = 4;
 
 /// Highest concept-definition `version` this loader understands.
 /// Files declaring a newer version are rejected at parse time rather
@@ -141,26 +145,61 @@ struct RelationSpec {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum PredicateSpec {
-    KindIs { kind: String },
-    LanguageContains { pattern: String },
-    NameContains { pattern: String },
-    DocContains { pattern: String },
-    SourceContains { pattern: String },
-    HasSymbolKind { kind: String },
+    KindIs {
+        kind: String,
+    },
+    LanguageContains {
+        pattern: String,
+    },
+    NameContains {
+        pattern: String,
+    },
+    DocContains {
+        pattern: String,
+    },
+    SourceContains {
+        pattern: String,
+    },
+    HasSymbolKind {
+        kind: String,
+    },
     InBuildStage,
     StageDependsOnAny,
     StageRequiredByAny,
-    StageDependsOn { pattern: String },
-    StageRequiredBy { pattern: String },
+    StageDependsOn {
+        pattern: String,
+    },
+    StageRequiredBy {
+        pattern: String,
+    },
     Generated,
     EntryPoint,
-    Calls { pattern: String },
-    CalledBy { pattern: String },
-    VariantContains { pattern: String },
-    Any { predicates: Vec<PredicateSpec> },
-    All { predicates: Vec<PredicateSpec> },
-    Not { predicate: Box<PredicateSpec> },
-    StageNameContains { pattern: String },
+    Calls {
+        pattern: String,
+    },
+    CalledBy {
+        pattern: String,
+    },
+    VariantContains {
+        pattern: String,
+    },
+    Any {
+        predicates: Vec<PredicateSpec>,
+    },
+    All {
+        predicates: Vec<PredicateSpec>,
+    },
+    Not {
+        predicate: Box<PredicateSpec>,
+    },
+    StageNameContains {
+        pattern: String,
+    },
+    DataflowEvidence {
+        analysis: String,
+        #[serde(default)]
+        min: Option<usize>,
+    },
 }
 
 impl PredicateSpec {
@@ -198,6 +237,10 @@ impl PredicateSpec {
                 Predicate::Not(Box::new(predicate.into_predicate()))
             }
             PredicateSpec::StageNameContains { pattern } => Predicate::StageNameContains(pattern),
+            PredicateSpec::DataflowEvidence { analysis, min } => Predicate::DataflowEvidence {
+                analysis,
+                min: min.unwrap_or(1),
+            },
         }
     }
 }
@@ -426,6 +469,45 @@ predicates = [
                 assert!(matches!(subs[1], Predicate::Not(_)));
             }
             other => panic!("expected all, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_v4_dataflow_evidence_op() {
+        // 2F/F2 vocabulary v4: persisted data-flow finding counts.
+        let def = parse_text(
+            "smelly.toml",
+            r##"
+name = "smelly"
+version = 1
+applies_to = ["function"]
+min_supporting = 0
+
+[[supporting]]
+op = "dataflow_evidence"
+analysis = "dead_store"
+min = 2
+
+[[supporting]]
+op = "dataflow_evidence"
+analysis = "tainted_use"
+"##,
+        )
+        .unwrap();
+        match &def.supporting[0] {
+            Predicate::DataflowEvidence { analysis, min } => {
+                assert_eq!(analysis, "dead_store");
+                assert_eq!(*min, 2);
+            }
+            other => panic!("expected dataflow_evidence, got {other:?}"),
+        }
+        // `min` defaults to 1.
+        match &def.supporting[1] {
+            Predicate::DataflowEvidence { analysis, min } => {
+                assert_eq!(analysis, "tainted_use");
+                assert_eq!(*min, 1);
+            }
+            other => panic!("expected dataflow_evidence, got {other:?}"),
         }
     }
 

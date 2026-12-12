@@ -75,9 +75,12 @@ fn vertical_slice_pipeline_end_to_end() {
     );
 
     // 6. Concepts: classification produces all three verdicts.
-    let (classifications, _) =
-        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (classifications, _) = concepts::classify_repository(
+        &vs(),
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     let verdicts: Vec<Verdict> = classifications.iter().map(|c| c.verdict).collect();
     assert!(verdicts.contains(&Verdict::Match));
     assert!(verdicts.contains(&Verdict::Candidate));
@@ -93,6 +96,7 @@ fn vertical_slice_pipeline_end_to_end() {
         },
         &strata_core::concepts::builtin_definitions(),
         None,
+        &concepts::DataflowEvidence::default(),
     )
     .unwrap();
     assert_eq!(hits.len(), 2);
@@ -113,9 +117,12 @@ fn vertical_slice_pipeline_end_to_end() {
 
 #[test]
 fn concept_verdicts_cover_positive_negative_and_ambiguous() {
-    let (classifications, _) =
-        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (classifications, _) = concepts::classify_repository(
+        &vs(),
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     let by_id = |id: &str| {
         classifications
             .iter()
@@ -146,9 +153,12 @@ fn fact_store_persists_pipeline_outputs() {
     let store = FactStore::open(Path::new(":memory:")).unwrap();
 
     // Persist real classifications from the fixture.
-    let (classifications, entity_variants) =
-        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (classifications, entity_variants) = concepts::classify_repository(
+        &vs(),
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     assert!(!classifications.is_empty());
     concepts::store_classifications(
         &store,
@@ -172,9 +182,12 @@ fn fact_store_persists_pipeline_outputs() {
 #[test]
 fn concept_facts_replace_on_rerun() {
     let store = FactStore::open(Path::new(":memory:")).unwrap();
-    let (classifications, entity_variants) =
-        concepts::classify_repository(&vs(), &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (classifications, entity_variants) = concepts::classify_repository(
+        &vs(),
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
 
     concepts::store_classifications(
         &store,
@@ -203,9 +216,12 @@ fn concept_facts_replace_on_rerun() {
 
     // A different repository scope coexists: its facts are not invalidated.
     let other = fixture("vertical-slice-r2");
-    let (other_cs, other_ev) =
-        concepts::classify_repository(&other, &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (other_cs, other_ev) = concepts::classify_repository(
+        &other,
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     concepts::store_classifications(
         &store,
         &other_cs,
@@ -313,9 +329,12 @@ fn c_frontend_fixture_end_to_end() {
     assert_eq!(main_fn.signature, "int (void)");
 
     // Concepts/diff consume the canonical semantic model for C files.
-    let (classifications, _) =
-        concepts::classify_repository(&root, &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (classifications, _) = concepts::classify_repository(
+        &root,
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:src/main.c::main"));
@@ -358,9 +377,12 @@ fn cpp_frontend_fixture_end_to_end() {
     }
 
     // Concepts consume the canonical semantic model for C++ files.
-    let (classifications, _) =
-        concepts::classify_repository(&root, &strata_core::concepts::builtin_definitions())
-            .unwrap();
+    let (classifications, _) = concepts::classify_repository(
+        &root,
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:src/main.cpp::main"));
@@ -623,13 +645,17 @@ fn js_dataflow_and_concepts_cover_fixture() {
     // Concepts classify JS file and function entities, with call
     // evidence flowing from the JsProject call graph.
     let dir = fixture("js-sample");
-    let (classifications, _) =
-        concepts::classify_repository(&dir, &strata_core::concepts::builtin_definitions()).unwrap();
+    let (classifications, _) = concepts::classify_repository(
+        &dir,
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:main.js::main"));
     let ctx = concepts::load_context(&dir).unwrap();
-    let profiles = concepts::build_profiles(&ctx);
+    let profiles = concepts::build_profiles(&ctx, &concepts::DataflowEvidence::default());
     let render = profiles
         .iter()
         .find(|p| p.entity.id == "function:main.js::render")
@@ -691,13 +717,17 @@ fn ts_concepts_cover_fixture() {
     // TypeScript files classify and carry call evidence through the
     // same ModuleProject path as JavaScript.
     let dir = fixture("ts-sample");
-    let (classifications, _) =
-        concepts::classify_repository(&dir, &strata_core::concepts::builtin_definitions()).unwrap();
+    let (classifications, _) = concepts::classify_repository(
+        &dir,
+        &strata_core::concepts::builtin_definitions(),
+        &concepts::DataflowEvidence::default(),
+    )
+    .unwrap();
     assert!(classifications
         .iter()
         .any(|c| c.entity.id == "function:main.ts::main"));
     let ctx = concepts::load_context(&dir).unwrap();
-    let profiles = concepts::build_profiles(&ctx);
+    let profiles = concepts::build_profiles(&ctx, &concepts::DataflowEvidence::default());
     let render = profiles
         .iter()
         .find(|p| p.entity.id == "function:main.ts::render")
@@ -818,7 +848,9 @@ fn file_defined_concepts_classify_entities() {
     // Builtins are still present.
     assert!(defs.iter().any(|d| d.name == "data-transformer"));
 
-    let (classifications, _) = concepts::classify_repository(&vs(), &defs).unwrap();
+    let (classifications, _) =
+        concepts::classify_repository(&vs(), &defs, &concepts::DataflowEvidence::default())
+            .unwrap();
     let entry = classifications
         .iter()
         .find(|c| c.concept == "pipeline-entry" && c.entity.id == "function:app/src/main.rs::main")
@@ -1907,7 +1939,7 @@ fn concept_profiles_consume_canonical_build_targets() {
     let root = fixture("cargo-sample");
     let ctx = concepts::load_context(&root).unwrap();
     assert!(!ctx.canonical.is_empty());
-    let profiles = concepts::build_profiles(&ctx);
+    let profiles = concepts::build_profiles(&ctx, &concepts::DataflowEvidence::default());
     let stages_of = |id: &str| {
         profiles
             .iter()
@@ -1924,7 +1956,7 @@ fn concept_profiles_consume_canonical_build_targets() {
     // mentions and canonical target sources union into the same
     // stage names as before.
     let vs_ctx = concepts::load_context(&vs()).unwrap();
-    let vs_profiles = concepts::build_profiles(&vs_ctx);
+    let vs_profiles = concepts::build_profiles(&vs_ctx, &concepts::DataflowEvidence::default());
     let report = vs_profiles
         .iter()
         .find(|p| p.entity.id == "file:scripts/report.py")
@@ -1948,7 +1980,7 @@ fn compile_commands_targets_feed_stage_evidence() {
     .unwrap();
 
     let ctx = concepts::load_context(&dir).unwrap();
-    let profiles = concepts::build_profiles(&ctx);
+    let profiles = concepts::build_profiles(&ctx, &concepts::DataflowEvidence::default());
     let main = profiles
         .iter()
         .find(|p| p.entity.id == "file:src/main.c")
