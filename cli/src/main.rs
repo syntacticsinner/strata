@@ -112,7 +112,7 @@ fn usage() -> ! {
     eprintln!("                           read diagnostic facts as a strata-diagnostics/1 payload (2G/G2)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
-        "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>]"
+        "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
     );
     eprintln!(
         "                           invoke a plugin over the protocol-v1 JSON stdio protocol; --db stores strata-facts/1 output with plugin provenance"
@@ -3874,6 +3874,8 @@ fn main() -> ExitCode {
                     let mut input = serde_json::json!({});
                     let mut timeout = plugin::DEFAULT_TIMEOUT;
                     let mut db_path: Option<String> = None;
+                    let mut entity: Option<String> = None;
+                    let mut profile: Option<String> = None;
                     while let Some(flag) = args.next() {
                         match flag.as_str() {
                             "--input" => {
@@ -3909,6 +3911,18 @@ fn main() -> ExitCode {
                                 };
                                 db_path = Some(p);
                             }
+                            "--entity" => {
+                                let Some(e) = args.next() else {
+                                    usage();
+                                };
+                                entity = Some(e);
+                            }
+                            "--profile" => {
+                                let Some(p) = args.next() else {
+                                    usage();
+                                };
+                                profile = Some(p);
+                            }
                             "--timeout" => {
                                 let Some(secs) = args.next() else {
                                     usage();
@@ -3940,9 +3954,9 @@ fn main() -> ExitCode {
                         project_root: std::env::current_dir()
                             .ok()
                             .map(|p| p.display().to_string()),
-                        entity: None,
+                        entity,
                         variant: serde_json::to_value(configured_variant(Path::new("."))).ok(),
-                        analysis_profile: None,
+                        analysis_profile: profile,
                         supported_payloads: plugin::SUPPORTED_PAYLOADS
                             .iter()
                             .map(|s| s.to_string())
