@@ -84,8 +84,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, ConstValue, DefId, DefValue, Definition,
-    Expr, ExprUse, FunctionGraph, SourcePos, Statement, UnOp, VariableUse,
+    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
+    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -177,6 +177,9 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         name,
         name_node.and_then(|n| function_declarator_for(&n)),
         true,
+        // C has no qualified entity names; the graph label is the
+        // bare declared name.
+        None,
     )
 }
 
@@ -308,6 +311,7 @@ pub(crate) fn build_function_inner(
     name: String,
     func_declarator: Option<Node>,
     nested_captures: bool,
+    qualifier: Option<String>,
 ) -> FunctionGraph {
     let mut b = CfgBuilder {
         nested_captures,
@@ -320,9 +324,12 @@ pub(crate) fn build_function_inner(
     // not modeled as uses. The `parameters` field lives on the inner
     // `function_declarator`, which `function_declarator_for` finds even
     // when pointer/array declarators wrap it (`const char *f(int x)`).
+    // Names (with `<paramN>` placeholders for unnamed parameters) are
+    // recorded on the graph for interprocedural summaries (2D/D4).
+    let mut params = Vec::new();
     if let Some(fd) = func_declarator {
-        if let Some(params) = fd.child_by_field_name("parameters") {
-            b.param_defs(params);
+        if let Some(plist) = fd.child_by_field_name("parameters") {
+            params = b.param_defs(plist);
         }
     }
 
@@ -353,6 +360,8 @@ pub(crate) fn build_function_inner(
         name,
         entry,
         blocks: b.blocks,
+        params,
+        qualifier,
         branches: b.branches,
         ..Default::default()
     }
@@ -404,6 +413,9 @@ struct CfgBuilder<'a> {
     /// function. `true` for C, `false` for C++ (member functions of
     /// local classes cannot capture enclosing locals).
     nested_captures: bool,
+    /// Call records gathered while computing a statement's uses,
+    /// drained into [`Statement::calls`] by [`Self::emit`].
+    pending_calls: Vec<CallRecord>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -421,6 +433,7 @@ impl<'a> CfgBuilder<'a> {
             branches: Vec::new(),
             pending_result: None,
             nested_captures: false,
+            pending_calls: Vec::new(),
         }
     }
 
@@ -446,7 +459,10 @@ impl<'a> CfgBuilder<'a> {
     }
 
     /// Append a statement to the current block, if the path is live.
-    fn emit(&mut self, stmt: Statement) {
+    /// Call records gathered while computing the statement's uses
+    /// attach here; on a dead path they are discarded with it.
+    fn emit(&mut self, mut stmt: Statement) {
+        stmt.calls = std::mem::take(&mut self.pending_calls);
         if let Some(c) = self.current {
             self.blocks[c].statements.push(stmt);
         }
@@ -524,16 +540,7 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
             "declaration" => self.gen_declaration(node),
-            "return_statement" => {
-                // A structured operand (`return a && b;`,
-                // `return c ? x : y;`, `return (p, q);`) lowers to
-                // real control flow / ordered statements.
-                match first_named_child(node).filter(|e| structured_value(*e)) {
-                    Some(expr) => self.gen_value(expr),
-                    None => self.emit_expr_stmt(node),
-                }
-                self.current = None;
-            }
+            "return_statement" | "co_return_statement" => self.gen_return(node),
             "if_statement" => self.gen_if(node),
             "for_statement" => self.gen_for(node),
             "for_range_loop" => self.gen_for_range(node),
@@ -555,14 +562,8 @@ impl<'a> CfgBuilder<'a> {
                 }
                 self.current = None;
             }
-            // `co_return` exits the coroutine like `return`.
-            "co_return_statement" => {
-                match first_named_child(node).filter(|e| structured_value(*e)) {
-                    Some(expr) => self.gen_value(expr),
-                    None => self.emit_expr_stmt(node),
-                }
-                self.current = None;
-            }
+            // `co_return` exits the coroutine like `return` (handled
+            // by the `return_statement` arm above).
             "while_statement" => self.gen_while(node),
             "do_statement" => self.gen_do_while(node),
             "switch_statement" => self.gen_switch(node),
@@ -784,7 +785,8 @@ impl<'a> CfgBuilder<'a> {
                 } else {
                     (t_uses, Vec::new())
                 };
-                if !pre.is_empty() || !left_place_exprs.is_empty() {
+                if !pre.is_empty() || !left_place_exprs.is_empty() || !self.pending_calls.is_empty()
+                {
                     self.emit(Statement {
                         uses: pre,
                         defs: Vec::new(),
@@ -809,7 +811,7 @@ impl<'a> CfgBuilder<'a> {
                 } else {
                     t_defs
                 };
-                if !post.is_empty() || !t_defs.is_empty() {
+                if !post.is_empty() || !t_defs.is_empty() || !self.pending_calls.is_empty() {
                     self.emit(Statement {
                         uses: post,
                         defs: t_defs,
@@ -861,7 +863,11 @@ impl<'a> CfgBuilder<'a> {
         };
         let (uses, defs) = self.assign_target_parts(arg, true);
         let expr_uses = self.expr_uses_of(arg);
-        if !uses.is_empty() || !defs.is_empty() || !expr_uses.is_empty() {
+        if !uses.is_empty()
+            || !defs.is_empty()
+            || !expr_uses.is_empty()
+            || !self.pending_calls.is_empty()
+        {
             self.emit(Statement {
                 uses,
                 defs,
@@ -907,6 +913,7 @@ impl<'a> CfgBuilder<'a> {
         let mut uses = Vec::new();
         let mut bindings = Vec::new();
         collect_expr_parts(node, self.source, &mut uses, &mut bindings);
+        collect_calls(node, self.source, &mut self.pending_calls);
         let defs = bindings
             .into_iter()
             .map(|(name, pos)| self.def(&name, pos))
@@ -967,7 +974,11 @@ impl<'a> CfgBuilder<'a> {
         let (uses, mut defs) = self.expr_parts(node);
         let expr_uses = self.expr_uses_of(node);
         defs.extend(self.result_defs(node));
-        if uses.is_empty() && expr_uses.is_empty() && defs.is_empty() {
+        if uses.is_empty()
+            && expr_uses.is_empty()
+            && defs.is_empty()
+            && self.pending_calls.is_empty()
+        {
             return;
         }
         self.emit(Statement {
@@ -977,6 +988,35 @@ impl<'a> CfgBuilder<'a> {
 
             ..Default::default()
         });
+    }
+
+    /// `return [expr]` / `co_return [expr]`: a structured operand
+    /// (`return a && b;`, `return c ? x : y;`, `return (p, q);`)
+    /// lowers to real control flow / ordered statements; every form
+    /// also records a [`ReturnValue`] marker for interprocedural
+    /// summaries — no operand is a unit exit, a single operand
+    /// summarizes, anything else stays an unsummarized value exit.
+    /// The path dies after.
+    fn gen_return(&mut self, node: Node) {
+        let operand = first_named_child(node).filter(|n| n.kind() != "comment");
+        let structured = operand.is_some_and(|e| structured_value(e));
+        if structured {
+            self.gen_value(operand.expect("structured operand"));
+        } else {
+            self.emit_expr_stmt(node);
+        }
+        let rv = ReturnValue {
+            expr: operand
+                .filter(|_| !structured)
+                .and_then(|e| expr_summary(e, self.source)),
+            unit: operand.is_none(),
+            pos: pos_of(&node),
+        };
+        self.emit(Statement {
+            returns: vec![rv],
+            ..Default::default()
+        });
+        self.current = None;
     }
 
     /// Generate a condition expression as real control flow: `&&`,
@@ -1641,7 +1681,7 @@ impl<'a> CfgBuilder<'a> {
         let size_uses: Vec<VariableUse> = sizes.iter().flat_map(|s| self.node_uses(*s)).collect();
         let size_expr_uses: Vec<ExprUse> =
             sizes.iter().flat_map(|s| self.expr_uses_of(*s)).collect();
-        if !size_uses.is_empty() || !size_expr_uses.is_empty() {
+        if !size_uses.is_empty() || !size_expr_uses.is_empty() || !self.pending_calls.is_empty() {
             self.emit(Statement {
                 uses: size_uses,
                 defs: vec![],
@@ -1770,28 +1810,39 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
-    /// Definitions for one `parameter_list`: every declarator's name is
-    /// a definition; type expressions are not uses.
-    fn param_defs(&mut self, params: Node) {
+    /// Definitions for one `parameter_list`: every declarator's name
+    /// is a definition; type expressions are not uses. Returns the
+    /// parameter names in order for [`FunctionGraph::params`] —
+    /// `<paramN>` placeholders keep positional alignment for unnamed
+    /// parameters (`int f(int, int b)`). Each definition also gets an
+    /// `x = x` self-summary so interprocedural summary seeds reach
+    /// return expressions.
+    fn param_defs(&mut self, params: Node) -> Vec<String> {
+        let mut names = Vec::new();
         let mut cursor = params.walk();
         for decl in params.named_children(&mut cursor) {
-            if decl.kind() != "parameter_declaration" {
+            if !matches!(
+                decl.kind(),
+                "parameter_declaration" | "optional_parameter_declaration"
+            ) {
                 continue;
             }
-            let Some(declarator) = decl.child_by_field_name("declarator") else {
+            let name_node = decl
+                .child_by_field_name("declarator")
+                .and_then(|d| declarator_name(&d));
+            let name = name_node
+                .map(|n| node_text(&n, self.source).to_string())
+                .filter(|n| !n.is_empty());
+            let (Some(name_node), Some(name)) = (name_node, name) else {
+                names.push(format!("<param{}>", names.len()));
                 continue;
             };
-            let Some(name_node) = declarator_name(&declarator) else {
-                continue;
-            };
+            names.push(name.clone());
             // Function-pointer parameters (`int (*cb)(int)`) name a
             // variable, not a function — declarator_name already
             // resolves through the parenthesized declarator.
-            let name = node_text(&name_node, self.source).to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let def = self.def(&name, pos_of(&name_node));
+            let mut def = self.def(&name, pos_of(&name_node));
+            def.value = Some(DefValue::Var(name));
             self.emit(Statement {
                 uses: vec![],
                 defs: vec![def],
@@ -1801,15 +1852,18 @@ impl<'a> CfgBuilder<'a> {
                 ..Default::default()
             });
         }
+        names
     }
 
     /// Variable uses in an expression subtree. Only `identifier` nodes
     /// count: type names (`type_identifier`/`primitive_type`),
     /// `field_identifier`s, `statement_identifier` labels, and
     /// declaration specifiers use distinct node kinds and are skipped.
-    fn node_uses(&self, node: Node) -> Vec<VariableUse> {
+    /// Call records are gathered alongside for [`Statement::calls`].
+    fn node_uses(&mut self, node: Node) -> Vec<VariableUse> {
         let mut out = Vec::new();
         collect_uses(node, self.source, &mut out);
+        collect_calls(node, self.source, &mut self.pending_calls);
         out
     }
 }
@@ -2292,6 +2346,73 @@ fn def_to_expr(d: DefValue) -> Expr {
         DefValue::Const(c) => Expr::Const(c),
         DefValue::Var(v) => Expr::Var(v),
         DefValue::Expr(e) => e,
+    }
+}
+
+/// Summarize an expression for call arguments, receivers, and return
+/// operands: the [`rhs_value`] leaf summary converted to an [`Expr`]
+/// tree; `None` for unsummarizable expressions.
+fn expr_summary(node: Node, source: &str) -> Option<Expr> {
+    rhs_value(node, source).map(def_to_expr)
+}
+
+/// Build a [`CallRecord`] for a `call_expression` node. A
+/// `field_expression` callee (`a.f(...)`, `a->f(...)`) is a method
+/// call whose receiver is summarized separately; every other callee
+/// form (`f(...)`, `ns::f(...)`, `(*fp)(...)`, template calls) is a
+/// path call. Arguments keep positional alignment:
+/// unsummarizable arguments record `None`.
+fn call_record(node: Node, source: &str) -> Option<CallRecord> {
+    let func = node.child_by_field_name("function")?;
+    let method = func.kind() == "field_expression";
+    let receiver = if method {
+        func.child_by_field_name("argument")
+            .and_then(|a| expr_summary(a, source))
+    } else {
+        None
+    };
+    let mut callee = node_text(&func, source).to_string();
+    // `f<int>(x)` / `a.f<T>(x)`: drop the template argument list so
+    // the callee leaf matches the declared name.
+    if func.kind().contains("template") {
+        if let Some(i) = callee.find('<') {
+            callee.truncate(i);
+        }
+    }
+    let mut args = Vec::new();
+    if let Some(arglist) = node.child_by_field_name("arguments") {
+        for arg in arglist.named_children(&mut arglist.walk()) {
+            args.push(expr_summary(arg, source));
+        }
+    }
+    Some(CallRecord {
+        callee,
+        method,
+        receiver,
+        args,
+        pos: pos_of(&node),
+    })
+}
+
+/// Collect [`CallRecord`]s from an expression subtree: every
+/// `call_expression` node contributes one record, and the walk
+/// descends into it so nested calls (arguments, receivers) are
+/// recorded separately. Lambda bodies, nested `function_definition`s
+/// (GNU C), and function declarators are separate scopes and are not
+/// descended into.
+fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
+    match node.kind() {
+        "call_expression" => {
+            if let Some(rec) = call_record(node, source) {
+                out.push(rec);
+            }
+        }
+        "lambda_expression" | "function_definition" | "function_declarator" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_calls(child, source, out);
     }
 }
 
@@ -3259,5 +3380,88 @@ int f(int n) {
         assert!(g.branches.len() >= 6);
         // Unknown operands: nothing prunes.
         assert!(branch_pruning(g).is_empty());
+    }
+    fn all_returns(g: &FunctionGraph) -> Vec<&ReturnValue> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.returns.iter())
+            .collect()
+    }
+
+    fn all_calls(g: &FunctionGraph) -> Vec<&CallRecord> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.calls.iter())
+            .collect()
+    }
+
+    #[test]
+    fn params_recorded_with_placeholders() {
+        let f = parse_str("int f(int, int b, int (*cb)(int)) { return b; }\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.params, vec!["<param0>", "b", "cb"]);
+        assert_eq!(g.qualifier, None);
+    }
+
+    #[test]
+    fn calls_and_returns_recorded() {
+        let f = parse_str(
+            "int g(int a, int b) { return a + b; }\n\
+             int f(int x) { int y = g(1, x); return y + 1; }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+
+        let calls = all_calls(g);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].callee, "g");
+        assert!(!calls[0].method);
+        assert_eq!(calls[0].args.len(), 2);
+        assert!(matches!(
+            calls[0].args[0],
+            Some(Expr::Const(ConstValue::Int(1)))
+        ));
+        assert!(matches!(
+            calls[0].args[1],
+            Some(Expr::Var(ref v)) if v == "x"
+        ));
+
+        let rets = all_returns(g);
+        assert_eq!(rets.len(), 1);
+        assert!(!rets[0].unit);
+        assert!(matches!(rets[0].expr, Some(Expr::Binary { .. })));
+    }
+
+    #[test]
+    fn field_call_records_receiver() {
+        let f = parse_str(
+            "struct S { int m(int a); };\n\
+             int f(struct S *s) { return s->m(1); }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let calls = all_calls(g);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].method);
+        assert_eq!(calls[0].callee, "s->m");
+        assert_eq!(calls[0].args.len(), 1);
+        assert!(matches!(
+            calls[0].args[0],
+            Some(Expr::Const(ConstValue::Int(1)))
+        ));
+    }
+
+    #[test]
+    fn bare_return_is_unit_exit() {
+        let f = parse_str("void done(int x) { return; }\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "done");
+        let rets = all_returns(g);
+        assert_eq!(rets.len(), 1);
+        assert!(rets[0].unit);
+        assert!(rets[0].expr.is_none());
     }
 }

@@ -34,7 +34,7 @@ use strata_core::dataflow::FunctionGraph;
 use strata_core::variant::Variant;
 use tree_sitter::Node;
 
-use super::{declarator_name_node, function_declarator_for, CppFile};
+use super::{declarator_name_node, function_declarator_for, join_container, scope_prefix, CppFile};
 use crate::c::cfg::{build_function_inner, build_lambda_graph};
 use crate::c::node_text;
 
@@ -124,15 +124,26 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         .as_ref()
         .map(|(n, _)| node_text(n, source).to_string())
         .unwrap_or_else(|| "<anonymous>".to_string());
+    // Entity-ish qualifier for interprocedural summaries (2D/D4):
+    // ancestor namespace/class scopes joined with the declarator's
+    // own `qualified_identifier` scope (`W::compute`, `ns::W::m`).
+    let qualified_scope = named
+        .as_ref()
+        .map(|(_, scope)| scope.clone())
+        .unwrap_or_default();
+    let qualifier = join_container(&scope_prefix(&func, source), &qualified_scope)
+        .map(|c| format!("{c}::{name}"));
     let func_declarator = named.and_then(|(n, _)| function_declarator_for(&n));
-    build_function_inner(source, func, name, func_declarator, false)
+    build_function_inner(source, func, name, func_declarator, false, qualifier)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use strata_core::dataflow::{dead_stores, liveness, reaching_definitions};
+    use strata_core::dataflow::{
+        dead_stores, liveness, reaching_definitions, CallRecord, ConstValue, Expr, ReturnValue,
+    };
 
     fn parse_str(src: &str) -> CppFile {
         CppFile::parse_str(PathBuf::from("t.cpp"), src.to_string())
@@ -411,5 +422,68 @@ int main() { W w(1); return w.compute(0.5) + id<int>(2); }
         assert!(gated.1.features.contains("FEATURE"));
         let open = graphs.iter().find(|(g, _)| g.name == "open").unwrap();
         assert!(open.1.is_agnostic());
+    }
+    fn all_returns(g: &FunctionGraph) -> Vec<&ReturnValue> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.returns.iter())
+            .collect()
+    }
+
+    fn all_calls(g: &FunctionGraph) -> Vec<&CallRecord> {
+        g.blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.calls.iter())
+            .collect()
+    }
+
+    #[test]
+    fn params_qualifier_and_calls_recorded() {
+        let f = parse_str(
+            "namespace ns { int add(int a, int b) { return a + b; } }\n\
+             struct W { int compute(double x) const; int value; };\n\
+             int W::compute(double x) const { return ns::add(value, 1); }\n\
+             int main() { W w; return w.compute(2); }\n",
+        );
+        let graphs = function_graphs(&f);
+
+        let add = graph_for(&graphs, "add");
+        assert_eq!(add.params, vec!["a", "b"]);
+        assert_eq!(add.qualifier.as_deref(), Some("ns::add"));
+
+        let compute = graph_for(&graphs, "compute");
+        assert_eq!(compute.params, vec!["x"]);
+        assert_eq!(compute.qualifier.as_deref(), Some("W::compute"));
+        let calls = all_calls(compute);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].callee, "ns::add");
+        assert!(!calls[0].method);
+
+        // `w.compute(0.5)` records a receiver call; `compute` has no
+        // receiver parameter, so args align to `x` directly.
+        let main = graph_for(&graphs, "main");
+        let calls = all_calls(main);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].method);
+        assert_eq!(calls[0].callee, "w.compute");
+        assert!(matches!(
+            calls[0].args[0],
+            Some(Expr::Const(ConstValue::Int(2)))
+        ));
+
+        let rets = all_returns(compute);
+        assert_eq!(rets.len(), 1);
+        assert!(!rets[0].unit);
+    }
+
+    #[test]
+    fn in_class_method_gets_container_qualifier() {
+        let f = parse_str("struct W {\n\tint m(int a) { return a; }\n};\n");
+        let graphs = function_graphs(&f);
+        let m = graph_for(&graphs, "m");
+        assert_eq!(m.qualifier.as_deref(), Some("W::m"));
+        assert_eq!(m.params, vec!["a"]);
     }
 }
