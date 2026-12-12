@@ -14,6 +14,7 @@ pub mod concepts;
 pub mod config;
 pub mod corpus;
 pub mod dataflow;
+pub mod deadcode;
 pub mod deps;
 pub mod diagnostics;
 pub mod diff;

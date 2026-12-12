@@ -82,6 +82,7 @@ Each decision record should contain:
 | [`variant-differential-findings.md`](variant-differential-findings.md) | Accepted | 2026-12-12 | Per-variant finding grouping via `FactStore::query_by_type_with_variants` + `core::findings::variant_diff`; `strata findings --variant-diff` reports config-conditional findings (capability X6 first slice) |
 | [`finding-explanation-surfaces.md`](finding-explanation-surfaces.md) | Accepted | 2026-12-12 | `strata explain` provenance/derivation endpoint, `strata explain-debt` per-family provenance coverage, `strata clusters` taint root-cause grouping (capabilities X27/X35/X29 first slices) |
 | [`finding-derivation-links.md`](finding-derivation-links.md) | Accepted | 2026-12-12 | Canonical `fact:{type}:{key}` `derived_from` link scheme (`core::explain::fact_ref`/`positional_ref`), oracle + dataflow premise producers, count-based `resolve_links` (capability X27 remainder) |
+| [`dead-code-entry-points.md`](dead-code-entry-points.md) | Accepted | 2026-12-12 | Dead-code entry-point model: `main` + test-attributed roots, `call_edge`+`call_candidate` over-approximate reachability, `strata-dead-code` diagnostics at `Likely` certainty (capability X2 first slice) |
 
 ## Creating a decision record
 

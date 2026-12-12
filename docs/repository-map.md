@@ -33,6 +33,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/findings.rs` (finding identity + baselines, capability X3: `FindingKey`/`FindingBaseline`/`FindingDiff`/`diff_findings` over the seven actionable fact families with multiset semantics; `strata-findings-baseline/1` schema; `variant_diff`/`VariantDiff`/`ConditionalFinding` per-variant differential, capability X6; `finding_clusters`/`FindingCluster`/`ClusterCause` union-find root-cause clustering over taint-source, `(function, variable)`, and function causes, capability X29)
   - `src/ingest.rs` (external-finding ingestion, capability X5: `parse_rustc_json`/`parse_ruff_json`/`parse_eslint_json` normalize `rustc --error-format=json` JSONL, `ruff --output-format=json`, and `eslint -f json` arrays into `Diagnostic`s; `ingest_spec`/`supported_tools` carry the per-tool producer/certainty/assumption table — rustc `Certain`, linters `Likely`)
   - `src/oracles.rs` (model consistency oracles, capability X7: `run_oracles(store, fs_root)`/`ORACLE_PRODUCER`/`OracleFinding` — store-internal checks `entity_file_anchor`/`call_edge_file_anchor`/`build_edge_endpoint` plus opt-in `file_exists` filesystem checks under `--root`, emitting `strata-oracles` diagnostics with premise `derived_from` links)
+  - `src/deadcode.rs` (project dead-code detection, capability X2: `dead_functions`/`DeadCodeFinding`/`entry_point`/`dead_code_provenance`/`DEAD_CODE_PRODUCER` — BFS reachability over `call_edge`+`call_candidate` facts from `main`/test-attributed roots; unreachable `function:` entities → `strata-dead-code` diagnostics)
   - `src/sarif.rs` (SARIF 2.1.0 log emitter over finding + `diagnostic` facts, capability X4: `ruleId` = fact type / `diagnostic.<kind>`, `partialFingerprints["strata/finding"]` carries the X3 `FindingKey`, certainty/severity → SARIF `level`)
   - `src/graph.rs` (directed graph + traversal)
   - `src/cache.rs` (content-addressed on-disk cache: FNV-1a keys over language tag + file name + source bytes or `tree_key` project-tree fingerprints, atomic JSON writes, `get_graphs`/`put_graphs` for lowered CFGs plus generic `get_entry`/`put_entry`)
@@ -71,7 +72,8 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `findings::{FindingKey, FindingBaseline, FindingDiff, VariantDiff, ConditionalFinding, FindingCluster, ClusterCause, FINDING_FACT_TYPES, finding_key, diff_findings, variant_diff, finding_clusters}`
   - `explain::{provenance_debt, FamilyDebt, DEBT_FIELDS, fact_ref, positional_ref, resolve_links, LinkResolution, FACT_REF_PREFIX, MAX_DERIVED_FROM}`
   - `ingest::{parse_rustc_json, parse_ruff_json, parse_eslint_json, ingest_spec, supported_tools, RUSTC_PRODUCER, RUFF_PRODUCER, ESLINT_PRODUCER}`
-  - `oracles::{run_oracles, ORACLE_PRODUCER}`
+  - `oracles::{run_oracles, OracleFinding, ORACLE_PRODUCER}`
+  - `deadcode::{dead_functions, DeadCodeFinding, entry_point, EntryPoint, dead_code_provenance, DEAD_CODE_PRODUCER}`
   - `sarif::{sarif_log, SARIF_SCHEMA, SARIF_VERSION}`
   - `concepts::{ConceptDefinition, EntityProfile, EntityLocation, SourceRange, Predicate, Classification, Verdict, QueryFilter, QueryHit, PRODUCER, evaluate, classify, query, builtin_definitions}`
   - `semantic_model::SemanticFile`
@@ -171,6 +173,7 @@ This document provides an atlas of the repository's directories and subsystems. 
   - `src/oracles.rs` — `strata oracles` command (`run`/`OraclesOptions`): model consistency oracles over a fact store; dry-run listing by default, `--store` persists `strata-oracles` diagnostics with replace-on-rerun, `--root <dir>` enables filesystem-existence checks
   - `src/explain.rs` — `strata explain`/`strata explain-debt` commands (`run`/`ExplainOptions`, `run_debt`/`ExplainDebtOptions`): finding provenance/derivation envelopes over `Fact::provenance()` + `query_by_type_with_variants` with `derived_from` link resolution via `core::explain::resolve_links` (X27), per-family provenance coverage via `core::explain::provenance_debt` (X35)
   - `src/clusters.rs` — `strata clusters` command (`run`/`ClustersOptions`): generalized root-cause clusters over `core::findings::finding_clusters` across all finding families (X29)
+  - `src/deadcode.rs` — `strata dead-code` command (`run`/`DeadCodeOptions`): possibly-unreachable function report over `core::deadcode::dead_functions`; dry-run by default, `--store` persists `strata-dead-code` diagnostics with replace-on-rerun (X2)
   - `src/entities.rs` — canonical semantic-entity extraction for `strata entities` (2E/E2): lowers each parseable file to `SemanticFile` and stores `semantic_entity`/`symbol`/`import`/`reference` facts with canonical `EntityKey` ids (qualified `Container::name` paths via `Symbol::container`), per-fact variant tagging via `VariantFile` (C/C++ preprocessor variants evaluated against compile-command defines, Go `//go:build`/filename file variants, Rust `#[cfg]`/`#![cfg]` variants), and per-file replace-on-rerun invalidation
   - `tests/integration.rs` — end-to-end pipeline tests
 - **Subcommands:**

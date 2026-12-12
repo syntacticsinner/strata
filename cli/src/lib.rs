@@ -11,6 +11,7 @@ pub mod clusters;
 pub mod concepts;
 pub mod corpus;
 pub mod dataflow;
+pub mod deadcode;
 pub mod diagnostics;
 pub mod diff;
 pub mod entities;
