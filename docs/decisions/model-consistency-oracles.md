@@ -66,8 +66,12 @@ exemptly (diagnostics are not finding families).
   oracles, and adding a kind is a vocabulary commitment better made
   when a second consumer needs the distinction.
 - **Filesystem-existence checks** (target sources/outputs, diagnostic
-  file paths, import resolution): deferred — requires a repo root the
-  store does not record; a `--root` flag is the natural follow-up.
+  file paths, import resolution): the first slice is store-internal;
+  the `file_exists` check landed same-day behind `strata oracles
+  --root <dir>` — `file`/`semantic_entity`/`diagnostic`-referenced
+  paths that do not exist under the root emit warnings. Build-target
+  source/output path checks and import-resolution checks remain
+  deferred.
 - **Entity-id leaf matching** (call-edge endpoint ↔ `symbol` id):
   rejected — disambiguated `symbol` ids (`#<row>` suffixes on duplicate
   names) and call-edge ids legitimately differ; file-level anchoring
@@ -103,6 +107,10 @@ exemptly (diagnostics are not finding families).
   signal; run `strata entities --db` to resolve.
 - `build_edge` endpoint checking covers only the three canonical id
   prefixes; package/artifact/path endpoints are unchecked.
+- `file_exists` (opt-in via `--root`) covers `file`/
+  `semantic_entity`/`diagnostic`-referenced paths only; build-target
+  sources/outputs and import targets are unchecked, and stores moved
+  without `--root` produce no filesystem signal.
 - Oracles do not deduplicate against each other — the same underlying
   gap can surface as both an `entity_file_anchor` and a
   `call_edge_file_anchor` diagnostic (different fact families, both

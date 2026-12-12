@@ -2538,6 +2538,26 @@ impl FactStore {
         self.query_facts(fact_type, None)
     }
 
+    /// Query facts of a type across all variants, returning each fact
+    /// paired with its stored canonical variant string (`None` for rows
+    /// written before the variant column existed — treat as agnostic).
+    ///
+    /// Unlike [`FactStore::query_by_type`], the variant tag is preserved
+    /// so callers can do variant-differential analysis (capability X6).
+    pub fn query_by_type_with_variants(
+        &self,
+        fact_type: &str,
+    ) -> SqliteResult<Vec<(Fact, Option<String>)>> {
+        let rows = self.query_fact_rows(fact_type, None)?;
+        rows.into_iter()
+            .map(|(data, provenance, variant)| {
+                Self::deserialize_fact(fact_type, &data, provenance)
+                    .map(|fact| (fact, variant))
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+            })
+            .collect()
+    }
+
     /// Query facts of a type extracted under the given [`Variant`].
     ///
     /// Matching is by canonical variant string. Facts stored before the

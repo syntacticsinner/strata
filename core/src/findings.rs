@@ -25,7 +25,7 @@
 //! - `tainted_use`/`null_use` `call_context` and `dead_branch` guard
 //!   detail beyond the rendered subject are not part of identity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +176,66 @@ pub fn diff_findings(current: &[FindingKey], baseline: &[FindingKey]) -> Finding
     diff
 }
 
+/// A finding key that does not hold under every observed variant
+/// (capability X6 first slice — variant-differential findings).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalFinding {
+    /// The finding identity.
+    pub key: FindingKey,
+    /// Canonical variant strings the finding was observed under.
+    pub present_under: Vec<String>,
+    /// Canonical variant strings (of those observed in the store) the
+    /// finding was *not* observed under.
+    pub absent_under: Vec<String>,
+}
+
+/// Variant-differential view over finding facts (X6 first slice).
+///
+/// Groups finding keys by the canonical variant string each fact was
+/// stored under and reports which findings are configuration-dependent:
+/// present under some variants but absent under others. Findings
+/// present under every observed variant are configuration-insensitive.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VariantDiff {
+    /// Every canonical variant string observed on finding facts
+    /// (`"{}"` for variant-agnostic rows), sorted.
+    pub variants: Vec<String>,
+    /// Finding keys (multiset-collapsed) present under every variant.
+    pub shared: Vec<FindingKey>,
+    /// Finding keys absent under at least one observed variant.
+    pub conditional: Vec<ConditionalFinding>,
+}
+
+/// Compute the variant differential over `(finding key, canonical
+/// variant)` pairs — one pair per finding fact instance; duplicates
+/// collapse (presence, not count, drives the differential).
+pub fn variant_diff<'a>(findings: impl IntoIterator<Item = (FindingKey, &'a str)>) -> VariantDiff {
+    // key -> set of variants it was found under
+    let mut by_key: BTreeMap<FindingKey, BTreeSet<String>> = BTreeMap::new();
+    let mut all: BTreeSet<String> = BTreeSet::new();
+    for (key, variant) in findings {
+        by_key.entry(key).or_default().insert(variant.to_string());
+        all.insert(variant.to_string());
+    }
+    let mut diff = VariantDiff {
+        variants: all.iter().cloned().collect(),
+        shared: Vec::new(),
+        conditional: Vec::new(),
+    };
+    for (key, present) in by_key {
+        if present.len() == all.len() {
+            diff.shared.push(key);
+        } else {
+            diff.conditional.push(ConditionalFinding {
+                absent_under: all.difference(&present).cloned().collect(),
+                present_under: present.into_iter().collect(),
+                key,
+            });
+        }
+    }
+    diff
+}
+
 impl FindingBaseline {
     /// Schema tag written into every baseline file.
     pub const SCHEMA: &'static str = "strata-findings-baseline/1";
@@ -216,6 +276,7 @@ impl FindingBaseline {
 mod tests {
     use super::*;
     use crate::fact_store::Provenance;
+    use crate::variant::Variant;
 
     fn prov() -> Provenance {
         Provenance::default()
@@ -300,6 +361,38 @@ mod tests {
             ]
         );
         assert_eq!(d.unchanged, 1);
+    }
+
+    #[test]
+    fn variant_diff_separates_shared_and_conditional() {
+        let agnostic = Variant::agnostic().to_canonical_string();
+        let cfg = Variant::platform("linux")
+            .with_feature("x")
+            .to_canonical_string();
+        let findings = vec![
+            // present under both variants -> shared
+            (key("dead_store", "f", "a"), agnostic.as_str()),
+            (key("dead_store", "f", "a"), cfg.as_str()),
+            // only under the cfg variant -> conditional
+            (key("null_use", "g", "n"), cfg.as_str()),
+        ];
+        let d = variant_diff(findings);
+        // BTreeSet order: `{"features"...` sorts before `"{}"`.
+        assert_eq!(d.variants, vec![cfg.clone(), agnostic.clone()]);
+        assert_eq!(d.shared, vec![key("dead_store", "f", "a")]);
+        assert_eq!(d.conditional.len(), 1);
+        let c = &d.conditional[0];
+        assert_eq!(c.key, key("null_use", "g", "n"));
+        assert_eq!(c.present_under, vec![cfg.clone()]);
+        assert_eq!(c.absent_under, vec![agnostic]);
+    }
+
+    #[test]
+    fn variant_diff_single_variant_is_all_shared() {
+        let agnostic = Variant::agnostic().to_canonical_string();
+        let d = variant_diff(vec![(key("dead_store", "f", "x"), agnostic.as_str())]);
+        assert_eq!(d.shared.len(), 1);
+        assert!(d.conditional.is_empty());
     }
 
     #[test]

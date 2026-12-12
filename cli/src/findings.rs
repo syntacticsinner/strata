@@ -15,6 +15,9 @@
 //!   baseline; exits `FAILURE` when new findings appear (CI gate).
 //! - `--compare <facts.db>`: diff current findings against the findings
 //!   of a second live fact store (X3 remainder); same exit semantics.
+//! - `--variant-diff`: group findings by the canonical variant each
+//!   fact was stored under and report configuration-conditional
+//!   findings (capability X6 first slice).
 
 use std::fs;
 use std::io::Write;
@@ -24,9 +27,11 @@ use std::process::ExitCode;
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::FactStore;
 use strata_core::findings::{
-    diff_findings, finding_key, FindingBaseline, FindingKey, FINDING_FACT_TYPES,
+    diff_findings, finding_key, variant_diff, FindingBaseline, FindingKey, VariantDiff,
+    FINDING_FACT_TYPES,
 };
 use strata_core::result::ResultEnvelope;
+use strata_core::variant::Variant;
 
 use crate::cli_error;
 
@@ -47,8 +52,31 @@ pub struct FindingsOptions {
     /// Emit a SARIF 2.1.0 log over finding + diagnostic facts
     /// (`--sarif`, capability X4) instead of the text/JSON listing.
     pub sarif: bool,
+    /// Report findings grouped by stored variant, flagging
+    /// configuration-conditional findings (`--variant-diff`, X6).
+    pub variant_diff: bool,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
+}
+
+/// Resolve the requested fact-type filter to known finding types.
+fn validated_types(opts: &FindingsOptions) -> Result<Vec<&str>, String> {
+    if opts.types.is_empty() {
+        return Ok(FINDING_FACT_TYPES.to_vec());
+    }
+    opts.types
+        .iter()
+        .map(|t| {
+            if FINDING_FACT_TYPES.contains(&t.as_str()) {
+                Ok(t.as_str())
+            } else {
+                Err(format!(
+                    "error: {t} is not a finding fact type (expected one of: {})",
+                    FINDING_FACT_TYPES.join(", ")
+                ))
+            }
+        })
+        .collect()
 }
 
 /// Collect `(fact_type, Fact)` pairs for every finding-type fact in
@@ -57,23 +85,7 @@ fn fact_pairs(
     store: &FactStore,
     opts: &FindingsOptions,
 ) -> Result<Vec<(String, strata_core::fact_store::Fact)>, String> {
-    let types: Vec<&str> = if opts.types.is_empty() {
-        FINDING_FACT_TYPES.to_vec()
-    } else {
-        opts.types
-            .iter()
-            .map(|t| {
-                if FINDING_FACT_TYPES.contains(&t.as_str()) {
-                    Ok(t.as_str())
-                } else {
-                    Err(format!(
-                        "error: {t} is not a finding fact type (expected one of: {})",
-                        FINDING_FACT_TYPES.join(", ")
-                    ))
-                }
-            })
-            .collect::<Result<_, _>>()?
-    };
+    let types = validated_types(opts)?;
     let mut pairs = Vec::new();
     for t in types {
         for fact in store.query_by_type(t).map_err(|e| e.to_string())? {
@@ -122,6 +134,19 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             "usage",
             ErrorClass::Usage,
             "error: --sarif cannot be combined with --record, --baseline, or --compare",
+        );
+    }
+    if opts.variant_diff
+        && (opts.record.is_some()
+            || opts.baseline.is_some()
+            || opts.compare.is_some()
+            || opts.sarif)
+    {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --variant-diff cannot be combined with --record, --baseline, --compare, or --sarif",
         );
     }
     if opts.compare.is_some() && (opts.record.is_some() || opts.baseline.is_some()) {
@@ -182,6 +207,8 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
                 format!("error serializing SARIF log: {e}"),
             ),
         }
+    } else if opts.variant_diff {
+        run_variant_diff(&store, db_path, opts, out)
     } else {
         let keys = match collect(&store, opts) {
             Ok(k) => k,
@@ -192,6 +219,91 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
         }
         run_text_modes(db_path, opts, &keys, out)
     }
+}
+
+/// `--variant-diff` mode (X6 first slice): group finding keys by the
+/// canonical variant each fact was stored under and report
+/// configuration-conditional findings — present under some variants,
+/// absent under others.
+fn run_variant_diff(
+    store: &FactStore,
+    db_path: &str,
+    opts: &FindingsOptions,
+    out: &mut dyn Write,
+) -> ExitCode {
+    let agnostic = Variant::agnostic().to_canonical_string();
+    let types = match validated_types(opts) {
+        Ok(t) => t,
+        Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
+    };
+    // (finding key, canonical variant) per finding fact instance.
+    let mut pairs: Vec<(FindingKey, String)> = Vec::new();
+    for t in types {
+        let facts = match store.query_by_type_with_variants(t) {
+            Ok(f) => f,
+            Err(e) => {
+                return cli_error(
+                    opts.json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error querying {t} facts: {e}"),
+                );
+            }
+        };
+        for (fact, variant) in facts {
+            if let Some(k) = finding_key(&fact, t) {
+                if opts.function.as_deref().is_none_or(|f| k.function == f) {
+                    pairs.push((k, variant.unwrap_or_else(|| agnostic.clone())));
+                }
+            }
+        }
+    }
+    let diff: VariantDiff = variant_diff(pairs.iter().map(|(k, v)| (k.clone(), v.as_str())));
+    let request = serde_json::json!({
+        "db": db_path,
+        "types": opts.types,
+        "function": opts.function,
+        "variant_diff": true,
+    });
+    if opts.json {
+        let env = ResultEnvelope::new(
+            "findings",
+            request,
+            serde_json::json!({
+                "variants": diff.variants,
+                "shared": diff.shared,
+                "conditional": diff.conditional,
+            }),
+        );
+        let _ = writeln!(out, "{}", env.to_json_string_pretty());
+    } else {
+        let _ = writeln!(
+            out,
+            "{} finding(s) across {} variant(s) in {db_path}:",
+            diff.shared.len() + diff.conditional.len(),
+            diff.variants.len()
+        );
+        for v in &diff.variants {
+            let n = pairs.iter().filter(|(_, pv)| pv == v).count();
+            let _ = writeln!(out, "  variant {v}: {n} finding instance(s)");
+        }
+        let _ = writeln!(
+            out,
+            "{} shared, {} variant-conditional finding(s):",
+            diff.shared.len(),
+            diff.conditional.len()
+        );
+        for c in &diff.conditional {
+            let _ = writeln!(
+                out,
+                "  {} — present under [{}], absent under [{}]",
+                key_line(&c.key),
+                c.present_under.join(", "),
+                c.absent_under.join(", ")
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// `--compare <db>` mode: diff this store's findings against a second
@@ -572,6 +684,59 @@ mod tests {
             &FindingsOptions {
                 compare: Some(db_b.to_string_lossy().to_string()),
                 sarif: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_diff_groups_findings_by_variant() {
+        let dir =
+            std::env::temp_dir().join(format!("strata-findings-vdiff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("facts.db");
+        let store = FactStore::open(&db).unwrap();
+        let agnostic = strata_core::variant::Variant::agnostic();
+        let linux = strata_core::variant::Variant::platform("linux");
+        // `f:x` under both variants (shared); `g:y` only under linux.
+        store
+            .insert_with_variant(&dead_store("f", "x"), &agnostic)
+            .unwrap();
+        store
+            .insert_with_variant(&dead_store("f", "x"), &linux)
+            .unwrap();
+        store
+            .insert_with_variant(&dead_store("g", "y"), &linux)
+            .unwrap();
+        drop(store);
+
+        let mut out = Vec::new();
+        let code = run(
+            &db.to_string_lossy(),
+            &FindingsOptions {
+                variant_diff: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("variant-conditional"), "{text}");
+        assert!(text.contains("dead_store g y"), "{text}");
+        assert!(text.contains("platform"), "{text}");
+
+        // Mutually exclusive with --baseline.
+        let mut out = Vec::new();
+        let code = run(
+            &db.to_string_lossy(),
+            &FindingsOptions {
+                variant_diff: true,
+                baseline: Some("b.json".into()),
                 ..Default::default()
             },
             &mut out,

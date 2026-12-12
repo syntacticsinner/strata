@@ -114,6 +114,7 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
     eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
     eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
+    eprintln!("  findings <facts.db> --variant-diff   group findings by stored variant; report config-conditional findings (X6)");
     eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
     eprintln!("  ingest <tool> <file> [--db <facts.db>] [--json]");
     eprintln!("                           import external-tool diagnostics as diagnostic facts (tools: rustc — --error-format=json JSONL; ruff — --output-format=json; eslint — -f json; X5)");
@@ -121,8 +122,8 @@ fn usage() -> ! {
         "  diagnostics <facts.db> [--kind K] [--producer P] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
     eprintln!("                           read diagnostic facts as a strata-diagnostics/1 payload (2G/G2)");
-    eprintln!("  oracles <facts.db> [--store] [--json]");
-    eprintln!("                           run model consistency oracles; --store persists findings as diagnostic facts (X7)");
+    eprintln!("  oracles <facts.db> [--store] [--root <dir>] [--json]");
+    eprintln!("                           run model consistency oracles; --store persists findings as diagnostic facts, --root enables filesystem-existence checks (X7)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -3893,6 +3894,7 @@ fn main() -> ExitCode {
                         None => usage(),
                     },
                     "--sarif" => opts.sarif = true,
+                    "--variant-diff" => opts.variant_diff = true,
                     "--json" => opts.json = true,
                     _ => usage(),
                 }
@@ -3921,9 +3923,13 @@ fn main() -> ExitCode {
                 usage();
             };
             let mut opts = oracles::OraclesOptions::default();
-            for arg in args.by_ref() {
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--store" => opts.store = true,
+                    "--root" => match args.next() {
+                        Some(v) => opts.root = Some(v),
+                        None => usage(),
+                    },
                     "--json" => opts.json = true,
                     _ => usage(),
                 }

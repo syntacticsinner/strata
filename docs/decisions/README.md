@@ -79,6 +79,7 @@ Each decision record should contain:
 | [`sarif-export.md`](sarif-export.md) | Accepted | 2026-12-12 | SARIF 2.1.0 log emitter over finding + diagnostic facts via `strata findings --sarif`; fact-type/`diagnostic.<kind>` ruleIds, `FindingKey` partial fingerprints (capability X4 first slice) |
 | [`external-finding-ingestion.md`](external-finding-ingestion.md) | Accepted | 2026-12-12 | rustc `--error-format=json` + ruff `--output-format=json` + eslint `-f json` → `diagnostic` facts via `strata ingest <tool>`; per-tool certainty authority (compiler `Certain`, linters `Likely`), per-input replace-on-rerun (capability X5) |
 | [`model-consistency-oracles.md`](model-consistency-oracles.md) | Accepted | 2026-12-12 | Store-internal consistency checks (`entity_file_anchor`/`call_edge_file_anchor`/`build_edge_endpoint`) emitting `strata-oracles` diagnostics via `strata oracles [--store]` (capability X7 first slice) |
+| [`variant-differential-findings.md`](variant-differential-findings.md) | Accepted | 2026-12-12 | Per-variant finding grouping via `FactStore::query_by_type_with_variants` + `core::findings::variant_diff`; `strata findings --variant-diff` reports config-conditional findings (capability X6 first slice) |
 
 ## Creating a decision record
 
