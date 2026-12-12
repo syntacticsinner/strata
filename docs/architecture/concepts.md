@@ -47,7 +47,7 @@ Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 
 | `any` | `predicates` | at least one nested predicate matches |
 | `all` | `predicates` | every nested predicate matches (v3) |
 | `not` | `predicate` | the nested predicate does not match (v3) |
-| `dataflow_evidence` | `analysis`, `min` (default 1) | entity has at least `min` persisted data-flow findings of the `analysis` fact family — `dead_store`, `unused_variable`, `unreachable_block`, `dead_branch`, `tainted_use` (v4). Evidence comes from stored analysis facts: `strata concepts --db`, `strata query --db`, and `strata analyze` (which runs `--with-dataflow` before classification) populate `EntityProfile::dataflow`; runs without a store leave it empty and the predicate never matches. Function entities match on the leaf name of the fact's `function` field; file entities aggregate all functions' counts |
+| `dataflow_evidence` | `analysis`, `min` (default 1) | entity has at least `min` persisted data-flow findings of the `analysis` fact family — `dead_store`, `unused_variable`, `unreachable_block`, `dead_branch`, `tainted_use`, `null_use` (v4). Evidence comes from stored analysis facts: `strata concepts --db`, `strata query --db`, and `strata analyze` (which runs `--with-dataflow` before classification) populate `EntityProfile::dataflow`; runs without a store leave it empty and the predicate never matches. Function entities match on the leaf name of the fact's `function` field; file entities aggregate all functions' counts |
 
 Reserved for future vocabulary versions (not yet implemented): type/effect predicates and definition-level scope conditioning.
 

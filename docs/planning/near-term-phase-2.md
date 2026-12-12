@@ -440,7 +440,11 @@ Recommended order:
    sink attribution on recorded `CallRecord`s — populated by all eight
    CFG lowerings as of 2026-12-12; interprocedural summaries remain
    context-insensitive and constant-only)
-4. Null/optional-value reasoning where language semantics permit.
+4. Null/optional-value reasoning where language semantics permit. (done —
+   first slice 2026-12-12: `null_analysis` proves definitely-null uses of
+   variables bound to `ConstValue::Null` literals (`None`/`null`/`undefined`/
+   `nil`/`null_literal`/`null`/`nullptr` across all eight CFG lowerings) and
+   persists `null_use` facts; maybe-null tracking and Rust `Option` remain)
 5. Resource/effect summaries for I/O, allocation, locks, and state changes.
 6. Bounded symbolic execution for selected questions.
 

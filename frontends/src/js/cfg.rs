@@ -1658,6 +1658,9 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
         }
         "true" => Some(DefValue::Const(ConstValue::Bool(true))),
         "false" => Some(DefValue::Const(ConstValue::Bool(false))),
+        // `undefined` is a grammar keyword, not an identifier, so it
+        // lands here rather than in the `identifier` arm.
+        "null" | "undefined" => Some(DefValue::Const(ConstValue::Null)),
         "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
         "unary_expression" => unary_def_value(node, source),
         "binary_expression" => binary_def_value(node, source),
@@ -2372,6 +2375,32 @@ mod tests {
         assert_eq!(by_var["y"], &ConstValue::Int(5));
         assert_eq!(by_var["n"], &ConstValue::Int(-3));
         assert_eq!(by_var["z"], &ConstValue::Int(6));
+    }
+
+    /// `null` and `undefined` lower to `ConstValue::Null` so
+    /// `null-analysis` can prove definitely-null uses (roadmap 2D/D6
+    /// item 4). TypeScript shares this lowering.
+    #[test]
+    fn null_and_undefined_record_null_value() {
+        let f = parse_str(
+            "function f() {\n\
+            \tconst x = null;\n\
+            \tlet y = undefined;\n\
+            \treturn x;\n\
+            }\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Null)));
+        assert_eq!(def_value("y"), Some(DefValue::Const(ConstValue::Null)));
     }
 
     /// Compound expressions in read positions (declaration RHS,

@@ -1799,6 +1799,7 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
         }
         "true" => Some(DefValue::Const(ConstValue::Bool(true))),
         "false" => Some(DefValue::Const(ConstValue::Bool(false))),
+        "null_literal" => Some(DefValue::Const(ConstValue::Null)),
         "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
         "unary_expression" => unary_def_value(node, source),
         "binary_expression" => binary_def_value(node, source),
@@ -2255,6 +2256,26 @@ mod tests {
         let g = graph_for(&graphs, "f");
         let results = strata_core::dataflow::constant_propagation(g);
         assert!(!results.is_empty());
+    }
+
+    /// `null` lowers to `ConstValue::Null` so `null-analysis` can prove
+    /// definitely-null uses (roadmap 2D/D6 item 4).
+    #[test]
+    fn null_literal_records_null_value() {
+        let src =
+            "class T {\n    Object f() {\n        Object x = null;\n        return x;\n    }\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Null)));
     }
 
     #[test]
