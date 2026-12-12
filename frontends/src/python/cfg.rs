@@ -849,6 +849,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             self.edge(t, next_b);
         }
         self.edge(next_b, body_b);
+        // The iterator may be exhausted after any iteration: the latch
+        // also reaches the normal exit (running `else` when present),
+        // so defs inside the body flow to post-loop code.
+        self.edge(next_b, normal_exit);
 
         self.gen_loop_else(node, else_b, done);
         self.current = Some(done);
@@ -2500,6 +2504,21 @@ def f(x):
             }
         }
         assert!(has_back_edge, "expected a loop back edge");
+    }
+
+    #[test]
+    fn for_body_defs_reach_post_loop_code() {
+        use strata_core::dataflow::dead_stores;
+
+        let f = parse_str("def f(xs):\n    x = 0\n    for i in xs:\n        x = i\n    return x\n");
+        let g = function_graphs(&f).remove(0);
+        // The latch reaches the normal exit (iterator exhaustion), so
+        // the in-loop `x = i` store is live for the post-loop `x` use.
+        let dead = dead_stores(&g);
+        assert!(
+            !dead.iter().any(|d| d.variable == "x"),
+            "unexpected dead stores: {dead:?}"
+        );
     }
 
     #[test]

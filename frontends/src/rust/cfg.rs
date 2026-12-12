@@ -833,6 +833,13 @@ impl<'a> CfgBuilder<'a> {
         let pattern = node.child_by_field_name("pattern");
         let mut defs = pattern.map(|p| self.pattern_defs(p)).unwrap_or_default();
         let mut pat_uses = pattern.map(|p| self.pattern_uses_of(p)).unwrap_or_default();
+        // `let x;` binds without a value: definite-initialization means
+        // no use can observe the binding before a later assignment
+        // records its own definition, so emitting one here would only
+        // produce a phantom dead store.
+        if value.is_none() && node.child_by_field_name("alternative").is_none() {
+            defs.clear();
+        }
         // Type ascriptions (`let x: Option<T> = ..`) name types in
         // the enclosing scope; they evaluate at the declaration.
         if let Some(ty) = node.child_by_field_name("type") {
@@ -1395,6 +1402,10 @@ impl<'a> CfgBuilder<'a> {
             self.edge(t, next_b);
         }
         self.edge(next_b, body_b);
+        // The iterator may be exhausted after any iteration: the latch
+        // also reaches the exit, so defs inside the body flow to
+        // post-loop code.
+        self.edge(next_b, exit);
         self.current = Some(exit);
     }
 
@@ -3352,6 +3363,50 @@ fn f() -> i32 {
             }
         }
         assert!(has_back_edge, "expected a loop back edge");
+    }
+
+    #[test]
+    fn for_body_defs_reach_post_loop_code() {
+        use strata_core::dataflow::dead_stores;
+
+        let src = r#"
+fn f(v: Vec<i32>) -> i32 {
+    let mut x = 0;
+    for i in v {
+        x = i;
+    }
+    x
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // The latch reaches the exit (iterator exhaustion), so the
+        // in-loop `x = i` store is live for the post-loop `x` use.
+        let dead = dead_stores(&g);
+        assert!(
+            !dead.iter().any(|d| d.variable == "x"),
+            "unexpected dead stores: {dead:?}"
+        );
+    }
+
+    #[test]
+    fn uninitialized_let_emits_no_phantom_def() {
+        use strata_core::dataflow::dead_stores;
+
+        let src = r#"
+fn f() -> i32 {
+    let x;
+    x = 1;
+    x
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let dead = dead_stores(&g);
+        assert!(
+            !dead.iter().any(|d| d.variable == "x"),
+            "unexpected dead stores: {dead:?}"
+        );
     }
 
     #[test]
