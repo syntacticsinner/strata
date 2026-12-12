@@ -28,6 +28,9 @@ use crate::diagnostics::format_diagnostic;
 pub struct OraclesOptions {
     /// Persist oracle diagnostics into the store (`--store`).
     pub store: bool,
+    /// Filesystem root for existence checks (`--root`, X7 remainder);
+    /// `None` keeps oracles store-internal.
+    pub root: Option<String>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -78,7 +81,8 @@ pub fn run(db_path: &str, opts: &OraclesOptions, out: &mut dyn Write) -> ExitCod
             );
         }
     };
-    let diagnostics = match run_oracles(&store) {
+    let fs_root = opts.root.as_deref().map(Path::new);
+    let diagnostics = match run_oracles(&store, fs_root) {
         Ok(d) => d,
         Err(e) => {
             return cli_error(
@@ -110,7 +114,7 @@ pub fn run(db_path: &str, opts: &OraclesOptions, out: &mut dyn Write) -> ExitCod
         }
     }
 
-    let request = serde_json::json!({"db": db_path, "store": opts.store});
+    let request = serde_json::json!({"db": db_path, "store": opts.store, "root": opts.root});
     let results = serde_json::json!({
         "diagnostics": diagnostics.len(),
         "stored": stored,
@@ -170,6 +174,7 @@ mod tests {
             &OraclesOptions {
                 store: false,
                 json: false,
+                ..Default::default()
             },
             &mut out,
         );
@@ -185,6 +190,7 @@ mod tests {
             &OraclesOptions {
                 store: true,
                 json: false,
+                ..Default::default()
             },
             &mut out,
         );
@@ -207,6 +213,7 @@ mod tests {
             &OraclesOptions {
                 store: true,
                 json: false,
+                ..Default::default()
             },
             &mut out,
         );

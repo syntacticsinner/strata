@@ -22,10 +22,14 @@
 //!
 //! Known limitations: entity-id *leaf* matching is not attempted
 //! (disambiguated `symbol` ids and call-edge ids can legitimately
-//! differ); filesystem-existence checks (target sources/outputs,
-//! diagnostic file paths) are deferred — oracles are store-internal.
+//! differ). When a filesystem `root` is supplied (CLI `--root`), an
+//! additional `file_exists` check verifies that files referenced by
+//! `file`/`semantic_entity`/`diagnostic` facts exist on disk —
+//! catching moved trees and stale stores. Build-target source/output
+//! path checks remain deferred.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::entity::EntityKey;
@@ -273,15 +277,84 @@ fn build_edge_endpoint(
     Ok(())
 }
 
+/// `file_exists`: paths referenced by `file`/`semantic_entity`/
+/// `diagnostic` facts that do not exist under `root` (X7 remainder —
+/// enabled via `strata oracles --root`). Relative paths resolve
+/// against `root`; absolute paths are checked as-is.
+fn file_exists(
+    store: &FactStore,
+    root: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    let mut paths = BTreeSet::new();
+    for fact in store.query_by_type("file").map_err(|e| e.to_string())? {
+        if let Fact::File { path, .. } = fact {
+            paths.insert(path);
+        }
+    }
+    for fact in store
+        .query_by_type("semantic_entity")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::SemanticEntity { entity_id, .. } = fact {
+            if let Some(key) = EntityKey::parse(&entity_id) {
+                paths.insert(key.file);
+            }
+        }
+    }
+    for fact in store
+        .query_by_type("diagnostic")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::Diagnostic { diagnostic, .. } = fact {
+            paths.insert(diagnostic.file.clone());
+        }
+    }
+    for path in paths {
+        if path.is_empty() {
+            continue;
+        }
+        let full: PathBuf = {
+            let p = Path::new(&path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            }
+        };
+        if !full.try_exists().unwrap_or(false) {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::AnalysisFinding,
+                Severity::Warning,
+                format!(
+                    "facts reference `{path}` but it does not exist under \
+                     --root `{}` (moved tree or stale store)",
+                    root.display()
+                ),
+                path,
+                0,
+                0,
+                ORACLE_PRODUCER,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Run every consistency oracle over `store`'s facts and return the
-/// resulting diagnostics, sorted for deterministic output.
-pub fn run_oracles(store: &FactStore) -> Result<Vec<Diagnostic>, String> {
+/// resulting diagnostics, sorted for deterministic output. When
+/// `fs_root` is `Some`, filesystem-existence checks resolve stored
+/// file paths against that directory.
+pub fn run_oracles(store: &FactStore, fs_root: Option<&Path>) -> Result<Vec<Diagnostic>, String> {
     let anchored = anchored_files(store)?;
     let ids = collect_build_ids(store)?;
     let mut diagnostics = Vec::new();
     entity_file_anchor(store, &anchored, &mut diagnostics)?;
     call_edge_file_anchor(store, &anchored, &mut diagnostics)?;
     build_edge_endpoint(store, &ids, &mut diagnostics)?;
+    if let Some(root) = fs_root {
+        file_exists(store, root, &mut diagnostics)?;
+    }
     diagnostics.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
     Ok(diagnostics)
 }
@@ -335,7 +408,7 @@ mod tests {
         store
             .insert(&symbol("function:src/a.rs::f", "src/a.rs"))
             .unwrap();
-        assert!(run_oracles(&store).unwrap().is_empty());
+        assert!(run_oracles(&store, None).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&_dir);
     }
 
@@ -346,7 +419,7 @@ mod tests {
         store
             .insert(&symbol("function:src/b.rs::g", "src/b.rs"))
             .unwrap();
-        let diags = run_oracles(&store).unwrap();
+        let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].file, "src/b.rs");
         assert!(diags[0].message.contains("symbol"));
@@ -368,7 +441,7 @@ mod tests {
                 provenance: prov(),
             })
             .unwrap();
-        let diags = run_oracles(&store).unwrap();
+        let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].file, "src/ext.rs");
         assert!(diags[0].message.contains("call_edge"));
@@ -437,13 +510,35 @@ mod tests {
                 "build-target:make:app:custom:missing",
             ))
             .unwrap();
-        let diags = run_oracles(&store).unwrap();
+        let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].file, "Makefile");
         assert!(diags[0]
             .message
             .contains("build-target:make:app:custom:missing"));
         let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn missing_file_under_root_is_flagged() {
+        let (dir, store) = temp_store("fs");
+        std::fs::write(dir.join("exists.rs"), "fn main() {}\n").unwrap();
+        for path in ["exists.rs", "gone.rs"] {
+            store
+                .insert(&Fact::File {
+                    path: path.into(),
+                    language: "rust".into(),
+                    provenance: prov(),
+                })
+                .unwrap();
+        }
+        // Without a root, filesystem checks stay off.
+        assert!(run_oracles(&store, None).unwrap().is_empty());
+        let diags = run_oracles(&store, Some(&dir)).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "gone.rs");
+        assert!(diags[0].message.contains("--root"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -474,7 +569,7 @@ mod tests {
                 provenance: prov(),
             })
             .unwrap();
-        let diags = run_oracles(&store).unwrap();
+        let diags = run_oracles(&store, None).unwrap();
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("crates/y"));
         let _ = std::fs::remove_dir_all(&_dir);
