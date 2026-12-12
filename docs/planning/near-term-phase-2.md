@@ -603,8 +603,16 @@ Add module/class/namespace entities where frontends can identify them reliably.
 id, and `variant_contains` matches rendered atoms
 (`platform:…`/`build-type:…`/`cfg:…`/`version:lang=…`). Vocabulary v3
 (2026-12-12) added the `all`/`not` combinators and `stage_name_contains`
-direct stage-name matching. Definition-level scope conditioning, data-flow
-evidence predicates, and concept discovery remain open.)*
+direct stage-name matching. Vocabulary v4 (2026-12-12) added
+`dataflow_evidence`: `EntityProfile::dataflow` carries persisted
+analysis-finding counts (`dead_store`/`unused_variable`/
+`unreachable_block`/`dead_branch`/`tainted_use`) loaded from the fact
+store by `cli::concepts::load_dataflow_evidence` — `strata concepts
+--db`/`query --db` read them before classification and `strata analyze`
+runs `--with-dataflow` before the concepts pass so findings from the
+same run are visible; runs without a store leave the map empty and the
+predicate never matches. Definition-level scope conditioning and
+concept discovery remain open.)*
 
 Catalog predicates and version the vocabulary:
 

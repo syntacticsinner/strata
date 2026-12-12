@@ -25,7 +25,9 @@
 //! (`file`/`function`/`module`/`class`/other), `entity_name`,
 //! `language`, `doc`, `source`, `symbol_kinds`, `stages`,
 //! `depends_on`, `required_by`, `generated`, `entry_point`, `calls`,
-//! `called_by`. `expect` is one of `match`, `candidate`,
+//! `called_by`, `dataflow` (fact-family name -> finding count, for
+//! `dataflow_evidence` predicates). `expect` is one of `match`,
+//! `candidate`,
 //! `rejected`, or `unclassified` (the entity kind is outside the
 //! concept's `applies_to`, so `evaluate` returns `None`).
 //!
@@ -35,6 +37,7 @@
 //! present, is checked against the loaded definition's version and
 //! reported in the suite report — it does not fail cases by itself.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -137,6 +140,11 @@ pub struct ConceptCase {
     pub calls: Vec<String>,
     #[serde(default)]
     pub called_by: Vec<String>,
+    /// Data-flow finding counts by fact family (`dead_store`,
+    /// `unused_variable`, `unreachable_block`, `dead_branch`,
+    /// `tainted_use`) for `dataflow_evidence` predicates.
+    #[serde(default)]
+    pub dataflow: BTreeMap<String, usize>,
 }
 
 fn default_kind() -> String {
@@ -189,6 +197,7 @@ fn case_profile(case: &ConceptCase) -> EntityProfile {
         called_by: case.called_by.clone(),
         variant: None,
         location: None,
+        dataflow: case.dataflow.clone(),
     }
 }
 
