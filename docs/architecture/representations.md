@@ -126,7 +126,7 @@ Types, visibility, overloads, macros, and generics remain unmodeled.
 - Used by concept model for data-centric concepts
 - Supports analysis engines like abstract interpretation
 
-**Current implementation (partial):** `core::dataflow` implements thirteen analyses over the shared CFG — reaching definitions, may-liveness, dead-store detection, use-def chains, available variables, available definitions, available expressions, constant propagation, unused variables, unreachable blocks, branch pruning, interval analysis, and taint analysis (documented subset) — for documented Rust, Python, Go, C/C++, JavaScript/TypeScript, and Java subsets. Alias tracking, interprocedural summaries, and richer value/taint tracking remain proposed.
+**Current implementation (partial):** `core::dataflow` implements fifteen analyses over the shared CFG — reaching definitions, may-liveness, dead-store detection, use-def chains, available variables, available definitions, available expressions, constant propagation, unused variables, unreachable blocks, branch pruning, interval analysis, taint analysis (documented subset), null analysis (definitely-null, documented subset), and interprocedural constant summaries — for documented Rust, Python, Go, C/C++, JavaScript/TypeScript, and Java subsets. Alias tracking and richer value/taint/null tracking remain proposed.
 
 **Implementation notes:**
 - Precision varies by analysis (flow-insensitive vs. flow-sensitive)
@@ -330,4 +330,4 @@ This document is based on the accompanying technical blueprint plus the current 
 
 ## Last updated
 
-2026-12-11
+2026-12-12

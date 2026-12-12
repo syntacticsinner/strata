@@ -186,6 +186,7 @@ pub static PASSES: &[AnalysisPass] = &[
     dataflow_pass("dataflow.branch-pruning", &["dead_branch"]),
     dataflow_pass("dataflow.interval-analysis", &["interval_bound"]),
     dataflow_pass("dataflow.taint-analysis", &["tainted_use"]),
+    dataflow_pass("dataflow.null-analysis", &["null_use"]),
     // Interprocedural summaries join call-site evidence across a
     // file's function set, so they are file-scoped rather than
     // per-function like the `dataflow_pass` entries above.

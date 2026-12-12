@@ -70,6 +70,7 @@ pub const ANALYSES: &[&str] = &[
     "branch-pruning",
     "interval-analysis",
     "taint-analysis",
+    "null-analysis",
     "interprocedural-summaries",
 ];
 
@@ -100,6 +101,10 @@ pub enum ConstValue {
     Bool(bool),
     /// String/character literal (quotes stripped, escapes unprocessed).
     Str(String),
+    /// Null literal (`None`/`null`/`undefined`/`nil`/`NULL`/`nullptr`).
+    /// Recorded by frontends with a null literal; treated as falsy by
+    /// branch pruning and as non-integer by interval analysis.
+    Null,
 }
 
 impl std::fmt::Display for ConstValue {
@@ -108,6 +113,7 @@ impl std::fmt::Display for ConstValue {
             ConstValue::Int(i) => write!(f, "{i}"),
             ConstValue::Bool(b) => write!(f, "{b}"),
             ConstValue::Str(s) => write!(f, "{s:?}"),
+            ConstValue::Null => write!(f, "null"),
         }
     }
 }
@@ -219,6 +225,9 @@ impl Expr {
                     // boolean (`!0` is true). Rust `!` only reaches
                     // here on bools, so this cannot mis-fold Rust code.
                     (UnOp::Not, ConstValue::Int(i)) => Some(ConstValue::Bool(i == 0)),
+                    // Null literals are falsy in every language that
+                    // records them (`not None`, `!null`, `!nil`-equivalents).
+                    (UnOp::Not, ConstValue::Null) => Some(ConstValue::Bool(true)),
                     _ => None,
                 }
             }
@@ -1710,7 +1719,10 @@ pub struct DeadBranch {
 /// (`Int(n != 0)`, non-empty `Str`) are truthy; non-constant results
 /// stay unknown.
 fn guard_is_false(v: &ConstValue) -> bool {
-    matches!(v, ConstValue::Bool(false) | ConstValue::Int(0))
+    matches!(
+        v,
+        ConstValue::Bool(false) | ConstValue::Int(0) | ConstValue::Null
+    )
 }
 
 /// Run branch pruning over a function CFG.
@@ -2071,7 +2083,7 @@ impl Expr {
                     lo: Some(*b as i64),
                     hi: Some(*b as i64),
                 },
-                ConstValue::Str(_) => IntervalLat::Top,
+                ConstValue::Str(_) | ConstValue::Null => IntervalLat::Top,
             },
             Expr::Var(u) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
             Expr::Unary { op, expr } => {
@@ -2472,7 +2484,7 @@ fn interval_transfer(def: &Definition, env: &HashMap<String, IntervalLat>) -> In
                 lo: Some(*b as i64),
                 hi: Some(*b as i64),
             },
-            ConstValue::Str(_) => IntervalLat::Top,
+            ConstValue::Str(_) | ConstValue::Null => IntervalLat::Top,
         },
         Some(DefValue::Var(u)) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
         Some(DefValue::Expr(e)) => e.eval_interval(env),
@@ -2928,6 +2940,220 @@ pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
                 }
             }
             taint_apply_defs(&mut env, stmt);
+        }
+    }
+
+    results
+}
+
+// ---------------------------------------------------------------------
+// Null analysis (roadmap 2D/D6 item 4 first slice)
+// ---------------------------------------------------------------------
+
+/// A variable use of a value proven to be null on every path reaching
+/// it (roadmap 2D/D6 item 4 — null/optional-value reasoning, first
+/// slice).
+///
+/// **Definitely-null** is a must-property: a variable is reported only
+/// when every path reaching the use binds it to a null literal
+/// ([`ConstValue::Null`] — `None`/`null`/`undefined`/`nil`/`NULL`/
+/// `nullptr` as recorded by the frontend lowerings). Nullness flows
+/// through [`DefValue::Var`] copies (`y = x` inherits `x`'s state) and
+/// is killed by every other definition shape — constants, summarized
+/// expressions, and unmodeled right-hand sides (calls, parameters,
+/// destructuring) are all treated as "not provably null". Joins
+/// intersect: a variable null on only some paths is not reported.
+/// Maybe-null tracking (unmodeled sources that *may* produce null) is
+/// deliberately out of scope for this slice.
+///
+/// **Sinks** are every recorded [`VariableUse`] and every
+/// [`Expr::Var`] leaf inside [`ExprUse`]s, mirroring taint analysis;
+/// uses feeding a recorded call's arguments/receiver carry the callee
+/// as [`NullUse::call_context`]. Unreachable blocks are not reported.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NullUse {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// Callees of calls evaluated by the same statement whose
+    /// argument or receiver expressions read this variable — the
+    /// sink context, same convention as [`TaintedUse::call_context`].
+    /// Empty when the use does not feed a recorded call.
+    #[serde(default)]
+    pub call_context: Vec<String>,
+}
+
+/// Transfer one definition against the definitely-null set `env`:
+/// insert the variable when the definition provably binds null,
+/// remove it otherwise. `env` only ever contains variables that are
+/// null on every path to this point.
+fn null_transfer_def(def: &Definition, env: &mut BTreeSet<String>) {
+    let is_null = match &def.value {
+        Some(DefValue::Const(ConstValue::Null)) => true,
+        Some(DefValue::Var(v)) => env.contains(v),
+        Some(DefValue::Expr(e)) => matches!(e, Expr::Const(ConstValue::Null)),
+        _ => false,
+    };
+    if is_null {
+        env.insert(def.variable.clone());
+    } else {
+        env.remove(&def.variable);
+    }
+}
+
+/// Fold one statement's definitions into `env`.
+fn null_apply_defs(env: &mut BTreeSet<String>, stmt: &Statement) {
+    for def in &stmt.defs {
+        null_transfer_def(def, env);
+    }
+}
+
+/// Run the definitely-null analysis over a function CFG.
+///
+/// Forward must-analysis over the set of variables bound to null on
+/// every incoming path: `in[b]` is the *intersection* of predecessor
+/// `out` sets (a variable stays null only when every path keeps it
+/// null); the entry block starts empty and unreachable blocks get the
+/// universe boundary like other must-analyses in this module (they are
+/// skipped when reporting). Iterates to a fixpoint — sets only shrink
+/// at joins, so termination is guaranteed.
+pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
+    // Universe: every variable mentioned anywhere (the must-boundary).
+    let mut universe = BTreeSet::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for u in &stmt.uses {
+                universe.insert(u.variable.clone());
+            }
+            for d in &stmt.defs {
+                universe.insert(d.variable.clone());
+            }
+        }
+    }
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for &succ in &block.successors {
+            if succ < preds.len() {
+                preds[succ].push(block.id);
+            }
+        }
+    }
+
+    // Reachable blocks (forward from entry) — dead code is not
+    // reported even though its boundary env is the universe.
+    let mut reachable = vec![false; func.blocks.len()];
+    if func.entry < reachable.len() {
+        let mut stack = vec![func.entry];
+        reachable[func.entry] = true;
+        while let Some(b) = stack.pop() {
+            for &s in &func.blocks[b].successors {
+                if s < reachable.len() && !reachable[s] {
+                    reachable[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+
+    // Must-analyses iterate from the top (universe): intersection can
+    // only shrink sets, so starting empty would under-approximate.
+    let mut ins: Vec<BTreeSet<String>> = vec![universe.clone(); func.blocks.len()];
+    let mut outs: Vec<BTreeSet<String>> = vec![universe.clone(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let new_in = if block.id == func.entry {
+                BTreeSet::new()
+            } else if preds[block.id].is_empty() {
+                universe.clone()
+            } else {
+                let mut it = preds[block.id].iter();
+                let mut inter = outs[*it.next().unwrap()].clone();
+                for &p in it {
+                    inter = inter.intersection(&outs[p]).cloned().collect();
+                }
+                inter
+            };
+            let mut new_out = new_in.clone();
+            for stmt in &block.statements {
+                null_apply_defs(&mut new_out, stmt);
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    // Result pass: report uses whose variable is definitely null,
+    // mirroring taint's use/expr_use dedup and call-context attribution.
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut env = ins[block.id].clone();
+        for stmt in &block.statements {
+            let call_vars: Vec<(String, BTreeSet<&str>)> = stmt
+                .calls
+                .iter()
+                .map(|c| {
+                    let mut vars = BTreeSet::new();
+                    if let Some(r) = &c.receiver {
+                        expr_vars(r, &mut vars);
+                    }
+                    for arg in c.args.iter().flatten() {
+                        expr_vars(arg, &mut vars);
+                    }
+                    (c.callee.clone(), vars)
+                })
+                .collect();
+            let context_of = |variable: &str| -> Vec<String> {
+                let mut ctx: Vec<String> = call_vars
+                    .iter()
+                    .filter(|(_, vars)| vars.contains(variable))
+                    .map(|(callee, _)| callee.clone())
+                    .collect();
+                ctx.sort();
+                ctx.dedup();
+                ctx
+            };
+            // Frontends may record the same variable read both as a
+            // `VariableUse` and as a leaf of an `ExprUse`; report each
+            // (variable, position) once per statement.
+            let mut seen: BTreeSet<(&str, SourcePos)> = BTreeSet::new();
+            for u in &stmt.uses {
+                if seen.insert((u.variable.as_str(), u.pos)) && env.contains(&u.variable) {
+                    results.push(NullUse {
+                        function: func.name.clone(),
+                        variable: u.variable.clone(),
+                        use_pos: u.pos,
+                        call_context: context_of(&u.variable),
+                    });
+                }
+            }
+            for eu in &stmt.expr_uses {
+                let mut vars = BTreeSet::new();
+                expr_vars(&eu.expr, &mut vars);
+                for v in vars {
+                    if seen.insert((v, eu.pos)) && env.contains(v) {
+                        results.push(NullUse {
+                            function: func.name.clone(),
+                            variable: v.to_string(),
+                            use_pos: eu.pos,
+                            call_context: context_of(v),
+                        });
+                    }
+                }
+            }
+            null_apply_defs(&mut env, stmt);
         }
     }
 
@@ -6116,6 +6342,239 @@ mod tests {
         let tainted = taint_analysis(&func);
         assert_eq!(tainted.len(), 1);
         assert!(tainted[0].call_context.is_empty());
+    }
+
+    // ---- null analysis (2D/D6 item 4) ----
+
+    fn null_def(id: usize, var: &str, row: usize) -> Definition {
+        def_val(id, var, row, Some(DefValue::Const(ConstValue::Null)))
+    }
+
+    /// `x = null; use x` — the null literal binds and the use is
+    /// reported.
+    #[test]
+    fn null_analysis_reports_definitely_null_use() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+        assert_eq!(uses[0].use_pos.row, 1);
+        assert!(uses[0].call_context.is_empty());
+    }
+
+    /// `x = null; y = x; use y` — a `Var` copy inherits nullness.
+    #[test]
+    fn null_analysis_var_copy_propagates() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "y", 1, Some(DefValue::Var("x".into())))],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "y");
+    }
+
+    /// `x = null; x = 5; use x` — the constant definition kills
+    /// nullness, so nothing is reported.
+    #[test]
+    fn null_analysis_constant_kills_nullness() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    ),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(null_analysis(&func).is_empty());
+    }
+
+    /// `if (c) { x = null } else { x = 5 }; use x` — the join
+    /// intersects: null on only one path is not reported. When both
+    /// branches bind null the use is reported.
+    #[test]
+    fn null_analysis_join_requires_all_paths() {
+        let build = |else_const: ConstValue| FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![null_def(1, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(2, "x", 0, Some(DefValue::Const(else_const)))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(null_analysis(&build(ConstValue::Int(5))).is_empty());
+        let both_null = null_analysis(&build(ConstValue::Null));
+        assert_eq!(both_null.len(), 1);
+        assert_eq!(both_null[0].variable, "x");
+    }
+
+    /// A null use feeding a recorded call's argument carries the
+    /// callee as `call_context`.
+    #[test]
+    fn null_analysis_attributes_call_sinks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    Statement {
+                        uses: vec![use_("x", 1)],
+                        calls: vec![CallRecord {
+                            callee: "consume".to_string(),
+                            method: false,
+                            receiver: None,
+                            args: vec![Some(Expr::Var("x".into()))],
+                            pos: pos(1),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].call_context, vec!["consume".to_string()]);
+    }
+
+    /// A use inside an `ExprUse` tree reports once per variable at
+    /// the expression's position.
+    #[test]
+    fn null_analysis_reports_expr_use_vars() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    Statement {
+                        expr_uses: vec![ExprUse {
+                            expr: Expr::Binary {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var("x".into())),
+                                rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+                            },
+                            pos: pos(1),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+        assert_eq!(uses[0].use_pos.row, 1);
+    }
+
+    /// Uses in blocks unreachable from the entry are not reported —
+    /// their boundary env is the universe, not a real fixpoint.
+    #[test]
+    fn null_analysis_skips_unreachable_blocks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![
+                        stmt(vec![], vec![null_def(1, "x", 0)]),
+                        stmt(vec![use_("x", 1)], vec![]),
+                    ],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(null_analysis(&func).is_empty());
+    }
+
+    /// `x = null` under `if (false)` — guard pruning records the
+    /// branch's block as dead via `guard_is_false(Null)`, so the use
+    /// inside it is not reported.
+    #[test]
+    fn null_is_falsy_for_guard_pruning() {
+        assert!(guard_is_false(&ConstValue::Null));
+        assert!(!guard_is_false(&ConstValue::Str("s".into())));
     }
 
     // ---- interprocedural constant summaries (2D/D4) ----

@@ -225,7 +225,7 @@ pub enum Predicate {
     /// the `analysis` fact family (vocabulary v4; planning 2F/F2
     /// data-flow evidence). `analysis` names a finding family such as
     /// `dead_store`, `unused_variable`, `unreachable_block`,
-    /// `dead_branch`, or `tainted_use`. Requires fact-store evidence in
+    /// `dead_branch`, `tainted_use`, or `null_use`. Requires fact-store evidence in
     /// the profile (`strata concepts --db`/`query --db`/`analyze`);
     /// entities without stored analysis facts never match.
     DataflowEvidence { analysis: String, min: usize },

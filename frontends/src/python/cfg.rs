@@ -1974,6 +1974,7 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
         }
         "true" => Some(DefValue::Const(ConstValue::Bool(true))),
         "false" => Some(DefValue::Const(ConstValue::Bool(false))),
+        "none" => Some(DefValue::Const(ConstValue::Null)),
         "identifier" | "keyword_identifier" => {
             Some(DefValue::Var(node_text(&node, source).to_string()))
         }
@@ -2859,6 +2860,23 @@ def f(x):
         assert_eq!(by_var.get("y"), Some(&&ConstValue::Int(5)));
         assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
         assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
+    }
+
+    /// `None` lowers to `ConstValue::Null` so `null-analysis` can prove
+    /// definitely-null uses (roadmap 2D/D6 item 4).
+    #[test]
+    fn none_literal_records_null_value() {
+        let f = parse_str("def f():\n\tx = None\n\treturn x\n");
+        let g = function_graphs(&f).remove(0);
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Null)));
     }
 
     /// Compound expressions in read positions (assignment RHS,

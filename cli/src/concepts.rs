@@ -309,7 +309,7 @@ struct CallEvidence {
 /// its functions (including entity-less deferred contexts) for file
 /// entities. Keys of the inner maps are fact-family names
 /// (`dead_store`, `unused_variable`, `unreachable_block`,
-/// `dead_branch`, `tainted_use`).
+/// `dead_branch`, `tainted_use`, `null_use`).
 #[derive(Default)]
 pub struct DataflowEvidence {
     /// `(repo-relative file, function leaf name)` -> family -> count.
@@ -329,6 +329,7 @@ const DATAFLOW_FINDING_FAMILIES: &[&str] = &[
     "unreachable_block",
     "dead_branch",
     "tainted_use",
+    "null_use",
 ];
 
 /// Repo-relative path for a fact's provenance `source`, or `None` when

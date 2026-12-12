@@ -575,6 +575,26 @@ pub enum Fact {
         call_context: Vec<String>,
         provenance: Provenance,
     },
+    /// A null-analysis result: a variable use whose value is provably
+    /// null on every path reaching it (roadmap 2D/D6 item 4 —
+    /// null/optional-value reasoning; see `dataflow::null_analysis`
+    /// for the documented subset).
+    NullUse {
+        /// Analysis that produced this fact (e.g., "null-analysis").
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Callees of calls whose arguments/receiver read the used
+        /// variable in the same statement (sink context; empty for
+        /// non-call uses).
+        call_context: Vec<String>,
+        provenance: Provenance,
+    },
     /// An available-expressions analysis result for one basic block:
     /// compound expressions computed on every path to block entry/exit.
     AvailableExpressions {
@@ -1671,6 +1691,26 @@ impl FactStore {
                     "use": { "row": use_row, "col": use_col },
                     "sources": sources,
                     "truncated": truncated,
+                    "call_context": call_context
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::NullUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                call_context,
+                provenance,
+            } => (
+                "null_use",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
                     "call_context": call_context
                 })
                 .to_string(),
@@ -3514,6 +3554,35 @@ impl FactStore {
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     sources,
                     truncated: value["truncated"].as_bool().unwrap_or(false),
+                    call_context: value["call_context"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    provenance,
+                })
+            }
+            "null_use" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse null_use fact: {}", e))?;
+                Ok(Fact::NullUse {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     call_context: value["call_context"]
                         .as_array()
                         .map(|a| {
@@ -6640,6 +6709,48 @@ mod tests {
                 assert_eq!(sources[0].pos, SourcePos { row: 1, col: 2 });
                 assert!(*truncated);
                 assert_eq!(call_context, &["exec".to_string()]);
+            }
+            other => panic!("unexpected fact variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn null_use_fact_roundtrips() {
+        let store = temp_store();
+        let fact = Fact::NullUse {
+            analysis: "null-analysis".to_string(),
+            function: "f".to_string(),
+            variable: "x".to_string(),
+            use_row: 5,
+            use_col: 9,
+            call_context: vec!["consume".to_string()],
+            provenance: Provenance {
+                source: "src/lib.py".to_string(),
+                producer: "python-dataflow".to_string(),
+                configuration: None,
+                assumptions: vec![],
+                ..Default::default()
+            },
+        };
+        store.insert(&fact).unwrap();
+
+        let rows = store.query_by_type("null_use").unwrap();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Fact::NullUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                call_context,
+                ..
+            } => {
+                assert_eq!(analysis, "null-analysis");
+                assert_eq!(function, "f");
+                assert_eq!(variable, "x");
+                assert_eq!((*use_row, *use_col), (5, 9));
+                assert_eq!(call_context, &["consume".to_string()]);
             }
             other => panic!("unexpected fact variant: {other:?}"),
         }

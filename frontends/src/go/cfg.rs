@@ -1542,6 +1542,7 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
         }
         "true" => Some(DefValue::Const(ConstValue::Bool(true))),
         "false" => Some(DefValue::Const(ConstValue::Bool(false))),
+        "nil" => Some(DefValue::Const(ConstValue::Null)),
         "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
         "unary_expression" => unary_def_value(node, source),
         "binary_expression" => binary_def_value(node, source),
@@ -2128,6 +2129,28 @@ mod tests {
         assert_eq!(by_var.get("n"), Some(&&ConstValue::Int(-3)));
         assert_eq!(by_var.get("c"), Some(&&ConstValue::Int(16)));
         assert_eq!(by_var.get("z"), Some(&&ConstValue::Int(6)));
+    }
+
+    /// `nil` lowers to `ConstValue::Null` so `null-analysis` can prove
+    /// definitely-null uses (roadmap 2D/D6 item 4).
+    #[test]
+    fn nil_literal_records_null_value() {
+        let f = parse_str(
+            "package p\n\nfunc f() {\n\
+            \tvar x = nil\n\
+            \t_ = x\n\
+            }\n",
+        );
+        let g = function_graphs(&f).remove(0);
+        let def_value = |var: &str| {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == var)
+                .and_then(|d| d.value.clone())
+        };
+        assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Null)));
     }
 
     /// Compound expressions in read positions (assignment RHS,
