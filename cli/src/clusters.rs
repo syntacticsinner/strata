@@ -1,10 +1,13 @@
-//! `strata clusters`: root-cause clustering of `tainted_use` findings
-//! by shared source definition (capability catalog X29 first slice —
+//! `strata clusters`: root-cause clustering of stored findings by
+//! shared cause identity (capability catalog X29 generalized —
 //! `docs/planning/capability-extensions.md`).
 //!
-//! Taint sources are CFG-local definition ids, unique per function —
-//! clusters are keyed by `(function, def_id)` and list the sink
-//! findings each source may taint.
+//! `core::findings::finding_clusters` unions findings sharing a cause:
+//! `tainted_use` sinks sharing a source definition, variable findings
+//! (`dead_store`, `unused_variable`, `null_use`,
+//! `uninitialized_use`) reporting the same variable in one function,
+//! and CFG-structure findings (`unreachable_block`, `dead_branch`)
+//! sharing a function.
 
 use std::io::Write;
 use std::path::Path;
@@ -12,7 +15,7 @@ use std::process::ExitCode;
 
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::FactStore;
-use strata_core::findings::taint_source_clusters;
+use strata_core::findings::{finding_clusters, ClusterCause, FINDING_FACT_TYPES};
 use strata_core::result::ResultEnvelope;
 
 use crate::cli_error;
@@ -22,6 +25,23 @@ use crate::cli_error;
 pub struct ClustersOptions {
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
+}
+
+/// Human-readable one-line description of a cluster cause.
+fn cause_label(c: &ClusterCause) -> String {
+    match c {
+        ClusterCause::TaintSource {
+            function,
+            def_id,
+            variable,
+            row,
+            col,
+        } => format!("{function}::def#{def_id} `{variable}` at {row}:{col}"),
+        ClusterCause::Variable { function, variable } => {
+            format!("{function} variable `{variable}`")
+        }
+        ClusterCause::Function { function } => format!("function `{function}`"),
+    }
 }
 
 /// Run `strata clusters <facts.db>`.
@@ -37,18 +57,23 @@ pub fn run(db_path: &str, opts: &ClustersOptions, out: &mut dyn Write) -> ExitCo
             );
         }
     };
-    let facts = match store.query_by_type("tainted_use") {
-        Ok(f) => f,
-        Err(e) => {
-            return cli_error(
-                opts.json,
-                "store_error",
-                ErrorClass::Internal,
-                format!("error querying tainted_use facts: {e}"),
-            );
+    let mut facts: Vec<(strata_core::fact_store::Fact, &'static str)> = Vec::new();
+    for fact_type in FINDING_FACT_TYPES {
+        match store.query_by_type(fact_type) {
+            Ok(found) => {
+                facts.extend(found.into_iter().map(|f| (f, *fact_type)));
+            }
+            Err(e) => {
+                return cli_error(
+                    opts.json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error querying {fact_type} facts: {e}"),
+                );
+            }
         }
-    };
-    let clusters = taint_source_clusters(facts.iter().map(|f| (f, "tainted_use")));
+    }
+    let clusters = finding_clusters(facts.iter().map(|(f, t)| (f, *t)));
     let request = serde_json::json!({"db": db_path});
     if opts.json {
         let env = ResultEnvelope::new(
@@ -64,18 +89,12 @@ pub fn run(db_path: &str, opts: &ClustersOptions, out: &mut dyn Write) -> ExitCo
             clusters.len()
         );
         for c in &clusters {
-            let _ = writeln!(
-                out,
-                "  {}::def#{} `{}` at {}:{} — {} sink(s)",
-                c.function,
-                c.def_id,
-                c.variable,
-                c.row,
-                c.col,
-                c.members.len()
-            );
+            for cause in &c.causes {
+                let _ = writeln!(out, "  cause: {}", cause_label(cause));
+            }
+            let _ = writeln!(out, "    {} finding(s)", c.members.len());
             for m in &c.members {
-                let mut line = format!("    {} {} {}", m.fact_type, m.function, m.subject);
+                let mut line = format!("      {} {} {}", m.fact_type, m.function, m.subject);
                 if !m.qualifier.is_empty() {
                     line.push_str(&format!(" ({})", m.qualifier));
                 }
@@ -120,6 +139,17 @@ mod tests {
         }
     }
 
+    fn dead_store(function: &str, variable: &str) -> Fact {
+        Fact::DeadStore {
+            analysis: "dead-stores".into(),
+            function: function.into(),
+            variable: variable.into(),
+            row: 1,
+            col: 1,
+            provenance: Provenance::default(),
+        }
+    }
+
     #[test]
     fn clusters_group_sinks_by_source() {
         let (dir, store) = temp_store("run");
@@ -137,8 +167,49 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("2 root-cause cluster(s)"), "{text}");
         assert!(text.contains("f::def#0"), "{text}");
-        assert!(text.contains("2 sink(s)"), "{text}");
+        assert!(text.contains("2 finding(s)"), "{text}");
         assert!(text.contains("g::def#1"), "{text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clusters_merge_variable_findings_across_families() {
+        let (dir, store) = temp_store("var");
+        // A dead_store and a null_use on the same variable in `f`
+        // cluster together (X29 generalized); an unrelated variable
+        // stays its own cluster.
+        store.insert(&dead_store("f", "x")).unwrap();
+        store
+            .insert(&Fact::NullUse {
+                analysis: "null-analysis".into(),
+                function: "f".into(),
+                variable: "x".into(),
+                use_row: 4,
+                use_col: 2,
+                call_context: vec![],
+                provenance: Provenance::default(),
+            })
+            .unwrap();
+        store.insert(&dead_store("f", "y")).unwrap();
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(&db_s, &ClustersOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("2 root-cause cluster(s)"), "{text}");
+        assert!(text.contains("variable `x`"), "{text}");
+        assert!(text.contains("variable `y`"), "{text}");
+        // The x cluster holds both families.
+        let x_cluster = text
+            .split("cause: f variable `x`")
+            .nth(1)
+            .and_then(|rest| rest.split("cause:").next())
+            .unwrap_or("");
+        assert!(x_cluster.contains("dead_store"), "{x_cluster}");
+        assert!(x_cluster.contains("null_use"), "{x_cluster}");
 
         let _ = fs::remove_dir_all(&dir);
     }

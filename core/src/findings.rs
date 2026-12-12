@@ -206,73 +206,210 @@ pub struct VariantDiff {
     pub conditional: Vec<ConditionalFinding>,
 }
 
-/// One root-cause cluster: `tainted_use` findings that share a source
-/// definition (capability X29 first slice).
+/// Why the member findings of a [`FindingCluster`] are grouped —
+/// the shared "cause" identity the union-find merged on (capability
+/// X29 generalized, 2026-12-12).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClusterCause {
+    /// A taint source definition shared by `tainted_use` sinks.
+    /// `def_id` is CFG-local — unique per function only.
+    TaintSource {
+        /// Function containing the source definition.
+        function: String,
+        /// CFG-local source definition id.
+        def_id: usize,
+        /// Variable the source definition binds.
+        variable: String,
+        /// Source definition position (0-based row/col).
+        row: usize,
+        col: usize,
+    },
+    /// A variable that several finding families report on within one
+    /// function (e.g. `dead_store` + `null_use` on `x`).
+    Variable {
+        /// Function display name containing the variable.
+        function: String,
+        /// Variable name.
+        variable: String,
+    },
+    /// A function whose CFG-structure findings (`unreachable_block`,
+    /// `dead_branch`) share the function as their only stable cause.
+    Function {
+        /// Function display name.
+        function: String,
+    },
+}
+
+/// A root-cause cluster: findings merged by shared cause identity via
+/// union-find (capability X29 generalized, 2026-12-12).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct RootCauseCluster {
-    /// Function containing the source definition.
-    pub function: String,
-    /// CFG-local source definition id — unique per function only, so
-    /// `function` + `def_id` is the cluster identity.
-    pub def_id: usize,
-    /// Variable the source definition binds.
-    pub variable: String,
-    /// Source definition position (0-based row/col).
-    pub row: usize,
-    pub col: usize,
-    /// Member finding keys — the sinks this source may taint.
+pub struct FindingCluster {
+    /// Distinct causes merged into this cluster, sorted.
+    pub causes: Vec<ClusterCause>,
+    /// Member finding keys, sorted and deduplicated. A multi-cause
+    /// finding appears once in the merged cluster.
     pub members: Vec<FindingKey>,
 }
 
-/// Cluster `tainted_use` facts by shared source definition (X29 first
-/// slice). `facts` pairs each fact with its stored type discriminator;
-/// non-`tainted_use` and non-finding facts are ignored. A finding with
-/// several sources appears in each corresponding cluster. Clusters are
-/// sorted by `(function, def_id)`; members are sorted deduplicated
-/// keys.
-pub fn taint_source_clusters<'a>(
+/// Internal union-find cause key — `ClusterCause` carries display
+/// detail; this is the merge identity.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CauseKey {
+    Taint { function: String, def_id: usize },
+    Variable { function: String, variable: String },
+    Function { function: String },
+}
+
+struct ClusterNode {
+    key: FindingKey,
+    causes: Vec<CauseKey>,
+}
+
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn union(parent: &mut [usize], a: usize, b: usize) {
+    let (ra, rb) = (find_root(parent, a), find_root(parent, b));
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+/// Cluster finding facts by shared root cause (X29 generalized).
+///
+/// Cause extraction per finding family:
+///
+/// - `tainted_use` — one `TaintSource` cause per recorded source
+///   definition; findings sharing any source merge transitively
+///   (union-find), so a finding with several sources joins all of
+///   their clusters into one.
+/// - `dead_store`/`unused_variable`/`null_use`/`uninitialized_use` —
+///   one `Variable` cause `(function, variable)`, so the same
+///   variable reported by several analyses clusters together.
+/// - `unreachable_block`/`dead_branch` — one `Function` cause; CFG
+///   structure findings cluster per function.
+///
+/// `facts` pairs each fact with its stored type discriminator;
+/// non-finding facts are ignored. Clusters sort by `(causes,
+/// members)`; causes and members are sorted deduplicated.
+pub fn finding_clusters<'a>(
     facts: impl Iterator<Item = (&'a Fact, &'a str)>,
-) -> Vec<RootCauseCluster> {
-    // (function, def_id) -> cluster under construction
-    let mut clusters: BTreeMap<(String, usize), RootCauseCluster> = BTreeMap::new();
-    let mut members: BTreeMap<(String, usize), BTreeSet<FindingKey>> = BTreeMap::new();
+) -> Vec<FindingCluster> {
+    let mut nodes: Vec<ClusterNode> = Vec::new();
+    // cause key -> display detail (first occurrence wins)
+    let mut details: BTreeMap<CauseKey, ClusterCause> = BTreeMap::new();
     for (fact, fact_type) in facts {
-        let Fact::TaintedUse {
-            function, sources, ..
-        } = fact
-        else {
-            continue;
-        };
         let Some(key) = finding_key(fact, fact_type) else {
             continue;
         };
-        for source in sources {
-            let id = (function.clone(), source.def_id);
-            clusters
-                .entry(id.clone())
-                .or_insert_with(|| RootCauseCluster {
+        let mut causes: Vec<CauseKey> = Vec::new();
+        let mut add = |ck: CauseKey, detail: ClusterCause| {
+            details.entry(ck.clone()).or_insert(detail);
+            causes.push(ck);
+        };
+        match fact {
+            Fact::TaintedUse {
+                function, sources, ..
+            } => {
+                for s in sources {
+                    add(
+                        CauseKey::Taint {
+                            function: function.clone(),
+                            def_id: s.def_id,
+                        },
+                        ClusterCause::TaintSource {
+                            function: function.clone(),
+                            def_id: s.def_id,
+                            variable: s.variable.clone(),
+                            row: s.pos.row,
+                            col: s.pos.col,
+                        },
+                    );
+                }
+            }
+            Fact::DeadStore {
+                function, variable, ..
+            }
+            | Fact::UnusedVariable {
+                function, variable, ..
+            }
+            | Fact::NullUse {
+                function, variable, ..
+            }
+            | Fact::UninitializedUse {
+                function, variable, ..
+            } => add(
+                CauseKey::Variable {
                     function: function.clone(),
-                    def_id: source.def_id,
-                    variable: source.variable.clone(),
-                    row: source.pos.row,
-                    col: source.pos.col,
-                    members: Vec::new(),
-                });
-            members.entry(id).or_default().insert(key.clone());
+                    variable: variable.clone(),
+                },
+                ClusterCause::Variable {
+                    function: function.clone(),
+                    variable: variable.clone(),
+                },
+            ),
+            Fact::UnreachableBlock { function, .. } | Fact::DeadBranch { function, .. } => add(
+                CauseKey::Function {
+                    function: function.clone(),
+                },
+                ClusterCause::Function {
+                    function: function.clone(),
+                },
+            ),
+            _ => {}
+        }
+        nodes.push(ClusterNode { key, causes });
+    }
+
+    // Union findings sharing any cause key.
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+    let mut first_seen: BTreeMap<CauseKey, usize> = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        for ck in &node.causes {
+            match first_seen.get(ck) {
+                Some(&j) => union(&mut parent, i, j),
+                None => {
+                    first_seen.insert(ck.clone(), i);
+                }
+            }
         }
     }
-    let mut out: Vec<RootCauseCluster> = clusters
-        .into_iter()
-        .map(|(id, mut c)| {
-            c.members = members
-                .remove(&id)
-                .map(|s| s.into_iter().collect())
-                .unwrap_or_default();
-            c
+
+    // Group members by root, then assemble sorted clusters.
+    let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..nodes.len() {
+        by_root
+            .entry(find_root(&mut parent, i))
+            .or_default()
+            .push(i);
+    }
+    let mut clusters: Vec<FindingCluster> = by_root
+        .into_values()
+        .map(|idxs| {
+            let mut members: BTreeSet<FindingKey> = BTreeSet::new();
+            let mut causes: BTreeSet<ClusterCause> = BTreeSet::new();
+            for i in idxs {
+                members.insert(nodes[i].key.clone());
+                for ck in &nodes[i].causes {
+                    if let Some(d) = details.get(ck) {
+                        causes.insert(d.clone());
+                    }
+                }
+            }
+            FindingCluster {
+                causes: causes.into_iter().collect(),
+                members: members.into_iter().collect(),
+            }
         })
         .collect();
-    out.sort_by(|a, b| (&a.function, a.def_id).cmp(&(&b.function, b.def_id)));
-    out
+    clusters.sort_by(|a, b| (&a.causes, &a.members).cmp(&(&b.causes, &b.members)));
+    clusters
 }
 
 /// Compute the variant differential over `(finding key, canonical

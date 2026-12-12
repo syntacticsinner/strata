@@ -12,12 +12,17 @@
 //! (covers every stored family, including types this build cannot
 //! deserialize). No schema changes; consumers decide which fields
 //! matter per family.
+//!
+//! This module also owns the canonical `derived_from` link format
+//! ([`fact_ref`]/[`positional_ref`]) and link resolution
+//! ([`resolve_links`]) — see
+//! `docs/decisions/finding-derivation-links.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fact_store::{Certainty, FactStore};
+use crate::fact_store::{Certainty, Fact, FactStore};
 
 /// Provenance-field population counts for one fact family.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -104,6 +109,339 @@ pub fn provenance_debt(store: &FactStore) -> Result<Vec<FamilyDebt>, String> {
         d.assessed_certainty += usize::from(p.certainty != Certainty::Unknown);
     }
     Ok(by_type.into_values().collect())
+}
+
+/// Canonical prefix for stored-fact derivation links. Links have the
+/// form `fact:{fact_type}:{key}` where `key` is an opaque,
+/// `|`-joined identity built by [`fact_ref`]; links not starting with
+/// the prefix (e.g. bare entity ids) are tolerated but do not resolve
+/// through [`resolve_links`].
+pub const FACT_REF_PREFIX: &str = "fact:";
+
+/// Maximum premise links a producer should record per fact. Composed
+/// analyses truncate at this bound and record the truncation in
+/// `assumptions`.
+pub const MAX_DERIVED_FROM: usize = 32;
+
+fn enum_str<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|j| j.as_str().map(str::to_string))
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn positional(function: &str, variable: &str, row: usize, col: usize) -> String {
+    format!("{function}|{variable}|{row}|{col}")
+}
+
+fn block(function: &str, block: usize) -> String {
+    format!("{function}|block:{block}")
+}
+
+/// Canonical [`Fact::provenance`]'s `derived_from` link for a stored
+/// fact — the stable, position-aware identity [`resolve_links`] can
+/// match back to store rows. Covers every fact family; keys are opaque
+/// strings (documented per family in the module source) and may repeat
+/// across configuration variants — resolution reports a match count,
+/// not a single row.
+pub fn fact_ref(fact: &Fact, fact_type: &str) -> String {
+    let key = match fact {
+        Fact::File { path, .. } => path.clone(),
+        Fact::Symbol { id, .. } => id.clone(),
+        Fact::SemanticEntity { entity_id, .. } => entity_id.clone(),
+        Fact::Import {
+            file_path,
+            module,
+            row,
+            col,
+            ..
+        } => format!("{file_path}|{module}|{row}|{col}"),
+        Fact::Reference {
+            kind,
+            text,
+            file_path,
+            row,
+            col,
+            ..
+        } => format!("{file_path}|{kind}|{text}|{row}|{col}"),
+        Fact::BuildTarget { name, makefile, .. } => format!("{name}|{makefile}"),
+        Fact::CanonicalTarget {
+            project, target, ..
+        } => {
+            format!("{project}|{}", target.id)
+        }
+        Fact::BuildEdge { project, edge, .. } => format!(
+            "{project}|{}|{}|{}",
+            enum_str(&edge.kind),
+            edge.from,
+            edge.to
+        ),
+        Fact::PackageDependency {
+            project, package, ..
+        } => format!(
+            "{project}|{}|{}|{}",
+            package.name,
+            enum_str(&package.source),
+            package.spec
+        ),
+        Fact::BuildUnit { project, unit, .. } => format!("{project}|{}", unit.id),
+        Fact::BuildCommand {
+            project, command, ..
+        } => format!("{project}|{}", command.id),
+        Fact::VariantSourceFact {
+            project, source, ..
+        } => format!(
+            "{project}|{}|{}|{}",
+            enum_str(&source.dimension),
+            source.expression,
+            source.origin
+        ),
+        Fact::GeneratedArtifact {
+            output_path,
+            generator,
+            ..
+        } => format!("{output_path}|{generator}"),
+        Fact::ReachingDefinition {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        } => positional(function, variable, *use_row, *use_col),
+        Fact::Liveness {
+            function, block: b, ..
+        } => block(function, *b),
+        Fact::UseDefChain {
+            function,
+            variable,
+            def_row,
+            def_col,
+            ..
+        } => positional(function, variable, *def_row, *def_col),
+        Fact::AvailableVariables {
+            function, block: b, ..
+        } => block(function, *b),
+        Fact::AvailableDefinitions {
+            function, block: b, ..
+        } => block(function, *b),
+        Fact::DeadStore {
+            function,
+            variable,
+            row,
+            col,
+            ..
+        } => positional(function, variable, *row, *col),
+        Fact::UnusedVariable {
+            function,
+            variable,
+            row,
+            col,
+            ..
+        } => positional(function, variable, *row, *col),
+        Fact::UnreachableBlock {
+            function, block: b, ..
+        } => block(function, *b),
+        Fact::DeadBranch {
+            function,
+            from,
+            to,
+            guard,
+            ..
+        } => format!(
+            "{function}|{from}->{to}|{}",
+            serde_json::to_string(guard).unwrap_or_else(|_| "?".into())
+        ),
+        Fact::ConstantPropagation {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        } => positional(function, variable, *use_row, *use_col),
+        Fact::IntervalBound {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        } => positional(function, variable, *use_row, *use_col),
+        Fact::TaintedUse {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        } => positional(function, variable, *use_row, *use_col),
+        Fact::NullUse {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        } => positional(function, variable, *use_row, *use_col),
+        Fact::UninitializedUse {
+            function,
+            variable,
+            use_row,
+            use_col,
+            definite,
+            ..
+        } => format!(
+            "{}|{}",
+            positional(function, variable, *use_row, *use_col),
+            if *definite { "definite" } else { "possible" }
+        ),
+        Fact::AvailableExpressions {
+            function, block: b, ..
+        } => block(function, *b),
+        Fact::FunctionSummary {
+            function, summary, ..
+        } => format!("{function}|{}", summary.entity.as_deref().unwrap_or("-")),
+        Fact::FunctionEffects { function, .. } => function.clone(),
+        Fact::CallEdge {
+            caller,
+            callee_text,
+            callee,
+            row,
+            col,
+            ..
+        } => format!(
+            "{caller}|{callee_text}|{}|{row}|{col}",
+            callee.as_deref().unwrap_or("-")
+        ),
+        Fact::CallCandidate {
+            caller,
+            callee_text,
+            candidate,
+            row,
+            col,
+            ..
+        } => format!("{caller}|{callee_text}|{candidate}|{row}|{col}"),
+        Fact::LanguageVersion {
+            name,
+            version,
+            kind,
+            source_file,
+            ..
+        } => format!("{name}|{kind}|{version}|{source_file}"),
+        Fact::DependencyVersion {
+            name,
+            version,
+            ecosystem,
+            source_file,
+            ..
+        } => format!("{ecosystem}|{name}|{version}|{source_file}"),
+        Fact::LanguageCapability {
+            language,
+            feature,
+            since,
+            availability,
+            source_file,
+            ..
+        } => format!("{language}|{feature}|{since}|{availability}|{source_file}"),
+        Fact::ConceptClassification {
+            concept,
+            concept_version,
+            entity_id,
+            verdict,
+            ..
+        } => format!("{concept}|{concept_version}|{entity_id}|{verdict}"),
+        Fact::ConceptOverride {
+            concept,
+            entity_id,
+            verdict,
+            ..
+        } => format!("{concept}|{entity_id}|{verdict}"),
+        Fact::Diagnostic { diagnostic, .. } => format!(
+            "{}|{}|{}|{}|{}",
+            diagnostic.file,
+            enum_str(&diagnostic.kind),
+            diagnostic.row,
+            diagnostic.col,
+            diagnostic.producer
+        ),
+        Fact::BuildProject { id, .. } => id.clone(),
+    };
+    format!("{FACT_REF_PREFIX}{fact_type}:{key}")
+}
+
+/// Canonical link for a position-keyed analysis fact
+/// (`reaching_definition`, `constant_propagation`, `interval_bound`,
+/// `tainted_use`, `null_use`, `dead_store`, `unused_variable`,
+/// `use_def_chain`): `fact:{type}:{function}|{variable}|{row}|{col}`.
+/// Composed analyses emit these to name premise derivations even when
+/// the premise family's facts were not stored in the same run —
+/// [`resolve_links`] matches them whenever matching rows exist.
+pub fn positional_ref(
+    fact_type: &str,
+    function: &str,
+    variable: &str,
+    row: usize,
+    col: usize,
+) -> String {
+    format!(
+        "{FACT_REF_PREFIX}{fact_type}:{}",
+        positional(function, variable, row, col)
+    )
+}
+
+/// Resolution of one `derived_from` link against stored facts.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LinkResolution {
+    /// The link string as recorded.
+    pub link: String,
+    /// Fact type parsed from a `fact:` link; `None` for links in any
+    /// other form (bare entity ids, foreign schemes).
+    pub fact_type: Option<String>,
+    /// Number of stored facts of `fact_type` whose canonical
+    /// [`fact_ref`] equals the link (0 when unresolved or the link is
+    /// not a `fact:` ref).
+    pub matches: usize,
+}
+
+/// Resolve `derived_from` links against the facts in `store`. Links
+/// are matched by recomputing [`fact_ref`] over every fact of the
+/// parsed type — O(facts of involved types) per call, intended for
+/// CLI-scale explanation surfaces, not hot paths.
+pub fn resolve_links(store: &FactStore, links: &[String]) -> Result<Vec<LinkResolution>, String> {
+    // link -> parsed fact type (None = not a `fact:` ref)
+    let mut parsed: Vec<(String, Option<String>)> = Vec::with_capacity(links.len());
+    let mut types: BTreeSet<String> = BTreeSet::new();
+    for link in links {
+        let fact_type = link
+            .strip_prefix(FACT_REF_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(t, _)| t.to_string());
+        if let Some(t) = &fact_type {
+            types.insert(t.clone());
+        }
+        parsed.push((link.clone(), fact_type));
+    }
+    // fact_type -> (canonical ref -> row count)
+    let mut ref_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for t in &types {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for fact in store.query_by_type(t).map_err(|e| e.to_string())? {
+            *counts.entry(fact_ref(&fact, t)).or_default() += 1;
+        }
+        ref_counts.insert(t.clone(), counts);
+    }
+    Ok(parsed
+        .into_iter()
+        .map(|(link, fact_type)| {
+            let matches = fact_type
+                .as_ref()
+                .and_then(|t| ref_counts.get(t))
+                .and_then(|counts| counts.get(&link))
+                .copied()
+                .unwrap_or(0);
+            LinkResolution {
+                link,
+                fact_type,
+                matches,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

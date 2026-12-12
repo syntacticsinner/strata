@@ -14,10 +14,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use strata_core::diagnostics::Diagnostic;
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
-use strata_core::oracles::{run_oracles, ORACLE_PRODUCER};
+use strata_core::oracles::{run_oracles, OracleFinding, ORACLE_PRODUCER};
 use strata_core::result::ResultEnvelope;
 
 use crate::cli_error;
@@ -36,30 +35,39 @@ pub struct OraclesOptions {
 }
 
 /// Store oracle diagnostics as `diagnostic` facts, replacing prior
-/// oracle output for this store (producer + source scoped).
+/// oracle output for this store (producer + source scoped). Each
+/// stored fact's `derived_from` carries the canonical premise refs
+/// the oracle recorded (X27 remainder).
 fn store_diagnostics(
     store: &FactStore,
     source: &str,
-    diagnostics: &[Diagnostic],
+    findings: &[OracleFinding],
 ) -> Result<usize, String> {
     store
         .delete_for_source(ORACLE_PRODUCER, source)
         .map_err(|e| e.to_string())?;
     let mut stored = 0usize;
-    for d in diagnostics {
+    for f in findings {
+        let mut assumptions = vec!["derived from stored-fact consistency checks".to_string()];
+        if f.links_truncated {
+            assumptions.push(format!(
+                "derived_from premise links truncated at {}",
+                strata_core::explain::MAX_DERIVED_FROM
+            ));
+        }
         store
             .insert(&Fact::Diagnostic {
-                diagnostic: d.clone(),
+                diagnostic: f.diagnostic.clone(),
                 provenance: Provenance {
                     source: source.to_string(),
                     producer: ORACLE_PRODUCER.to_string(),
                     configuration: None,
-                    assumptions: vec!["derived from stored-fact consistency checks".to_string()],
+                    assumptions,
                     source_kind: None,
                     revision: None,
                     certainty: Certainty::Likely,
                     producer_version: None,
-                    derived_from: Vec::new(),
+                    derived_from: f.derived_from.clone(),
                 },
             })
             .map_err(|e| e.to_string())?;
@@ -82,7 +90,7 @@ pub fn run(db_path: &str, opts: &OraclesOptions, out: &mut dyn Write) -> ExitCod
         }
     };
     let fs_root = opts.root.as_deref().map(Path::new);
-    let diagnostics = match run_oracles(&store, fs_root) {
+    let findings = match run_oracles(&store, fs_root) {
         Ok(d) => d,
         Err(e) => {
             return cli_error(
@@ -101,7 +109,7 @@ pub fn run(db_path: &str, opts: &OraclesOptions, out: &mut dyn Write) -> ExitCod
         let source = fs::canonicalize(db_path)
             .map(|p: PathBuf| p.display().to_string())
             .unwrap_or_else(|_| db_path.to_string());
-        match store_diagnostics(&store, &source, &diagnostics) {
+        match store_diagnostics(&store, &source, &findings) {
             Ok(n) => stored = n,
             Err(e) => {
                 return cli_error(
@@ -114,10 +122,12 @@ pub fn run(db_path: &str, opts: &OraclesOptions, out: &mut dyn Write) -> ExitCod
         }
     }
 
+    let premise_links: usize = findings.iter().map(|f| f.derived_from.len()).sum();
     let request = serde_json::json!({"db": db_path, "store": opts.store, "root": opts.root});
     let results = serde_json::json!({
-        "diagnostics": diagnostics.len(),
+        "diagnostics": findings.len(),
         "stored": stored,
+        "premise_links": premise_links,
     });
     if opts.json {
         let env = ResultEnvelope::new("oracles", request, results);
@@ -126,10 +136,22 @@ pub fn run(db_path: &str, opts: &OraclesOptions, out: &mut dyn Write) -> ExitCod
         let _ = writeln!(
             out,
             "{} consistency finding(s) in {db_path}:",
-            diagnostics.len()
+            findings.len()
         );
-        for d in &diagnostics {
-            let _ = writeln!(out, "  {}", format_diagnostic(d));
+        for f in &findings {
+            let _ = writeln!(out, "  {}", format_diagnostic(&f.diagnostic));
+            if !f.derived_from.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    derived_from: {} premise fact(s){}",
+                    f.derived_from.len(),
+                    if f.links_truncated {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
         if stored > 0 {
             let _ = writeln!(out, "{stored} diagnostic fact(s) stored");
@@ -202,6 +224,10 @@ mod tests {
             Fact::Diagnostic { provenance, .. } => {
                 assert_eq!(provenance.producer, ORACLE_PRODUCER);
                 assert_eq!(provenance.certainty, Certainty::Likely);
+                // Oracle diagnostics link back to the facts they
+                // checked (X27 remainder).
+                assert_eq!(provenance.derived_from.len(), 1);
+                assert!(provenance.derived_from[0].starts_with("fact:symbol:"));
             }
             _ => panic!("expected diagnostic fact"),
         }
