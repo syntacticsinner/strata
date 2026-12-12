@@ -60,13 +60,15 @@ This index provides a centralized view of all audit findings, their status, and 
 | GH-007 | GitHub Actions pinned to major-version tags, not commit SHAs | .github/workflows/* | Improvement opportunity | Low | Low | Resolved | 2026-12-12: SHA pinning merged in #270 |
 | GH-008 | `machete` job hardcodes `core cli frontends` — a new workspace member would silently skip unused-dep checks | .github/workflows/ci.yml | Improvement opportunity | Low | Low | Resolved | 2026-12-12: merged in #270; verified by `unused dependencies` check passing on #270/#271/#272 |
 | GH-009 | Community profile "documentation" link points to `/tree/master/docs` — `master` doesn't exist (default is `main`) | GitHub community profile settings | Observed gap | Low | Certain | Wontfix | Field is auto-detected and not editable for personal repos (community page only offers CoC/security policy/issue templates); cosmetic only |
+| AUDIT-DF-007 | `effect-analysis --json` mixes kind spellings — `effects`/`direct` emit `label()` ("io") while `sites[].kinds` serialize enum variants ("Io") | cli/src/dataflow.rs | Observed defect | Low | Certain on `--json` use | Open | Normalize `sites[].kinds` through `label()` or document the dual spelling |
+| AUDIT-DOC-002 | `analysis-engines.md` inventory stale — missing `effect-analysis` bullet and "fifteen analyses" count (file carries foreign uncommitted edits, deferred) | docs/architecture/analysis-engines.md | Observed defect | Low | Certain | Open | Add bullet + bump count after foreign workstream edits land |
 
-*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md), [2026-12-12-night-session-2-batch-audit.md](2026-12-12-night-session-2-batch-audit.md), [2026-12-12-night-session-3-batch-audit.md](2026-12-12-night-session-3-batch-audit.md), [2026-12-12-night-session-4-batch-audit.md](2026-12-12-night-session-4-batch-audit.md), [2026-12-12-d4-frontend-summaries-audit.md](2026-12-12-d4-frontend-summaries-audit.md), [2026-12-12-orchestration-slices-batch-audit.md](2026-12-12-orchestration-slices-batch-audit.md), [2026-12-12-d4-consumer-v3-batch-audit.md](2026-12-12-d4-consumer-v3-batch-audit.md), [2026-12-12-github-repo-hardening-audit.md](2026-12-12-github-repo-hardening-audit.md)*
+*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md), [2026-12-12-night-session-2-batch-audit.md](2026-12-12-night-session-2-batch-audit.md), [2026-12-12-night-session-3-batch-audit.md](2026-12-12-night-session-3-batch-audit.md), [2026-12-12-night-session-4-batch-audit.md](2026-12-12-night-session-4-batch-audit.md), [2026-12-12-d4-frontend-summaries-audit.md](2026-12-12-d4-frontend-summaries-audit.md), [2026-12-12-orchestration-slices-batch-audit.md](2026-12-12-orchestration-slices-batch-audit.md), [2026-12-12-d4-consumer-v3-batch-audit.md](2026-12-12-d4-consumer-v3-batch-audit.md), [2026-12-12-github-repo-hardening-audit.md](2026-12-12-github-repo-hardening-audit.md), [2026-12-12-null-keyset-effect-batch-audit.md](2026-12-12-null-keyset-effect-batch-audit.md)*
 
 ## Summary statistics
 
-**Total findings:** 49
-**Open:** 3
+**Total findings:** 51
+**Open:** 5
 **In progress:** 3
 **Resolved:** 39
 **Wontfix:** 1
@@ -74,7 +76,7 @@ This index provides a centralized view of all audit findings, their status, and 
 **N/A (positive observations):** 3
 
 **By type:**
-- Observed defects: 9
+- Observed defects: 11
 - Risks: 5
 - Gaps (incl. theoretical): 2
 - Observed gaps: 18
@@ -88,7 +90,7 @@ This index provides a centralized view of all audit findings, their status, and 
 - Critical: 0
 - High: 6
 - Medium: 13
-- Low: 27 (includes latent and Low–Medium variants)
+- Low: 29 (includes latent and Low–Medium variants)
 - N/A: 3
 
 ## Adding findings

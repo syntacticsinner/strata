@@ -1395,7 +1395,15 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     "deferred": s.deferred,
                     "effects": s.effects.iter().map(|k| k.label()).collect::<Vec<_>>(),
                     "direct": s.direct.iter().map(|k| k.label()).collect::<Vec<_>>(),
-                    "sites": s.sites,
+                    "sites": s
+                        .sites
+                        .iter()
+                        .map(|site| serde_json::json!({
+                            "callee": site.callee,
+                            "kinds": site.kinds.iter().map(|k| k.label()).collect::<Vec<_>>(),
+                            "pos": site.pos,
+                        }))
+                        .collect::<Vec<_>>(),
                     "sites_truncated": s.sites_truncated,
                     "propagated_from": s.propagated_from,
                     "unresolved_calls": set.unresolved_calls,
