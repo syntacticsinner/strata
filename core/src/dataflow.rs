@@ -24,6 +24,27 @@
 //! share a name in different scopes are conflated. Field accesses,
 //! type names, and other non-local bindings are the frontend's
 //! responsibility to exclude when emitting uses.
+//!
+//! ## Identity and positions (roadmap 2D/D2)
+//!
+//! - Function identity: [`FunctionGraph::function_id`] carries the
+//!   canonical `function:{file}::{entity}` id for real callables;
+//!   [`FunctionGraph::deferred`] marks entity-less contexts (closures,
+//!   lambdas, async blocks, function literals) structurally.
+//! - Statement identity is positional and stable within one lowering:
+//!   `(block index, statement index)` locates a statement, and each
+//!   statement's `uses`/`expr_uses`/`defs`/`calls`/`returns` vectors
+//!   are source-ordered. Consumers needing finer keys — e.g. the
+//!   interprocedural constant-propagation seeds — use
+//!   `(block, statement, def)` positions because lowerings clone
+//!   `Definition`s into branch leaves.
+//! - [`DefId`] identifies a definition *site* within a function —
+//!   unique per graph, assigned by the frontend, and shared by cloned
+//!   copies of the same site. It is not a cross-run stable key;
+//!   [`SourcePos`] is the portable position key (call-graph edges
+//!   match [`CallRecord`]s by position).
+//! - Variable identity remains name-based (see above); scoped variable
+//!   identity is open roadmap work.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
