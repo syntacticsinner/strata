@@ -1500,6 +1500,7 @@ fn analyze_stores_repository_facts() {
             with_callgraph: false,
             with_dataflow: false,
             dataflow_db: None,
+            profile: None,
         },
     )
     .unwrap();
@@ -1630,6 +1631,7 @@ fn analyze_with_callgraph_stores_call_edges() {
             with_callgraph: true,
             with_dataflow: false,
             dataflow_db: None,
+            profile: None,
         },
     )
     .unwrap();
@@ -1643,6 +1645,48 @@ fn analyze_with_callgraph_stores_call_edges() {
         })
         .unwrap();
     assert_eq!(edges.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyze_profile_editor_limits_dataflow_analyses() {
+    // 2D/D5: `--profile editor` narrows the `--with-dataflow`
+    // analysis set to the fast intraprocedural subset and records the
+    // profile in fact provenance.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-prof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 1 }\n").unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let summary = strata_cli::analyze::run(
+        &dir,
+        &store,
+        &strata_cli::analyze::AnalyzeOptions {
+            variant: Some(&variant),
+            extra_definitions: &[],
+            config: None,
+            with_callgraph: false,
+            with_dataflow: true,
+            dataflow_db: Some(db.to_str().unwrap()),
+            profile: Some(strata_core::profiles::AnalysisProfile::Editor),
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.analysis_profile, Some("editor"));
+    // The editor set is five analyses over one file.
+    assert_eq!(summary.dataflow_runs, 5);
+    assert_eq!(summary.dataflow_failures, 0);
+
+    let facts = store.query_exported(&Default::default()).unwrap();
+    assert!(facts
+        .iter()
+        .any(|f| f.provenance.configuration.as_deref() == Some("analysis-profile=editor")));
+    // `interprocedural-summaries` is not in the editor set.
+    assert!(!facts.iter().any(|f| f.fact_type == "function_summary"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

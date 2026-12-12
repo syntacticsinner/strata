@@ -65,6 +65,10 @@ pub struct DataflowOptions {
     pub analysis: String,
     /// Variant tagging stored facts (`--variant`/config default).
     pub variant: Variant,
+    /// Analysis profile name (`--profile` via `strata analyze`,
+    /// roadmap 2D/D5) recorded in fact provenance; `None` for direct
+    /// `strata dataflow` runs.
+    pub profile: Option<String>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -79,6 +83,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         cache_dir,
         analysis,
         variant,
+        profile,
         json,
     } = opts;
     let path = Path::new(&path);
@@ -378,7 +383,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
     let mut provenance = Provenance {
         source: path.display().to_string(),
         producer: analysis.clone(),
-        configuration: None,
+        configuration: profile.as_ref().map(|p| format!("analysis-profile={p}")),
         assumptions,
         certainty: Certainty::Likely,
         ..Default::default()
