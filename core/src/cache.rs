@@ -34,7 +34,7 @@ use crate::variant::Variant;
 
 /// Bumped when cached payload shapes or key derivation change in a
 /// way that would make old entries unsafe to reuse.
-const CACHE_FORMAT_VERSION: &str = "1";
+const CACHE_FORMAT_VERSION: &str = "2";
 
 /// An on-disk content-addressed cache directory.
 pub struct ContentCache {

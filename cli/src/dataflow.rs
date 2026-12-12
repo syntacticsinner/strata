@@ -1195,9 +1195,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         // function graphs lowered from this file (roadmap 2D/D4).
         // Summaries are context-insensitive and variant-agnostic by
         // design, so facts are tagged with the base `--variant` only.
-        let graph_set: Vec<strata_core::dataflow::FunctionGraph> =
-            graphs.iter().map(|(g, _)| g.clone()).collect();
-        let set = interprocedural_summaries(&graph_set);
+        // Pass graph references — the pipeline keeps `(graph, variant)`
+        // pairs and summaries are variant-agnostic, so no clone is
+        // needed (AUDIT-DF-002).
+        let graph_refs: Vec<&strata_core::dataflow::FunctionGraph> =
+            graphs.iter().map(|(g, _)| g).collect();
+        let set = interprocedural_summaries(&graph_refs);
         if json {
             for s in &set.summaries {
                 json_functions.push(serde_json::json!({

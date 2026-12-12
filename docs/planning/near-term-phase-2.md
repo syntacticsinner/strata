@@ -309,7 +309,8 @@ Current limitations:
   `interprocedural-summaries` slice (below)
 - no path/context sensitivity
 - interprocedural coverage is constant summaries only (context-insensitive,
-  file-local, Rust-populated `CallRecord`s/`ReturnValue`s/`params`)
+  file-local; all eight CFG lowerings now populate `CallRecord`s/
+  `ReturnValue`s/`params`)
 - taint tracking covers only the documented unmodeled-source subset
   (`call_context` sink attribution populated by the Rust lowering only)
 - no effect/resource analyses
@@ -375,6 +376,15 @@ scope). Rust-only today — the only frontend populating `params`/`calls`/
 `returns`; scope and variant-blindness are stated assumptions. Gaps recorded in
 `docs/audits/2026-12-12-night-session-4-batch-audit.md`.)*
 
+*(Frontend coverage landed 2026-12-12: all eight CFG lowerings — Rust, Python,
+Go, C, C++, JS/TS (shared), and Java — now populate `params`, `qualifier`,
+`Statement.calls`, and `Statement.returns` for interprocedural summaries.
+Go records `receiver_param` for declared receivers; Java records
+`container::name` qualifiers matching `FunctionCalls` entity ids; C has no
+qualifier (free functions only); lambdas/closures record parameters but no
+entity qualifier where the call graph has no entity for them. AUDIT-DF-002
+resolved: the summaries CLI arm passes graph references, no clones.)*
+
 #### D5. Path/context profiles
 
 Add named profiles rather than a single deep mode:
@@ -391,8 +401,9 @@ Recommended order:
 2. Unreachable code/block detection from CFG reachability. (done)
 3. Taint-style source-to-sink tracking over a documented subset. (done —
    unmodeled-`DefValue` sources to recorded uses with `call_context`
-   sink attribution on the Rust lowering; `CallRecord` population for
-   the other frontends and interprocedural summaries remain)
+   sink attribution on recorded `CallRecord`s — populated by all eight
+   CFG lowerings as of 2026-12-12; interprocedural summaries remain
+   context-insensitive and constant-only)
 4. Null/optional-value reasoning where language semantics permit.
 5. Resource/effect summaries for I/O, allocation, locks, and state changes.
 6. Bounded symbolic execution for selected questions.

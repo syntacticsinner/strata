@@ -352,10 +352,17 @@ pub struct CallRecord {
 /// for interprocedural constant summaries (roadmap 2D/D4).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ReturnValue {
-    /// Summarized operand expression; `None` when the return has no
-    /// value or the operand could not be summarized — consumers must
-    /// treat `None` as "not a known constant".
+    /// Summarized operand expression; `None` when the operand could
+    /// not be summarized — consumers must treat `None` as "not a
+    /// known constant" (see [`ReturnValue::unit`]).
     pub expr: Option<Expr>,
+    /// `true` when this exit yields no value at all (bare `return`,
+    /// `return;`, C#/Java-style void exits). Distinguishes unit
+    /// exits from exits whose value exists but could not be
+    /// summarized — the latter poison the return cell rather than
+    /// counting as `Unit`.
+    #[serde(default)]
+    pub unit: bool,
     /// Source position of the return/tail expression.
     pub pos: SourcePos,
 }
@@ -410,6 +417,10 @@ pub struct BranchGuard {
     pub guard: Expr,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// A function lowered to a control-flow graph.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionGraph {
@@ -431,6 +442,12 @@ pub struct FunctionGraph {
     /// contexts and ambiguous cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
+    /// `true` when `params[0]` is an implicit receiver binding that
+    /// receiver calls (`recv.m(...)`) map onto — Go method receivers
+    /// and self-style first parameters. When `false`, only the
+    /// literal parameter name `self` triggers receiver mapping.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub receiver_param: bool,
     /// Conditional edges with their guard expressions. Empty for
     /// graphs whose frontend does not annotate branches yet;
     /// `#[serde(default)]` keeps pre-guard payloads deserializable.
@@ -2988,8 +3005,14 @@ fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> Sum
         for stmt in &block.statements {
             for rv in &stmt.returns {
                 saw_any = true;
+                if rv.unit {
+                    saw_unit = true;
+                    continue;
+                }
                 match &rv.expr {
-                    None => saw_unit = true,
+                    // A value exit whose operand could not be
+                    // summarized is not a unit exit.
+                    None => poisoned = true,
                     Some(e) => match e.eval(&env) {
                         Some(c) => match &agreed {
                             None => agreed = Some(c),
@@ -3033,20 +3056,29 @@ fn return_summary(func: &FunctionGraph, seed: &HashMap<String, ConstLat>) -> Sum
 /// operands under an environment seeded with the parameter cells, so
 /// `fn f(x) { x + 1 }` summarizes its return only when `x` is a
 /// proven constant.
-pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSummarySet {
+/// Generic over the graph container so callers holding
+/// `(FunctionGraph, Variant)` pairs can pass `&[&FunctionGraph]`
+/// without cloning every graph (AUDIT-DF-002).
+pub fn interprocedural_summaries<G>(graphs: &[G]) -> InterproceduralSummarySet
+where
+    G: std::borrow::Borrow<FunctionGraph>,
+{
     // Eligible graphs and resolution indexes. `full` maps entity-ish
     // labels (`Type::method`) to graph indices; `leaf` maps bare
     // function names for path/receiver-call fallback.
     let eligible: Vec<usize> = graphs
         .iter()
         .enumerate()
-        .filter(|(_, g)| has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<'))
+        .filter(|(_, g)| {
+            let g = g.borrow();
+            has_summary_evidence(g) && !g.name.is_empty() && !g.name.starts_with('<')
+        })
         .map(|(i, _)| i)
         .collect();
     let mut full: HashMap<String, Vec<usize>> = HashMap::new();
     let mut leaf: HashMap<String, Vec<usize>> = HashMap::new();
     for &i in &eligible {
-        let g = &graphs[i];
+        let g = graphs[i].borrow();
         full.entry(summary_label(g)).or_default().push(i);
         leaf.entry(g.name.clone()).or_default().push(i);
     }
@@ -3078,7 +3110,7 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
     };
 
     for &gi in &eligible {
-        for block in &graphs[gi].blocks {
+        for block in &graphs[gi].borrow().blocks {
             for stmt in &block.statements {
                 for rec in &stmt.calls {
                     let target = match resolve(&rec.callee) {
@@ -3093,13 +3125,16 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
                         }
                     };
                     *call_sites.entry(target).or_insert(0) += 1;
-                    let g = &graphs[target];
+                    let g = graphs[target].borrow();
                     // Effective argument list: a receiver call on a
-                    // `self`-first method maps the receiver onto the
-                    // first parameter; every other form aligns
+                    // receiver-first method maps the receiver onto
+                    // the first parameter; every other form aligns
                     // positionally.
                     let mut effective: Vec<Option<&Expr>> = Vec::with_capacity(g.params.len());
-                    if rec.method && g.params.first().map(String::as_str) == Some("self") {
+                    if rec.method
+                        && (g.receiver_param
+                            || g.params.first().map(String::as_str) == Some("self"))
+                    {
                         effective.push(rec.receiver.as_ref());
                     }
                     effective.extend(rec.args.iter().map(|a| a.as_ref()));
@@ -3116,7 +3151,7 @@ pub fn interprocedural_summaries(graphs: &[FunctionGraph]) -> InterproceduralSum
 
     let mut summaries = Vec::with_capacity(eligible.len());
     for &i in &eligible {
-        let g = &graphs[i];
+        let g = graphs[i].borrow();
         // Seed the constant environment with proven-constant
         // parameters only; unknown/overdefined parameters stay absent
         // (top), which the `x = x` parameter definitions fold to
@@ -5852,7 +5887,23 @@ mod tests {
 
     fn return_stmt(expr: Option<Expr>) -> Statement {
         Statement {
-            returns: vec![ReturnValue { expr, pos: pos(0) }],
+            returns: vec![ReturnValue {
+                expr,
+                unit: false,
+                pos: pos(0),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A bare `return`/`return;` — a unit exit.
+    fn unit_return_stmt() -> Statement {
+        Statement {
+            returns: vec![ReturnValue {
+                expr: None,
+                unit: true,
+                pos: pos(0),
+            }],
             ..Default::default()
         }
     }
@@ -5985,7 +6036,7 @@ mod tests {
             entry: 0,
             blocks: vec![BasicBlock {
                 id: 0,
-                statements: vec![return_stmt(None)],
+                statements: vec![unit_return_stmt()],
                 successors: vec![],
             }],
             ..Default::default()
@@ -6012,17 +6063,30 @@ mod tests {
                 id: 0,
                 statements: vec![
                     return_stmt(Some(Expr::Const(ConstValue::Int(7)))),
-                    return_stmt(None),
+                    unit_return_stmt(),
                 ],
                 successors: vec![],
             }],
             ..Default::default()
         };
-        let set = interprocedural_summaries(&[void_fn, silent, mixed]);
+        // `return g()` — a value exit whose operand cannot be
+        // summarized is Overdefined, not Unit.
+        let opaque = FunctionGraph {
+            name: "opaque".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![return_stmt(None)],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        let set = interprocedural_summaries(&[void_fn, silent, mixed, opaque]);
         let by_name = |n: &str| set.summaries.iter().find(|s| s.function == n).unwrap();
         assert_eq!(by_name("void_fn").returns, SummaryCell::Unit);
         assert_eq!(by_name("silent").returns, SummaryCell::Unknown);
         assert_eq!(by_name("mixed").returns, SummaryCell::Overdefined);
+        assert_eq!(by_name("opaque").returns, SummaryCell::Overdefined);
     }
 
     #[test]

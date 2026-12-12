@@ -331,6 +331,7 @@ mod tests {
                                 lhs: Box::new(Expr::Var(param.to_string())),
                                 rhs: Box::new(Expr::Const(ConstValue::Int(1))),
                             }),
+                            unit: false,
                             pos: pos(1),
                         }],
                         ..Default::default()

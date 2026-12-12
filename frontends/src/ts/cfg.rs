@@ -249,4 +249,24 @@ mod tests {
         let graphs = function_graphs(&f);
         assert!(graphs.iter().any(|g| g.name == "f"));
     }
+    #[test]
+    fn summary_evidence_on_typed_graphs() {
+        let f = parse_str(
+            "namespace ns {\n\
+             \texport function add(a: number, b?: number): number { return a + (b ?? 0); }\n\
+             }\n\
+             class K {\n\
+             \tmethod(x: number): number { return x * 2; }\n\
+             }\n",
+        );
+        let graphs = function_graphs(&f);
+
+        let add = graph_for(&graphs, "add");
+        assert_eq!(add.params, vec!["a", "b"]);
+        assert_eq!(add.qualifier.as_deref(), Some("ns::add"));
+
+        let m = graph_for(&graphs, "method");
+        assert_eq!(m.qualifier.as_deref(), Some("K::method"));
+        assert_eq!(m.params, vec!["x"]);
+    }
 }
