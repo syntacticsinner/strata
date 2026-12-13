@@ -87,7 +87,7 @@ L–XL complexity; each unlocks a cluster of dependent ideas:
 | X40 | Budgeted evidence bundles (`strata bundle <entity>`) | Proposed | Self-contained facts+provenance export | Structured results (landed) |
 | X41 | MCP server over query API | Speculative | search/reach/facts as MCP tools | Query service; plugin trust model |
 | X42 | Semantic merge preview (fact-level 3-way diff) | Speculative | ≈ P3; entity-identity matching + per-entity fact diff | LT6 identity |
-| X43 | Entity-card auto-dossier | Proposed | One-command role/callers/findings/variants export | Most inputs landed; history needs LT6 |
+| X43 | Entity-card auto-dossier | Implemented (first slice, 2026-12-13) | `strata dossier <db> <entity> [--limit N] [--json]` — identity, resolved callers/callees + `call_candidate` hints, findings, concept classifications/overrides, observed variants | Role/history enrichment needs LT6 |
 | X44 | NL → structured query layer | Speculative | NL question → `strata-result/1` on fixture | Query API stability; eval harness |
 | X45 | Change-plan payload v1 (evidence-typed change proposals) | Speculative | Read-only precursor to write-capable fork | X32 + LT6; change-plan contract |
 
@@ -167,4 +167,4 @@ inherit prior research notes.
 
 ## Last updated
 
-2026-12-12
+2026-12-13

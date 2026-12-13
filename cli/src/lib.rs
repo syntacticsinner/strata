@@ -14,6 +14,7 @@ pub mod dataflow;
 pub mod deadcode;
 pub mod diagnostics;
 pub mod diff;
+pub mod dossier;
 pub mod entities;
 pub mod explain;
 pub mod facts;
