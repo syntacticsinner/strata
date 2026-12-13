@@ -27,7 +27,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, discover_config, dossier, engine_disabled, engine_disabled_quiet, entities,
-    explain, facts, findings, impact, ingest, oracles, summaries, testimpact, workarounds,
+    eval, explain, facts, findings, impact, ingest, oracles, summaries, testimpact, workarounds,
 };
 
 fn usage() -> ! {
@@ -129,6 +129,7 @@ fn usage() -> ! {
     eprintln!("  explain <facts.db> [--type T]... [--function F] [--subject S] [--json]");
     eprintln!("                           render finding provenance/derivation envelopes (X27)");
     eprintln!("  explain-debt <facts.db> [--json]");
+    eprintln!("  eval <expect.toml> [--root DIR] [--min-recall F] [--json]");
     eprintln!("                           per-fact-family provenance-field coverage report (X35)");
     eprintln!("  clusters <facts.db> [--json]");
     eprintln!(
@@ -4039,6 +4040,27 @@ fn main() -> ExitCode {
                 }
             }
             explain::run_debt(&db, &opts, &mut std::io::stdout())
+        }
+        Some("eval") => {
+            let Some(manifest) = args.next() else {
+                usage();
+            };
+            let mut opts = eval::EvalOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--root" => match args.next() {
+                        Some(v) => opts.root = Some(std::path::PathBuf::from(v)),
+                        None => usage(),
+                    },
+                    "--min-recall" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
+                        Some(v) if (0.0..=1.0).contains(&v) => opts.min_recall = Some(v),
+                        _ => usage(),
+                    },
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            eval::run(&manifest, &opts, &mut std::io::stdout())
         }
         Some("clusters") => {
             let Some(db) = args.next() else {

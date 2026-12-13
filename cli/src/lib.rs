@@ -17,6 +17,7 @@ pub mod diagnostics;
 pub mod diff;
 pub mod dossier;
 pub mod entities;
+pub mod eval;
 pub mod explain;
 pub mod facts;
 pub mod findings;

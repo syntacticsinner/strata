@@ -75,7 +75,7 @@ L–XL complexity; each unlocks a cluster of dependent ideas:
 
 | ID | Direction | Status | Cheapest probe | Dependency |
 |---|---|---|---|---|
-| X36 | Planted-bug/mutation corpus (`strata corpus mutate`) | Proposed | Hand-inject 20 bugs; measure recall | Corpus manifest (landed); A16 mutation machinery |
+| X36 | Planted-bug/mutation corpus | Implemented (eval slice, 2026-12-13 — [`../decisions/planted-bug-eval.md`](../decisions/planted-bug-eval.md)) | `core::planted` expectation manifests (`[[expect]]`: file/analysis/fact/contains) + `strata eval <expect.toml> [--root/--min-recall/--json]` scoring each `(file, analysis)` pair through the real `dataflow::run` pipeline into per-file temp stores; `tests/fixtures/planted-bugs` ships 23 hand-planted defects across 5 languages (baseline recall 18/23 — misses are documented coverage gaps: post-`return` dead statements, uninitialized declarations) | Mutation generation (`strata corpus mutate`, A16) deferred; precision needs external ground truth |
 | X37 | Cross-revision finding churn | Speculative | Analyze corpus project at 3 revisions | LT6 partial; corpus baselines |
 | X38 | Adversarial corpus (macro-heavy/dynamic/generated) | Implemented (first slice, 2026-12-13) | `tests/fixtures/adversarial-sample` vendored hostile fixture (rust macro/include/cfg, python exec/getattr/`__getattr__`, js eval/dynamic import, go reflect/interface dispatch, c computed-goto/`_Generic`/statement-exprs) + enabled `path` entry in `corpus/manifest.toml`; `strata corpus` validates clean, `analyze --with-dataflow` runs all files | Recall/robustness metrics against planted findings (pairs with X36) |
 | X39 | Inter-analyzer disagreement corpus | Speculative | Strata vs. external analyzer agreement report | X5 ingestion |

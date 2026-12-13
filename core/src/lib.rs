@@ -27,6 +27,7 @@ pub mod graph;
 pub mod ingest;
 pub mod oracles;
 pub mod passes;
+pub mod planted;
 pub mod plugin;
 pub mod profiles;
 pub mod result;
