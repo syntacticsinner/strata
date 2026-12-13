@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::Serialize;
 use strata_core::cache::ContentCache;
 use strata_core::corpus::{BaselineDelta, CorpusBaseline, CorpusEntry, CorpusManifest};
@@ -655,27 +656,34 @@ fn collect_callgraph(files: &[scan::FileEntry], cache: Option<&ContentCache>) ->
     let mut edges: std::collections::BTreeMap<(String, String, usize, usize, String), bool> =
         std::collections::BTreeMap::new();
 
-    for seed in callgraph_seeds(files) {
-        out.seeds += 1;
-        let built = match cache {
-            Some(c) => crate::calls::cached_call_graph(c, &seed),
-            None => crate::calls::build_call_graph(&seed),
-        };
-        if let Ok(g) = built {
-            out.seeds_ok += 1;
-            functions.extend(g.functions);
-            for e in g.edges {
-                edges.insert(
-                    (
-                        e.caller_file.display().to_string(),
-                        e.caller.clone(),
-                        e.row,
-                        e.col,
-                        e.callee_text.clone(),
-                    ),
-                    e.callee.is_some(),
-                );
+    // Build each seed's project graph in parallel (ordered collect);
+    // merging stays serial in seed order so metrics are deterministic
+    // (roadmap 4.1 rayon contract).
+    let graphs: Vec<Option<strata_frontends::callgraph::CallGraph>> = callgraph_seeds(files)
+        .par_iter()
+        .map(|seed| {
+            match cache {
+                Some(c) => crate::calls::cached_call_graph(c, seed),
+                None => crate::calls::build_call_graph(seed),
             }
+            .ok()
+        })
+        .collect();
+    out.seeds = graphs.len() as u64;
+    for g in graphs.into_iter().flatten() {
+        out.seeds_ok += 1;
+        functions.extend(g.functions);
+        for e in g.edges {
+            edges.insert(
+                (
+                    e.caller_file.display().to_string(),
+                    e.caller.clone(),
+                    e.row,
+                    e.col,
+                    e.callee_text.clone(),
+                ),
+                e.callee.is_some(),
+            );
         }
     }
     out.edges = edges.len() as u64;

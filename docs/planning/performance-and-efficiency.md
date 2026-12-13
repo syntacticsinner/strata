@@ -438,6 +438,32 @@ B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
 
+### Landed status (2026-12-13, seventh batch)
+
+- **B7 continuation — callgraph/concepts stage parallelism done** —
+  `rayon` (`par_iter` + ordered `collect`, serial merge/store per the
+  [`../decisions/rayon-parallelism.md`](../decisions/rayon-parallelism.md)
+  contract) now covers: call-graph seed project loads in
+  `cli::analyze::run_callgraph` and `cli::corpus::collect_callgraph`
+  (graphs build in parallel; fact writes / metric merges stay serial
+  in seed order), concepts per-file profile construction
+  (`compute_file_profiles`), and `entity_variants` per-file variant
+  extraction (`file_entity_variants`) with serial variant attach/merge.
+- **Verified lossless** — ripgrep `corpus run --with-callgraph
+  --with-dataflow --with-concepts` metrics identical excluding
+  runtime/memory (7966 edges / 71492 dataflow facts / 3251
+  classifications / 3767 profiles); `tests/fixtures/c-sample`
+  `concepts --export` byte-identical; fmt warm `--with-concepts`
+  concepts stage 3.23s → 2.70s. Warm ripgrep corpus was only
+  18.75s → 18.26s: dataflow remains the dominant stage and the
+  checkout's generated `.strata/facts.db` is a single-file concepts
+  outlier (Unknown-language files still get read + content-hashed for
+  cache keys before the frontend returns `None`).
+- **Still open:** B6 (re-scoped — only if a measured consumer needs
+  it), B7 dataflow compute/store split in
+  `cli::dataflow::run_analysis_inner`, possible unsupported-language
+  cache-key skip for large non-source files, B8 digest-skip.
+
 ### Landed status (2026-12-13, sixth batch)
 
 - **§3.7 `tree_key` memoization done** — `ContentCache::tree_key` is

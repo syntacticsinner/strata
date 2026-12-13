@@ -24,6 +24,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use strata_core::build::project::{self, BuildProject};
 use strata_core::build::{compile_commands, BuildModel};
 use strata_core::concept_file;
@@ -850,134 +852,19 @@ pub fn build_profiles_and_variants(
     // File-level data-flow aggregation is already computed by
     // `load_dataflow_evidence` (`files` sums every function's counts).
 
-    let mut profiles = Vec::new();
-    for file in &ctx.repo.files {
-        let abs = file.absolute_path.clone();
-        let rel = file.path.clone();
-        let source = fs::read_to_string(&abs).unwrap_or_default();
-
-        // Content-cached semantic model when a cache is attached
-        // (roadmap 4.1); identical lowering either way.
-        let sf = semantic_file_and_diagnostics_cached(&abs, file.language, ctx.cache.as_ref())
-            .map(|(sf, _)| sf)
-            .unwrap_or_else(|| SemanticFile::empty(file.language));
-        let file_doc = sf.file_doc.clone();
-        let generated = file.generated
-            || ctx
-                .build
-                .as_ref()
-                .map(|m| {
-                    m.generated_artifacts
-                        .iter()
-                        .any(|a| path_to_string(&a.output_path) == rel)
-                })
-                .unwrap_or(false);
-        let entry_point = is_entry_point(file.language, &sf.symbols, &source);
-        let (stages, depends_on, required_by) = stage_evidence(ctx, &rel);
-        let file_ev = file_calls.get(&rel);
-
-        profiles.push(EntityProfile {
-            entity: EntityRef {
-                kind: EntityKind::File,
-                id: EntityKey::file(&rel).to_string(),
-                name: rel.clone(),
-            },
-            language: Some(file.language.name().to_string()),
-            doc: file_doc.clone(),
-            source: source.clone(),
-            symbol_kinds: sf
-                .symbols
-                .iter()
-                .map(|s| s.kind.name().to_string())
-                .collect(),
-            stages: stages.clone(),
-            depends_on: depends_on.clone(),
-            required_by: required_by.clone(),
-            generated,
-            entry_point,
-            calls: file_ev
-                .map(|e| e.calls.iter().cloned().collect())
-                .unwrap_or_default(),
-            called_by: file_ev
-                .map(|e| e.called_by.iter().cloned().collect())
-                .unwrap_or_default(),
-            variant: None,
-            location: Some(EntityLocation {
-                file: rel.clone(),
-                range: None,
-            }),
-            dataflow: dataflow.files.get(&rel).cloned().unwrap_or_default(),
-        });
-
-        // Function, module, and type-container entities for parsed
-        // languages (planning 2F/F1). Other symbol kinds (consts,
-        // imports-as-symbols, etc.) stay file-level evidence only.
-        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        for (sym_idx, sym) in sf
-            .symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| is_entity_symbol(s.kind))
-        {
-            let id = symbol_entity_id(&rel, sym, &mut seen);
-
-            let sym_doc = sf
-                .symbol_docs
-                .get(sym_idx)
-                .cloned()
-                .flatten()
-                .unwrap_or_else(|| file_doc.clone());
-            let sym_source = source
-                .get(sym.range.start_byte..sym.range.end_byte)
-                .unwrap_or("")
-                .to_string();
-            // Call evidence is keyed by function name; only function
-            // entities carry it (module/class call aggregation is a
-            // possible later refinement). Data-flow evidence keys on
-            // the same leaf name for function entities only.
-            let is_function = sym.kind == SymbolKind::Function;
-            let fn_ev = is_function
-                .then(|| call_evidence.get(&(rel.clone(), sym.name.clone())))
-                .flatten();
-            let fn_df = is_function
-                .then(|| dataflow.functions.get(&(rel.clone(), sym.name.clone())))
-                .flatten();
-
-            profiles.push(EntityProfile {
-                entity: EntityRef {
-                    kind: profile_entity_kind(sym.kind),
-                    id,
-                    name: sym.name.clone(),
-                },
-                language: Some(file.language.name().to_string()),
-                doc: sym_doc,
-                source: sym_source,
-                symbol_kinds: vec![sym.kind.name().to_string()],
-                stages: stages.clone(),
-                depends_on: depends_on.clone(),
-                required_by: required_by.clone(),
-                generated,
-                entry_point: is_function && entry_point && sym.name == "main",
-                calls: fn_ev
-                    .map(|e| e.calls.iter().cloned().collect())
-                    .unwrap_or_default(),
-                called_by: fn_ev
-                    .map(|e| e.called_by.iter().cloned().collect())
-                    .unwrap_or_default(),
-                variant: None,
-                location: Some(EntityLocation {
-                    file: rel.clone(),
-                    range: Some(SourceRange {
-                        start_row: sym.range.start_row,
-                        start_col: sym.range.start_col,
-                        end_row: sym.range.end_row,
-                        end_col: sym.range.end_col,
-                    }),
-                }),
-                dataflow: fn_df.cloned().unwrap_or_default(),
-            });
-        }
-    }
+    // Per-file profile construction (source reads, cached semantic
+    // lowering, stage evidence) runs in parallel; indexed collect +
+    // flatten preserves file/symbol order so classifications and fact
+    // row order stay deterministic (roadmap 4.1 rayon contract).
+    let mut profiles: Vec<EntityProfile> = ctx
+        .repo
+        .files
+        .par_iter()
+        .map(|file| compute_file_profiles(file, ctx, dataflow, &call_evidence, &file_calls))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
     // Attach per-entity variant constraints (planning 2F/F2 variant
     // applicability): `entity_variants` records only non-agnostic
     // variants keyed by the same canonical entity ids profiles use;
@@ -987,6 +874,144 @@ pub fn build_profiles_and_variants(
         p.variant = variants.get(&p.entity.id).cloned();
     }
     (profiles, variants)
+}
+
+/// Build the file-level and entity-level profiles for one scanned
+/// file — the parallel half of [`build_profiles_and_variants`].
+fn compute_file_profiles(
+    file: &scan::FileEntry,
+    ctx: &ProjectContext,
+    dataflow: &DataflowEvidence,
+    call_evidence: &BTreeMap<(String, String), CallEvidence>,
+    file_calls: &BTreeMap<String, CallEvidence>,
+) -> Vec<EntityProfile> {
+    let mut profiles = Vec::new();
+    let abs = file.absolute_path.clone();
+    let rel = file.path.clone();
+    let source = fs::read_to_string(&abs).unwrap_or_default();
+
+    // Content-cached semantic model when a cache is attached
+    // (roadmap 4.1); identical lowering either way.
+    let sf = semantic_file_and_diagnostics_cached(&abs, file.language, ctx.cache.as_ref())
+        .map(|(sf, _)| sf)
+        .unwrap_or_else(|| SemanticFile::empty(file.language));
+    let file_doc = sf.file_doc.clone();
+    let generated = file.generated
+        || ctx
+            .build
+            .as_ref()
+            .map(|m| {
+                m.generated_artifacts
+                    .iter()
+                    .any(|a| path_to_string(&a.output_path) == rel)
+            })
+            .unwrap_or(false);
+    let entry_point = is_entry_point(file.language, &sf.symbols, &source);
+    let (stages, depends_on, required_by) = stage_evidence(ctx, &rel);
+    let file_ev = file_calls.get(&rel);
+
+    profiles.push(EntityProfile {
+        entity: EntityRef {
+            kind: EntityKind::File,
+            id: EntityKey::file(&rel).to_string(),
+            name: rel.clone(),
+        },
+        language: Some(file.language.name().to_string()),
+        doc: file_doc.clone(),
+        source: source.clone(),
+        symbol_kinds: sf
+            .symbols
+            .iter()
+            .map(|s| s.kind.name().to_string())
+            .collect(),
+        stages: stages.clone(),
+        depends_on: depends_on.clone(),
+        required_by: required_by.clone(),
+        generated,
+        entry_point,
+        calls: file_ev
+            .map(|e| e.calls.iter().cloned().collect())
+            .unwrap_or_default(),
+        called_by: file_ev
+            .map(|e| e.called_by.iter().cloned().collect())
+            .unwrap_or_default(),
+        variant: None,
+        location: Some(EntityLocation {
+            file: rel.clone(),
+            range: None,
+        }),
+        dataflow: dataflow.files.get(&rel).cloned().unwrap_or_default(),
+    });
+
+    // Function, module, and type-container entities for parsed
+    // languages (planning 2F/F1). Other symbol kinds (consts,
+    // imports-as-symbols, etc.) stay file-level evidence only.
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (sym_idx, sym) in sf
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_entity_symbol(s.kind))
+    {
+        let id = symbol_entity_id(&rel, sym, &mut seen);
+
+        let sym_doc = sf
+            .symbol_docs
+            .get(sym_idx)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| file_doc.clone());
+        let sym_source = source
+            .get(sym.range.start_byte..sym.range.end_byte)
+            .unwrap_or("")
+            .to_string();
+        // Call evidence is keyed by function name; only function
+        // entities carry it (module/class call aggregation is a
+        // possible later refinement). Data-flow evidence keys on
+        // the same leaf name for function entities only.
+        let is_function = sym.kind == SymbolKind::Function;
+        let fn_ev = is_function
+            .then(|| call_evidence.get(&(rel.clone(), sym.name.clone())))
+            .flatten();
+        let fn_df = is_function
+            .then(|| dataflow.functions.get(&(rel.clone(), sym.name.clone())))
+            .flatten();
+
+        profiles.push(EntityProfile {
+            entity: EntityRef {
+                kind: profile_entity_kind(sym.kind),
+                id,
+                name: sym.name.clone(),
+            },
+            language: Some(file.language.name().to_string()),
+            doc: sym_doc,
+            source: sym_source,
+            symbol_kinds: vec![sym.kind.name().to_string()],
+            stages: stages.clone(),
+            depends_on: depends_on.clone(),
+            required_by: required_by.clone(),
+            generated,
+            entry_point: is_function && entry_point && sym.name == "main",
+            calls: fn_ev
+                .map(|e| e.calls.iter().cloned().collect())
+                .unwrap_or_default(),
+            called_by: fn_ev
+                .map(|e| e.called_by.iter().cloned().collect())
+                .unwrap_or_default(),
+            variant: None,
+            location: Some(EntityLocation {
+                file: rel.clone(),
+                range: Some(SourceRange {
+                    start_row: sym.range.start_row,
+                    start_col: sym.range.start_col,
+                    end_row: sym.range.end_row,
+                    end_col: sym.range.end_col,
+                }),
+            }),
+            dataflow: fn_df.cloned().unwrap_or_default(),
+        });
+    }
+    profiles
 }
 
 /// Stage evidence for a repo-relative file path: which build targets
@@ -1310,9 +1335,18 @@ pub fn export_entities(
 /// per-function there). Only non-agnostic variants are recorded;
 /// absent keys are treated as agnostic at storage time.
 pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
+    // Per-file variant extraction (cached semantic/variant artifacts or
+    // frontend parses) runs in parallel; serial merge preserves the
+    // previous file-order insertion into the keyed map (roadmap 4.1).
+    let per_file: Vec<Vec<(String, Variant)>> = ctx
+        .repo
+        .files
+        .par_iter()
+        .map(|file| file_entity_variants(ctx, file))
+        .collect();
     let mut out = BTreeMap::new();
-    for file in &ctx.repo.files {
-        for (id, v) in file_entity_variants(ctx, file) {
+    for entries in per_file {
+        for (id, v) in entries {
             out.insert(id, v);
         }
     }
