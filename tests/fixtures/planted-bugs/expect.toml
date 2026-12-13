@@ -1,0 +1,150 @@
+# Planted-bug expectations for `strata eval` (X36).
+#
+# Each [[expect]] entry asserts that running `analysis` over `file`
+# stores a fact of type `fact` whose JSON payload contains `contains`.
+# `contains` targets the planted variable name so each expectation is
+# specific to its injected defect. Recall is the measured signal.
+
+# --- Rust ---
+[[expect]]
+file = "rust/planted.rs"
+analysis = "dead-stores"
+fact = "dead_store"
+contains = "rs_dead"
+
+[[expect]]
+file = "rust/planted.rs"
+analysis = "unused-variables"
+fact = "unused_variable"
+contains = "rs_unused"
+
+[[expect]]
+file = "rust/planted.rs"
+analysis = "uninitialized-uses"
+fact = "uninitialized_use"
+contains = "rs_maybe"
+
+[[expect]]
+file = "rust/planted.rs"
+analysis = "unreachable-blocks"
+fact = "unreachable_block"
+contains = "rs_after"
+
+[[expect]]
+file = "rust/planted.rs"
+analysis = "taint-analysis"
+fact = "tainted_use"
+contains = "rs_taint"
+
+# --- Python ---
+[[expect]]
+file = "python/planted.py"
+analysis = "dead-stores"
+fact = "dead_store"
+contains = "ps_dead"
+
+[[expect]]
+file = "python/planted.py"
+analysis = "unused-variables"
+fact = "unused_variable"
+contains = "ps_unused"
+
+[[expect]]
+file = "python/planted.py"
+analysis = "uninitialized-uses"
+fact = "uninitialized_use"
+contains = "ps_maybe"
+
+[[expect]]
+file = "python/planted.py"
+analysis = "unreachable-blocks"
+fact = "unreachable_block"
+contains = "ps_after"
+
+[[expect]]
+file = "python/planted.py"
+analysis = "taint-analysis"
+fact = "tainted_use"
+contains = "ps_taint"
+
+# --- Go ---
+[[expect]]
+file = "go/planted.go"
+analysis = "dead-stores"
+fact = "dead_store"
+contains = "gsDead"
+
+[[expect]]
+file = "go/planted.go"
+analysis = "unused-variables"
+fact = "unused_variable"
+contains = "gsUnused"
+
+[[expect]]
+file = "go/planted.go"
+analysis = "taint-analysis"
+fact = "tainted_use"
+contains = "gsTaint"
+
+# --- C ---
+[[expect]]
+file = "c/planted.c"
+analysis = "dead-stores"
+fact = "dead_store"
+contains = "cs_dead"
+
+[[expect]]
+file = "c/planted.c"
+analysis = "unused-variables"
+fact = "unused_variable"
+contains = "cs_unused"
+
+[[expect]]
+file = "c/planted.c"
+analysis = "uninitialized-uses"
+fact = "uninitialized_use"
+contains = "cs_maybe"
+
+[[expect]]
+file = "c/planted.c"
+analysis = "unreachable-blocks"
+fact = "unreachable_block"
+contains = "cs_after"
+
+[[expect]]
+file = "c/planted.c"
+analysis = "taint-analysis"
+fact = "tainted_use"
+contains = "cs_taint"
+
+# --- JavaScript ---
+[[expect]]
+file = "js/planted.js"
+analysis = "dead-stores"
+fact = "dead_store"
+contains = "jsDead"
+
+[[expect]]
+file = "js/planted.js"
+analysis = "unused-variables"
+fact = "unused_variable"
+contains = "jsUnused"
+
+[[expect]]
+file = "js/planted.js"
+analysis = "uninitialized-uses"
+fact = "uninitialized_use"
+contains = "jsMaybe"
+
+[[expect]]
+file = "js/planted.js"
+analysis = "taint-analysis"
+fact = "tainted_use"
+contains = "jsTaint"
+
+# --- Dead branch (constant-false guard) ---
+[[expect]]
+file = "rust/planted.rs"
+analysis = "branch-pruning"
+fact = "dead_branch"
+contains = "dead_branch_rust"
