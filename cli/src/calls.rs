@@ -132,9 +132,9 @@ pub const JS_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
 /// root (quoted includes resolve against ancestor directories).
 /// Extension filters match what each loader reads, so unrelated file
 /// changes do not invalidate.
-pub fn call_graph_cache_key(path: &Path) -> String {
+pub fn call_graph_cache_key(cache: &ContentCache, path: &Path) -> String {
     let (ext, roots, exts) = call_graph_key_scope(path);
-    let mut key = ContentCache::tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts);
+    let mut key = cache.tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts);
     // Compile-command defines feed C/C++ edge variants; fingerprint the
     // databases `find_for_file` could consult so `--cache` entries
     // invalidate when build flags change.
@@ -236,7 +236,7 @@ fn c_project_roots(entry_dir: &Path) -> Vec<PathBuf> {
 /// storing the result on a miss. Cache failures are non-fatal: a
 /// corrupt or unwritable entry falls back to a fresh build.
 pub fn cached_call_graph(cache: &ContentCache, path: &Path) -> std::io::Result<CallGraph> {
-    let key = call_graph_cache_key(path);
+    let key = call_graph_cache_key(cache, path);
     if let Some(graph) = cache.get_entry::<CallGraph>("calls", &key) {
         return Ok(graph);
     }
@@ -262,9 +262,9 @@ pub struct ConceptCallGraph {
 /// `calls-concepts:` seed, so entries never collide with `strata
 /// calls --cache` graphs — those may carry compile-command defines
 /// for C/C++ while concepts evidence always uses plain `call_graph()`.
-pub fn concept_call_graph_cache_key(path: &Path) -> String {
+pub fn concept_call_graph_cache_key(cache: &ContentCache, path: &Path) -> String {
     let (ext, roots, exts) = call_graph_key_scope(path);
-    ContentCache::tree_key(
+    cache.tree_key(
         &format!("calls-concepts:{ext}:{}", path.display()),
         &roots,
         exts,
@@ -316,7 +316,7 @@ pub fn cached_concept_call_graph(
     let Some(cache) = cache else {
         return build_concept_call_graph(path);
     };
-    let key = concept_call_graph_cache_key(path);
+    let key = concept_call_graph_cache_key(cache, path);
     if let Some(graph) = cache.get_entry::<ConceptCallGraph>("calls", &key) {
         return Ok(graph);
     }
@@ -628,17 +628,23 @@ mod tests {
         std::fs::write(&script, "def f():\n    g()\n").unwrap();
         std::fs::write(dir.join("mod.py"), "def g():\n    pass\n").unwrap();
 
-        let key1 = call_graph_cache_key(&script);
-        assert_eq!(call_graph_cache_key(&script), key1);
+        let cache_dir = dir.join("cache");
+        let cache = ContentCache::open(&cache_dir).unwrap();
+        // A second cache instance sees content changes (the tree-key
+        // memo is per instance, matching one command invocation).
+        let key1 = call_graph_cache_key(&cache, &script);
+        assert_eq!(call_graph_cache_key(&cache, &script), key1);
 
         // Editing a project file changes the key.
         std::fs::write(dir.join("mod.py"), "def g():\n    return 1\n").unwrap();
-        assert_ne!(call_graph_cache_key(&script), key1);
+        let fresh = ContentCache::open(&cache_dir).unwrap();
+        assert_ne!(call_graph_cache_key(&fresh, &script), key1);
 
         // Non-source files are filtered out.
-        let key2 = call_graph_cache_key(&script);
+        let key2 = call_graph_cache_key(&fresh, &script);
         std::fs::write(dir.join("notes.txt"), "hello").unwrap();
-        assert_eq!(call_graph_cache_key(&script), key2);
+        let fresh2 = ContentCache::open(&cache_dir).unwrap();
+        assert_eq!(call_graph_cache_key(&fresh2, &script), key2);
 
         std::fs::remove_dir_all(&dir).ok();
     }

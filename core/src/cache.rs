@@ -23,7 +23,7 @@
 //! needing config/variant sensitivity fold those into the `seed`/key
 //! inputs themselves (e.g. [`ContentCache::tree_key`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,22 @@ pub struct CacheKindStats {
 pub struct ContentCache {
     dir: PathBuf,
     stats: Arc<Mutex<BTreeMap<String, CacheKindStats>>>,
+    tree_memo: Arc<Mutex<TreeKeyMemo>>,
+}
+
+/// Per-run memo of per-file content digests for
+/// [`ContentCache::tree_key`]. Project loaders seed overlapping trees
+/// (crate roots, nested source dirs), so without memoization every
+/// seed re-reads every file's bytes. Entries live as long as the
+/// [`ContentCache`] — one command invocation — matching the cache's
+/// content-addressed lifetime assumptions.
+#[derive(Debug, Default)]
+struct TreeKeyMemo {
+    /// (canonical root, path relative to that root) → FNV-1a of the
+    /// file's content bytes. Only successfully read files are
+    /// recorded; read failures are retried on the next lookup,
+    /// matching the unmemoized behavior.
+    digests: HashMap<(PathBuf, PathBuf), u64>,
 }
 
 /// Serialized form of one cached CFG plus its derived variant.
@@ -81,6 +97,7 @@ impl ContentCache {
         Ok(ContentCache {
             dir,
             stats: Arc::new(Mutex::new(BTreeMap::new())),
+            tree_memo: Arc::new(Mutex::new(TreeKeyMemo::default())),
         })
     }
 
@@ -197,11 +214,18 @@ impl ContentCache {
     /// caching: FNV-1a over `seed` plus, for every regular file under
     /// `roots` (recursive, sorted by path) whose extension is in `exts`
     /// (empty `exts` means all files), the file's path relative to its
-    /// root and its content bytes. Directories named in
+    /// root and a digest of its content bytes. Directories named in
     /// [`SKIP_DIRS`] are pruned. This is a conservative invalidation
     /// key: it covers everything the language loaders could read
     /// without re-implementing their discovery logic.
-    pub fn tree_key(seed: &str, roots: &[PathBuf], exts: &[&str]) -> String {
+    ///
+    /// Per-file content digests are memoized for this cache's lifetime
+    /// (shared across clones), so overlapping roots do not re-read
+    /// unchanged files. The emitted key folds digests rather than raw
+    /// bytes and carries a scheme marker, so entries written by the
+    /// pre-memoization key derivation are never reused — they are
+    /// simply never hit again.
+    pub fn tree_key(&self, seed: &str, roots: &[PathBuf], exts: &[&str]) -> String {
         let mut h = Fnv1a::new();
         h.write(seed.as_bytes());
         h.write(&[0]);
@@ -209,23 +233,45 @@ impl ContentCache {
         h.write(&[0]);
         h.write(env!("CARGO_PKG_VERSION").as_bytes());
         h.write(&[0]);
+        h.write(b"tree-digest-v1");
+        h.write(&[0]);
         for root in roots {
             let root = root.canonicalize().unwrap_or_else(|_| root.clone());
             let mut files = Vec::new();
             collect_files(&root, &root, exts, &mut files);
             files.sort();
             for rel in files {
-                let path = root.join(&rel);
-                let Ok(bytes) = fs::read(&path) else {
+                let Some(digest) = self.file_digest(&root, &rel) else {
                     continue;
                 };
                 h.write(rel.to_string_lossy().as_bytes());
                 h.write(&[0]);
-                h.write(&bytes);
+                h.write(&digest.to_le_bytes());
                 h.write(&[0]);
             }
         }
         format!("{:016x}", h.finish())
+    }
+
+    /// FNV-1a of the file at `root.join(rel)`, memoized per
+    /// (canonical root, relative path) for the cache's lifetime.
+    /// `None` when the file cannot be read — the caller skips it,
+    /// exactly as the unmemoized walk did.
+    fn file_digest(&self, root: &Path, rel: &Path) -> Option<u64> {
+        let memo_key = (root.to_path_buf(), rel.to_path_buf());
+        if let Ok(memo) = self.tree_memo.lock() {
+            if let Some(digest) = memo.digests.get(&memo_key) {
+                return Some(*digest);
+            }
+        }
+        let bytes = fs::read(root.join(rel)).ok()?;
+        let mut h = Fnv1a::new();
+        h.write(&bytes);
+        let digest = h.finish();
+        if let Ok(mut memo) = self.tree_memo.lock() {
+            memo.digests.insert(memo_key, digest);
+        }
+        Some(digest)
     }
 }
 
@@ -435,19 +481,24 @@ mod tests {
         fs::write(src.join("ignored.txt"), "no").unwrap();
         fs::write(src.join("node_modules").join("c.py"), "z = 3").unwrap();
 
+        let cache_dir = dir.join("cache");
+        let cache = ContentCache::open(&cache_dir).unwrap();
         let roots = vec![dir.clone()];
-        let key1 = ContentCache::tree_key("seed", &roots, &["py"]);
+        let key1 = cache.tree_key("seed", &roots, &["py"]);
         // Deterministic.
-        assert_eq!(ContentCache::tree_key("seed", &roots, &["py"]), key1);
-        // Content change invalidates.
+        assert_eq!(cache.tree_key("seed", &roots, &["py"]), key1);
+        // Content change invalidates. The memo is per cache
+        // instance, so a fresh cache sees the new bytes; within one
+        // instance the memo assumes files do not change mid-run.
         fs::write(src.join("a.py"), "x = 2").unwrap();
-        assert_ne!(ContentCache::tree_key("seed", &roots, &["py"]), key1);
+        let fresh = ContentCache::open(&cache_dir).unwrap();
+        assert_ne!(fresh.tree_key("seed", &roots, &["py"]), key1);
         // Filtered-out files and pruned dirs do not affect the key.
         fs::write(src.join("ignored.txt"), "changed").unwrap();
         fs::write(src.join("node_modules").join("c.py"), "z = 4").unwrap();
-        let key2 = ContentCache::tree_key("seed", &roots, &["py"]);
+        let key2 = fresh.tree_key("seed", &roots, &["py"]);
         fs::write(src.join("ignored.txt"), "changed again").unwrap();
-        assert_eq!(ContentCache::tree_key("seed", &roots, &["py"]), key2);
+        assert_eq!(fresh.tree_key("seed", &roots, &["py"]), key2);
         fs::remove_dir_all(&dir).ok();
     }
 }
