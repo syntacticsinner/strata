@@ -470,6 +470,10 @@ incremental reruns — is in
 - Add better failure recovery
 - Implement resource limits
 
+**Status (2026-12-13):** First reliability slice landed — `strata corpus run`
+now reports scan and `--with-concepts` definition/context failures as
+per-entry errors instead of `ok` entries with empty or partial metrics.
+
 ### 4.4 Security hardening
 - Audit input handling
 - Improve plugin sandboxing
@@ -504,6 +508,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.3 first reliability slice — corpus run failure propagation: `collect_metrics` now returns `Result`, so repository-scan failures mark the entry `error` with the IO detail instead of producing an `ok` entry containing only `scan_warnings=1`; `--with-concepts` context/definition load failures (`strata.toml [concepts] paths`, duplicate/missing concept files) likewise fail the entry rather than silently omitting `metrics.concepts`; regression coverage exercises an unreadable scan root and a missing concept-definition path)
 
 2026-12-13 (roadmap 4.1 eleventh lossless performance batch — B8 digest-skip extension to the remaining `analyze` passes: `entities` gained per-file input digests (`entities` scope — content, compile-command provenance, config provenance, semantic-model cache inputs; unsupported-language files excluded from digest inputs since they produce no entity facts, landing the recorded unsupported-language cache-key skip for this pass); `concepts` gained a whole-pass digest (`concepts` scope — scanned file set+contents, definition files, dataflow evidence, constants provenance, compile_commands ancestors; the fact store and its SQLite `-wal`/`-shm`/`-journal` sidecars excluded as pass outputs); `callgraph` gained a whole-pass digest (`callgraph.analyze` scope keyed by canonical root — scanned file fingerprints plus loader-scope files the scan misses, seeds, C/C++ compile-command fingerprints, variant, config provenance) with `store_call_edges` invalidating the row on every store-backed rewrite; semantic-model cache keys skip reading files in languages without a semantic model; new `entities_skipped`/`concepts_skipped`/`callgraph_skipped` summary fields; verified lossless — warm ripgrep `analyze --with-dataflow --with-callgraph` 18.1s → 0.93s (all passes skipped), a `build.rs` content change invalidated exactly the affected passes, integration tests cover rerun skip + invalidation for all three passes; remaining: B6 re-scoped — every analyze pass now has digest-skip coverage)
 

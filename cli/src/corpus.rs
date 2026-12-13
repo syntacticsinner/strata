@@ -450,7 +450,13 @@ fn run_entry(
         }
     }
 
-    let metrics = collect_metrics(entry, &root, opts, cache);
+    let metrics = match collect_metrics(entry, &root, opts, cache) {
+        Ok(m) => m,
+        Err(e) => {
+            run.error = Some(e);
+            return run;
+        }
+    };
     run.status = "ok".to_string();
     run.metrics = Some(metrics);
     run
@@ -524,7 +530,7 @@ fn collect_metrics(
     root: &Path,
     opts: &RunOptions,
     cache: Option<&ContentCache>,
-) -> EntryMetrics {
+) -> Result<EntryMetrics, String> {
     let total_start = Instant::now();
     // Snapshot cache counters up front; the delta at the end is this
     // entry's per-kind hit/miss profile (the cache is shared across
@@ -542,21 +548,7 @@ fn collect_metrics(
         excludes: Some(&excludes),
         ..Default::default()
     };
-    let repo = match scan::scan_repository_opts(root, &scan_opts) {
-        Ok(r) => r,
-        Err(e) => {
-            metrics
-                .stages_ms
-                .insert("scan".into(), t.elapsed().as_millis() as u64);
-            metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
-            metrics.memory_bytes = peak_memory_bytes();
-            // Surface the failure through a zero-file report plus the
-            // error channel is not available here; record as warning.
-            metrics.scan_warnings = 1;
-            let _ = e;
-            return metrics;
-        }
-    };
+    let repo = scan::scan_repository_opts(root, &scan_opts).map_err(|e| e.to_string())?;
     metrics
         .stages_ms
         .insert("scan".into(), t.elapsed().as_millis() as u64);
@@ -621,7 +613,7 @@ fn collect_metrics(
     // --- concept classification distribution (opt-in) ---
     if opts.with_concepts {
         let t = Instant::now();
-        metrics.concepts = collect_concepts(root, cache);
+        metrics.concepts = Some(collect_concepts(root, cache)?);
         metrics
             .stages_ms
             .insert("concepts".into(), t.elapsed().as_millis() as u64);
@@ -642,7 +634,7 @@ fn collect_metrics(
     }
     metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
     metrics.memory_bytes = peak_memory_bytes();
-    metrics
+    Ok(metrics)
 }
 
 /// Union call graphs from a bounded set of per-language entry seeds.
@@ -935,8 +927,9 @@ fn collect_file_dataflow(f: &scan::FileEntry, cache: Option<&ContentCache>) -> D
 /// are not applied to this pass — the metric covers the
 /// config-scoped project, which may include files the scan metrics
 /// excluded.
-fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<ConceptMetrics> {
-    let mut ctx = crate::concepts::load_context(root).ok()?;
+fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Result<ConceptMetrics, String> {
+    let mut ctx = crate::concepts::load_context(root)
+        .map_err(|e| format!("load concept context {}: {e}", root.display()))?;
     if let Some(c) = cache {
         ctx.set_cache(c.clone());
     }
@@ -945,7 +938,8 @@ fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<Concept
     let paths: Vec<PathBuf> = cfg
         .map(|c| c.concept_definition_paths())
         .unwrap_or_default();
-    let defs = crate::concepts::load_definitions_filtered(&paths, disabled).ok()?;
+    let defs = crate::concepts::load_definitions_filtered(&paths, disabled)
+        .map_err(|e| format!("load concept definitions: {e}"))?;
     let profiles =
         crate::concepts::build_profiles(&ctx, &crate::concepts::DataflowEvidence::default());
     let classifications = strata_core::concepts::classify(&defs, &profiles);
@@ -959,7 +953,7 @@ fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<Concept
             .entry(c.verdict.as_str().to_string())
             .or_insert(0) += 1;
     }
-    Some(out)
+    Ok(out)
 }
 
 /// CFG graphs for one file through the `graphs` cache artifact when
@@ -1147,10 +1141,10 @@ mod tests {
             ..Default::default()
         };
 
-        let first = collect_metrics(&entry, &fixture, &opts, Some(&cache));
+        let first = collect_metrics(&entry, &fixture, &opts, Some(&cache)).unwrap();
         assert_eq!(first.cache_hits, 0);
         assert_eq!(first.cache_misses, first.files_parsed);
-        let second = collect_metrics(&entry, &fixture, &opts, Some(&cache));
+        let second = collect_metrics(&entry, &fixture, &opts, Some(&cache)).unwrap();
         assert_eq!(second.cache_hits, second.files_parsed);
         assert_eq!(second.cache_misses, 0);
 
@@ -1208,6 +1202,89 @@ mod tests {
         assert_eq!(delta.files, Some(0));
         assert_eq!(delta.symbols, Some(0));
         assert!(delta.runtime_ms.is_some());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_marks_unreadable_scan_root_as_entry_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tag = format!(
+            "strata-corpus-unreadable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        let root = dir.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"unreadable\"\npath = \"{}\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        // Execute-only directory: metadata/stat succeeds, read_dir fails.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let report = run(&manifest_path, &RunOptions::default()).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let e = &report.entries[0];
+        assert_eq!(e.status, "error");
+        assert!(e.error.is_some(), "expected scan error details");
+        assert!(e.metrics.is_none());
+    }
+
+    #[test]
+    fn run_marks_concept_definition_failures_as_entry_errors() {
+        let tag = format!(
+            "strata-corpus-badconcepts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        let root = dir.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("strata.toml"),
+            "[concepts]\npaths = [\"missing-defs\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.py"), "print('x')\n").unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"bad-concepts\"\npath = \"{}\"\nlanguages = [\"python\"]\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                with_concepts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let e = &report.entries[0];
+        assert_eq!(e.status, "error");
+        assert!(e.error.is_some(), "expected concept load error details");
+        assert!(e.metrics.is_none());
     }
 
     #[test]
