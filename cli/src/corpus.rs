@@ -526,6 +526,19 @@ fn git_head(dir: &Path) -> Option<String> {
     git(&["rev-parse", "HEAD"], Some(dir)).ok()
 }
 
+/// Per-file semantic-extraction counts — the parallel half of the
+/// `entities` stage in [`collect_metrics`].
+#[derive(Default)]
+struct SemanticFileMetrics {
+    parsed: bool,
+    cache_hit: bool,
+    symbols: u64,
+    imports: u64,
+    call_sites: u64,
+    parse_errors: u64,
+    had_parse_errors: bool,
+}
+
 /// Collect scan/semantic/call-graph/data-flow metrics for one entry
 /// root. Stage timings are recorded per phase.
 fn collect_metrics(
@@ -569,25 +582,46 @@ fn collect_metrics(
 
     // --- semantic extraction (entities pass, no fact store) ---
     let t = Instant::now();
-    for f in &repo.files {
-        let Some((sf, diags, hit)) =
-            semantic_file_and_diagnostics_cached_hit(&f.absolute_path, f.language, cache)
-        else {
+    // Per-file lowering runs in parallel; counters merge serially in
+    // scan order so metrics stay deterministic (roadmap 4.1 rayon
+    // contract).
+    let per_file: Vec<SemanticFileMetrics> = repo
+        .files
+        .par_iter()
+        .map(|f| {
+            let Some((sf, diags, hit)) =
+                semantic_file_and_diagnostics_cached_hit(&f.absolute_path, f.language, cache)
+            else {
+                return SemanticFileMetrics::default();
+            };
+            SemanticFileMetrics {
+                parsed: true,
+                cache_hit: hit,
+                symbols: sf.symbols.len() as u64,
+                imports: sf.imports.len() as u64,
+                call_sites: sf.calls.iter().map(|c| c.calls.len()).sum::<usize>() as u64,
+                parse_errors: diags.len() as u64,
+                had_parse_errors: !diags.is_empty(),
+            }
+        })
+        .collect();
+    for m in per_file {
+        if !m.parsed {
             continue;
-        };
+        }
         if cache.is_some() {
-            if hit {
+            if m.cache_hit {
                 metrics.cache_hits += 1;
             } else {
                 metrics.cache_misses += 1;
             }
         }
         metrics.files_parsed += 1;
-        metrics.symbols += sf.symbols.len() as u64;
-        metrics.imports += sf.imports.len() as u64;
-        metrics.call_sites += sf.calls.iter().map(|c| c.calls.len()).sum::<usize>() as u64;
-        metrics.parse_errors += diags.len() as u64;
-        if !diags.is_empty() {
+        metrics.symbols += m.symbols;
+        metrics.imports += m.imports;
+        metrics.call_sites += m.call_sites;
+        metrics.parse_errors += m.parse_errors;
+        if m.had_parse_errors {
             metrics.files_with_parse_errors += 1;
         }
     }
