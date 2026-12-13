@@ -115,7 +115,7 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
     eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
     eprintln!("  findings <facts.db> --variant-diff   group findings by stored variant; report config-conditional findings (X6)");
-    eprintln!("  findings <facts.db> --base <git-ref> [--with-dataflow] [--with-callgraph]");
+    eprintln!("  findings <facts.db> --base <git-ref> [--with-dataflow] [--with-callgraph] [--variant JSON] [--profile NAME] [--definitions DIR]...");
     eprintln!("                           diff findings vs a store analyzed at a git ref (temp worktree + analyze; X34)");
     eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
     eprintln!("  ingest <tool> <file> [--db <facts.db>] [--json]");
@@ -3917,6 +3917,23 @@ fn main() -> ExitCode {
                     },
                     "--with-dataflow" => opts.with_dataflow = true,
                     "--with-callgraph" => opts.with_callgraph = true,
+                    "--variant" => match args.next().and_then(|v| {
+                        strata_core::variant::Variant::from_canonical_string(&v).map(|var| (v, var))
+                    }) {
+                        Some((_raw, var)) => opts.variant = Some(var),
+                        None => return variant_arg_error(opts.json),
+                    },
+                    "--profile" => match args
+                        .next()
+                        .and_then(|p| strata_core::profiles::AnalysisProfile::parse(&p))
+                    {
+                        Some(p) => opts.profile = Some(p),
+                        None => usage(),
+                    },
+                    "--definitions" => match args.next() {
+                        Some(p) => opts.definitions.push(std::path::PathBuf::from(p)),
+                        None => usage(),
+                    },
                     "--json" => opts.json = true,
                     _ => usage(),
                 }
