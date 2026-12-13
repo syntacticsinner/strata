@@ -295,7 +295,7 @@ fn file_content_key(kind: &str, language: &str, file_name: &str, content: &[u8])
 }
 
 /// Directory names pruned from [`ContentCache::tree_key`] walks.
-const SKIP_DIRS: &[&str] = &[
+pub const SKIP_DIRS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",

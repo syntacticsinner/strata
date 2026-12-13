@@ -19,7 +19,10 @@
 //! `--callers-of` traversal queries.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
 
 use strata_core::build::compile_commands;
 use strata_core::cache::ContentCache;
@@ -148,7 +151,7 @@ pub fn call_graph_cache_key(cache: &ContentCache, path: &Path) -> String {
 /// [`call_graph_cache_key`] and [`concept_call_graph_cache_key`]: the
 /// extension tag, the directories the project loader could read, and
 /// the source extensions it loads.
-fn call_graph_key_scope(path: &Path) -> (&str, Vec<PathBuf>, &'static [&'static str]) {
+pub(crate) fn call_graph_key_scope(path: &Path) -> (&str, Vec<PathBuf>, &'static [&'static str]) {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let parent = path
         .parent()
@@ -193,7 +196,7 @@ fn call_graph_key_scope(path: &Path) -> (&str, Vec<PathBuf>, &'static [&'static 
 /// consult: `<dir>/compile_commands.json` and
 /// `<dir>/build/compile_commands.json` under each project root
 /// (mirroring `compile_commands::find_for_file`'s probe locations).
-fn compile_commands_fingerprint(roots: &[PathBuf]) -> String {
+pub(crate) fn compile_commands_fingerprint(roots: &[PathBuf]) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for root in roots {
@@ -230,6 +233,186 @@ fn c_project_roots(entry_dir: &Path) -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+/// `input_digests` scope for whole-pass analyze call-graph runs
+/// (roadmap 4.1 digest-skip extension). `call_edge`/`call_candidate`
+/// facts are stored per seed with replace-on-rerun, so the digest is
+/// whole-pass: one row keyed by the canonical analysis root records
+/// "the call graphs for this root were last stored under these
+/// inputs". [`store_call_edges`] deletes the row on every
+/// store-backed rewrite so other writers (`strata calls --db`)
+/// invalidate correctly.
+pub const ANALYZE_DIGEST_SCOPE: &str = "callgraph.analyze";
+
+/// Compute the whole-pass input digest for `analyze --with-callgraph`
+/// — the skip check `analyze` runs before paying for per-seed
+/// `tree_key` walks, cache deserialization, project loads, and fact
+/// rewrites. The digest hashes every input the pass can observe:
+///
+/// - every scanned file's path, language, `generated` flag, and
+///   content bytes (the plain scan `run_callgraph` seeds from), minus
+///   `excluded_paths` (the fact store + its SQLite sidecars and the
+///   artifact cache dir — pass outputs, not inputs),
+/// - every corpus call-graph seed plus its loader scope tag and, for
+///   C/C++ seeds, the `compile_commands.json` fingerprint mirroring
+///   [`call_graph_cache_key`],
+/// - files under each seed's loader scope roots ([`call_graph_key_scope`])
+///   that the scan does *not* cover — loaders follow `mod` declarations,
+///   package trees, and quoted includes on the raw filesystem and can
+///   read gitignored/generated/otherwise-unscanned files. Scanned files
+///   are skipped here (already fingerprinted above); everything else
+///   matching the scope's extension filter is hashed by content,
+/// - the invocation variant, canonical root (`rel_base`, which lands
+///   in fact provenance), the discovered + caller project-config
+///   provenance fingerprints, and the crate version.
+///
+/// The artifact cache needs no input: `calls`/`calls-concepts` entries
+/// are content-addressed, so hits and misses produce identical graphs.
+///
+/// Known residual (same boundary [`ContentCache::tree_key`] draws):
+/// loader reads outside every scope root — e.g. Rust `#[path]` escapes,
+/// cargo registry sources, or manifests above the scan root — are not
+/// covered; the digest treats the loader scope roots as the analysis
+/// boundary.
+///
+/// Returns `None` on any read failure — callers treat it as a forced
+/// miss so the normal pass reports the error.
+pub fn analyze_pass_input_digest(
+    root: &Path,
+    rel_base: &Path,
+    repo: &strata_core::scan::Repository,
+    variant: &Variant,
+    config: Option<&ProjectConfig>,
+    excluded_paths: &[PathBuf],
+) -> Option<String> {
+    let discovered = ProjectConfig::discover(root).ok().flatten();
+    let (excluded_files, excluded_dirs) = crate::concepts::pass_exclusion_sets(excluded_paths);
+    let file_fps = crate::concepts::scanned_file_fps(repo, &excluded_files, &excluded_dirs)?;
+
+    // Canonical-form absolute paths of scanned files: loader-scope
+    // files already fingerprinted above are not re-read. Walked paths
+    // are built from canonicalized scope roots and the scanner
+    // canonicalizes its root, so the forms match without per-file
+    // canonicalization; any mismatch only over-hashes (conservative).
+    let scanned: BTreeSet<PathBuf> = repo.files.iter().map(|f| f.absolute_path.clone()).collect();
+
+    let mut seed_fps: Vec<String> = Vec::new();
+    // (canonical scope root, extension filter) pairs deduplicated
+    // across seeds — Rust seeds typically share one crate root.
+    let mut scope_roots: BTreeMap<PathBuf, BTreeSet<&'static str>> = BTreeMap::new();
+    for seed in crate::corpus::callgraph_seeds(&repo.files) {
+        let (ext, roots, exts) = call_graph_key_scope(&seed);
+        let mut seed_fp = format!("S\x1f{}\x1f{}", seed.display(), ext);
+        if matches!(ext, "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") {
+            seed_fp.push_str(&compile_commands_fingerprint(&roots));
+        }
+        seed_fps.push(seed_fp);
+        for scope_root in roots {
+            let canon_root = scope_root
+                .canonicalize()
+                .unwrap_or_else(|_| scope_root.clone());
+            scope_roots
+                .entry(canon_root)
+                .or_default()
+                .extend(exts.iter().copied());
+        }
+    }
+    seed_fps.sort();
+
+    // Non-scanned files under the loader scopes, hashed by content.
+    let mut extra_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for (scope_root, exts) in &scope_roots {
+        let exts: Vec<&str> = exts.iter().copied().collect();
+        let mut files = Vec::new();
+        collect_loader_files(scope_root, &exts, &mut files);
+        for path in files {
+            if !scanned.contains(&path) {
+                extra_paths.insert(path);
+            }
+        }
+    }
+    let mut extra_fps: Vec<String> = extra_paths
+        .par_iter()
+        .map(|p| {
+            let bytes = fs::read(p).ok()?;
+            Some(format!(
+                "O\x1f{}\x1f{:016x}",
+                p.display(),
+                strata_core::config::fnv1a64(&bytes)
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    extra_fps.sort();
+
+    let vocab = env!("CARGO_PKG_VERSION");
+    let variant_string = variant.to_canonical_string();
+    let root_string = root.display().to_string();
+    let rel_base_string = rel_base.display().to_string();
+    let discovered_prov = discovered
+        .as_ref()
+        .map(|c| c.provenance_assumption())
+        .unwrap_or_default();
+    let caller_prov = config
+        .map(|c| c.provenance_assumption())
+        .unwrap_or_default();
+    let mut s = String::with_capacity(8192);
+    s.push_str("callgraph-input-v1");
+    for field in [
+        vocab,
+        variant_string.as_str(),
+        root_string.as_str(),
+        rel_base_string.as_str(),
+        discovered_prov.as_str(),
+        caller_prov.as_str(),
+    ] {
+        s.push('\x1f');
+        s.push_str(field);
+    }
+    for fp in file_fps
+        .iter()
+        .chain(seed_fps.iter())
+        .chain(extra_fps.iter())
+    {
+        s.push('\x1e');
+        s.push_str(fp);
+    }
+    Some(format!(
+        "{:016x}",
+        strata_core::config::fnv1a64(s.as_bytes())
+    ))
+}
+
+/// Recursively collect regular files under `dir` whose extension is
+/// in `exts`, pruning hidden directories and
+/// [`strata_core::cache::SKIP_DIRS`] — the same walk
+/// [`ContentCache::tree_key`] performs, used here to fingerprint
+/// loader-scope files the repository scan does not cover.
+fn collect_loader_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with('.') && !strata_core::cache::SKIP_DIRS.contains(&name.as_ref()) {
+                collect_loader_files(&path, exts, out);
+            }
+        } else if ft.is_file()
+            && (exts.is_empty()
+                || path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.contains(&e)))
+        {
+            out.push(path);
+        }
+    }
 }
 
 /// Build the call graph for `path`, consulting `cache` first and
@@ -460,6 +643,14 @@ fn store_call_edges_inner(
     config: Option<&ProjectConfig>,
 ) -> Result<(), rusqlite::Error> {
     store.delete_for_source(producer, &root.display().to_string())?;
+    // Any store-backed call-edge rewrite invalidates the analyze
+    // whole-pass input digest (roadmap 4.1): `analyze` re-records it
+    // after `run_callgraph`, while `strata calls --db` rewrites force
+    // the next `analyze` run to recompute once rather than skip over
+    // rewritten facts. `rel_base` is the canonical analysis root for
+    // `analyze` (the digest key) and the canonical cwd/parent for
+    // `strata calls` — a DELETE of a nonexistent row is harmless.
+    store.delete_input_digest(ANALYZE_DIGEST_SCOPE, &rel_base.display().to_string())?;
     let mut all_assumptions: Vec<String> = assumptions.iter().map(|s| s.to_string()).collect();
     if let Some(cfg) = config {
         all_assumptions.push(cfg.provenance_assumption());

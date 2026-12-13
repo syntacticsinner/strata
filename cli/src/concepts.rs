@@ -1915,60 +1915,11 @@ pub fn pass_input_digest(
         .unwrap_or_default();
     let repo = scan::scan_repository_opts(root, &scan_opts).ok()?;
 
-    // Pass outputs are not inputs — exclude them (and only them)
-    // from the hashed file set so their per-run churn cannot defeat
-    // the skip. Canonicalized comparison covers `./`-relative and
-    // symlinked spellings of the same file; directory exclusions (the
-    // artifact cache) drop their whole subtree.
-    let canon_excluded = |p: &Path| -> PathBuf {
-        p.canonicalize()
-            .or_else(|_| std::path::absolute(p))
-            .unwrap_or_else(|_| p.to_path_buf())
-    };
-    let mut excluded_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut excluded_dirs: Vec<PathBuf> = Vec::new();
-    for p in excluded_paths {
-        if p.is_dir() {
-            excluded_dirs.push(canon_excluded(p));
-            continue;
-        }
-        excluded_files.insert(canon_excluded(p));
-        // SQLite WAL sidecars (`-wal`/`-shm`/`-journal`) are database
-        // internals — pass outputs like the db itself — and churn on
-        // every write while the store is open.
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = p.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            excluded_files.insert(canon_excluded(Path::new(&sidecar)));
-        }
-    }
+    let (excluded_files, excluded_dirs) = pass_exclusion_sets(excluded_paths);
 
     // Per-file fingerprints in parallel, sorted so scan order cannot
     // perturb the digest.
-    let mut file_fps: Vec<String> = repo
-        .files
-        .par_iter()
-        .filter(|file| {
-            let canon = file
-                .absolute_path
-                .canonicalize()
-                .unwrap_or_else(|_| file.absolute_path.clone());
-            !excluded_files.contains(&canon)
-                && !excluded_dirs.iter().any(|dir| canon.starts_with(dir))
-        })
-        .map(|file| {
-            let bytes = fs::read(&file.absolute_path).ok()?;
-            let content = strata_core::config::fnv1a64(&bytes);
-            Some(format!(
-                "{}\x1f{}\x1f{}\x1f{:016x}",
-                file.path,
-                file.language.name(),
-                if file.generated { '1' } else { '0' },
-                content
-            ))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    file_fps.sort();
+    let file_fps = scanned_file_fps(&repo, &excluded_files, &excluded_dirs)?;
 
     // Concept-definition inputs, mirroring `concept_file::load_paths`:
     // directories contribute their direct `*.toml` children sorted by
@@ -2101,6 +2052,72 @@ pub fn pass_input_digest(
         "{:016x}",
         strata_core::config::fnv1a64(s.as_bytes())
     ))
+}
+
+/// Split `excluded_paths` (pass outputs such as the fact database and
+/// artifact cache dir) into canonicalized file and directory sets for
+/// digest file-set filtering. SQLite `-wal`/`-shm`/`-journal`
+/// sidecars of file exclusions are added too — they are database
+/// internals that churn on every write while the store is open.
+/// Shared by every pass-level input digest (roadmap 4.1).
+pub(crate) fn pass_exclusion_sets(excluded_paths: &[PathBuf]) -> (BTreeSet<PathBuf>, Vec<PathBuf>) {
+    let canon_excluded = |p: &Path| -> PathBuf {
+        p.canonicalize()
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let mut excluded_files = BTreeSet::new();
+    let mut excluded_dirs = Vec::new();
+    for p in excluded_paths {
+        if p.is_dir() {
+            excluded_dirs.push(canon_excluded(p));
+            continue;
+        }
+        excluded_files.insert(canon_excluded(p));
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = p.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            excluded_files.insert(canon_excluded(Path::new(&sidecar)));
+        }
+    }
+    (excluded_files, excluded_dirs)
+}
+
+/// Per-file fingerprints (`path`, language, `generated` flag, content
+/// FNV-1a) for every scanned file not under an excluded path, sorted
+/// so scan order cannot perturb the digest. Returns `None` on any
+/// read failure — callers treat it as a forced miss. Shared by every
+/// pass-level input digest (roadmap 4.1).
+pub(crate) fn scanned_file_fps(
+    repo: &Repository,
+    excluded_files: &BTreeSet<PathBuf>,
+    excluded_dirs: &[PathBuf],
+) -> Option<Vec<String>> {
+    let mut file_fps: Vec<String> = repo
+        .files
+        .par_iter()
+        .filter(|file| {
+            let canon = file
+                .absolute_path
+                .canonicalize()
+                .unwrap_or_else(|_| file.absolute_path.clone());
+            !excluded_files.contains(&canon)
+                && !excluded_dirs.iter().any(|dir| canon.starts_with(dir))
+        })
+        .map(|file| {
+            let bytes = fs::read(&file.absolute_path).ok()?;
+            let content = strata_core::config::fnv1a64(&bytes);
+            Some(format!(
+                "{}\x1f{}\x1f{}\x1f{:016x}",
+                file.path,
+                file.language.name(),
+                if file.generated { '1' } else { '0' },
+                content
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    file_fps.sort();
+    Some(file_fps)
 }
 
 /// Human verdict overrides loaded from `concept_override` facts,

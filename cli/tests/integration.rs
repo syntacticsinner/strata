@@ -1947,6 +1947,68 @@ fn analyze_concepts_digest_skip_rerun() {
 }
 
 #[test]
+fn analyze_callgraph_digest_skip_rerun() {
+    // Roadmap 4.1 digest-skip extension: a second `analyze
+    // --with-callgraph` over an unchanged tree skips every seed —
+    // the stored whole-pass input digest matches — keeping the
+    // `call_edge` facts untouched, and a content change invalidates
+    // the digest.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-cgdigest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn two() -> i32 { 2 }\nfn caller() -> i32 { two() + 1 }\n",
+    )
+    .unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let run = || {
+        strata_cli::analyze::run(
+            &dir,
+            &store,
+            &strata_cli::analyze::AnalyzeOptions {
+                variant: Some(&variant),
+                extra_definitions: &[],
+                config: None,
+                with_callgraph: true,
+                with_dataflow: false,
+                dataflow_db: Some(db.to_str().unwrap()),
+                cache_dir: None,
+                profile: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let first = run();
+    assert_eq!(first.callgraph_skipped, 0);
+    assert!(first.call_graphs > 0);
+    assert!(first.call_edges > 0);
+
+    // Unchanged rerun: every seed skipped; stored edges kept.
+    let second = run();
+    assert_eq!(second.call_graphs, 0);
+    assert_eq!(second.call_edges, 0);
+    assert_eq!(second.callgraph_skipped, first.call_graphs);
+    assert!(!store.query_by_type("call_edge").unwrap().is_empty());
+
+    // Touch the crate: the pass recomputes.
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn two() -> i32 { 3 }\nfn caller() -> i32 { two() + 1 }\n",
+    )
+    .unwrap();
+    let third = run();
+    assert_eq!(third.callgraph_skipped, 0);
+    assert_eq!(third.call_graphs, first.call_graphs);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyze_deep_profile_seeds_interprocedural_constants() {
     // 2D/D4 consumer: under the `deep` profile, `constant-propagation`
     // seeds call results from context-insensitive summaries, so `x`

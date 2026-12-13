@@ -5051,6 +5051,7 @@ fn main() -> ExitCode {
                                     "dataflow_skipped": summary.dataflow_skipped,
                                     "entities_skipped": summary.entities_skipped,
                                     "concepts_skipped": summary.concepts_skipped,
+                                    "callgraph_skipped": summary.callgraph_skipped,
                                     "analysis_profile": summary.analysis_profile,
                                     "stages_ms": summary.stages_ms,
                                     "cache_dir": cache_path,
@@ -5113,6 +5114,12 @@ fn main() -> ExitCode {
                                 }
                                 if summary.concepts_skipped > 0 {
                                     println!("  concepts skipped: inputs unchanged");
+                                }
+                                if summary.callgraph_skipped > 0 {
+                                    println!(
+                                        "  call graphs skipped: {} seeds (inputs unchanged)",
+                                        summary.callgraph_skipped
+                                    );
                                 }
                                 if let Some(p) = summary.analysis_profile {
                                     println!("  analysis profile: {p}");
