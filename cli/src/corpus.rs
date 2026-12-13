@@ -558,6 +558,7 @@ fn collect_metrics(
     };
 
     // --- scan ---
+    let trace = std::env::var_os("STRATA_CORPUS_TRACE").is_some();
     let t = Instant::now();
     let excludes = entry.excludes_matcher(root);
     let scan_opts = ScanOptions {
@@ -565,6 +566,9 @@ fn collect_metrics(
         ..Default::default()
     };
     let repo = scan::scan_repository_opts(root, &scan_opts).map_err(|e| e.to_string())?;
+    if trace {
+        eprintln!("[corpus] scan: {:?}", t.elapsed());
+    }
     metrics
         .stages_ms
         .insert("scan".into(), t.elapsed().as_millis() as u64);
@@ -605,6 +609,9 @@ fn collect_metrics(
             }
         })
         .collect();
+    if trace {
+        eprintln!("[corpus] entities: {:?}", t.elapsed());
+    }
     for m in per_file {
         if !m.parsed {
             continue;
@@ -633,6 +640,9 @@ fn collect_metrics(
     if opts.with_callgraph {
         let t = Instant::now();
         metrics.callgraph = Some(collect_callgraph(&repo.files, cache));
+        if trace {
+            eprintln!("[corpus] callgraph: {:?}", t.elapsed());
+        }
         metrics
             .stages_ms
             .insert("callgraph".into(), t.elapsed().as_millis() as u64);
@@ -642,6 +652,9 @@ fn collect_metrics(
     if opts.with_dataflow {
         let t = Instant::now();
         metrics.dataflow = Some(collect_dataflow(&repo.files, cache));
+        if trace {
+            eprintln!("[corpus] dataflow: {:?}", t.elapsed());
+        }
         metrics
             .stages_ms
             .insert("dataflow".into(), t.elapsed().as_millis() as u64);
@@ -651,6 +664,9 @@ fn collect_metrics(
     if opts.with_concepts {
         let t = Instant::now();
         metrics.concepts = Some(collect_concepts(root, cache)?);
+        if trace {
+            eprintln!("[corpus] concepts: {:?}", t.elapsed());
+        }
         metrics
             .stages_ms
             .insert("concepts".into(), t.elapsed().as_millis() as u64);

@@ -471,6 +471,33 @@ fn entity_fn_name(entity: &str) -> String {
     entity.rsplit("::").next().unwrap_or(entity).to_string()
 }
 
+/// Reduce per-directory call-graph seeds to the topmost directories.
+/// The recursive project loaders (Python/Java/JS/TS) scan a seed
+/// directory's whole subtree, so a seed nested inside another seed's
+/// directory re-parses files the ancestor project already covers —
+/// on deep trees (e.g. `src/vs` in vscode, ~1.3k seeded dirs) the
+/// overlapping projects dominated `corpus run` concepts time
+/// (roadmap 4.2). File coverage is preserved: every dropped seed's
+/// files still sit inside a surviving ancestor seed's subtree.
+/// Non-recursive loaders (C/C++ link clusters, Go import closure)
+/// must not use this — their projects do not cover nested dirs.
+fn top_level_seed_files(entries: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<&PathBuf> = entries.keys().collect();
+    dirs.sort_by_key(|d| d.components().count());
+    let mut kept: Vec<PathBuf> = Vec::new();
+    'dirs: for dir in dirs {
+        for ancestor in &kept {
+            if dir.starts_with(ancestor) {
+                continue 'dirs;
+            }
+        }
+        kept.push(dir.clone());
+    }
+    kept.into_iter()
+        .filter_map(|dir| entries.get(&dir).cloned())
+        .collect()
+}
+
 /// Load concepts-style project call graphs for `seeds` in parallel,
 /// preserving seed order. Callers merge the results serially in seed
 /// order so evidence maps stay deterministic (roadmap 4.1 rayon
@@ -517,11 +544,12 @@ fn rust_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
     out
 }
 
-/// Build call-graph evidence for Python files. Each directory containing
-/// `.py` files seeds one `PythonProject` (its files' `sys.path[0]`
-/// approximation), so sibling modules and packages resolve; nested
-/// directories get their own project in addition to any ancestor
-/// project that also reaches them.
+/// Build call-graph evidence for Python files. Each top-level
+/// directory containing `.py` files seeds one `PythonProject` (its
+/// files' `sys.path[0]` approximation), so sibling modules and
+/// packages resolve; directories nested inside a seeded directory
+/// are covered by the ancestor project (see
+/// [`top_level_seed_files`]).
 fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
     let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
     let Ok(repo_root) = ctx.repo.root.canonicalize() else {
@@ -542,7 +570,7 @@ fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), Call
             }
         }
     }
-    let seeds: Vec<PathBuf> = entries.into_values().collect();
+    let seeds = top_level_seed_files(&entries);
     for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
         let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
@@ -720,10 +748,10 @@ fn java_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
 }
 
 /// Build call-graph evidence for JavaScript/TypeScript files. Each
-/// directory containing files of `language` seeds one
-/// `ModuleProject` from a member file; nested directories get their
-/// own project in addition to any ancestor project that also reaches
-/// them.
+/// top-level directory containing files of `language` seeds one
+/// `ModuleProject` from a member file; directories nested inside a
+/// seeded directory are covered by the ancestor project (see
+/// [`top_level_seed_files`]).
 fn js_family_call_evidence(
     ctx: &ProjectContext,
     language: Language,
@@ -745,7 +773,7 @@ fn js_family_call_evidence(
             }
         }
     }
-    let seeds: Vec<PathBuf> = entries.into_values().collect();
+    let seeds = top_level_seed_files(&entries);
     for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
         let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
