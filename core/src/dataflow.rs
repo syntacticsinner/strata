@@ -824,8 +824,11 @@ pub struct UseDefChain {
 ///
 /// Inverts [`reaching_definitions`]: for every definition, collects
 /// the uses it may reach. Chains are sorted by definition position;
-/// uses within a chain are sorted by position. Only definitions
-/// reaching at least one use are returned.
+/// uses within a chain are sorted by position. Every definition gets
+/// a chain — a definition reaching no use yields an empty `uses`
+/// list, which is exactly the premise evidence `dead_store` and
+/// `unused_variable` finding facts link to via `derived_from`
+/// (AUDIT-CLI-004).
 pub fn use_def_chains(func: &FunctionGraph) -> Vec<UseDefChain> {
     // Index every definition in the function by DefId.
     let mut defs: HashMap<DefId, Definition> = HashMap::new();
@@ -847,17 +850,17 @@ pub fn use_def_chains(func: &FunctionGraph) -> Vec<UseDefChain> {
         }
     }
 
-    let mut chains: Vec<UseDefChain> = uses_by_def
+    let mut chains: Vec<UseDefChain> = defs
         .into_iter()
-        .filter_map(|(id, mut uses)| {
-            let definition = defs.get(&id)?.clone();
+        .map(|(id, definition)| {
+            let mut uses = uses_by_def.remove(&id).unwrap_or_default();
             uses.sort_by_key(|u| (u.pos.row, u.pos.col));
             uses.dedup();
-            Some(UseDefChain {
+            UseDefChain {
                 function: func.name.clone(),
                 definition,
                 uses,
-            })
+            }
         })
         .collect();
     chains.sort_by_key(|c| (c.definition.pos.row, c.definition.pos.col));
@@ -5519,8 +5522,10 @@ mod tests {
             ..Default::default()
         };
         let chains = use_def_chains(&func);
-        // def 3 (y) reaches no use and is omitted.
-        assert_eq!(chains.len(), 2);
+        // Every definition gets a chain: def 3 (y) reaches no use and
+        // yields an empty `uses` list — the premise evidence dead-store
+        // and unused-variable findings link to (AUDIT-CLI-004).
+        assert_eq!(chains.len(), 3);
         assert_eq!(chains[0].definition.id, DefId(1));
         assert_eq!(chains[0].uses.len(), 1);
         assert_eq!(chains[0].uses[0].pos, pos(1));
@@ -5528,6 +5533,8 @@ mod tests {
         assert_eq!(chains[1].uses.len(), 2);
         assert_eq!(chains[1].uses[0].pos, pos(3));
         assert_eq!(chains[1].uses[1].pos, pos(4));
+        assert_eq!(chains[2].definition.id, DefId(3));
+        assert!(chains[2].uses.is_empty());
     }
 
     /// A definition reaching uses on multiple paths collects them all.

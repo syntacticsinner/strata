@@ -18,7 +18,7 @@
 //! ([`resolve_links`]) — see
 //! `docs/decisions/finding-derivation-links.md`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -450,6 +450,74 @@ pub fn resolve_links(store: &FactStore, links: &[String]) -> Result<Vec<LinkReso
         .collect())
 }
 
+/// Per-family `derived_from` link resolution stats (X35 remainder).
+///
+/// `provenance_debt` counts how many facts *carry* links; `link_debt`
+/// measures whether those links actually resolve to stored facts — a
+/// family can be 100% populated yet every link dangling.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LinkDebt {
+    /// Fact type owning the links.
+    pub fact_type: String,
+    /// Total `derived_from` entries across the family's facts.
+    pub links: usize,
+    /// Links matching at least one stored fact.
+    pub resolved: usize,
+    /// Links matching no stored fact (dangling).
+    pub dangling: usize,
+    /// Up to three dangling link examples.
+    pub samples: Vec<String>,
+}
+
+/// Resolve every `derived_from` link in the store and group
+/// resolved/dangling counts by owning fact family. Links without the
+/// `fact:` prefix cannot resolve and count as dangling.
+pub fn link_debt(store: &FactStore) -> Result<Vec<LinkDebt>, String> {
+    let exported = store.export_facts().map_err(|e| e.to_string())?;
+    let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all: Vec<String> = Vec::new();
+    for fact in &exported {
+        for link in &fact.provenance.derived_from {
+            by_type
+                .entry(fact.fact_type.clone())
+                .or_default()
+                .push(link.clone());
+            all.push(link.clone());
+        }
+    }
+    all.sort();
+    all.dedup();
+    let resolutions = resolve_links(store, &all)?;
+    let resolved_set: HashSet<&str> = resolutions
+        .iter()
+        .filter(|r| r.matches > 0)
+        .map(|r| r.link.as_str())
+        .collect();
+    Ok(by_type
+        .into_iter()
+        .map(|(fact_type, links)| {
+            let mut d = LinkDebt {
+                fact_type,
+                links: links.len(),
+                resolved: 0,
+                dangling: 0,
+                samples: Vec::new(),
+            };
+            for link in links {
+                if resolved_set.contains(link.as_str()) {
+                    d.resolved += 1;
+                } else {
+                    d.dangling += 1;
+                    if d.samples.len() < 3 {
+                        d.samples.push(link);
+                    }
+                }
+            }
+            d
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +564,48 @@ mod tests {
         assert_eq!(d.assessed_certainty, 1);
         assert_eq!(d.coverage("source_kind"), 0.5);
         assert_eq!(d.coverage("derived_from"), 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_debt_counts_resolved_and_dangling_per_family() {
+        let (dir, store) = temp_store("linkdebt");
+        store
+            .insert(&Fact::ReachingDefinition {
+                analysis: "reaching-definitions".into(),
+                function: "f".into(),
+                variable: "x".into(),
+                use_row: 3,
+                use_col: 4,
+                reaching: vec![],
+                provenance: Provenance::default(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::DeadStore {
+                analysis: "dead-stores".into(),
+                function: "f".into(),
+                variable: "x".into(),
+                row: 1,
+                col: 1,
+                provenance: Provenance {
+                    derived_from: vec![
+                        "fact:reaching_definition:f|x|3|4".into(),
+                        "fact:reaching_definition:f|x|9|9".into(),
+                        "entity:gone".into(),
+                    ],
+                    ..Provenance::default()
+                },
+            })
+            .unwrap();
+        let debt = link_debt(&store).unwrap();
+        assert_eq!(debt.len(), 1);
+        let d = &debt[0];
+        assert_eq!(d.fact_type, "dead_store");
+        assert_eq!(d.links, 3);
+        assert_eq!(d.resolved, 1);
+        assert_eq!(d.dangling, 2);
+        assert_eq!(d.samples.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
