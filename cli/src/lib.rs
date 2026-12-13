@@ -19,6 +19,7 @@ pub mod entities;
 pub mod explain;
 pub mod facts;
 pub mod findings;
+pub mod impact;
 pub mod ingest;
 pub mod oracles;
 pub mod summaries;

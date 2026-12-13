@@ -27,7 +27,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, discover_config, dossier, engine_disabled, engine_disabled_quiet, entities,
-    explain, facts, findings, ingest, oracles, summaries, testimpact, workarounds,
+    explain, facts, findings, impact, ingest, oracles, summaries, testimpact, workarounds,
 };
 
 fn usage() -> ! {
@@ -142,6 +142,8 @@ fn usage() -> ! {
     eprintln!("                           entity card: identity, callers/callees, findings, classifications, variants (X43)");
     eprintln!("  test-impact <facts.db> [--entity SUBSTR] [--depth N] [--limit N] [--json]");
     eprintln!("                           test→entity coverage: which entities stored tests transitively call (X16)");
+    eprintln!("  impact <facts.db> <entity> [--depth N] [--limit N] [--json]");
+    eprintln!("                           counterfactual impact: transitive callers + covering tests if the entity changed (X32)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -4121,6 +4123,27 @@ fn main() -> ExitCode {
                 }
             }
             testimpact::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("impact") => {
+            let (Some(db), Some(entity)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut opts = impact::ImpactOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    "--depth" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.depth = n,
+                        None => usage(),
+                    },
+                    "--limit" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = n,
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
+            }
+            impact::run(&db, &entity, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {

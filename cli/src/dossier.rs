@@ -41,9 +41,9 @@ impl Default for DossierOptions {
 }
 
 /// A resolved entity: canonical id plus display metadata.
-struct Resolved {
+pub(crate) struct Resolved {
     /// Canonical entity id (`function:{file}::{name}`, `file:...`, ...).
-    id: String,
+    pub(crate) id: String,
     /// `symbol` fact kind (`function`, `class`, ...), when resolved
     /// through a symbol fact; `None` for `file:`/`module:` anchors.
     kind: Option<String>,
@@ -55,7 +55,8 @@ struct Resolved {
 
 /// Resolve `arg` to a canonical entity id. Accepts a canonical id,
 /// a qualified name suffix (`Class::method`), or a unique leaf name.
-fn resolve(store: &FactStore, arg: &str) -> Result<Resolved, String> {
+/// Shared with `strata impact` (X32).
+pub(crate) fn resolve(store: &FactStore, arg: &str) -> Result<Resolved, String> {
     let symbols = store
         .query_by_type("symbol")
         .map_err(|e| format!("error querying symbol facts: {e}"))?;
