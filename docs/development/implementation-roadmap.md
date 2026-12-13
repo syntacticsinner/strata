@@ -444,7 +444,11 @@ autocommits across `strata analyze`, `entities`, `dataflow --db`,
 shares one parse + CFG lowering + store connection per file across the
 analysis set. Measured on the ripgrep corpus checkout (267 files):
 29m13s → 8m28s wall-clock (3.4×) with an identical 137,034-fact store.
-Parallel processing remains open.
+Parallel processing remains open. The forward performance plan —
+measured corpus baseline, shared analysis-session design, cache
+completion, store read/write paths, parallelism, and incremental
+reruns — is in
+[`../planning/performance-and-efficiency.md`](../planning/performance-and-efficiency.md).
 
 ### 4.2 Real-project corpus
 - Collect diverse test projects
@@ -490,6 +494,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.1 third lossless performance batch — determinism + memoization + cache completion + read-path pushdown: `reaching_definitions` sorts reaching sets by source position (fixes pre-existing `reaching` array-order nondeterminism that made identical-output verification impossible); `frontends::callgraph` memoizes per-file function maps/imports and `project::module_of` gained a reverse index (ripgrep corpus callgraph stage 33.1s → 10.5s cold); `concepts::stage_evidence` hoists Makefile target text expansion out of the per-file loop; `FactStore::insert_with_variant`/`import_facts` derive caller/callee/function/index columns from one JSON parse and skip parsing entirely for column-free fact types; `findings`/`explain --function` and `strata eval` expectation matching push filters into SQL (`function` column, `instr` substring); `ContentCache` gained a `variants` artifact kind plus `Clone`, `concepts` call evidence routes through cached no-define project graphs (`calls-concepts:` key seed), per-file semantic models/entity variants/project call graphs are cached via `ProjectContext::set_cache`, corpus `collect_dataflow`/`collect_callgraph`/`collect_concepts` consume the shared corpus cache, `strata analyze`/`concepts` accept `--cache <dir>` sharing one cache across all phases, and analyze's dataflow+callgraph passes share one plain scan; measured ripgrep `corpus run --with-callgraph --with-dataflow --with-concepts`: ~104s → ~40s cold / ~5.9s fully warm with byte-identical metrics (7966 edges, 71492 dataflow facts, 3250 classifications))
 
 2026-12-13 (roadmap 4.1 second lossless batch — concept/call-graph hot spots: `RustFile::function_node` switched from a whole-tree DFS to `descendant_for_byte_range` (O(depth)); it is queried once per call edge during `call_graph()` variant stamping, which dominated `strata concepts`/`calls`/`analyze --with-callgraph` on large crates; `classify` now hoists lowercased predicate haystacks to once per `EntityProfile` (`LoweredProfile`) instead of once per predicate evaluation; `build_profiles_and_variants` returns the variant map it already computes so `classify_repository` stops recomputing `entity_variants`; measured ripgrep `strata concepts`: ~240s → 56.6s wall with byte-identical classification output)
 

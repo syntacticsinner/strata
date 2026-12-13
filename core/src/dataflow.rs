@@ -656,7 +656,7 @@ pub fn reaching_definitions(func: &FunctionGraph) -> Vec<ReachingDefinition> {
 
         for stmt in &block.statements {
             for u in &stmt.uses {
-                let reaching: Vec<Definition> = live
+                let mut reaching: Vec<Definition> = live
                     .get(&u.variable)
                     .map(|ids| {
                         ids.iter()
@@ -664,6 +664,12 @@ pub fn reaching_definitions(func: &FunctionGraph) -> Vec<ReachingDefinition> {
                             .collect()
                     })
                     .unwrap_or_default();
+                // `ins` sets are HashSets, so reaching order would
+                // otherwise follow hash iteration — sort by source
+                // position for deterministic results and fact payloads.
+                reaching.sort_by(|a, b| {
+                    (a.pos.row, a.pos.col, &a.variable).cmp(&(b.pos.row, b.pos.col, &b.variable))
+                });
                 results.push(ReachingDefinition {
                     function: func.name.clone(),
                     variable: u.variable.clone(),

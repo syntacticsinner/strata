@@ -133,12 +133,28 @@ pub const JS_CALL_GRAPH_ASSUMPTIONS: &[&str] = &[
 /// Extension filters match what each loader reads, so unrelated file
 /// changes do not invalidate.
 pub fn call_graph_cache_key(path: &Path) -> String {
+    let (ext, roots, exts) = call_graph_key_scope(path);
+    let mut key = ContentCache::tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts);
+    // Compile-command defines feed C/C++ edge variants; fingerprint the
+    // databases `find_for_file` could consult so `--cache` entries
+    // invalidate when build flags change.
+    if matches!(ext, "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") {
+        key.push_str(&compile_commands_fingerprint(&roots));
+    }
+    key
+}
+
+/// `(ext, roots, exts)` fingerprint scope shared by
+/// [`call_graph_cache_key`] and [`concept_call_graph_cache_key`]: the
+/// extension tag, the directories the project loader could read, and
+/// the source extensions it loads.
+fn call_graph_key_scope(path: &Path) -> (&str, Vec<PathBuf>, &'static [&'static str]) {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let parent = path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let (roots, exts): (Vec<PathBuf>, &[&str]) = match ext {
+    let (roots, exts): (Vec<PathBuf>, &'static [&'static str]) = match ext {
         "py" => (vec![parent], &["py"]),
         "go" => {
             let root = path
@@ -170,14 +186,7 @@ pub fn call_graph_cache_key(path: &Path) -> String {
             (vec![root], &["rs"])
         }
     };
-    let mut key = ContentCache::tree_key(&format!("calls:{ext}:{}", path.display()), &roots, exts);
-    // Compile-command defines feed C/C++ edge variants; fingerprint the
-    // databases `find_for_file` could consult so `--cache` entries
-    // invalidate when build flags change.
-    if matches!(ext, "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") {
-        key.push_str(&compile_commands_fingerprint(&roots));
-    }
-    key
+    (ext, roots, exts)
 }
 
 /// Fingerprint of every `compile_commands.json` a C/C++ project could
@@ -232,6 +241,86 @@ pub fn cached_call_graph(cache: &ContentCache, path: &Path) -> std::io::Result<C
         return Ok(graph);
     }
     let graph = build_call_graph(path)?;
+    if let Err(e) = cache.put_entry("calls", &key, &graph) {
+        eprintln!("warning: call-graph cache write failed: {e}");
+    }
+    Ok(graph)
+}
+
+/// Concepts-style project call graph plus the Java source root the
+/// concepts evidence pass needs for seed dedup (`.java` seeds only).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConceptCallGraph {
+    /// The project call graph (never compile-command-define aware).
+    pub graph: CallGraph,
+    /// `JavaProject::src_root` for `.java` seeds, `None` otherwise.
+    pub java_src_root: Option<PathBuf>,
+}
+
+/// Cache key for a concepts-style project graph (roadmap 4.1): same
+/// fingerprint scope as [`call_graph_cache_key`] but under a
+/// `calls-concepts:` seed, so entries never collide with `strata
+/// calls --cache` graphs — those may carry compile-command defines
+/// for C/C++ while concepts evidence always uses plain `call_graph()`.
+pub fn concept_call_graph_cache_key(path: &Path) -> String {
+    let (ext, roots, exts) = call_graph_key_scope(path);
+    ContentCache::tree_key(
+        &format!("calls-concepts:{ext}:{}", path.display()),
+        &roots,
+        exts,
+    )
+}
+
+/// Build the concepts-style call graph for `path`: the same project
+/// loaders as [`build_call_graph`] but C/C++ graphs never apply
+/// compile-command defines (concepts call evidence consumes
+/// `call_graph()`, matching the pre-cache behavior). Returns the
+/// graph plus the Java source root for `.java` seeds.
+pub fn build_concept_call_graph(path: &Path) -> std::io::Result<ConceptCallGraph> {
+    let plain = |project_graph: CallGraph| ConceptCallGraph {
+        graph: project_graph,
+        java_src_root: None,
+    };
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("py") => PythonProject::load(path).map(|p| plain(p.call_graph())),
+        Some("go") => GoProject::load(path).map(|p| plain(p.call_graph())),
+        Some("c") | Some("h") => CProject::load(path).map(|p| plain(p.call_graph())),
+        Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") | Some("hxx") => {
+            CppProject::load(path).map(|p| plain(p.call_graph()))
+        }
+        Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => {
+            JsProject::load(path).map(|p| plain(p.call_graph()))
+        }
+        Some("ts") | Some("tsx") | Some("mts") | Some("cts") => {
+            TsProject::load(path).map(|p| plain(p.call_graph()))
+        }
+        Some("java") => {
+            let project = JavaProject::load(path)?;
+            let src_root = project.src_root.clone();
+            Ok(ConceptCallGraph {
+                graph: project.call_graph(),
+                java_src_root: Some(src_root),
+            })
+        }
+        _ => RustProject::load(path).map(|p| plain(p.call_graph())),
+    }
+}
+
+/// [`build_concept_call_graph`] with optional content caching under
+/// the `calls` artifact kind. Cache failures are non-fatal: a corrupt
+/// or unwritable entry falls back to a fresh build.
+pub fn cached_concept_call_graph(
+    cache: Option<&ContentCache>,
+    path: &Path,
+) -> std::io::Result<ConceptCallGraph> {
+    let Some(cache) = cache else {
+        return build_concept_call_graph(path);
+    };
+    let key = concept_call_graph_cache_key(path);
+    if let Some(graph) = cache.get_entry::<ConceptCallGraph>("calls", &key) {
+        return Ok(graph);
+    }
+    let graph = build_concept_call_graph(path)?;
     if let Err(e) = cache.put_entry("calls", &key, &graph) {
         eprintln!("warning: call-graph cache write failed: {e}");
     }

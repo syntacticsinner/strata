@@ -975,16 +975,21 @@ pub struct ExportedFact {
 }
 
 /// Extract the normalized caller/callee endpoint columns from a
-/// `call_edge` fact's JSON payload. Returns `(None, None)` for
-/// malformed payloads or non-call-edge data.
-fn call_edge_columns(data: &str) -> (Option<String>, Option<String>) {
-    let value: serde_json::Value = match serde_json::from_str(data) {
-        Ok(v) => v,
-        Err(_) => return (None, None),
-    };
+/// parsed `call_edge` fact payload. Returns `(None, None)` for
+/// payloads lacking the fields.
+fn call_edge_columns_value(value: &serde_json::Value) -> (Option<String>, Option<String>) {
     let caller = value["caller"].as_str().map(str::to_string);
     let callee = value["callee"].as_str().map(str::to_string);
     (caller, callee)
+}
+
+/// `call_edge_columns` for raw JSON text; `(None, None)` when the
+/// payload does not parse.
+fn call_edge_columns(data: &str) -> (Option<String>, Option<String>) {
+    match serde_json::from_str(data) {
+        Ok(v) => call_edge_columns_value(&v),
+        Err(_) => (None, None),
+    }
 }
 
 /// Serialize a canonical build-model value (target/edge/package)
@@ -1004,9 +1009,13 @@ fn canonical_payload<T: Serialize>(project: &str, value: &T) -> String {
 /// `dead_store`, `constant_propagation`) all serialize a `function`
 /// field naming the analyzed function entity; other fact types return
 /// `None`.
+fn function_column_value(value: &serde_json::Value) -> Option<String> {
+    value["function"].as_str().map(str::to_string)
+}
+
 fn function_column(data: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    value["function"].as_str().map(str::to_string)
+    function_column_value(&value)
 }
 
 /// Normalized lookup columns extracted from a fact's JSON payload
@@ -1025,11 +1034,7 @@ struct IndexColumns {
     diag_kind: Option<String>,
 }
 
-fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
-    let value: serde_json::Value = match serde_json::from_str(data) {
-        Ok(v) => v,
-        Err(_) => return IndexColumns::default(),
-    };
+fn index_columns_value(fact_type: &str, value: &serde_json::Value) -> IndexColumns {
     let str_field = |key: &str| value[key].as_str().map(str::to_string);
     let name = match fact_type {
         // `reference` facts carry the referent in `text`, not `name`.
@@ -1071,6 +1076,62 @@ fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
         ecosystem,
         diag_kind,
     }
+}
+
+/// `index_columns` for raw JSON text; all-`None` when the payload does
+/// not parse.
+fn index_columns(fact_type: &str, data: &str) -> IndexColumns {
+    match serde_json::from_str(data) {
+        Ok(v) => index_columns_value(fact_type, &v),
+        Err(_) => IndexColumns::default(),
+    }
+}
+
+/// Fact types whose payloads cannot populate any normalized index
+/// column (caller/callee, function, name, concept, module, ecosystem,
+/// diag_kind). Inserts of these types skip the JSON re-parse used to
+/// derive columns. Keep in sync with the column extractors above: a
+/// type belongs here only when none of its payload fields are read.
+fn skips_index_parse(fact_type: &str) -> bool {
+    matches!(
+        fact_type,
+        "file"
+            | "semantic_entity"
+            | "comment"
+            | "build_edge"
+            | "build_command"
+            | "variant_source"
+            | "generated_artifact"
+            | "call_candidate"
+    )
+}
+
+/// All normalized index columns for one fact payload, derived from a
+/// single JSON parse instead of the three separate parses
+/// `call_edge_columns`/`function_column`/`index_columns` each performed.
+/// Returns `(caller, callee, function, index_columns)`.
+fn fact_index_columns(
+    fact_type: &str,
+    data: &str,
+) -> (Option<String>, Option<String>, Option<String>, IndexColumns) {
+    if skips_index_parse(fact_type) {
+        return (None, None, None, IndexColumns::default());
+    }
+    let value: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return (None, None, None, IndexColumns::default()),
+    };
+    let (caller, callee) = if fact_type == "call_edge" {
+        call_edge_columns_value(&value)
+    } else {
+        (None, None)
+    };
+    (
+        caller,
+        callee,
+        function_column_value(&value),
+        index_columns_value(fact_type, &value),
+    )
 }
 
 /// Column names of the `facts` table.
@@ -2108,13 +2169,7 @@ impl FactStore {
         let assumptions_json = serde_json::to_string(&provenance.assumptions).unwrap_or_default();
         let variant = variant.to_canonical_string();
         let created_at = jiff::Timestamp::now().as_second();
-        let (caller, callee) = if fact_type == "call_edge" {
-            call_edge_columns(&data)
-        } else {
-            (None, None)
-        };
-        let function = function_column(&data);
-        let idx = index_columns(fact_type, &data);
+        let (caller, callee, function, idx) = fact_index_columns(fact_type, &data);
         let derived_from_json = serde_json::to_string(&provenance.derived_from).unwrap_or_default();
         // Stamp the producing strata version when the producer did not
         // supply one (evidence envelope `producer_version`).
@@ -2503,13 +2558,7 @@ impl FactStore {
                     })?,
                 None => Variant::agnostic().to_canonical_string(),
             };
-            let (caller, callee) = if fact.fact_type == "call_edge" {
-                call_edge_columns(&fact.data)
-            } else {
-                (None, None)
-            };
-            let function = function_column(&fact.data);
-            let idx = index_columns(&fact.fact_type, &fact.data);
+            let (caller, callee, function, idx) = fact_index_columns(&fact.fact_type, &fact.data);
             let derived_from_json =
                 serde_json::to_string(&fact.provenance.derived_from).unwrap_or_default();
             self.conn.execute(
@@ -2674,7 +2723,21 @@ impl FactStore {
     /// deserialize; use [`FactStore::fact_types`] to discover stored types
     /// and [`FactStore::export_facts`] for verbatim access.
     pub fn query_by_type(&self, fact_type: &str) -> SqliteResult<Vec<Fact>> {
-        self.query_facts(fact_type, None)
+        self.query_by_type_and_function(fact_type, None)
+    }
+
+    /// [`FactStore::query_by_type`] with an optional `function` filter
+    /// pushed into SQL on the normalized `function` column
+    /// (`idx_function`). The column is populated from the same payload
+    /// field callers read post-deserialization, so filtering in SQL is
+    /// equivalent to filtering the deserialized facts — it only avoids
+    /// deserializing rows that would be discarded.
+    pub fn query_by_type_and_function(
+        &self,
+        fact_type: &str,
+        function: Option<&str>,
+    ) -> SqliteResult<Vec<Fact>> {
+        self.query_facts(fact_type, None, function)
     }
 
     /// Query facts of a type across all variants, returning each fact
@@ -2687,7 +2750,18 @@ impl FactStore {
         &self,
         fact_type: &str,
     ) -> SqliteResult<Vec<(Fact, Option<String>)>> {
-        let rows = self.query_fact_rows(fact_type, None)?;
+        self.query_by_type_with_variants_and_function(fact_type, None)
+    }
+
+    /// [`FactStore::query_by_type_with_variants`] with an optional
+    /// `function` filter pushed into SQL (see
+    /// [`FactStore::query_by_type_and_function`]).
+    pub fn query_by_type_with_variants_and_function(
+        &self,
+        fact_type: &str,
+        function: Option<&str>,
+    ) -> SqliteResult<Vec<(Fact, Option<String>)>> {
+        let rows = self.query_fact_rows(fact_type, None, function)?;
         rows.into_iter()
             .map(|(data, provenance, variant)| {
                 Self::deserialize_fact(fact_type, &data, provenance)
@@ -2708,7 +2782,7 @@ impl FactStore {
         fact_type: &str,
         variant: &Variant,
     ) -> SqliteResult<Vec<Fact>> {
-        self.query_facts(fact_type, Some(&variant.to_canonical_string()))
+        self.query_facts(fact_type, Some(&variant.to_canonical_string()), None)
     }
 
     /// Query facts of a type whose variant constraints are satisfied by
@@ -2725,7 +2799,7 @@ impl FactStore {
         fact_type: &str,
         configuration: &Variant,
     ) -> SqliteResult<Vec<Fact>> {
-        let rows = self.query_fact_rows(fact_type, None)?;
+        let rows = self.query_fact_rows(fact_type, None, None)?;
         let mut facts = Vec::new();
         for (data, provenance, stored_variant) in rows {
             let fact_variant = match stored_variant.as_deref() {
@@ -2748,6 +2822,19 @@ impl FactStore {
             }
         }
         Ok(facts)
+    }
+
+    /// Whether any fact of `fact_type` has `needle` as a substring of
+    /// its stored JSON payload. `strata eval` expectation matching uses
+    /// this instead of exporting every fact and scanning in Rust.
+    /// `instr` is a case-sensitive byte-substring test, matching
+    /// `str::contains` semantics (`LIKE` would be case-insensitive).
+    pub fn has_fact_payload_containing(&self, fact_type: &str, needle: &str) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM facts WHERE fact_type = ?1 AND instr(data, ?2) > 0)",
+            params![fact_type, needle],
+            |row| row.get(0),
+        )
     }
 
     /// Bounded transitive traversal over `call_edge` facts
@@ -3403,8 +3490,13 @@ impl FactStore {
         Ok((facts, cursor))
     }
 
-    fn query_facts(&self, fact_type: &str, variant: Option<&str>) -> SqliteResult<Vec<Fact>> {
-        let rows = self.query_fact_rows(fact_type, variant)?;
+    fn query_facts(
+        &self,
+        fact_type: &str,
+        variant: Option<&str>,
+        function: Option<&str>,
+    ) -> SqliteResult<Vec<Fact>> {
+        let rows = self.query_fact_rows(fact_type, variant, function)?;
         rows.into_iter()
             .map(|(data, provenance, _)| {
                 Self::deserialize_fact(fact_type, &data, provenance)
@@ -3417,6 +3509,7 @@ impl FactStore {
         &self,
         fact_type: &str,
         variant: Option<&str>,
+        function: Option<&str>,
     ) -> SqliteResult<Vec<(String, Provenance, Option<String>)>> {
         let mut stmt = self.conn.prepare(
             "SELECT data, source, producer, configuration, assumptions, variant,
@@ -3424,12 +3517,13 @@ impl FactStore {
              FROM facts
              WHERE fact_type = ?1
                AND (?2 IS NULL OR variant = ?2
-                    OR (variant IS NULL AND ?2 = ?3))",
+                    OR (variant IS NULL AND ?2 = ?3))
+               AND (?4 IS NULL OR function = ?4)",
         )?;
 
         let agnostic = Variant::agnostic().to_canonical_string();
         let facts = stmt
-            .query_map(params![fact_type, variant, agnostic], |row| {
+            .query_map(params![fact_type, variant, agnostic, function], |row| {
                 let data: String = row.get(0)?;
                 let stored_variant: Option<String> = row.get(5)?;
                 let derived_from: Option<String> = row.get(10)?;

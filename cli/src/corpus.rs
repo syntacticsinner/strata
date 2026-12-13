@@ -592,7 +592,7 @@ fn collect_metrics(
     // --- call graph (opt-in) ---
     if opts.with_callgraph {
         let t = Instant::now();
-        metrics.callgraph = Some(collect_callgraph(&repo.files));
+        metrics.callgraph = Some(collect_callgraph(&repo.files, cache));
         metrics
             .stages_ms
             .insert("callgraph".into(), t.elapsed().as_millis() as u64);
@@ -601,7 +601,7 @@ fn collect_metrics(
     // --- data-flow analyses (opt-in) ---
     if opts.with_dataflow {
         let t = Instant::now();
-        metrics.dataflow = Some(collect_dataflow(&repo.files));
+        metrics.dataflow = Some(collect_dataflow(&repo.files, cache));
         metrics
             .stages_ms
             .insert("dataflow".into(), t.elapsed().as_millis() as u64);
@@ -610,7 +610,7 @@ fn collect_metrics(
     // --- concept classification distribution (opt-in) ---
     if opts.with_concepts {
         let t = Instant::now();
-        metrics.concepts = collect_concepts(root);
+        metrics.concepts = collect_concepts(root, cache);
         metrics
             .stages_ms
             .insert("concepts".into(), t.elapsed().as_millis() as u64);
@@ -622,7 +622,9 @@ fn collect_metrics(
 }
 
 /// Union call graphs from a bounded set of per-language entry seeds.
-fn collect_callgraph(files: &[scan::FileEntry]) -> CallgraphMetrics {
+/// With a content cache, each seed's project graph is reused across
+/// runs (`calls` artifact kind, roadmap 4.1).
+fn collect_callgraph(files: &[scan::FileEntry], cache: Option<&ContentCache>) -> CallgraphMetrics {
     let mut out = CallgraphMetrics::default();
     let mut functions = std::collections::BTreeSet::new();
     // Dedup key -> resolved flag; overlapping seeds (same package
@@ -632,7 +634,11 @@ fn collect_callgraph(files: &[scan::FileEntry]) -> CallgraphMetrics {
 
     for seed in callgraph_seeds(files) {
         out.seeds += 1;
-        if let Ok(g) = crate::calls::build_call_graph(&seed) {
+        let built = match cache {
+            Some(c) => crate::calls::cached_call_graph(c, &seed),
+            None => crate::calls::build_call_graph(&seed),
+        };
+        if let Ok(g) = built {
             out.seeds_ok += 1;
             functions.extend(g.functions);
             for e in g.edges {
@@ -827,10 +833,10 @@ fn go_module_root(dir: &Path) -> Option<PathBuf> {
 
 /// Lower every parseable file to CFGs and run all data-flow analyses,
 /// recording per-analysis fact counts.
-fn collect_dataflow(files: &[scan::FileEntry]) -> DataflowMetrics {
+fn collect_dataflow(files: &[scan::FileEntry], cache: Option<&ContentCache>) -> DataflowMetrics {
     let mut out = DataflowMetrics::default();
     for f in files {
-        for g in cfg_graphs(&f.absolute_path, f.language) {
+        for g in cached_cfg_graphs(f, cache) {
             out.graphs += 1;
             *out.facts_by_analysis
                 .entry("reaching-definitions".to_string())
@@ -881,8 +887,11 @@ fn collect_dataflow(files: &[scan::FileEntry]) -> DataflowMetrics {
 /// are not applied to this pass — the metric covers the
 /// config-scoped project, which may include files the scan metrics
 /// excluded.
-fn collect_concepts(root: &Path) -> Option<ConceptMetrics> {
-    let ctx = crate::concepts::load_context(root).ok()?;
+fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<ConceptMetrics> {
+    let mut ctx = crate::concepts::load_context(root).ok()?;
+    if let Some(c) = cache {
+        ctx.set_cache(c.clone());
+    }
     let cfg = ctx.config.as_ref();
     let disabled: &[String] = cfg.map(|c| c.concept_disable.as_slice()).unwrap_or(&[]);
     let paths: Vec<PathBuf> = cfg
@@ -903,6 +912,40 @@ fn collect_concepts(root: &Path) -> Option<ConceptMetrics> {
             .or_insert(0) += 1;
     }
     Some(out)
+}
+
+/// CFG graphs for one file through the `graphs` cache artifact when
+/// `cache` is set (roadmap 4.1) — repeat corpus runs skip parse + CFG
+/// lowering. Cached entries store agnostic variants; corpus metrics
+/// never read them, and the corpus cache dir is disjoint from any
+/// `strata dataflow --cache` dir so variant-carrying entries are never
+/// mixed in.
+fn cached_cfg_graphs(f: &scan::FileEntry, cache: Option<&ContentCache>) -> Vec<FunctionGraph> {
+    let fallback = || cfg_graphs(&f.absolute_path, f.language);
+    let Some(cache) = cache else {
+        return fallback();
+    };
+    let (Ok(bytes), Some(name)) = (
+        std::fs::read(&f.absolute_path),
+        f.absolute_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return fallback();
+    };
+    let key = ContentCache::graphs_key(f.language.name(), name, &bytes);
+    if let Some((_, graphs)) = cache.get_graphs(&key) {
+        return graphs.into_iter().map(|(g, _)| g).collect();
+    }
+    let graphs = fallback();
+    // Best-effort write; variants are stored agnostic (unused here).
+    let _ = cache.put_graphs(
+        &key,
+        false,
+        &graphs
+            .iter()
+            .map(|g| (g.clone(), strata_core::variant::Variant::agnostic()))
+            .collect::<Vec<_>>(),
+    );
+    graphs
 }
 
 /// Lower one file to CFG graphs for the supported languages.

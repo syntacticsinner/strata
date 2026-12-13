@@ -167,19 +167,21 @@ pub fn run(manifest_path: &str, opts: &EvalOptions, out: &mut dyn Write) -> Exit
             Err(_) => failed.extend(analyses.iter().cloned()),
         }
 
-        // Match expectations against exported facts: fact type plus
-        // substring over the stored payload JSON.
-        let exported = FactStore::open(&db_path)
-            .and_then(|s| s.export_facts())
-            .unwrap_or_default();
+        // Match expectations against stored facts: fact type plus
+        // substring over the stored payload JSON, pushed into SQL via
+        // `instr` (case-sensitive, like `str::contains`).
+        // An unreadable store yields no hits, matching the previous
+        // `unwrap_or_default()` export behavior.
+        let store = FactStore::open(Path::new(&db_path)).ok();
         for &i in indices {
             let e = &manifest.expect[i];
             let status = if failed.contains(&e.analysis) {
                 Status::Error
             } else {
-                let hit = exported
-                    .iter()
-                    .any(|f| f.fact_type == e.fact && f.data.contains(&e.contains));
+                let hit = store
+                    .as_ref()
+                    .and_then(|s| s.has_fact_payload_containing(&e.fact, &e.contains).ok())
+                    .unwrap_or(false);
                 if hit {
                     Status::Hit
                 } else {

@@ -175,10 +175,18 @@ impl RustProject {
     pub fn call_graph(&self) -> CallGraph {
         let mut graph = CallGraph::default();
         let mut imports: BTreeMap<PathBuf, BTreeMap<String, (PathBuf, String)>> = BTreeMap::new();
+        // Per-file function tables computed once: `file_functions`
+        // walks symbols and impl ranges, and resolution queries it per
+        // call edge — recomputing it made edge resolution quadratic in
+        // crate size (roadmap 4.1).
+        let funcs_map: BTreeMap<PathBuf, Vec<FuncInfo>> = self
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), file_functions(file)))
+            .collect();
 
         for (path, file) in &self.files {
-            let funcs = file_functions(file);
-            for f in &funcs {
+            for f in &funcs_map[path.as_path()] {
                 graph.functions.insert(entity_id(path, &f.entity));
             }
             // Local name -> (file, entity) for `use`-imported functions.
@@ -190,7 +198,7 @@ impl RustProject {
                 for single in crate::project::split_use_paths(&sym.name) {
                     let single = single.trim();
                     if let Some(base) = single.strip_suffix("::*") {
-                        self.import_glob(path, base, &mut map);
+                        self.import_glob(path, base, &mut map, &funcs_map);
                         continue;
                     }
                     for r in self.resolve_use(path, single) {
@@ -203,7 +211,7 @@ impl RustProject {
                                     Some(a) => a.clone(),
                                     None => name.clone(),
                                 };
-                                if let Some(entity) = function_entity(&self.files, &r.file, name) {
+                                if let Some(entity) = function_entity(&funcs_map, &r.file, name) {
                                     map.insert(local, (r.file.clone(), entity));
                                 }
                             }
@@ -214,9 +222,10 @@ impl RustProject {
             imports.insert(path.clone(), map);
         }
 
+        let empty_imports = BTreeMap::new();
         for (path, file) in &self.files {
-            let funcs = file_functions(file);
-            let file_imports = imports.get(path).cloned().unwrap_or_default();
+            let funcs = &funcs_map[path.as_path()];
+            let file_imports = imports.get(path).unwrap_or(&empty_imports);
             for fc in file.call_sites() {
                 let Some(caller) = funcs
                     .iter()
@@ -230,13 +239,14 @@ impl RustProject {
                     let resolved = match &site.callee {
                         Callee::Path(p) => self.resolve_path_callee(
                             path,
-                            &funcs,
-                            &file_imports,
+                            funcs,
+                            file_imports,
                             &strip_generics(p),
+                            &funcs_map,
                         ),
                         Callee::Method { receiver, name } => {
                             if receiver == "self" {
-                                self.resolve_self_method(path, &funcs, caller, name)
+                                self.resolve_self_method(path, funcs, caller, name)
                             } else {
                                 None
                             }
@@ -256,7 +266,7 @@ impl RustProject {
                         .map(|n| crate::rust::cfg::function_variant(file, &n))
                         .unwrap_or_default();
                     let callee_variant = match (&callee_file, &callee_entity) {
-                        (Some(cf), Some(ce)) => entity_variant(&self.files, cf, ce),
+                        (Some(cf), Some(ce)) => entity_variant(&self.files, &funcs_map, cf, ce),
                         _ => Variant::agnostic(),
                     };
                     let edge_variant = caller_variant
@@ -288,6 +298,7 @@ impl RustProject {
         funcs: &[FuncInfo],
         imports: &BTreeMap<String, (PathBuf, String)>,
         path: &str,
+        funcs_map: &BTreeMap<PathBuf, Vec<FuncInfo>>,
     ) -> Option<(PathBuf, String)> {
         let segments: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
@@ -321,7 +332,7 @@ impl RustProject {
         for r in self.resolve_use(from_file, path) {
             if r.symbol_kind == Some(SymbolKind::Function) {
                 if let Some(name) = &r.symbol {
-                    if let Some(entity) = function_entity(&self.files, &r.file, name) {
+                    if let Some(entity) = function_entity(funcs_map, &r.file, name) {
                         return Some((r.file.clone(), entity));
                     }
                 }
@@ -338,6 +349,7 @@ impl RustProject {
         from_file: &Path,
         base: &str,
         map: &mut BTreeMap<String, (PathBuf, String)>,
+        funcs_map: &BTreeMap<PathBuf, Vec<FuncInfo>>,
     ) {
         for r in self.resolve_use(from_file, base) {
             // External/unresolved paths resolve back to the importing
@@ -346,10 +358,10 @@ impl RustProject {
             if r.file == from_file || r.symbol.is_some() {
                 continue;
             }
-            let Some(rust_file) = self.files.get(&r.file) else {
+            let Some(funcs) = funcs_map.get(&r.file) else {
                 continue;
             };
-            for f in file_functions(rust_file) {
+            for f in funcs {
                 if f.impl_type.is_none() {
                     map.insert(f.name.clone(), (r.file.clone(), f.entity.clone()));
                 }
@@ -416,23 +428,35 @@ pub(crate) fn file_functions(file: &RustFile) -> Vec<FuncInfo> {
 
 /// Entity name (`name` or `Type::name`) of function `name` in `file`,
 /// or `None` if the file has no such function.
-fn function_entity(files: &BTreeMap<PathBuf, RustFile>, file: &Path, name: &str) -> Option<String> {
-    let rust_file = files.get(file)?;
-    file_functions(rust_file)
-        .into_iter()
+fn function_entity(
+    funcs_map: &BTreeMap<PathBuf, Vec<FuncInfo>>,
+    file: &Path,
+    name: &str,
+) -> Option<String> {
+    funcs_map
+        .get(file)?
+        .iter()
         .find(|f| f.name == name)
-        .map(|f| f.entity)
+        .map(|f| f.entity.clone())
 }
 
 /// The `#[cfg]`-derived [`Variant`] of function entity `entity` in
 /// `file`, or the agnostic variant when the entity or its function
 /// node cannot be found.
-fn entity_variant(files: &BTreeMap<PathBuf, RustFile>, file: &Path, entity: &str) -> Variant {
+fn entity_variant(
+    files: &BTreeMap<PathBuf, RustFile>,
+    funcs_map: &BTreeMap<PathBuf, Vec<FuncInfo>>,
+    file: &Path,
+    entity: &str,
+) -> Variant {
     let Some(rust_file) = files.get(file) else {
         return Variant::agnostic();
     };
-    file_functions(rust_file)
-        .into_iter()
+    let Some(funcs) = funcs_map.get(file) else {
+        return Variant::agnostic();
+    };
+    funcs
+        .iter()
         .find(|f| f.entity == entity)
         .and_then(|f| rust_file.function_node(&f.range))
         .map(|node| crate::rust::cfg::function_variant(rust_file, &node))
