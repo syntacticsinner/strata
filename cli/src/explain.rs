@@ -257,12 +257,23 @@ pub fn run_debt(db_path: &str, opts: &ExplainDebtOptions, out: &mut dyn Write) -
             );
         }
     };
+    let links = match strata_core::explain::link_debt(&store) {
+        Ok(l) => l,
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error resolving derived_from links: {e}"),
+            );
+        }
+    };
     let request = serde_json::json!({"db": db_path});
     if opts.json {
         let env = ResultEnvelope::new(
             "explain-debt",
             request,
-            serde_json::json!({"families": debt}),
+            serde_json::json!({"families": debt, "links": links}),
         );
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
@@ -289,6 +300,28 @@ pub fn run_debt(db_path: &str, opts: &ExplainDebtOptions, out: &mut dyn Write) -
             );
         }
         let _ = writeln!(out, "\nfields (coverage order): {}", fields.join(", "));
+        let _ = writeln!(
+            out,
+            "\nderived_from link resolution by owning family in {db_path}:"
+        );
+        if links.is_empty() {
+            let _ = writeln!(out, "  (no derived_from links in store)");
+        }
+        let _ = writeln!(
+            out,
+            "  {:<24} {:>6} {:>8} {:>8}",
+            "fact_type", "links", "resolved", "dangling"
+        );
+        for l in &links {
+            let _ = writeln!(
+                out,
+                "  {:<24} {:>6} {:>8} {:>8}",
+                l.fact_type, l.links, l.resolved, l.dangling
+            );
+            for s in &l.samples {
+                let _ = writeln!(out, "      dangling: {s}");
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -432,6 +465,7 @@ mod tests {
             text.contains("assessed_certainty") || text.contains('%'),
             "{text}"
         );
+        assert!(text.contains("derived_from link resolution"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
