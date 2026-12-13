@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::fact_store::{Certainty, Provenance};
@@ -664,15 +665,19 @@ fn evaluate_lowered(
 /// skipped. Each classification's `alternatives` lists the other concepts
 /// that also produced a non-rejected verdict for the same entity.
 pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<Classification> {
-    let mut out = Vec::new();
-    for profile in profiles {
-        let lowered = LoweredProfile::from_profile(profile);
-        for def in defs {
-            if let Some(c) = evaluate_lowered(def, profile, &lowered) {
-                out.push(c);
-            }
-        }
-    }
+    // Profile×definition evaluation is embarrassingly parallel; the
+    // indexed `flat_map_iter` collect preserves profile/definition
+    // order so classifications stay deterministic (roadmap 4.1
+    // rayon contract).
+    let mut out: Vec<Classification> = profiles
+        .par_iter()
+        .flat_map_iter(|profile| {
+            let lowered = LoweredProfile::from_profile(profile);
+            defs.iter()
+                .filter_map(|def| evaluate_lowered(def, profile, &lowered))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     // Alternatives: other non-rejected concepts for the same entity.
     // Group row indices by entity once so each classification scans
     // only its own entity's rows — the previous all-pairs scan was
