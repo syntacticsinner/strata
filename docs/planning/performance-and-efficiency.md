@@ -438,6 +438,22 @@ B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
 
+### Landed status (2026-12-13, eighth batch)
+
+- **B7 continuation — corpus dataflow metric compute parallel** —
+  `cli::corpus::collect_dataflow` now runs `cached_cfg_graphs` + all
+  twelve analysis counts per file via `par_iter`
+  (`collect_file_dataflow`) and merges per-analysis counts serially in
+  scan order. Verified lossless on ripgrep: metrics identical
+  excluding runtime/memory (71492 dataflow facts / 3341 graphs); warm
+  `corpus run --with-callgraph --with-dataflow --with-concepts` dataflow
+  stage 7.66s → 4.37s, total 18.24s → 15.19s.
+- **Still open:** the `strata analyze --with-dataflow` fact-store
+  compute/store split in `cli::dataflow::run_analysis_inner` (the
+  sixteen fact-producing branches still compute+insert serially per
+  file), B6 (re-scoped), possible unsupported-language cache-key skip,
+  B8 digest-skip.
+
 ### Landed status (2026-12-13, seventh batch)
 
 - **B7 continuation — callgraph/concepts stage parallelism done** —

@@ -863,51 +863,68 @@ fn go_module_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Lower every parseable file to CFGs and run all data-flow analyses,
-/// recording per-analysis fact counts.
+/// recording per-analysis fact counts. Per-file compute (cache lookup,
+/// parse + CFG lowering, and the analysis set) runs in parallel;
+/// counts merge serially in scan order (roadmap 4.1 rayon contract).
 fn collect_dataflow(files: &[scan::FileEntry], cache: Option<&ContentCache>) -> DataflowMetrics {
+    let per_file: Vec<DataflowMetrics> = files
+        .par_iter()
+        .map(|f| collect_file_dataflow(f, cache))
+        .collect();
     let mut out = DataflowMetrics::default();
-    for f in files {
-        for g in cached_cfg_graphs(f, cache) {
-            out.graphs += 1;
-            *out.facts_by_analysis
-                .entry("reaching-definitions".to_string())
-                .or_insert(0) += dataflow::reaching_definitions(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("liveness".to_string())
-                .or_insert(0) += dataflow::liveness(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("dead-stores".to_string())
-                .or_insert(0) += dataflow::dead_stores(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("use-def-chains".to_string())
-                .or_insert(0) += dataflow::use_def_chains(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("available-variables".to_string())
-                .or_insert(0) += dataflow::available_variables(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("available-definitions".to_string())
-                .or_insert(0) += dataflow::available_definitions(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("available-expressions".to_string())
-                .or_insert(0) += dataflow::available_expressions(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("constant-propagation".to_string())
-                .or_insert(0) += dataflow::constant_propagation(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("unused-variables".to_string())
-                .or_insert(0) += dataflow::unused_variables(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("unreachable-blocks".to_string())
-                .or_insert(0) += dataflow::unreachable_blocks(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("branch-pruning".to_string())
-                .or_insert(0) += dataflow::branch_pruning(&g).len() as u64;
-            *out.facts_by_analysis
-                .entry("interval-analysis".to_string())
-                .or_insert(0) += dataflow::interval_analysis(&g).len() as u64;
+    for m in per_file {
+        out.graphs += m.graphs;
+        for (analysis, count) in m.facts_by_analysis {
+            *out.facts_by_analysis.entry(analysis).or_insert(0) += count;
         }
     }
     out.facts_total = out.facts_by_analysis.values().sum();
+    out
+}
+
+/// Data-flow fact counts for one scanned file — the parallel half of
+/// [`collect_dataflow`].
+fn collect_file_dataflow(f: &scan::FileEntry, cache: Option<&ContentCache>) -> DataflowMetrics {
+    let mut out = DataflowMetrics::default();
+    for g in cached_cfg_graphs(f, cache) {
+        out.graphs += 1;
+        *out.facts_by_analysis
+            .entry("reaching-definitions".to_string())
+            .or_insert(0) += dataflow::reaching_definitions(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("liveness".to_string())
+            .or_insert(0) += dataflow::liveness(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("dead-stores".to_string())
+            .or_insert(0) += dataflow::dead_stores(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("use-def-chains".to_string())
+            .or_insert(0) += dataflow::use_def_chains(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("available-variables".to_string())
+            .or_insert(0) += dataflow::available_variables(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("available-definitions".to_string())
+            .or_insert(0) += dataflow::available_definitions(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("available-expressions".to_string())
+            .or_insert(0) += dataflow::available_expressions(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("constant-propagation".to_string())
+            .or_insert(0) += dataflow::constant_propagation(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("unused-variables".to_string())
+            .or_insert(0) += dataflow::unused_variables(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("unreachable-blocks".to_string())
+            .or_insert(0) += dataflow::unreachable_blocks(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("branch-pruning".to_string())
+            .or_insert(0) += dataflow::branch_pruning(&g).len() as u64;
+        *out.facts_by_analysis
+            .entry("interval-analysis".to_string())
+            .or_insert(0) += dataflow::interval_analysis(&g).len() as u64;
+    }
     out
 }
 
