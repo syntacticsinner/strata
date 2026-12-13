@@ -312,8 +312,14 @@ cached graphs. The next step is skipping unchanged work entirely:
   that.
 - **`tree_key` cost:** `call_graph_cache_key` → `tree_key` reads and
   hashes every loader-relevant file per seed — O(seeds × repo bytes).
-  Within one run, compute file hashes once and reuse (session-level
-  digest map); across runs it's already just I/O. FNV-1a is
+  **Landed (sixth batch):** `tree_key` is now a `ContentCache` method
+  whose per-file content digests are memoized for the cache's
+  lifetime (shared across clones), so overlapping roots read each
+  file once per run instead of once per seed. Measured on the
+  postgres checkout's C seeds: 1.44M file reads / ~31 GB per run →
+  ~10.8k reads / ~230 MB (simulated exact walk). Digest-folded keys
+  carry a `tree-digest-v1` scheme marker, so pre-change `calls`-kind
+  entries are never reused (file-kind keys unchanged). FNV-1a is
   byte-at-a-time — fine at current sizes, revisit (xxhash/sha) only if
   hashing shows up in stage timings.
 
@@ -431,6 +437,21 @@ volume:
 B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
+
+### Landed status (2026-12-13, sixth batch)
+
+- **§3.7 `tree_key` memoization done** — `ContentCache::tree_key` is
+  now an instance method memoizing per-file content digests across
+  calls (clones share the memo). Call-graph cache keys
+  (`call_graph_cache_key`, `concept_call_graph_cache_key`) take the
+  cache and fold digests instead of raw bytes under a
+  `tree-digest-v1` marker. A/B on pytest `analyze` was neutral (6.6 MB
+  of seed-walk reads — not its bottleneck); the win is on repos with
+  many overlapping project roots — postgres C seeds re-read ~31 GB
+  per warm run before this change.
+- **Still open:** B6 (re-scoped — only if a measured consumer needs
+  it), B7 continuation (dataflow compute/store split; concepts/
+  callgraph stage parallelism), B8 digest-skip.
 
 ### Landed status (2026-12-13, fifth batch)
 
