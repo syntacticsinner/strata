@@ -39,6 +39,15 @@ Constraints:
   they describe different defects; kind/severity/message are
   reported alongside so consumers can judge. Semantic matching
   (rule-id mapping, message similarity) is deferred.
+- **Amended 2026-12-13 — `rule_id` plumbed:** `Diagnostic.rule_id`
+  landed (serde-additive; `SEMANTIC_SCHEMA_VERSION` 2→3) and ingest
+  producers populate it with native rule ids (`E0106`,
+  `unused_variables`, `F401`, `no-unused-vars`); c/cpp
+  `#include_next` diagnostics carry `c.preproc.include-next` /
+  `cpp.preproc.include-next`. `DiagRef`/`Agreement` expose the ids
+  and per-side rule histograms — the substrate semantic matching
+  needs. Strata-side producers still emit `rule_id: None`; populating
+  `dataflow.<analysis>`-style ids is the remaining step.
 
 ## Consequences
 

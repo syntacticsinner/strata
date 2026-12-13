@@ -216,6 +216,7 @@ impl CppFile {
                     end_row: Some(r.end_row),
                     end_col: Some(r.end_col),
                     snippet: None,
+                    rule_id: Some("cpp.preproc.include-next".to_string()),
                     producer: "cpp".to_string(),
                 });
             }

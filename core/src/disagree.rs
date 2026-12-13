@@ -29,6 +29,10 @@ pub struct DiagRef {
     pub kind: String,
     /// Severity label.
     pub severity: String,
+    /// Stable rule id when the diagnostic carries one (ingested
+    /// `rustc`/`ruff`/`eslint` diagnostics populate it; Strata-side
+    /// producers mostly do not yet).
+    pub rule_id: Option<String>,
     /// Human-readable message.
     pub message: String,
 }
@@ -50,6 +54,12 @@ pub struct Agreement {
     pub strata_only: Vec<DiagRef>,
     /// External diagnostics no Strata diagnostic coincides with.
     pub external_only: Vec<DiagRef>,
+    /// Rule-id histogram over the Strata side (empty until Strata
+    /// producers populate `rule_id`).
+    pub strata_rule_ids: std::collections::BTreeMap<String, usize>,
+    /// Rule-id histogram over the external side — which external
+    /// rules fired, independent of positional agreement.
+    pub external_rule_ids: std::collections::BTreeMap<String, usize>,
 }
 
 /// Compute positional agreement between Strata-produced and
@@ -95,6 +105,16 @@ pub fn agreement(diags: &[DiagRef], external: &BTreeSet<String>) -> Agreement {
             report.external_only.push((*d).clone());
         }
     }
+    for d in &strata {
+        if let Some(r) = &d.rule_id {
+            *report.strata_rule_ids.entry(r.clone()).or_default() += 1;
+        }
+    }
+    for d in &ext {
+        if let Some(r) = &d.rule_id {
+            *report.external_rule_ids.entry(r.clone()).or_default() += 1;
+        }
+    }
     report
 }
 
@@ -110,7 +130,15 @@ mod tests {
             col: 0,
             kind: "analysis_finding".into(),
             severity: "warning".into(),
+            rule_id: None,
             message: msg.into(),
+        }
+    }
+
+    fn drule(producer: &str, file: &str, row: usize, rule: &str) -> DiagRef {
+        DiagRef {
+            rule_id: Some(rule.into()),
+            ..d(producer, file, row, "msg")
         }
     }
 
@@ -154,5 +182,22 @@ mod tests {
         let r = agreement(&diags, &external_set());
         assert_eq!(r.strata_total, 1);
         assert_eq!(r.external_total, 0);
+    }
+
+    #[test]
+    fn rule_id_histograms_count_per_side() {
+        let diags = vec![
+            drule("dataflow.dead-store", "a.rs", 1, "dataflow.dead-store"),
+            drule("ruff", "a.py", 2, "F401"),
+            drule("ruff", "a.py", 5, "F401"),
+            drule("eslint", "b.js", 1, "no-unused-vars"),
+            d("oracles", "a.rs", 9, "no rule id"),
+        ];
+        let r = agreement(&diags, &external_set());
+        assert_eq!(r.strata_rule_ids.get("dataflow.dead-store"), Some(&1));
+        assert_eq!(r.strata_rule_ids.len(), 1);
+        assert_eq!(r.external_rule_ids.get("F401"), Some(&2));
+        assert_eq!(r.external_rule_ids.get("no-unused-vars"), Some(&1));
+        assert_eq!(r.external_rule_ids.len(), 2);
     }
 }

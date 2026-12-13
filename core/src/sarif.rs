@@ -428,6 +428,7 @@ mod tests {
                 end_row: Some(2),
                 end_col: Some(5),
                 snippet: None,
+                rule_id: None,
                 producer: "rust.parse".into(),
             },
             provenance: Provenance::default(),

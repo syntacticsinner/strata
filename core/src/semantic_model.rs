@@ -246,8 +246,9 @@ pub struct Reference {
 ///
 /// Bump when the serialized shape changes in a way consumers must detect.
 /// Payloads written before versioning existed deserialize with
-/// `schema_version == 0` (unspecified). Version 2 added `diagnostics`.
-pub const SEMANTIC_SCHEMA_VERSION: u32 = 2;
+/// `schema_version == 0` (unspecified). Version 2 added `diagnostics`;
+/// version 3 added `Diagnostic::rule_id`.
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 3;
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.

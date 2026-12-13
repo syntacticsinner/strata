@@ -44,7 +44,15 @@ struct RustcMessage {
     message: String,
     level: String,
     #[serde(default)]
+    code: Option<RustcCode>,
+    #[serde(default)]
     spans: Vec<RustcSpan>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RustcCode {
+    #[serde(default)]
+    code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +114,8 @@ pub fn parse_rustc_json(text: &str) -> Result<(Vec<Diagnostic>, usize), String> 
             col,
             RUSTC_PRODUCER,
         );
+        d.rule_id = msg.code.as_ref().and_then(|c| c.code.clone());
+        // ^ rustc's native rule id (`E0106`, `unused_variables`, ...).
         d.end_row = end_row;
         d.end_col = end_col;
         diagnostics.push(d);
@@ -173,7 +183,7 @@ pub fn parse_ruff_json(text: &str) -> Result<(Vec<Diagnostic>, usize), String> {
             None => (None, None),
         };
         let code = entry.code.or(entry.name);
-        let message = match code {
+        let message = match &code {
             Some(c) => format!("[{c}] {}", entry.message),
             None => entry.message,
         };
@@ -186,6 +196,7 @@ pub fn parse_ruff_json(text: &str) -> Result<(Vec<Diagnostic>, usize), String> {
             col,
             RUFF_PRODUCER,
         );
+        d.rule_id = code;
         d.end_row = end_row;
         d.end_col = end_col;
         diagnostics.push(d);
@@ -255,7 +266,7 @@ pub fn parse_eslint_json(text: &str) -> Result<(Vec<Diagnostic>, usize), String>
                 (Some(er), Some(ec)) => (Some(er.saturating_sub(1)), Some(ec.saturating_sub(1))),
                 _ => (None, None),
             };
-            let message = match msg.rule_id {
+            let message = match &msg.rule_id {
                 Some(rule) => format!("[{rule}] {}", msg.message),
                 None => msg.message,
             };
@@ -268,6 +279,7 @@ pub fn parse_eslint_json(text: &str) -> Result<(Vec<Diagnostic>, usize), String>
                 col,
                 ESLINT_PRODUCER,
             );
+            d.rule_id = msg.rule_id.clone();
             d.end_row = end_row;
             d.end_col = end_col;
             diagnostics.push(d);
@@ -344,10 +356,12 @@ mod tests {
         assert_eq!((e.row, e.col), (2, 8)); // 1-based -> 0-based
         assert_eq!((e.end_row, e.end_col), (Some(2), Some(9)));
         assert_eq!(e.producer, RUSTC_PRODUCER);
+        assert_eq!(e.rule_id.as_deref(), Some("E0106"));
 
         let w = &diags[1];
         assert_eq!(w.severity, Severity::Warning);
         assert_eq!(w.row, 1);
+        assert_eq!(w.rule_id.as_deref(), Some("unused_variables"));
     }
 
     #[test]
@@ -384,10 +398,12 @@ mod tests {
         assert_eq!((w.row, w.col), (2, 7));
         assert_eq!((w.end_row, w.end_col), (Some(2), Some(10)));
         assert_eq!(w.message, "[F401] `os` imported but unused");
+        assert_eq!(w.rule_id.as_deref(), Some("F401"));
 
         let e = &diags[1];
         assert_eq!(e.severity, Severity::Error);
         assert_eq!(e.message, "[E999] SyntaxError: invalid syntax");
+        assert_eq!(e.rule_id.as_deref(), Some("E999"));
     }
 
     #[test]
@@ -422,6 +438,9 @@ mod tests {
         assert_eq!((e.row, e.col), (3, 6));
         assert_eq!((e.end_row, e.end_col), (Some(3), Some(7)));
         assert_eq!(e.message, "[no-unused-vars] 'x' is defined but never used.");
+        assert_eq!(e.rule_id.as_deref(), Some("no-unused-vars"));
+        // A null ruleId leaves rule_id unset.
+        assert_eq!(diags[2].rule_id, None);
 
         assert_eq!(diags[1].severity, Severity::Warning);
         assert_eq!(diags[2].file, "src/b.js");
