@@ -26,8 +26,8 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
-    diagnostics, diff, discover_config, engine_disabled, engine_disabled_quiet, entities, explain,
-    facts, findings, ingest, oracles, summaries, workarounds,
+    diagnostics, diff, discover_config, dossier, engine_disabled, engine_disabled_quiet, entities,
+    explain, facts, findings, ingest, oracles, summaries, workarounds,
 };
 
 fn usage() -> ! {
@@ -138,6 +138,8 @@ fn usage() -> ! {
     eprintln!("                           possibly-unreachable functions over call facts; --store persists findings as diagnostic facts (X2)");
     eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--json]");
     eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
+    eprintln!("  dossier <facts.db> <entity> [--limit N] [--json]");
+    eprintln!("                           entity card: identity, callers/callees, findings, classifications, variants (X43)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -4073,6 +4075,23 @@ fn main() -> ExitCode {
                 }
             }
             workarounds::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("dossier") => {
+            let (Some(db), Some(entity)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut opts = dossier::DossierOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--limit" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = n,
+                        None => usage(),
+                    },
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            dossier::run(&db, &entity, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {
