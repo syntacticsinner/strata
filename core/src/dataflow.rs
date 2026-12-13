@@ -1836,40 +1836,56 @@ fn const_envs_seeded(
     let mut ins: Vec<HashMap<String, ConstLat>> = vec![HashMap::new(); func.blocks.len()];
     let mut outs: Vec<HashMap<String, ConstLat>> = vec![HashMap::new(); func.blocks.len()];
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &func.blocks {
-            if !reachable[block.id] {
-                continue;
+    // Worklist chaotic iteration: every reachable block is queued
+    // once, then reprocessed only when a predecessor's `out`
+    // environment changed. The previous full-sweep fixpoint needed
+    // one sweep per CFG edge on chain-shaped graphs — quadratic on
+    // long functions (e.g. redis `src/cluster.c`), which stalled
+    // `strata corpus run --with-dataflow` for tens of minutes. The
+    // equations are unchanged, so the fixpoint (and results) are
+    // identical.
+    let mut queued = vec![false; func.blocks.len()];
+    let mut worklist: Vec<usize> = Vec::new();
+    for (i, r) in reachable.iter().enumerate() {
+        if *r {
+            queued[i] = true;
+            worklist.push(i);
+        }
+    }
+    while let Some(b) = worklist.pop() {
+        queued[b] = false;
+        let block = &func.blocks[b];
+        let mut new_in: HashMap<String, ConstLat> = if b == func.entry {
+            seed.cloned().unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        for &p in &preds[b] {
+            for (var, val) in &outs[p] {
+                new_in
+                    .entry(var.clone())
+                    .and_modify(|e| *e = e.meet(val))
+                    .or_insert_with(|| val.clone());
             }
-            let mut new_in: HashMap<String, ConstLat> = if block.id == func.entry {
-                seed.cloned().unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
-            for &p in &preds[block.id] {
-                for (var, val) in &outs[p] {
-                    new_in
-                        .entry(var.clone())
-                        .and_modify(|e| *e = e.meet(val))
-                        .or_insert_with(|| val.clone());
+        }
+        let mut new_out = new_in.clone();
+        for (si, stmt) in block.statements.iter().enumerate() {
+            for (di, def) in stmt.defs.iter().enumerate() {
+                let dseed = def_seeds.and_then(|m| m.get(&(b, si, di)));
+                new_out.insert(
+                    def.variable.clone(),
+                    const_transfer_seeded(def, &new_out, dseed),
+                );
+            }
+        }
+        ins[b] = new_in;
+        if new_out != outs[b] {
+            outs[b] = new_out;
+            for &s in &block.successors {
+                if s < queued.len() && reachable[s] && !queued[s] {
+                    queued[s] = true;
+                    worklist.push(s);
                 }
-            }
-            let mut new_out = new_in.clone();
-            for (si, stmt) in block.statements.iter().enumerate() {
-                for (di, def) in stmt.defs.iter().enumerate() {
-                    let seed = def_seeds.and_then(|m| m.get(&(block.id, si, di)));
-                    new_out.insert(
-                        def.variable.clone(),
-                        const_transfer_seeded(def, &new_out, seed),
-                    );
-                }
-            }
-            if new_in != ins[block.id] || new_out != outs[block.id] {
-                ins[block.id] = new_in;
-                outs[block.id] = new_out;
-                changed = true;
             }
         }
     }
@@ -6185,6 +6201,52 @@ mod tests {
         assert_eq!(val("y"), Some(ConstValue::Bool(true)));
         assert_eq!(val("z"), Some(ConstValue::Bool(false)));
         assert_eq!(val("w"), None);
+    }
+
+    /// Long chain stored in reverse topological order: the entry block
+    /// sits at the end of `blocks`, so a full-sweep fixpoint propagates
+    /// the constant one edge per sweep (quadratic — the shape that
+    /// stalled `strata corpus run` on redis `src/cluster.c`). The
+    /// worklist fixpoint must still reach the same result quickly.
+    #[test]
+    fn const_prop_long_reverse_ordered_chain() {
+        const N: usize = 10_000;
+        let mut blocks = Vec::with_capacity(N);
+        for i in 0..N {
+            // Chain runs N-1 -> N-2 -> ... -> 0; block 0 is the exit.
+            let successors = if i == 0 { vec![] } else { vec![i - 1] };
+            let statements = if i == N - 1 {
+                vec![stmt(
+                    vec![],
+                    vec![def_val(
+                        1,
+                        "x",
+                        0,
+                        Some(DefValue::Const(ConstValue::Int(7))),
+                    )],
+                )]
+            } else if i == 0 {
+                vec![stmt(vec![use_("x", N)], vec![])]
+            } else {
+                vec![]
+            };
+            blocks.push(BasicBlock {
+                id: i,
+                statements,
+                successors,
+            });
+        }
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: N - 1,
+            blocks,
+            branches: Vec::new(),
+            ..Default::default()
+        };
+        let facts = constant_propagation(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].variable, "x");
+        assert_eq!(facts[0].value, ConstValue::Int(7));
     }
 
     #[test]
