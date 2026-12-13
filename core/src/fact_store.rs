@@ -2123,10 +2123,12 @@ impl FactStore {
             .clone()
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
-        self.conn.execute(
-            "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, module, ecosystem, diag_kind, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
-            params![
+        self.conn
+            .prepare_cached(
+                "INSERT INTO facts (fact_type, data, source, producer, configuration, assumptions, variant, caller, callee, function, name, concept, module, ecosystem, diag_kind, created_at, certainty, producer_version, revision, source_kind, derived_from, schema_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            )?
+            .execute(params![
                 fact_type,
                 data,
                 provenance.source,
@@ -2149,20 +2151,21 @@ impl FactStore {
                 provenance.source_kind.as_ref().map(|k| k.as_str().to_string()),
                 derived_from_json,
                 Self::fact_schema_version(fact_type),
-            ],
-        )?;
+            ])?;
 
         let rowid = self.conn.last_insert_rowid();
         // Best-effort FTS5 entry (roadmap 2E/E4): sync_search_index
         // reconciles the index lazily, so an index failure must not
         // fail the fact write.
-        let _ = self.conn.execute(
-            "INSERT INTO search_fts(rowid, text) VALUES (?1, ?2)",
-            params![
-                rowid,
-                search_text(fact_type, &data, &provenance.source, &provenance.producer)
-            ],
-        );
+        let _ = self
+            .conn
+            .prepare_cached("INSERT INTO search_fts(rowid, text) VALUES (?1, ?2)")
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    rowid,
+                    search_text(fact_type, &data, &provenance.source, &provenance.producer)
+                ])
+            });
         Ok(rowid)
     }
 
@@ -2562,18 +2565,20 @@ impl FactStore {
         // Keep the FTS5 index in step (roadmap 2E/E4); sync_search_index
         // would also reconcile lazily, but eager cleanup keeps the index
         // small between searches.
-        self.conn.execute(
-            "DELETE FROM search_fts WHERE rowid IN (
+        self.conn
+            .prepare_cached(
+                "DELETE FROM search_fts WHERE rowid IN (
                 SELECT id FROM facts
                 WHERE producer = ?1 AND (source = ?2 OR source LIKE ?3 ESCAPE '\\'))",
-            params![producer, source, pattern],
-        )?;
-        self.conn.execute(
-            "DELETE FROM facts
+            )?
+            .execute(params![producer, source, pattern])?;
+        self.conn
+            .prepare_cached(
+                "DELETE FROM facts
              WHERE producer = ?1
                AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')",
-            params![producer, source, pattern],
-        )
+            )?
+            .execute(params![producer, source, pattern])
     }
 
     /// Variant-scoped counterpart of [`FactStore::delete_for_source`]:
@@ -2599,21 +2604,51 @@ impl FactStore {
         let (source, pattern) = source_scope_params(source);
         let canonical = variant.to_canonical_string();
         let agnostic = Variant::agnostic().to_canonical_string();
-        self.conn.execute(
-            "DELETE FROM search_fts WHERE rowid IN (
+        self.conn
+            .prepare_cached(
+                "DELETE FROM search_fts WHERE rowid IN (
                 SELECT id FROM facts
                 WHERE producer = ?1
                   AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')
                   AND (variant = ?4 OR (variant IS NULL AND ?4 = ?5)))",
-            params![producer, source, pattern, canonical, agnostic],
-        )?;
-        self.conn.execute(
-            "DELETE FROM facts
+            )?
+            .execute(params![producer, source, pattern, canonical, agnostic])?;
+        self.conn
+            .prepare_cached(
+                "DELETE FROM facts
              WHERE producer = ?1
                AND (source = ?2 OR source LIKE ?3 ESCAPE '\\')
                AND (variant = ?4 OR (variant IS NULL AND ?4 = ?5))",
-            params![producer, source, pattern, canonical, agnostic],
-        )
+            )?
+            .execute(params![producer, source, pattern, canonical, agnostic])
+    }
+
+    /// Run `f` inside a single SQLite transaction on this store's
+    /// connection (roadmap 4.1 lossless write batching).
+    ///
+    /// Every [`FactStore::insert_with_variant`]/[`FactStore::insert`]
+    /// and `delete_for_source*` call inside `f` joins the transaction,
+    /// collapsing the per-statement autocommits CLI passes emit into
+    /// one commit — identical rows, orders of magnitude fewer fsyncs
+    /// on write-heavy runs (`strata analyze`, `entities`, `dataflow
+    /// --db`, `concepts --db`, `calls --db`).
+    ///
+    /// The transaction commits whenever `f` returns, including when
+    /// `f`'s result reports a partial failure — matching the previous
+    /// per-statement autocommit behavior, where earlier successful
+    /// writes stayed committed. If `f` panics, the transaction rolls
+    /// back on drop. Nested `transact` calls fail with a SQLite
+    /// "cannot start a transaction" error, so callers must not wrap
+    /// an outer `transact` around code that transacts itself.
+    ///
+    /// `unchecked_transaction` is used because `FactStore` methods
+    /// take `&self`; the store is `!Sync` (it owns a single
+    /// `Connection`), so no concurrent use is possible.
+    pub fn transact<T>(&self, f: impl FnOnce(&FactStore) -> T) -> SqliteResult<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let out = f(self);
+        tx.commit()?;
+        Ok(out)
     }
 
     /// List the distinct fact types present in the store.
@@ -4496,6 +4531,44 @@ mod tests {
             }
             _ => panic!("expected file fact"),
         }
+    }
+
+    #[test]
+    fn transact_commits_writes_and_rejects_nesting() {
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "test".to_string(),
+            ..Default::default()
+        };
+        let file_fact = Fact::File {
+            path: "src/lib.rs".to_string(),
+            language: "Rust".to_string(),
+            provenance: provenance.clone(),
+        };
+        let symbol_fact = Fact::Symbol {
+            id: "function:src/lib.rs::f".to_string(),
+            name: "f".to_string(),
+            kind: "function".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            provenance,
+        };
+        let variant = Variant::agnostic();
+        let inserted = store
+            .transact(|s| {
+                s.insert_with_variant(&file_fact, &variant).unwrap();
+                s.insert_with_variant(&symbol_fact, &variant).unwrap();
+                // A nested transact must fail rather than silently
+                // joining the outer transaction.
+                assert!(s.transact(|_| ()).is_err());
+                2usize
+            })
+            .unwrap();
+        assert_eq!(inserted, 2);
+        assert_eq!(store.query_by_type("file").unwrap().len(), 1);
+        assert_eq!(store.query_by_type("symbol").unwrap().len(), 1);
+        // FTS entries written inside the transaction are visible too.
+        assert_eq!(store.search("src/lib.rs", 10).unwrap().len(), 2);
     }
 
     #[test]

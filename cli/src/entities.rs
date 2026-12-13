@@ -106,77 +106,84 @@ pub fn extract_entities(
         summary.comments += sf.comments.len();
 
         if let Some(store) = store {
-            // Replace-on-rerun: drop this file's prior entity facts.
+            // One transaction per file collapses the per-fact
+            // autocommits into a single commit (roadmap 4.1).
             store
-                .delete_for_source(PRODUCER, &rel)
-                .map_err(io::Error::other)?;
-            // Parse diagnostics live under their own producer so they
-            // are replaced independently of entity facts (2E/E3).
-            const DIAG_PRODUCER: &str = "entities.parse";
-            store
-                .delete_for_source(DIAG_PRODUCER, &rel)
-                .map_err(io::Error::other)?;
+                .transact(|_| -> io::Result<()> {
+                    // Replace-on-rerun: drop this file's prior entity facts.
+                    store
+                        .delete_for_source(PRODUCER, &rel)
+                        .map_err(io::Error::other)?;
+                    // Parse diagnostics live under their own producer so they
+                    // are replaced independently of entity facts (2E/E3).
+                    const DIAG_PRODUCER: &str = "entities.parse";
+                    store
+                        .delete_for_source(DIAG_PRODUCER, &rel)
+                        .map_err(io::Error::other)?;
 
-            // Declaration-level variants tag entity facts with the
-            // configuration constraints under which they hold:
-            // C/C++ preprocessor conditionals (compile_commands.json
-            // -D/-U defines resolve #ifdef/defined() atoms for the
-            // file's translation unit — decision:
-            // docs/decisions/compile-command-variants.md), Rust
-            // #[cfg]/#![cfg] attributes, and Go //go:build file
-            // constraints.
-            let compile_entry = if matches!(file.language, Language::C | Language::Cpp) {
-                compile_commands.find_for_file(&file.absolute_path)
-            } else {
-                None
-            };
-            let (compile_db, compile_defines) = match compile_entry {
-                Some((db, entry)) => (Some(db), Some(entry.defined_macros())),
-                None => (None, None),
-            };
-            let parsed = VariantFile::parse(&file.absolute_path, file.language);
-            let file_variant = parsed
-                .as_ref()
-                .map(VariantFile::file_variant)
-                .unwrap_or_else(Variant::agnostic);
-            let extra_variant = |range: &TextRange| -> Variant {
-                parsed
-                    .as_ref()
-                    .map(|f| f.variant_for_range(range, compile_defines.as_ref()))
-                    .unwrap_or_else(Variant::agnostic)
-            };
+                    // Declaration-level variants tag entity facts with the
+                    // configuration constraints under which they hold:
+                    // C/C++ preprocessor conditionals (compile_commands.json
+                    // -D/-U defines resolve #ifdef/defined() atoms for the
+                    // file's translation unit — decision:
+                    // docs/decisions/compile-command-variants.md), Rust
+                    // #[cfg]/#![cfg] attributes, and Go //go:build file
+                    // constraints.
+                    let compile_entry = if matches!(file.language, Language::C | Language::Cpp) {
+                        compile_commands.find_for_file(&file.absolute_path)
+                    } else {
+                        None
+                    };
+                    let (compile_db, compile_defines) = match compile_entry {
+                        Some((db, entry)) => (Some(db), Some(entry.defined_macros())),
+                        None => (None, None),
+                    };
+                    let parsed = VariantFile::parse(&file.absolute_path, file.language);
+                    let file_variant = parsed
+                        .as_ref()
+                        .map(VariantFile::file_variant)
+                        .unwrap_or_else(Variant::agnostic);
+                    let extra_variant = |range: &TextRange| -> Variant {
+                        parsed
+                            .as_ref()
+                            .map(|f| f.variant_for_range(range, compile_defines.as_ref()))
+                            .unwrap_or_else(Variant::agnostic)
+                    };
 
-            let provenance = file_provenance(&rel, cfg, compile_db.as_deref());
-            for d in &diags {
-                let fact = Fact::Diagnostic {
-                    diagnostic: d.clone(),
-                    provenance: Provenance {
-                        producer: DIAG_PRODUCER.to_string(),
-                        certainty: Certainty::Certain,
-                        ..provenance.clone()
-                    },
-                };
-                store
-                    .insert_with_variant(&fact, variant)
-                    .map_err(io::Error::other)?;
-            }
-            let facts = entity_facts(
-                &rel,
-                &sf,
-                call_count,
-                &provenance,
-                variant,
-                &file_variant,
-                &extra_variant,
-            );
-            for (fact, fact_variant) in &facts {
-                store
-                    .insert_with_variant(fact, fact_variant)
-                    .map_err(io::Error::other)?;
-            }
-            summary.entities += 1;
-            summary.symbols += sf.symbols.len();
-            summary.imports += sf.imports.len();
+                    let provenance = file_provenance(&rel, cfg, compile_db.as_deref());
+                    for d in &diags {
+                        let fact = Fact::Diagnostic {
+                            diagnostic: d.clone(),
+                            provenance: Provenance {
+                                producer: DIAG_PRODUCER.to_string(),
+                                certainty: Certainty::Certain,
+                                ..provenance.clone()
+                            },
+                        };
+                        store
+                            .insert_with_variant(&fact, variant)
+                            .map_err(io::Error::other)?;
+                    }
+                    let facts = entity_facts(
+                        &rel,
+                        &sf,
+                        call_count,
+                        &provenance,
+                        variant,
+                        &file_variant,
+                        &extra_variant,
+                    );
+                    for (fact, fact_variant) in &facts {
+                        store
+                            .insert_with_variant(fact, fact_variant)
+                            .map_err(io::Error::other)?;
+                    }
+                    summary.entities += 1;
+                    summary.symbols += sf.symbols.len();
+                    summary.imports += sf.imports.len();
+                    Ok(())
+                })
+                .map_err(io::Error::other)??;
         } else {
             summary.entities += 1;
             summary.symbols += sf.symbols.len();

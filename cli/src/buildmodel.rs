@@ -139,6 +139,20 @@ pub fn store_projects(
     variant: &Variant,
     cfg: Option<&ProjectConfig>,
 ) -> io::Result<BuildFactCounts> {
+    // One transaction for the whole project set collapses the
+    // per-fact autocommits into a single commit (roadmap 4.1).
+    store
+        .transact(|_| store_projects_inner(store, root, entries, variant, cfg))
+        .map_err(io::Error::other)?
+}
+
+fn store_projects_inner(
+    store: &FactStore,
+    root: &Path,
+    entries: &[(std::path::PathBuf, BuildProject)],
+    variant: &Variant,
+    cfg: Option<&ProjectConfig>,
+) -> io::Result<BuildFactCounts> {
     let scope = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let scope_str = scope.display().to_string();
     store

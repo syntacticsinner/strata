@@ -343,6 +343,33 @@ pub fn store_call_edges(
     variant: &Variant,
     config: Option<&ProjectConfig>,
 ) -> Result<(), rusqlite::Error> {
+    // One transaction per call graph collapses the per-edge
+    // autocommits into a single commit (roadmap 4.1).
+    store.transact(|_| {
+        store_call_edges_inner(
+            store,
+            root,
+            rel_base,
+            graph,
+            producer,
+            assumptions,
+            variant,
+            config,
+        )
+    })?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_call_edges_inner(
+    store: &FactStore,
+    root: &Path,
+    rel_base: &Path,
+    graph: &CallGraph,
+    producer: &str,
+    assumptions: &[&str],
+    variant: &Variant,
+    config: Option<&ProjectConfig>,
+) -> Result<(), rusqlite::Error> {
     store.delete_for_source(producer, &root.display().to_string())?;
     let mut all_assumptions: Vec<String> = assumptions.iter().map(|s| s.to_string()).collect();
     if let Some(cfg) = config {

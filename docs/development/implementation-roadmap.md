@@ -437,6 +437,15 @@ After the vertical slice works for one project:
 - Improve caching effectiveness
 - Add parallel processing where beneficial
 
+**Status (2026-12-13):** First lossless batch landed — `FactStore::transact`
+batch transactions + `prepare_cached` statement reuse collapsed per-fact
+autocommits across `strata analyze`, `entities`, `dataflow --db`,
+`concepts --db`, `calls --db`, and `eval`; `cli::dataflow::run_many`
+shares one parse + CFG lowering + store connection per file across the
+analysis set. Measured on the ripgrep corpus checkout (267 files):
+29m13s → 8m28s wall-clock (3.4×) with an identical 137,034-fact store.
+Parallel processing remains open.
+
 ### 4.2 Real-project corpus
 - Collect diverse test projects
 - Measure performance across corpus
@@ -480,7 +489,9 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 
 ## Last updated
 
-2026-12-12
+2026-12-13
+
+2026-12-13 (roadmap 4.1 first lossless performance batch — fact-store write batching: `FactStore::transact` (`unchecked_transaction`; commits on return including error results, rolls back on panic) plus `prepare_cached` on the hot `facts`/`search_fts` INSERT and `delete_for_source*` DELETE paths; `cli::dataflow` split into `prepare` + `run_analysis_inner` with new `run_many` sharing parse/CFG/store per file across the analysis set; `cli::analyze::run_dataflow`, `cli::eval`, `cli::entities` (per-file), `cli::concepts::store_classifications`, `cli::calls::store_call_edges`, `cli::buildmodel::store_projects`, and analyze's versions/dependencies stores all write through transactions; measured ripgrep `analyze --with-dataflow --with-callgraph`: 29m13s → 8m28s wall, identical 137,034-fact store modulo pre-existing `reaching` array-order nondeterminism)
 
 2026-12-12 (2D/D6 item 5 first slice — `effect_analysis` resource/effect summaries: per-language call-name vocabularies classify recorded `CallRecord`s into `Io`/`Allocation`/`Lock` kinds (state mutation deferred to the LT2 effect model); direct kinds union over reachable-block sites (bounded `EffectSite` lists), resolved same-scope callees propagate to a fixpoint, deferred contexts summarize but never resolve; `function_effects` facts via `strata dataflow --analysis effect-analysis`, `dataflow.effect-analysis` pass at file scope; decision `docs/decisions/effect-analysis.md`; owed decision records landed for `null-analysis` and keyset-cursor tokens)
 
