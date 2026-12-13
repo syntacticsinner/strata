@@ -1113,13 +1113,23 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
             for u in &unreachable {
                 total += 1;
                 if !json {
-                    let _ = writeln!(out, "  unreachable block {}", u.block);
+                    if u.variables.is_empty() {
+                        let _ = writeln!(out, "  unreachable block {}", u.block);
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  unreachable block {} ({})",
+                            u.block,
+                            u.variables.join(", ")
+                        );
+                    }
                 }
                 if let Some(s) = &store {
                     let fact = Fact::UnreachableBlock {
                         analysis: analysis.clone(),
                         function: u.function.clone(),
                         block: u.block,
+                        variables: u.variables.clone(),
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {

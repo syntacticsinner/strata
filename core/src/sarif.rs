@@ -406,6 +406,7 @@ mod tests {
             analysis: "unreachable-blocks".into(),
             function: "f".into(),
             block: 3,
+            variables: Vec::new(),
             provenance: prov("a.rs"),
         };
         let log = sarif_log(std::iter::once(("unreachable_block", &f)), "0.1.1");

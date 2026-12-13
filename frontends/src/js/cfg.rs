@@ -66,8 +66,9 @@
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
-    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -124,6 +125,9 @@ pub(crate) fn graphs_for(root: Node, source: &str) -> Vec<(FunctionGraph, Varian
         }
     }
     graphs.reverse();
+    for (graph, _) in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
+    }
     graphs
 }
 
@@ -347,6 +351,12 @@ impl<'a> CfgBuilder<'a> {
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
+            if self.current.is_none() {
+                // Dead fallthrough: lower remaining siblings into an
+                // unreachable orphan block so post-`return`/`throw`
+                // dead code stays visible to `unreachable-blocks`.
+                self.current = Some(self.new_block());
+            }
             self.gen_node(child);
         }
     }

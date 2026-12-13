@@ -51,16 +51,19 @@
 //!   labeled breakable; labels on non-breakable statements, `continue`
 //!   to a labeled `switch`/`select`, and unknown labels fall back to
 //!   the innermost breakable/loop binding (all invalid Go)
-//! - `goto` kills fallthrough; labels in dead code revive the path
-//!   only when targeted by a `goto` (labels inside dead nested
-//!   blocks may over-approximate reachability)
+//! - `goto` kills fallthrough; dead fallthrough lowers into
+//!   unreachable orphan blocks (reported by `unreachable-blocks`),
+//!   and labels in dead code revive the path only when targeted by
+//!   a `goto` (labels inside dead nested blocks may
+//!   over-approximate reachability)
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
-    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -110,6 +113,7 @@ pub fn function_graphs_with_variants(file: &GoFile) -> Vec<(FunctionGraph, Varia
     }
     graphs.reverse();
     for (graph, _) in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
         graph.assign_function_id(file.path());
     }
     graphs
@@ -373,10 +377,15 @@ impl<'a> CfgBuilder<'a> {
 
     /// Process all named children of a block-like node in order.
     /// Dead fallthrough does not stop the scan: `goto`/`return` kill
-    /// the path, but a later labeled statement can revive it.
+    /// the path, but a later labeled statement can revive it — and
+    /// unlowered dead siblings land in unreachable orphan blocks so
+    /// `unreachable-blocks` sees post-terminator dead code.
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
+            if self.current.is_none() {
+                self.current = Some(self.new_block());
+            }
             self.gen_node(child);
         }
     }
@@ -1667,7 +1676,7 @@ fn go_int(text: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use strata_core::dataflow::{dead_stores, reaching_definitions};
+    use strata_core::dataflow::{dead_stores, reaching_definitions, unreachable_blocks};
 
     fn fixture(rel: &str) -> PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2065,14 +2074,17 @@ mod tests {
         let f = parse_str(src);
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
-        let defs = all_defs(g);
-        let uses = all_uses(g);
         // `y := compute()` and `z := 3` are unreachable: no label
-        // targets them, so their defs/uses are not modeled.
-        assert!(defs.contains(&"x"));
-        assert!(!defs.contains(&"y"), "defs: {defs:?}");
-        assert!(!defs.contains(&"z"), "defs: {defs:?}");
-        assert!(!uses.contains(&"compute"), "uses: {uses:?}");
+        // targets them, so they lower into orphan blocks reported by
+        // `unreachable-blocks` rather than the live path.
+        let unreachable = unreachable_blocks(g);
+        assert!(
+            unreachable
+                .iter()
+                .any(|u| u.variables.iter().any(|v| v == "y")
+                    && u.variables.iter().any(|v| v == "z")),
+            "dead code should surface `y`/`z`: {unreachable:?}"
+        );
     }
 
     #[test]

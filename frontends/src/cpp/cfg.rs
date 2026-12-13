@@ -30,7 +30,7 @@
 //!   like `return`
 //! - Variable identity is by name only (see `core::dataflow`)
 
-use strata_core::dataflow::FunctionGraph;
+use strata_core::dataflow::{prune_unreachable_edges, FunctionGraph};
 use strata_core::variant::Variant;
 use tree_sitter::Node;
 
@@ -46,7 +46,7 @@ pub const CPP_CFG_ASSUMPTIONS: &[&str] = &[
     "&&, ||, !, and ?: get short-circuit edges in condition position and at the top level of value positions (both outcomes converge on a join); nested inside other expressions they are evaluated straight-line",
     "top-level comma expressions in value position emit one statement per operand; commas nested inside other expressions are flattened",
     "switch case values are evaluated in the head block; statements before the first case run in the head",
-    "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
+    "goto and plain labels are modeled; dead fallthrough lowers into unreachable orphan blocks reported by `unreachable-blocks`, and labels in dead code revive the path only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
     "variable identity is by name only",
@@ -111,6 +111,7 @@ fn graphs_with_variant_fn(
     }
     graphs.reverse();
     for (graph, _) in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
         graph.assign_function_id(file.path());
     }
     graphs
@@ -149,7 +150,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use strata_core::dataflow::{
-        dead_stores, liveness, reaching_definitions, CallRecord, ConstValue, Expr, ReturnValue,
+        dead_stores, liveness, reaching_definitions, unreachable_blocks, CallRecord, ConstValue,
+        Expr, ReturnValue,
     };
 
     fn parse_str(src: &str) -> CppFile {
@@ -294,10 +296,15 @@ int main() { W w(1); return w.compute(0.5) + id<int>(2); }
         let g = graph_for(&graphs, "f");
         let uses = all_uses(g);
         assert!(uses.contains(&"g") && uses.contains(&"x"), "uses: {uses:?}");
-        // Statements after `throw` are dead: `y` is never defined or used.
-        let defs = all_defs(g);
-        assert!(!defs.contains(&"y"), "dead def leaked: {defs:?}");
-        assert!(!uses.contains(&"y"), "dead use leaked: {uses:?}");
+        // Statements after `throw` are dead: `y` is modeled only inside
+        // an unreachable orphan block reported by `unreachable-blocks`.
+        let unreachable = unreachable_blocks(g);
+        assert!(
+            unreachable
+                .iter()
+                .any(|u| u.variables.iter().any(|v| v == "y")),
+            "dead code should surface `y`: {unreachable:?}"
+        );
     }
 
     #[test]

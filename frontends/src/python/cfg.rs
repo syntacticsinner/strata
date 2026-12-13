@@ -76,8 +76,9 @@
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
-    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use tree_sitter::{Node, Tree};
 
@@ -122,6 +123,7 @@ pub fn function_graphs(file: &PythonFile) -> Vec<FunctionGraph> {
     }
     graphs.reverse();
     for graph in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
         graph.assign_function_id(file.path());
     }
     graphs
@@ -411,11 +413,14 @@ impl<'a, 't> CfgBuilder<'a, 't> {
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
-            self.gen_node(child);
             if self.current.is_none() {
-                // Dead fallthrough: remaining statements are unreachable.
-                break;
+                // Dead fallthrough: lower remaining siblings into an
+                // unreachable orphan block so post-`return` dead code
+                // stays visible to `unreachable-blocks` (edges leaving
+                // unreachable blocks are pruned afterwards).
+                self.current = Some(self.new_block());
             }
+            self.gen_node(child);
         }
     }
 

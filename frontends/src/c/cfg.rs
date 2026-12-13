@@ -69,9 +69,11 @@
 //!   to array) count as uses — VLA semantics beyond that are not
 //!   modeled; `longjmp`/`setjmp`, `alloca`, and true variable-length
 //!   array behavior are not modeled
-//! - `goto` kills fallthrough; labels in dead code revive the path
-//!   only when targeted by a `goto` (labels inside dead nested
-//!   blocks may over-approximate reachability)
+//! - `goto` kills fallthrough; dead fallthrough lowers into
+//!   unreachable orphan blocks (reported by `unreachable-blocks`),
+//!   and labels in dead code revive the path only when targeted by
+//!   a `goto` (labels inside dead nested blocks may
+//!   over-approximate reachability)
 //! - Assignments nested inside expressions bind definitions, but
 //!   uses/defs within one expression are flattened into a single
 //!   statement (no intra-expression ordering) — except top-level
@@ -84,8 +86,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
-    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -101,7 +104,7 @@ pub const C_CFG_ASSUMPTIONS: &[&str] = &[
     "single identifier targets of structured value expressions bind per value leaf — `x = c ? 1 : 2` and `int x = c ? 1 : 2` define `x` in each ternary arm with that arm's DefValue summary (comma right operand, nested ternaries recurse; &&/||/! operands, GNU statement expressions, and non-identifier targets keep a whole-node Top fallback at the join)",
     "top-level comma expressions in value position emit one statement per operand; commas nested inside other expressions are flattened",
     "switch case values are evaluated in the head block; statements before the first case run in the head",
-    "goto and plain labels are modeled; labels in dead code revive only when goto-targeted",
+    "goto and plain labels are modeled; dead fallthrough lowers into unreachable orphan blocks reported by `unreachable-blocks`, and labels in dead code revive the path only when goto-targeted",
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
     "GNU statement expressions ({ ... }) in value position lower their inner statements in order; bindings ignore the statement expression's block scope",
@@ -155,6 +158,7 @@ fn graphs_with_variant_fn(
     }
     graphs.reverse();
     for (graph, _) in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
         graph.assign_function_id(file.path());
     }
     graphs
@@ -527,12 +531,17 @@ impl<'a> CfgBuilder<'a> {
 
     /// Process all named children of a block-like node in order.
     /// Dead fallthrough does not stop the scan: `goto` kills the
-    /// path, but a later labeled statement can revive it.
+    /// path, but a later labeled statement can revive it — and
+    /// unlowered dead siblings land in unreachable orphan blocks so
+    /// `unreachable-blocks` sees post-terminator dead code.
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
             if !is_statement_kind(child.kind()) && child.kind() != "function_definition" {
                 continue;
+            }
+            if self.current.is_none() {
+                self.current = Some(self.new_block());
             }
             self.gen_node(child);
         }
