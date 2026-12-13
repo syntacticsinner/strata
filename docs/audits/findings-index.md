@@ -159,7 +159,7 @@ Once audits are conducted, entries will look like:
 
 | ID | Finding | Affected Area | Type | Impact | Likelihood | Status | Follow-up |
 |----|---------|---------------|------|--------|------------|--------|-----------|
-| AUDIT-SEC-001 | Parser doesn't handle deeply nested structures safely | `frontends/python/src/parser.rs` | Observed defect | High | Medium | In progress | Issue #42 |
+| AUDIT-SEC-001 | Parser doesn't handle deeply nested structures safely | `frontends/python/src/parser.rs` | Observed defect | High | Medium | Resolved | Issue #42 |
 | AUDIT-PERF-001 | Cache invalidation may be too coarse-grained | Storage subsystem | Risk | Medium | High | Open | Issue #57 |
 | AUDIT-ARCH-001 | Unclear whether fact schema should be versioned | Fact schema design | Design question | High | Certain | Open | TBD |
 

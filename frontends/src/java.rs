@@ -54,6 +54,8 @@ use crate::model::{
     SymbolKind, Tier,
 };
 
+use crate::depth::DepthGuard;
+
 /// Highest frontend tier this module currently supports.
 pub mod cfg;
 
@@ -107,6 +109,10 @@ impl JavaFile {
     /// S-expression rendering of the syntax tree, for debugging and
     /// tests that assert on parse shape.
     pub fn to_sexp(&self) -> String {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return String::new();
+        }
         self.tree.root_node().to_sexp()
     }
 
@@ -294,6 +300,10 @@ fn container_of(scopes: &[String]) -> Option<String> {
 /// every other declaration emits at most one symbol (per declarator
 /// for `field`/`constant` declarations).
 fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "package_declaration" => {
             let name = node_text(node, source)
@@ -569,6 +579,10 @@ fn collect_function_calls(
     scopes: &mut Vec<String>,
     out: &mut Vec<FunctionCalls>,
 ) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if is_type_decl(node.kind()) {
         let name = type_decl_name(node, source);
         if name.is_empty() {
@@ -623,6 +637,10 @@ fn function_like_name(node: &Node, source: &str) -> (String, bool) {
 /// (they get their own [`FunctionCalls`] entry); everything else —
 /// including lambda bodies and local classes — is.
 fn collect_java_calls(node: &Node, source: &str, out: &mut Vec<CallSite>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "method_invocation" => {
             if let Some(callee) = invocation_callee(node, source) {
@@ -703,6 +721,10 @@ fn creation_callee(node: &Node, source: &str) -> Option<Callee> {
 /// child of `generic_type`/`annotated_type` (type arguments and
 /// annotations stripped). Array types yield an empty string.
 fn type_path_text(node: &Node, source: &str) -> String {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return String::new();
+    }
     match node.kind() {
         "array_type" | "void_type" | "dimensions" => return String::new(),
         "type_identifier" | "identifier" | "scoped_identifier" | "scoped_type_identifier" => {
@@ -794,6 +816,10 @@ fn java_import(node: &Node, source: &str) -> Import {
 }
 
 fn named_children<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return Vec::new();
+    }
     let mut cursor = node.walk();
     node.named_children(&mut cursor).collect()
 }
@@ -917,5 +943,31 @@ mod tests {
         let f = parse("class A { void m( { }\n");
         assert!(f.has_error());
         assert!(!f.diagnostics().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DEPTH: usize = 20_000;
+
+    fn deep_file() -> JavaFile {
+        let mut src = String::from("class A { int f() { return ");
+        src.push_str(&"(".repeat(DEPTH));
+        src.push('1');
+        src.push_str(&")".repeat(DEPTH));
+        src.push_str("; } }");
+        JavaFile::parse_str(PathBuf::from("deep.java"), src)
+    }
+
+    #[test]
+    fn deep_semantic_entry_points() {
+        let f = deep_file();
+        let _ = f.symbols();
+        let _ = f.call_sites();
+        let _ = f.semantic_model();
+        let _ = cfg::function_graphs(&f);
     }
 }

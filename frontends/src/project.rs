@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::depth::DepthGuard;
 use crate::rust::{RustFile, SymbolKind};
 
 /// Highest tier supported by crate-level resolution. Syntax-directed, not
@@ -289,6 +290,10 @@ pub(crate) fn split_use_alias(path: &str) -> (&str, Option<String>) {
 /// Split a use tree into single paths, expanding one level of `{a, b}`.
 /// Nested braces are flattened recursively.
 pub(crate) fn split_use_paths(path: &str) -> Vec<String> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return vec![path.to_string()];
+    }
     let path = path.trim();
     if let Some(open) = path.find('{') {
         let close = path.rfind('}').unwrap_or(path.len());

@@ -510,7 +510,34 @@ fn normalize_format_args(args: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Stack size for the worker thread `main` dispatches to, and for the
+/// global `rayon` pool installed at startup. Frontend tree walks and
+/// CFG lowering recurse proportional to syntax nesting depth; the
+/// depth guard (`frontends::depth::MAX_DEPTH`) bounds that recursion,
+/// and this reservation gives the bounded worst case plenty of room
+/// in debug builds (AUDIT-SEC-001). Virtual memory only — committed
+/// on use.
+const WORKER_STACK_SIZE: usize = 256 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    // Install the rayon global pool with the same large stack before
+    // any `par_iter` work can spawn workers; ignore the error when a
+    // pool was already installed (e.g. tests embedding the binary).
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(WORKER_STACK_SIZE)
+        .build_global();
+    match std::thread::Builder::new()
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn(real_main)
+    {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        // Fall back to the current thread if the reservation fails
+        // (e.g. `ulimit -v`); recursion is still depth-bounded.
+        Err(_) => real_main(),
+    }
+}
+
+fn real_main() -> ExitCode {
     let mut args = env::args().skip(1);
     let command = args.next();
     let rest = normalize_format_args(args.collect());

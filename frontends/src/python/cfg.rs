@@ -83,6 +83,7 @@ use strata_core::dataflow::{
 use tree_sitter::{Node, Tree};
 
 use super::{node_text, PythonFile};
+use crate::depth::DepthGuard;
 
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
@@ -635,6 +636,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
     /// Collect uses and definitions for an assignment subtree,
     /// recursing into chained right-hand sides.
     fn assign_parts(&mut self, node: Node) -> (Vec<VariableUse>, Vec<Definition>) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return Default::default();
+        }
         let mut uses = Vec::new();
         let mut defs = Vec::new();
 
@@ -1287,6 +1292,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
     /// nested classes recurse. Other statements fall back to
     /// syntactic uses, which may over-count binding positions.
     fn class_stmt_uses(&mut self, stmt: Node) -> Vec<VariableUse> {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return Vec::new();
+        }
         match stmt.kind() {
             "expression_statement" => {
                 let mut cursor = stmt.walk();
@@ -1418,6 +1427,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         uses: &mut Vec<VariableUse>,
         defs: &mut Vec<Definition>,
     ) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         match node.kind() {
             "dotted_name" => {
                 let mut cursor = node.walk();
@@ -1500,6 +1513,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
     /// expression or a `dict_pattern` key): dotted paths evaluate
     /// their root object; literals contribute nothing.
     fn pattern_value_uses(&self, node: Node, uses: &mut Vec<VariableUse>) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         if node.kind() == "dotted_name" {
             let mut cursor = node.walk();
             if let Some(first) = node
@@ -1689,6 +1706,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
     }
 
     fn collect_lhs(&mut self, node: Node, uses: &mut Vec<VariableUse>, defs: &mut Vec<Definition>) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         match node.kind() {
             "identifier" | "keyword_identifier" => {
                 defs.push(self.def(node_text(&node, self.source), pos_of(&node)));
@@ -1753,6 +1774,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
 /// use. Traversal scope rules mirror [`collect_uses`]: comprehension
 /// targets and nested function/class/lambda interiors are skipped.
 fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "unary_operator" | "binary_operator" | "comparison_operator" | "boolean_operator" => {
             if let Some(DefValue::Expr(e @ (Expr::Unary { .. } | Expr::Binary { .. }))) =
@@ -1793,6 +1818,10 @@ fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
 
 /// Collect `(name, pos)` of identifier segments of a dotted import name.
 fn dotted_segments(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if node.kind() == "identifier" {
         out.push((node_text(&node, source).to_string(), pos_of(&node)));
         return;
@@ -1806,6 +1835,10 @@ fn dotted_segments(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>)
 /// Collect `:=` target `(name, pos)` pairs, skipping lambda and
 /// nested-scope interiors.
 fn collect_walrus(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "named_expression" => {
             if let Some(name) = node.child_by_field_name("name") {
@@ -1836,6 +1869,10 @@ fn collect_walrus(node: Node, source: &str, out: &mut Vec<(String, SourcePos)>) 
 /// their free variables as capture uses via
 /// [`lambda_capture_uses`].
 fn collect_uses(node: Node, source: &str, tree: &Tree, out: &mut Vec<VariableUse>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "identifier" | "keyword_identifier" => {
             out.push(VariableUse {
@@ -1953,6 +1990,10 @@ fn graph_capture_uses(graph: &FunctionGraph) -> Vec<VariableUse> {
 /// [`Definition::rhs_is_call`] for the interprocedural
 /// constant-propagation consumer (AUDIT-DF-006).
 fn is_bare_call(node: Node) -> bool {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return false;
+    }
     match node.kind() {
         "parenthesized_expression" => node
             .named_children(&mut node.walk())
@@ -1964,6 +2005,10 @@ fn is_bare_call(node: Node) -> bool {
 }
 
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match node.kind() {
         "parenthesized_expression" => node
             .named_children(&mut node.walk())
@@ -1999,6 +2044,10 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
 /// Summarize a binary-operator node into [`DefValue::Expr`] when both
 /// operands are themselves summarizable.
 fn binary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     let (op_text, left, right) = binary_parts(node, source)?;
     let op = binop(op_text)?;
     Some(DefValue::Expr(Expr::Binary {
@@ -2157,6 +2206,10 @@ fn call_record(node: Node, source: &str) -> Option<CallRecord> {
 /// their own graphs (class bodies contribute theirs via the
 /// class-creation uses path).
 fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "call" => {
             if let Some(rec) = call_record(node, source) {
@@ -2176,6 +2229,10 @@ fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
 /// [`DefValue::Const`] fast path; general operands become
 /// [`DefValue::Expr`] trees evaluated during constant propagation.
 fn unary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     // `not_operator` carries no operator token — the kind is the
     // operator; `unary_operator` exposes it as an anonymous child.
     let op_text = if node.kind() == "not_operator" {

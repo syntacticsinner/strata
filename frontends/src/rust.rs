@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::depth::DepthGuard;
 use strata_core::scan::Language;
 use strata_core::semantic_model::{attached_docs, file_doc_text, SEMANTIC_SCHEMA_VERSION};
 use tree_sitter::{Node, Parser, Tree};
@@ -73,6 +74,10 @@ impl RustFile {
     /// S-expression rendering of the syntax tree, for debugging and
     /// tests that assert on parse shape.
     pub fn to_sexp(&self) -> String {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return String::new();
+        }
         self.tree.root_node().to_sexp()
     }
 
@@ -305,6 +310,10 @@ impl RustFile {
 /// own `FunctionCalls` entries — while closures are descended into so
 /// their calls are attributed to the enclosing function.
 fn collect_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if node.kind() == "call_expression" {
         if let Some(callee) = callee_for(&node, source) {
             out.push(CallSite {
@@ -475,6 +484,10 @@ fn call_inner(text: &str, name: &str) -> Option<String> {
 /// argument is the guard predicate and is skipped; non-`cfg` attributes
 /// (e.g. `derive`) are ignored; nested `cfg_attr` recurses.
 fn cfg_attr_applied_predicates(args: &str, out: &mut Vec<String>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     let mut segments = split_top_level_commas(args).into_iter();
     segments.next();
     for segment in segments {
@@ -530,6 +543,10 @@ fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
 /// `trait_item`, `function_item`) push their qualifier before descending
 /// so nested declarations record `Symbol::container`.
 fn collect_rust_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if let Some(mut sym) = symbol_for_node(&node, source) {
         sym.container = if scopes.is_empty() {
             None
@@ -988,5 +1005,31 @@ mod inner {
             predicates_for("mod_gated"),
             vec!["unix".to_string(), "feature = \"alloc\"".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DEPTH: usize = 20_000;
+
+    fn deep_file() -> RustFile {
+        let mut src = String::from("fn f() -> i32 { ");
+        src.push_str(&"(".repeat(DEPTH));
+        src.push('1');
+        src.push_str(&")".repeat(DEPTH));
+        src.push_str(" }");
+        RustFile::parse_str(PathBuf::from("deep.rust"), src)
+    }
+
+    #[test]
+    fn deep_semantic_entry_points() {
+        let f = deep_file();
+        let _ = f.symbols();
+        let _ = f.call_sites();
+        let _ = f.semantic_model();
+        let _ = cfg::function_graphs(&f);
     }
 }

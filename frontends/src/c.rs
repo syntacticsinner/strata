@@ -41,6 +41,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::depth::DepthGuard;
 use strata_core::scan::Language;
 use strata_core::semantic_model::{attached_docs, file_doc_text, SEMANTIC_SCHEMA_VERSION};
 use strata_core::variant::Variant;
@@ -103,6 +104,10 @@ impl CFile {
     /// S-expression rendering of the syntax tree, for debugging and
     /// tests that assert on parse shape.
     pub fn to_sexp(&self) -> String {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return String::new();
+        }
         self.tree.root_node().to_sexp()
     }
 
@@ -297,6 +302,10 @@ impl CFile {
     /// `#elif`/`#else`) enclosing it — see [`preproc::variant_for`]
     /// for the constraint encoding.
     pub fn variant_for(&self, node: &Node) -> Variant {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return Variant::default();
+        }
         preproc::variant_for(self, node)
     }
 
@@ -400,6 +409,10 @@ pub(crate) fn unquote(text: &str) -> String {
 /// into so calls in initializers are still attributed to the enclosing
 /// function.
 fn collect_c_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if node.kind() == "call_expression" {
         if let Some(callee) = c_callee_for(&node, source) {
             out.push(CallSite {
@@ -701,6 +714,10 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
 /// typedef-declarator position (`typedef unsigned long size_t;` parses
 /// `size_t` as a `primitive_type` node).
 fn declarator_name<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match node.kind() {
         "identifier" | "type_identifier" | "field_identifier" | "primitive_type" => Some(*node),
         _ => {
@@ -843,6 +860,10 @@ pub(crate) fn specifier_text(node: &Node, source: &str) -> String {
 /// The declarator node that carries the declared type, skipping
 /// initializers (`int x = 1`) and attributed wrappers.
 pub(crate) fn type_declarator<'a>(node: &Node<'a>) -> Node<'a> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return *node;
+    }
     match node.kind() {
         "init_declarator" | "attributed_declarator" => node
             .child_by_field_name("declarator")
@@ -1104,5 +1125,31 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.kind == strata_core::diagnostics::DiagnosticKind::UnsupportedConstruct));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DEPTH: usize = 20_000;
+
+    fn deep_file() -> CFile {
+        let mut src = String::from("int f(void) { return ");
+        src.push_str(&"(".repeat(DEPTH));
+        src.push('1');
+        src.push_str(&")".repeat(DEPTH));
+        src.push_str("; }");
+        CFile::parse_str(PathBuf::from("deep.c"), src)
+    }
+
+    #[test]
+    fn deep_semantic_entry_points() {
+        let f = deep_file();
+        let _ = f.symbols();
+        let _ = f.call_sites();
+        let _ = f.semantic_model();
+        let _ = cfg::function_graphs(&f);
     }
 }

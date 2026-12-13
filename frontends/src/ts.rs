@@ -54,6 +54,8 @@ use crate::model::{
     SymbolKind, Tier,
 };
 
+use crate::depth::DepthGuard;
+
 pub mod cfg;
 
 /// Highest frontend tier this module currently supports.
@@ -302,6 +304,10 @@ fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
 /// the JavaScript set — TypeScript adds no additional body-bearing
 /// function forms (signatures and ambient declarations have no body).
 fn is_function_like(kind: &str) -> bool {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return false;
+    }
     js::is_function_like(kind)
 }
 
@@ -339,6 +345,10 @@ fn ts_module_name(node: &Node, source: &str) -> Option<String> {
 
 /// Build a [`Symbol`] for declaration-like nodes, or `None`.
 fn ts_symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     let kind = match node.kind() {
         "function_declaration" | "generator_function_declaration" => SymbolKind::Function,
         "function_expression" | "generator_function" | "arrow_function" => {
@@ -663,5 +673,31 @@ mod tests {
             "export const el = <div className=\"x\">hi</div>;".to_string(),
         );
         assert!(!f.has_error());
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DEPTH: usize = 20_000;
+
+    fn deep_file() -> TsFile {
+        let mut src = String::from("function f(): number { return ");
+        src.push_str(&"(".repeat(DEPTH));
+        src.push('1');
+        src.push_str(&")".repeat(DEPTH));
+        src.push_str("; }");
+        TsFile::parse_str(PathBuf::from("deep.ts"), src)
+    }
+
+    #[test]
+    fn deep_semantic_entry_points() {
+        let f = deep_file();
+        let _ = f.symbols();
+        let _ = f.call_sites();
+        let _ = f.semantic_model();
+        let _ = cfg::function_graphs(&f);
     }
 }
