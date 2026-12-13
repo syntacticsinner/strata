@@ -1134,6 +1134,24 @@ pub(crate) fn semantic_file_and_diagnostics_cached(
 /// [`semantic_file_and_diagnostics_cached`] that also reports whether
 /// the result came from the cache (`true`) or a fresh parse (`false`).
 /// Corpus metrics use the flag for cache hit-rate baselines (2H/H3).
+/// Whether `language` has a semantic-model lowering — the same set
+/// [`semantic_file_and_diagnostics_for`] matches. Used to skip
+/// cache-key file reads for languages that can never produce a
+/// `SemanticFile` (roadmap 4.1 unsupported-language cache-key skip).
+pub(crate) fn language_has_semantic_model(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Rust
+            | Language::Python
+            | Language::Go
+            | Language::C
+            | Language::Cpp
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Java
+    )
+}
+
 pub(crate) fn semantic_file_and_diagnostics_cached_hit(
     abs: &Path,
     language: Language,
@@ -1143,6 +1161,11 @@ pub(crate) fn semantic_file_and_diagnostics_cached_hit(
     Vec<strata_core::diagnostics::Diagnostic>,
     bool,
 )> {
+    // Languages without a semantic model can never hit the cache —
+    // skip the content read the cache key would require.
+    if !language_has_semantic_model(language) {
+        return semantic_file_and_diagnostics_for(abs, language).map(|(sf, d)| (sf, d, false));
+    }
     let cache_key = cache.and_then(|_| {
         let bytes = std::fs::read(abs).ok()?;
         let name = abs.file_name()?.to_str()?;
@@ -1784,6 +1807,12 @@ fn store_classifications_inner(
     let scope_source = scope.display().to_string();
     let scope_source = scope_source.trim_end_matches('/');
     store.delete_for_source(concepts::PRODUCER, scope_source)?;
+    // Any store-backed concepts rewrite invalidates the whole-pass
+    // input digest (roadmap 4.1): `analyze` re-records it after this
+    // call, while other writers (`strata concepts --db`, `--db`
+    // stores populated by older versions) force the next `analyze`
+    // run to recompute once rather than skip over rewritten facts.
+    store.delete_input_digest(DIGEST_SCOPE, scope_source)?;
     for c in classifications {
         let mut provenance = c.provenance.clone();
         provenance.source = scope_source.to_string();
@@ -1812,6 +1841,266 @@ fn store_classifications_inner(
         )?;
     }
     Ok(())
+}
+
+/// `input_digests` scope for whole-pass concept classification runs
+/// (roadmap 4.1 digest-skip extension). The `concept_classification`
+/// facts are repo-scoped (replace-on-rerun over the whole scope), so
+/// the digest is whole-pass: one row per analyzed root records "the
+/// classifications for this root were last stored under these
+/// inputs". `source` is the scope path (`root.display()`, matching
+/// [`store_classifications`]' provenance source).
+pub const DIGEST_SCOPE: &str = "concepts";
+
+/// Compute the whole-pass input digest for a store-backed concepts
+/// classification run — the skip check `analyze` runs before paying
+/// for `load_context` + profile building + classification + fact
+/// rewrites. The digest hashes every input the pass can observe:
+///
+/// - every scanned file's path, language, `generated` flag, and
+///   content bytes — semantic models, per-file entity variants
+///   (including compile-command defines resolved from in-tree
+///   databases), Makefile/canonical build evidence, and generated
+///   marking all derive from file contents plus the config
+///   fingerprint folded into the constant,
+/// - the discovered project config's provenance fingerprint plus the
+///   caller-supplied config's (they are the same object for CLI runs;
+///   both are covered for library callers), covering `[concepts]`/
+///   `[scan]`/`[analysis]` settings and user-global defaults,
+/// - resolved concept-definition files (`--definitions` +
+///   `[concepts] paths`, mirroring `concept_file::load_paths`;
+///   builtins are covered by crate version +
+///   `PREDICATE_VOCABULARY_VERSION`),
+/// - `compile_commands.json` databases in the root's ancestor chain
+///   (bounded like `CompileCommandResolver`: eight levels, `.git`
+///   stop) — databases inside the root are already hashed as scanned
+///   files,
+/// - the loaded [`DataflowEvidence`] — the pass's only fact-store
+///   input — plus the invocation variant and root path (the latter
+///   lands in fact provenance `source`),
+/// - `excluded_paths` (the analyze fact database and artifact cache
+///   dir) are *excluded* from the file set: they are pass outputs,
+///   not inputs — store rows reach the pass only through
+///   [`DataflowEvidence`], which is hashed, and cache artifacts are
+///   content-addressed — so scanning them would only churn the
+///   digest on every run.
+///
+/// The artifact cache needs no input: `semantic`/`variants`/
+/// `call-graph` entries are content-addressed, so hits and misses
+/// produce identical products.
+///
+/// Known residual: compile-command `include_directories` or project
+/// loaders reaching files *outside* the scan root are not covered —
+/// the digest treats the scan root as the analysis boundary, matching
+/// every other pass.
+///
+/// Returns `None` on any read failure — callers treat it as a forced
+/// miss so the normal pass reports the error.
+pub fn pass_input_digest(
+    root: &Path,
+    variant: &Variant,
+    definition_paths: &[PathBuf],
+    config: Option<&ProjectConfig>,
+    evidence: &DataflowEvidence,
+    excluded_paths: &[PathBuf],
+) -> Option<String> {
+    // The same scan `load_context` performs: the *discovered* config's
+    // scan options (it re-discovers rather than trusting the caller's
+    // config). A scan failure is a forced miss — the real pass surfaces
+    // the error.
+    let discovered = ProjectConfig::discover(root).ok().flatten();
+    let scan_opts = discovered
+        .as_ref()
+        .map(|c| c.scan_options())
+        .unwrap_or_default();
+    let repo = scan::scan_repository_opts(root, &scan_opts).ok()?;
+
+    // Pass outputs are not inputs — exclude them (and only them)
+    // from the hashed file set so their per-run churn cannot defeat
+    // the skip. Canonicalized comparison covers `./`-relative and
+    // symlinked spellings of the same file; directory exclusions (the
+    // artifact cache) drop their whole subtree.
+    let canon_excluded = |p: &Path| -> PathBuf {
+        p.canonicalize()
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let mut excluded_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut excluded_dirs: Vec<PathBuf> = Vec::new();
+    for p in excluded_paths {
+        if p.is_dir() {
+            excluded_dirs.push(canon_excluded(p));
+            continue;
+        }
+        excluded_files.insert(canon_excluded(p));
+        // SQLite WAL sidecars (`-wal`/`-shm`/`-journal`) are database
+        // internals — pass outputs like the db itself — and churn on
+        // every write while the store is open.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = p.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            excluded_files.insert(canon_excluded(Path::new(&sidecar)));
+        }
+    }
+
+    // Per-file fingerprints in parallel, sorted so scan order cannot
+    // perturb the digest.
+    let mut file_fps: Vec<String> = repo
+        .files
+        .par_iter()
+        .filter(|file| {
+            let canon = file
+                .absolute_path
+                .canonicalize()
+                .unwrap_or_else(|_| file.absolute_path.clone());
+            !excluded_files.contains(&canon)
+                && !excluded_dirs.iter().any(|dir| canon.starts_with(dir))
+        })
+        .map(|file| {
+            let bytes = fs::read(&file.absolute_path).ok()?;
+            let content = strata_core::config::fnv1a64(&bytes);
+            Some(format!(
+                "{}\x1f{}\x1f{}\x1f{:016x}",
+                file.path,
+                file.language.name(),
+                if file.generated { '1' } else { '0' },
+                content
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    file_fps.sort();
+
+    // Concept-definition inputs, mirroring `concept_file::load_paths`:
+    // directories contribute their direct `*.toml` children sorted by
+    // path; other existing paths hash verbatim.
+    let mut def_fps: Vec<String> = Vec::new();
+    for path in definition_paths {
+        if path.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(path)
+                .ok()?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e == "toml")
+                })
+                .collect();
+            entries.sort();
+            for p in entries {
+                let bytes = fs::read(&p).ok()?;
+                def_fps.push(format!(
+                    "D\x1f{}\x1f{:016x}",
+                    p.display(),
+                    strata_core::config::fnv1a64(&bytes)
+                ));
+            }
+        } else if path.exists() {
+            let bytes = fs::read(path).ok()?;
+            def_fps.push(format!(
+                "F\x1f{}\x1f{:016x}",
+                path.display(),
+                strata_core::config::fnv1a64(&bytes)
+            ));
+        } else {
+            // `load_definitions_filtered` already rejected missing
+            // paths before this runs; record the marker so the digest
+            // stays total.
+            def_fps.push(format!("M\x1f{}", path.display()));
+        }
+    }
+
+    // compile_commands.json databases reachable above the scan root
+    // (in-root databases are already hashed as scanned files). The
+    // probe mirrors `CompileCommandResolver::find_for_file`: eight
+    // ancestor levels, `.git` stop.
+    let mut cc_fps: Vec<String> = Vec::new();
+    let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    for (i, anc) in abs_root.ancestors().enumerate() {
+        if i > 8 {
+            break;
+        }
+        if !anc.is_dir() {
+            continue;
+        }
+        for candidate in [
+            anc.join("compile_commands.json"),
+            anc.join("build").join("compile_commands.json"),
+        ] {
+            if let Ok(bytes) = fs::read(&candidate) {
+                cc_fps.push(format!(
+                    "CC\x1f{}\x1f{:016x}",
+                    candidate.display(),
+                    strata_core::config::fnv1a64(&bytes)
+                ));
+            }
+        }
+        if anc.join(".git").exists() {
+            break;
+        }
+    }
+
+    // Dataflow-evidence fingerprint — the pass's only fact-store
+    // input, serialized deterministically (BTreeMap order).
+    let mut ev = String::new();
+    for ((file, func), families) in &evidence.functions {
+        ev.push_str(file);
+        ev.push('\x1f');
+        ev.push_str(func);
+        ev.push('\x1f');
+        for (fam, n) in families {
+            ev.push_str(fam);
+            ev.push('=');
+            ev.push_str(&n.to_string());
+            ev.push(',');
+        }
+        ev.push('\x1e');
+    }
+    for (file, families) in &evidence.files {
+        ev.push_str(file);
+        ev.push('\x1f');
+        ev.push('\x1f');
+        for (fam, n) in families {
+            ev.push_str(fam);
+            ev.push('=');
+            ev.push_str(&n.to_string());
+            ev.push(',');
+        }
+        ev.push('\x1e');
+    }
+
+    let vocab = concept_file::PREDICATE_VOCABULARY_VERSION.to_string();
+    let variant_string = variant.to_canonical_string();
+    let root_string = root.display().to_string();
+    let discovered_prov = discovered
+        .as_ref()
+        .map(|c| c.provenance_assumption())
+        .unwrap_or_default();
+    let caller_prov = config
+        .map(|c| c.provenance_assumption())
+        .unwrap_or_default();
+    let mut s = String::with_capacity(8192);
+    s.push_str("concepts-input-v1");
+    for field in [
+        env!("CARGO_PKG_VERSION"),
+        vocab.as_str(),
+        variant_string.as_str(),
+        root_string.as_str(),
+        discovered_prov.as_str(),
+        caller_prov.as_str(),
+    ] {
+        s.push('\x1f');
+        s.push_str(field);
+    }
+    for fp in file_fps.iter().chain(def_fps.iter()).chain(cc_fps.iter()) {
+        s.push('\x1e');
+        s.push_str(fp);
+    }
+    s.push('\x1e');
+    s.push_str(&ev);
+    Some(format!(
+        "{:016x}",
+        strata_core::config::fnv1a64(s.as_bytes())
+    ))
 }
 
 /// Human verdict overrides loaded from `concept_override` facts,

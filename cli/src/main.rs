@@ -3105,6 +3105,7 @@ fn main() -> ExitCode {
                             "references": summary.references,
                             "comments": summary.comments,
                             "calls": summary.calls,
+                            "skipped": summary.skipped,
                         });
                         let env = ResultEnvelope::new(
                             "entities",
@@ -3123,6 +3124,9 @@ fn main() -> ExitCode {
                         println!("{}", env.to_json_string_pretty());
                     } else {
                         println!("{} files", summary.files);
+                        if summary.skipped > 0 {
+                            println!("{} files skipped (inputs unchanged)", summary.skipped);
+                        }
                         println!(
                             "{} entities, {} symbols, {} imports, {} references, {} comments, {} call sites",
                             summary.entities,
@@ -5045,6 +5049,8 @@ fn main() -> ExitCode {
                                     "dataflow_runs": summary.dataflow_runs,
                                     "dataflow_failures": summary.dataflow_failures,
                                     "dataflow_skipped": summary.dataflow_skipped,
+                                    "entities_skipped": summary.entities_skipped,
+                                    "concepts_skipped": summary.concepts_skipped,
                                     "analysis_profile": summary.analysis_profile,
                                     "stages_ms": summary.stages_ms,
                                     "cache_dir": cache_path,
@@ -5098,6 +5104,15 @@ fn main() -> ExitCode {
                                         summary.dataflow_skipped,
                                         summary.dataflow_failures
                                     );
+                                }
+                                if summary.entities_skipped > 0 {
+                                    println!(
+                                        "  entities skipped: {} (inputs unchanged)",
+                                        summary.entities_skipped
+                                    );
+                                }
+                                if summary.concepts_skipped > 0 {
+                                    println!("  concepts skipped: inputs unchanged");
                                 }
                                 if let Some(p) = summary.analysis_profile {
                                     println!("  analysis profile: {p}");

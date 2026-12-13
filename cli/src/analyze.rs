@@ -82,6 +82,14 @@ pub struct AnalyzeSummary {
     /// B8) — existing facts were kept untouched. Counted in the same
     /// file×analysis units as `dataflow_runs`.
     pub dataflow_skipped: usize,
+    /// Files skipped by the `entities` pass because their stored
+    /// input digest matched (roadmap 4.1 digest-skip extension) —
+    /// their facts were kept untouched.
+    pub entities_skipped: usize,
+    /// `1` when the `concepts` pass was skipped because the stored
+    /// whole-pass input digest matched (roadmap 4.1 digest-skip
+    /// extension) — classifications were kept untouched.
+    pub concepts_skipped: usize,
     /// Analysis profile selected via `--profile` (2D/D5), when given.
     pub analysis_profile: Option<&'static str>,
     /// Per-pass elapsed milliseconds (`entities`, `versions`, `deps`,
@@ -107,7 +115,9 @@ pub struct AnalyzeOptions<'a> {
     /// and store facts (same pipeline as `strata dataflow --db`).
     pub with_dataflow: bool,
     /// Fact-store path handed to the per-file dataflow runs so they
-    /// store into the same database `analyze` writes to.
+    /// store into the same database `analyze` writes to. Also excluded
+    /// from the concepts pass digest's file set (a pass output, not an
+    /// input — roadmap 4.1 digest-skip extension).
     pub dataflow_db: Option<&'a str>,
     /// Optional content-addressed artifact cache dir (`--cache`):
     /// semantic models, entity variants, CFGs, and project call
@@ -202,6 +212,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.symbols = es.symbols;
         summary.imports = es.imports;
         summary.call_sites = es.calls;
+        summary.entities_skipped = es.skipped;
     }
     summary
         .stages_ms
@@ -304,22 +315,70 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         let definitions = concepts::load_definitions_filtered(&definition_paths, disabled)?;
         let evidence =
             concepts::load_dataflow_evidence(store, root, &variant).map_err(io::Error::other)?;
-        let (classifications, entity_variants) = concepts::classify_repository_with_cache(
+        // Whole-pass digest skip (roadmap 4.1): hash every input the
+        // classification can observe — scanned file contents, config
+        // + definition + evidence inputs — and skip
+        // `load_context`/profiles/classification/fact rewrites when
+        // the stored digest matches. `store_classifications`
+        // invalidates the row on every store-backed write, so a
+        // matching digest always means "analyze last stored these
+        // facts under these inputs".
+        // Pass outputs (the fact store, the artifact cache dir) are
+        // excluded from the digest's file set — they churn every run
+        // without being classification inputs.
+        let mut excluded_paths: Vec<PathBuf> = Vec::new();
+        if let Some(p) = opts.dataflow_db {
+            excluded_paths.push(PathBuf::from(p));
+        }
+        if let Some(d) = opts.cache_dir {
+            excluded_paths.push(PathBuf::from(d));
+        }
+        let pass_digest = concepts::pass_input_digest(
             root,
-            &definitions,
-            &evidence,
-            cache.as_ref(),
-        )?;
-        concepts::store_classifications(
-            store,
-            &classifications,
             &variant,
-            &entity_variants,
+            &definition_paths,
             config,
-            root,
-        )
-        .map_err(io::Error::other)?;
-        summary.classifications = classifications.len();
+            &evidence,
+            &excluded_paths,
+        );
+        let digest_key = {
+            let s = root.display().to_string();
+            s.trim_end_matches('/').to_string()
+        };
+        let stored_digests = match store.input_digests(concepts::DIGEST_SCOPE) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("warning: cannot read input digests ({e}); recomputing concepts");
+                None
+            }
+        };
+        let skip = match (&pass_digest, &stored_digests) {
+            (Some(dg), Some(m)) => m.get(&digest_key).is_some_and(|s| s == dg),
+            _ => false,
+        };
+        if skip {
+            summary.concepts_skipped += 1;
+        } else {
+            let (classifications, entity_variants) = concepts::classify_repository_with_cache(
+                root,
+                &definitions,
+                &evidence,
+                cache.as_ref(),
+            )?;
+            concepts::store_classifications(
+                store,
+                &classifications,
+                &variant,
+                &entity_variants,
+                config,
+                root,
+            )
+            .map_err(io::Error::other)?;
+            summary.classifications = classifications.len();
+            if let Some(dg) = &pass_digest {
+                let _ = store.put_input_digest(concepts::DIGEST_SCOPE, &digest_key, dg);
+            }
+        }
     }
     summary
         .stages_ms
