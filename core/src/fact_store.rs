@@ -877,6 +877,20 @@ pub struct ReachableEntity {
     pub depth: usize,
 }
 
+/// One row of [`FactStore::query_index_rows_for_types`]: the normalized
+/// index columns plus the stored variant, without the `data` payload.
+#[derive(Debug, Clone)]
+pub struct FactIndexRow {
+    /// Fact family name (`dead_store`, `symbol`, …).
+    pub fact_type: String,
+    /// Normalized `function` column (`NULL` → `None`).
+    pub function: Option<String>,
+    /// Provenance source path as stored.
+    pub source: String,
+    /// Stored canonical variant string (`None` for pre-variant rows).
+    pub variant: Option<String>,
+}
+
 /// Keyset cursor for [`FactStore::search_keyset_page`] — the
 /// `(rank, id)` position of the last returned row in the deterministic
 /// `ORDER BY rank, id` ordering. `rank` is the FTS5 bm25 score
@@ -2833,6 +2847,36 @@ impl FactStore {
             }
         }
         Ok(facts)
+    }
+
+    /// Lightweight `(fact_type, function, source, variant)` projection
+    /// for rows whose `fact_type` is in `fact_types` — for evidence
+    /// loaders that need only the normalized index columns and the
+    /// stored variant, skipping `data` payload transfer and
+    /// deserialization entirely (roadmap 4.1 read-path pushdown).
+    /// Callers still apply variant-constraint satisfaction in Rust;
+    /// this only avoids fetching payloads they would discard.
+    pub fn query_index_rows_for_types(
+        &self,
+        fact_types: &[&str],
+    ) -> SqliteResult<Vec<FactIndexRow>> {
+        if fact_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = fact_types.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT fact_type, function, source, variant FROM facts WHERE fact_type IN ({placeholders})"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(fact_types.iter()), |row| {
+            Ok(FactIndexRow {
+                fact_type: row.get(0)?,
+                function: row.get(1)?,
+                source: row.get(2)?,
+                variant: row.get(3)?,
+            })
+        })?;
+        rows.collect()
     }
 
     /// Whether any fact of `fact_type` has `needle` as a substring of
@@ -7717,6 +7761,50 @@ mod tests {
             }
             other => panic!("unexpected fact variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn query_index_rows_projects_columns_without_payload() {
+        let store = temp_store();
+        store
+            .insert(&Fact::DeadStore {
+                analysis: "dead-stores".to_string(),
+                function: "f::g".to_string(),
+                variable: "x".to_string(),
+                row: 1,
+                col: 2,
+                provenance: Provenance {
+                    source: "src/lib.rs".to_string(),
+                    producer: "dead-stores".to_string(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Symbol {
+                id: "s1".to_string(),
+                name: "g".to_string(),
+                kind: "function".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                provenance: Provenance {
+                    source: "src/lib.rs".to_string(),
+                    producer: "entities".to_string(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let rows = store
+            .query_index_rows_for_types(&["dead_store", "null_use"])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fact_type, "dead_store");
+        assert_eq!(rows[0].function.as_deref(), Some("f::g"));
+        assert_eq!(rows[0].source, "src/lib.rs");
+        // Untagged inserts store the agnostic canonical variant.
+        let agnostic = Variant::agnostic().to_canonical_string();
+        assert_eq!(rows[0].variant.as_deref(), Some(agnostic.as_str()));
+        assert!(store.query_index_rows_for_types(&[]).unwrap().is_empty());
     }
 
     #[test]

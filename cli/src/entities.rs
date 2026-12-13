@@ -36,6 +36,8 @@ use strata_frontends::cpp::CppFile;
 use strata_frontends::go::GoFile;
 use strata_frontends::rust::{cfg as rust_cfg, RustFile};
 
+use rayon::prelude::*;
+
 use crate::concepts::semantic_file_and_diagnostics_cached;
 
 /// Provenance producer tag for entity-extraction facts.
@@ -89,22 +91,57 @@ pub fn extract_entities(
 ) -> io::Result<EntitiesSummary> {
     let opts = cfg.map(|c| c.scan_options()).unwrap_or_default();
     let repo = scan::scan_repository_opts(root, &opts)?;
-    let mut compile_commands = CompileCommandResolver::new();
+
+    // Compile-command resolution is serial up front (the resolver
+    // caches databases in interior-mutability state that is not
+    // `Sync`); only C/C++ files consult it, and only when facts will
+    // be stored — matching the previous inline behavior.
+    let compile_pre: Vec<Option<(std::path::PathBuf, BTreeSet<String>)>> = if store.is_some() {
+        let mut resolver = CompileCommandResolver::new();
+        repo.files
+            .iter()
+            .map(|file| {
+                if matches!(file.language, Language::C | Language::Cpp) {
+                    resolver
+                        .find_for_file(&file.absolute_path)
+                        .map(|(db, entry)| (db, entry.defined_macros()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        vec![None; repo.files.len()]
+    };
+
+    // Per-file compute (semantic lowering — cache-backed — plus
+    // `VariantFile` parsing and fact construction) runs in parallel;
+    // fact-store writes stay serial in file order so rowids and
+    // replace-on-rerun semantics are unchanged (roadmap 4.1,
+    // decisions/rayon-parallelism.md).
+    let want_facts = store.is_some();
+    let works: Vec<Option<FileComputation>> = repo
+        .files
+        .par_iter()
+        .enumerate()
+        .map(|(i, file)| {
+            compute_file_entities(
+                file,
+                compile_pre.get(i).and_then(|o| o.as_ref()),
+                want_facts,
+                variant,
+                cfg,
+                cache,
+            )
+        })
+        .collect();
 
     let mut summary = EntitiesSummary::default();
-    for file in &repo.files {
-        let Some((sf, diags)) =
-            semantic_file_and_diagnostics_cached(&file.absolute_path, file.language, cache)
-        else {
-            continue;
-        };
+    for work in works.into_iter().flatten() {
         summary.files += 1;
-        let rel = file.path.clone();
-        let call_count: usize = sf.calls.iter().map(|c| c.calls.len()).sum();
-        summary.calls += call_count;
-        summary.references += sf.references().len();
-        summary.comments += sf.comments.len();
-
+        summary.calls += work.calls;
+        summary.references += work.references;
+        summary.comments += work.comments;
         if let Some(store) = store {
             // One transaction per file collapses the per-fact
             // autocommits into a single commit (roadmap 4.1).
@@ -112,85 +149,135 @@ pub fn extract_entities(
                 .transact(|_| -> io::Result<()> {
                     // Replace-on-rerun: drop this file's prior entity facts.
                     store
-                        .delete_for_source(PRODUCER, &rel)
+                        .delete_for_source(PRODUCER, &work.rel)
                         .map_err(io::Error::other)?;
                     // Parse diagnostics live under their own producer so they
                     // are replaced independently of entity facts (2E/E3).
                     const DIAG_PRODUCER: &str = "entities.parse";
                     store
-                        .delete_for_source(DIAG_PRODUCER, &rel)
+                        .delete_for_source(DIAG_PRODUCER, &work.rel)
                         .map_err(io::Error::other)?;
-
-                    // Declaration-level variants tag entity facts with the
-                    // configuration constraints under which they hold:
-                    // C/C++ preprocessor conditionals (compile_commands.json
-                    // -D/-U defines resolve #ifdef/defined() atoms for the
-                    // file's translation unit — decision:
-                    // docs/decisions/compile-command-variants.md), Rust
-                    // #[cfg]/#![cfg] attributes, and Go //go:build file
-                    // constraints.
-                    let compile_entry = if matches!(file.language, Language::C | Language::Cpp) {
-                        compile_commands.find_for_file(&file.absolute_path)
-                    } else {
-                        None
-                    };
-                    let (compile_db, compile_defines) = match compile_entry {
-                        Some((db, entry)) => (Some(db), Some(entry.defined_macros())),
-                        None => (None, None),
-                    };
-                    let parsed = VariantFile::parse(&file.absolute_path, file.language);
-                    let file_variant = parsed
-                        .as_ref()
-                        .map(VariantFile::file_variant)
-                        .unwrap_or_else(Variant::agnostic);
-                    let extra_variant = |range: &TextRange| -> Variant {
-                        parsed
-                            .as_ref()
-                            .map(|f| f.variant_for_range(range, compile_defines.as_ref()))
-                            .unwrap_or_else(Variant::agnostic)
-                    };
-
-                    let provenance = file_provenance(&rel, cfg, compile_db.as_deref());
-                    for d in &diags {
-                        let fact = Fact::Diagnostic {
-                            diagnostic: d.clone(),
-                            provenance: Provenance {
-                                producer: DIAG_PRODUCER.to_string(),
-                                certainty: Certainty::Certain,
-                                ..provenance.clone()
-                            },
-                        };
+                    for fact in &work.diagnostics {
                         store
-                            .insert_with_variant(&fact, variant)
+                            .insert_with_variant(fact, variant)
                             .map_err(io::Error::other)?;
                     }
-                    let facts = entity_facts(
-                        &rel,
-                        &sf,
-                        call_count,
-                        &provenance,
-                        variant,
-                        &file_variant,
-                        &extra_variant,
-                    );
-                    for (fact, fact_variant) in &facts {
+                    for (fact, fact_variant) in &work.facts {
                         store
                             .insert_with_variant(fact, fact_variant)
                             .map_err(io::Error::other)?;
                     }
-                    summary.entities += 1;
-                    summary.symbols += sf.symbols.len();
-                    summary.imports += sf.imports.len();
                     Ok(())
                 })
                 .map_err(io::Error::other)??;
-        } else {
-            summary.entities += 1;
-            summary.symbols += sf.symbols.len();
-            summary.imports += sf.imports.len();
         }
+        summary.entities += 1;
+        summary.symbols += work.symbols;
+        summary.imports += work.imports;
     }
     Ok(summary)
+}
+
+/// Per-file entity-extraction products computed in parallel by
+/// [`extract_entities`]: ready-to-insert diagnostic and entity facts
+/// plus the summary counters they imply.
+struct FileComputation {
+    /// Repo-relative file path (fact `source`).
+    rel: String,
+    /// `entities.parse` diagnostic facts for this file.
+    diagnostics: Vec<Fact>,
+    /// `(fact, variant)` entity facts for this file.
+    facts: Vec<(Fact, Variant)>,
+    symbols: usize,
+    imports: usize,
+    calls: usize,
+    references: usize,
+    comments: usize,
+}
+
+/// Lower one file to its semantic model and build its fact lists —
+/// the parallel half of [`extract_entities`]. Returns `None` for
+/// files with no semantic model (unparseable languages/read errors).
+/// `compile` carries the file's pre-resolved compile-command
+/// `(database, defines)` pair for C/C++ (see the caller).
+fn compute_file_entities(
+    file: &scan::FileEntry,
+    compile: Option<&(std::path::PathBuf, BTreeSet<String>)>,
+    want_facts: bool,
+    variant: &Variant,
+    cfg: Option<&ProjectConfig>,
+    cache: Option<&strata_core::cache::ContentCache>,
+) -> Option<FileComputation> {
+    let (sf, diags) =
+        semantic_file_and_diagnostics_cached(&file.absolute_path, file.language, cache)?;
+    let rel = file.path.clone();
+    let call_count: usize = sf.calls.iter().map(|c| c.calls.len()).sum();
+    let references = sf.references().len();
+    let comments = sf.comments.len();
+    let symbols = sf.symbols.len();
+    let imports = sf.imports.len();
+
+    if !want_facts {
+        return Some(FileComputation {
+            rel,
+            diagnostics: Vec::new(),
+            facts: Vec::new(),
+            symbols,
+            imports,
+            calls: call_count,
+            references,
+            comments,
+        });
+    }
+
+    let (compile_db, compile_defines) = match compile {
+        Some((db, defs)) => (Some(db.as_path()), Some(defs)),
+        None => (None, None),
+    };
+    let parsed = VariantFile::parse(&file.absolute_path, file.language);
+    let file_variant = parsed
+        .as_ref()
+        .map(VariantFile::file_variant)
+        .unwrap_or_else(Variant::agnostic);
+    let extra_variant = |range: &TextRange| -> Variant {
+        parsed
+            .as_ref()
+            .map(|f| f.variant_for_range(range, compile_defines))
+            .unwrap_or_else(Variant::agnostic)
+    };
+
+    let provenance = file_provenance(&rel, cfg, compile_db);
+    const DIAG_PRODUCER: &str = "entities.parse";
+    let diagnostics = diags
+        .iter()
+        .map(|d| Fact::Diagnostic {
+            diagnostic: d.clone(),
+            provenance: Provenance {
+                producer: DIAG_PRODUCER.to_string(),
+                certainty: Certainty::Certain,
+                ..provenance.clone()
+            },
+        })
+        .collect();
+    let facts = entity_facts(
+        &rel,
+        &sf,
+        call_count,
+        &provenance,
+        variant,
+        &file_variant,
+        &extra_variant,
+    );
+    Some(FileComputation {
+        rel,
+        diagnostics,
+        facts,
+        symbols,
+        imports,
+        calls: call_count,
+        references,
+        comments,
+    })
 }
 
 fn file_provenance(
