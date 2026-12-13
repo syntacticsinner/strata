@@ -274,21 +274,20 @@ impl RustFile {
     /// The `function_item` node spanning `range` — as reported by
     /// [`FunctionCalls::range`] or a function [`Symbol::range`] — or
     /// `None` when no such node exists.
+    ///
+    /// Uses `descendant_for_byte_range` (O(depth)) rather than a
+    /// whole-tree walk: call-graph construction queries this once per
+    /// call edge, so the previous O(nodes) scan dominated `strata
+    /// concepts`/`calls` on large crates (roadmap 4.1).
     pub fn function_node(&self, range: &TextRange) -> Option<Node<'_>> {
-        let mut stack = vec![self.tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "function_item"
-                && node.start_byte() == range.start_byte
-                && node.end_byte() == range.end_byte
-            {
-                return Some(node);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                stack.push(child);
-            }
-        }
-        None
+        self.tree
+            .root_node()
+            .descendant_for_byte_range(range.start_byte, range.end_byte)
+            .filter(|n| {
+                n.kind() == "function_item"
+                    && n.start_byte() == range.start_byte
+                    && n.end_byte() == range.end_byte
+            })
     }
 
     /// The tree node spanning `range`, or `None` when the range does

@@ -147,14 +147,35 @@ pub struct EntityProfile {
     pub dataflow: BTreeMap<String, usize>,
 }
 
-impl EntityProfile {
-    fn haystack(&self, field: &str) -> String {
+/// Lowercased match fields for [`EntityProfile`], computed once per
+/// profile instead of once per predicate evaluation — `source`
+/// haystacks can be whole files, so per-eval `to_lowercase` dominated
+/// `classify` on large repositories (roadmap 4.1).
+#[derive(Debug, Default)]
+struct LoweredProfile {
+    name: String,
+    doc: String,
+    source: String,
+    language: String,
+}
+
+impl LoweredProfile {
+    fn from_profile(profile: &EntityProfile) -> Self {
+        Self {
+            name: profile.entity.name.to_lowercase(),
+            doc: profile.doc.to_lowercase(),
+            source: profile.source.to_lowercase(),
+            language: profile.language.clone().unwrap_or_default().to_lowercase(),
+        }
+    }
+
+    fn haystack(&self, field: &str) -> &str {
         match field {
-            "name" => self.entity.name.to_lowercase(),
-            "doc" => self.doc.to_lowercase(),
-            "source" => self.source.to_lowercase(),
-            "language" => self.language.clone().unwrap_or_default().to_lowercase(),
-            _ => String::new(),
+            "name" => &self.name,
+            "doc" => &self.doc,
+            "source" => &self.source,
+            "language" => &self.language,
+            _ => "",
         }
     }
 
@@ -235,25 +256,35 @@ impl Predicate {
     /// Evaluate the predicate, returning whether it matched and a
     /// human-readable description of the check (used as evidence text).
     pub fn evaluate(&self, profile: &EntityProfile) -> (bool, String) {
+        self.evaluate_lowered(profile, &LoweredProfile::from_profile(profile))
+    }
+
+    /// [`Predicate::evaluate`] with the profile's lowercase haystacks
+    /// precomputed — `classify` hoists this to once per profile.
+    fn evaluate_lowered(
+        &self,
+        profile: &EntityProfile,
+        lowered: &LoweredProfile,
+    ) -> (bool, String) {
         match self {
             Predicate::KindIs(kind) => (
                 profile.entity.kind.as_str() == kind.as_str(),
                 format!("entity kind is \"{kind}\""),
             ),
             Predicate::LanguageContains(pat) => (
-                profile.contains("language", pat),
+                lowered.contains("language", pat),
                 format!("language contains \"{pat}\""),
             ),
             Predicate::NameContains(pat) => (
-                profile.contains("name", pat),
+                lowered.contains("name", pat),
                 format!("name contains \"{pat}\""),
             ),
             Predicate::DocContains(pat) => (
-                profile.contains("doc", pat),
+                lowered.contains("doc", pat),
                 format!("doc contains \"{pat}\""),
             ),
             Predicate::SourceContains(pat) => (
-                profile.contains("source", pat),
+                lowered.contains("source", pat),
                 format!("source contains \"{pat}\""),
             ),
             Predicate::HasSymbolKind(kind) => (
@@ -308,7 +339,7 @@ impl Predicate {
                 let mut all_descs = Vec::new();
                 let mut matched = false;
                 for sub in subs {
-                    let (m, d) = sub.evaluate(profile);
+                    let (m, d) = sub.evaluate_lowered(profile, lowered);
                     matched |= m;
                     if m {
                         matched_descs.push(d.clone());
@@ -327,7 +358,7 @@ impl Predicate {
                 let mut all_descs = Vec::new();
                 let mut matched = true;
                 for sub in subs {
-                    let (m, d) = sub.evaluate(profile);
+                    let (m, d) = sub.evaluate_lowered(profile, lowered);
                     matched &= m;
                     if !m {
                         unmatched_descs.push(d.clone());
@@ -342,7 +373,7 @@ impl Predicate {
                 (matched, desc)
             }
             Predicate::Not(sub) => {
-                let (m, d) = sub.evaluate(profile);
+                let (m, d) = sub.evaluate_lowered(profile, lowered);
                 (!m, format!("not ({d})"))
             }
             Predicate::StageNameContains(pat) => {
@@ -527,6 +558,16 @@ pub struct ConceptDefinition {
 /// Returns `None` when the entity kind is outside `applies_to` — such
 /// entities are not classified at all rather than reported as rejected.
 pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Classification> {
+    evaluate_lowered(def, profile, &LoweredProfile::from_profile(profile))
+}
+
+/// [`evaluate`] with the profile's lowercase haystacks precomputed;
+/// [`classify`] hoists this to once per profile (roadmap 4.1).
+fn evaluate_lowered(
+    def: &ConceptDefinition,
+    profile: &EntityProfile,
+    lowered: &LoweredProfile,
+) -> Option<Classification> {
     if !def
         .applies_to
         .iter()
@@ -538,7 +579,7 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
     let mut absent_required = Vec::new();
     let mut required = Vec::new();
     for p in &def.required {
-        let (matched, desc) = p.evaluate(profile);
+        let (matched, desc) = p.evaluate_lowered(profile, lowered);
         required.push(EvidenceItem {
             description: desc.clone(),
             matched,
@@ -554,7 +595,7 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
     let mut supporting = Vec::new();
     let mut absent_supporting = Vec::new();
     for p in &def.supporting {
-        let (matched, desc) = p.evaluate(profile);
+        let (matched, desc) = p.evaluate_lowered(profile, lowered);
         let item = EvidenceItem {
             description: desc,
             matched,
@@ -568,7 +609,7 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
 
     let mut counterevidence = Vec::new();
     for p in &def.counterevidence {
-        let (matched, desc) = p.evaluate(profile);
+        let (matched, desc) = p.evaluate_lowered(profile, lowered);
         if matched {
             counterevidence.push(EvidenceItem {
                 description: desc,
@@ -617,8 +658,9 @@ pub fn evaluate(def: &ConceptDefinition, profile: &EntityProfile) -> Option<Clas
 pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<Classification> {
     let mut out = Vec::new();
     for profile in profiles {
+        let lowered = LoweredProfile::from_profile(profile);
         for def in defs {
-            if let Some(c) = evaluate(def, profile) {
+            if let Some(c) = evaluate_lowered(def, profile, &lowered) {
                 out.push(c);
             }
         }
