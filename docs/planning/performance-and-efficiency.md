@@ -432,6 +432,20 @@ B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
 
+### Landed status (2026-12-13, fourth batch)
+
+- **B2 remainder done** — shared default cache dir
+  `<root>/target/.strata-cache` for `analyze`/`concepts`/`entities`
+  with `--cache` override, `--no-cache`/`STRATA_NO_CACHE` opt-out, and
+  `STRATA_CACHE_DIR` env override
+  ([`../decisions/default-analysis-cache.md`](../decisions/default-analysis-cache.md));
+  `ContentCache` records per-kind hit/miss counters surfaced as
+  `cache_kinds` in `corpus run` metrics; `strata analyze` reports
+  per-pass `stages_ms`.
+- **B4 remainder done** — `journal_mode=WAL` + `synchronous=NORMAL`
+  applied best-effort in `FactStore::open`
+  ([`../decisions/fact-store-pragmas.md`](../decisions/fact-store-pragmas.md)).
+
 ### Landed status (2026-12-13, third batch)
 
 - **B1 done** — `reaching_definitions` sorts reaching sets by source
@@ -468,11 +482,14 @@ metrics (7966 call edges / 1105 resolved, 71492 dataflow facts,
 
 ## 8. Decision-record candidates
 
-- Shared default cache location (`target/.strata-cache` vs platform
-  cache dir vs keep explicit `--cache`).
+- ~~Shared default cache location~~ — decided:
+  [`../decisions/default-analysis-cache.md`](../decisions/default-analysis-cache.md)
+  (`<root>/target/.strata-cache` default, `--cache`/`STRATA_CACHE_DIR`
+  override, `--no-cache`/`STRATA_NO_CACHE` opt-out).
 - `rayon` dependency + parallelism/determinism contract.
-- SQLite pragmas (`journal_mode=WAL`, `synchronous`) for the
-  derived-facts store.
+- ~~SQLite pragmas~~ — decided:
+  [`../decisions/fact-store-pragmas.md`](../decisions/fact-store-pragmas.md)
+  (WAL + `synchronous=NORMAL`, best-effort).
 - Digest-skip semantics for incremental reruns (what counts as an
   input per fact family).
 - Whether `AnalysisSession` lives in `core` (reusable by plugins/tests)

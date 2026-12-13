@@ -81,7 +81,7 @@ fn usage() -> ! {
         "  reach <facts.db> <entity> [--build] [--callees|--dependencies] [--depth N] [--limit N] [--cursor CURSOR] [--json]"
     );
     eprintln!("                           bounded transitive reachability: call graph by default, build graph with --build (2E/E5)");
-    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--cache <dir>] [--export <file.json>] [--json]");
+    eprintln!("  concepts <dir> [--db <path>] [--variant JSON] [--definitions <path>]... [--cache <dir>] [--no-cache] [--export <file.json>] [--json]");
     eprintln!("                           classify repository entities against built-in and file-defined concepts");
     eprintln!("  concepts suites <dir|file.toml> [--definitions <path>]... [--json]");
     eprintln!(
@@ -90,7 +90,9 @@ fn usage() -> ! {
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT] [--json]");
     eprintln!("                           record a human concept verdict override (2F/F5)");
     eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
-    eprintln!("  entities <dir> [--db <path>] [--cache <dir>] [--variant JSON] [--json]");
+    eprintln!(
+        "  entities <dir> [--db <path>] [--cache <dir>] [--no-cache] [--variant JSON] [--json]"
+    );
     eprintln!("                           extract canonical semantic entities (files, symbols, imports, references) as facts");
     eprintln!("  query <dir> [--concept NAME] [--verdict V] [--kind K] [--show-source] [--json] [--db <facts.db>] [--definitions <path>]...");
     eprintln!("                           navigate from a concept classification to source code (--db applies recorded concept overrides)");
@@ -166,7 +168,7 @@ fn usage() -> ! {
   --format json|text      output format; json is an alias for --json (text is default)"
     );
     eprintln!(
-        "  analyze <dir> [--db <facts.db>] [--variant JSON] [--definitions <path>]... [--with-dataflow] [--with-callgraph] [--cache <dir>] [--profile editor|cli|ci|corpus|deep] [--json]"
+        "  analyze <dir> [--db <facts.db>] [--variant JSON] [--definitions <path>]... [--with-dataflow] [--with-callgraph] [--cache <dir>] [--no-cache] [--profile editor|cli|ci|corpus|deep] [--json]"
     );
     eprintln!("                           run the repository-level analysis suite (entities, concepts, versions, deps) into a fact store (default <dir>/.strata/facts.db)");
     eprintln!("  passes [--json]         list registered analysis passes and their metadata contract (2D/D1)");
@@ -3031,6 +3033,7 @@ fn main() -> ExitCode {
             };
             let mut db_path: Option<String> = None;
             let mut cache_dir: Option<String> = None;
+            let mut no_cache = false;
             let mut json = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
@@ -3043,6 +3046,7 @@ fn main() -> ExitCode {
                         Some(d) => cache_dir = Some(d),
                         None => usage(),
                     },
+                    "--no-cache" => no_cache = true,
                     "--json" => json = true,
                     "--variant" => match parse_variant_arg(args.next()) {
                         Ok(v) => variant = v,
@@ -3056,19 +3060,17 @@ fn main() -> ExitCode {
             if engine_disabled(&cfg, "entities") {
                 return ExitCode::SUCCESS;
             }
-            let cache = match &cache_dir {
-                Some(d) => match ContentCache::open(d) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        return cli_error(
-                            json,
-                            "store_error",
-                            ErrorClass::Internal,
-                            format!("error opening cache dir {d}: {e}"),
-                        );
-                    }
-                },
-                None => None,
+            let resolved_cache = strata_cli::cache_dir::resolve(cache_dir, no_cache, path);
+            let cache = match strata_cli::cache_dir::open(&resolved_cache) {
+                Ok(c) => c,
+                Err(e) => {
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening cache dir: {e}"),
+                    );
+                }
             };
             let store = match &db_path {
                 Some(p) => match FactStore::open(Path::new(p)) {
@@ -3157,6 +3159,7 @@ fn main() -> ExitCode {
             let mut json = false;
             let mut definition_paths: Vec<PathBuf> = Vec::new();
             let mut cache_dir: Option<String> = None;
+            let mut no_cache = false;
             let mut variant = configured_variant(Path::new(&path));
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -3176,6 +3179,7 @@ fn main() -> ExitCode {
                         Some(d) => cache_dir = Some(d),
                         None => usage(),
                     },
+                    "--no-cache" => no_cache = true,
                     "--export" => match args.next() {
                         Some(p) => export_path = Some(p),
                         None => usage(),
@@ -3241,19 +3245,18 @@ fn main() -> ExitCode {
                 },
                 None => concepts::DataflowEvidence::default(),
             };
-            let cache = match &cache_dir {
-                Some(d) => match ContentCache::open(d) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        return cli_error(
-                            json,
-                            "store_error",
-                            ErrorClass::Internal,
-                            format!("error opening cache dir {d}: {e}"),
-                        );
-                    }
-                },
-                None => None,
+            let resolved_cache =
+                strata_cli::cache_dir::resolve(cache_dir, no_cache, Path::new(&path));
+            let cache = match strata_cli::cache_dir::open(&resolved_cache) {
+                Ok(c) => c,
+                Err(e) => {
+                    return cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening cache dir: {e}"),
+                    );
+                }
             };
             let (mut classifications, entity_variants) =
                 match concepts::classify_repository_with_cache(
@@ -4945,6 +4948,7 @@ fn main() -> ExitCode {
             let mut with_dataflow = false;
             let mut with_callgraph = false;
             let mut cache_dir: Option<String> = None;
+            let mut no_cache = false;
             let mut profile: Option<strata_core::profiles::AnalysisProfile> = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -4964,6 +4968,7 @@ fn main() -> ExitCode {
                         Some(d) => cache_dir = Some(d),
                         None => usage(),
                     },
+                    "--no-cache" => no_cache = true,
                     "--profile" => match args
                         .next()
                         .and_then(|p| strata_core::profiles::AnalysisProfile::parse(&p))
@@ -4978,6 +4983,12 @@ fn main() -> ExitCode {
                 }
             }
             let root = Path::new(&path);
+            // Shared default cache `<root>/target/.strata-cache`
+            // (docs/decisions/default-analysis-cache.md); `--cache`
+            // overrides, `--no-cache`/`STRATA_NO_CACHE` disables.
+            let resolved_cache = strata_cli::cache_dir::resolve(cache_dir, no_cache, root);
+            let cache_path =
+                strata_cli::cache_dir::path(&resolved_cache).map(|p| p.display().to_string());
             let cfg = discover_config(root);
             // Default store: <root>/.strata/facts.db (created on demand).
             let db = match &db_path {
@@ -5003,7 +5014,7 @@ fn main() -> ExitCode {
                             with_callgraph,
                             with_dataflow,
                             dataflow_db: Some(db.as_str()),
-                            cache_dir: cache_dir.as_deref(),
+                            cache_dir: cache_path.as_deref(),
                             profile,
                         },
                     ) {
@@ -5034,6 +5045,8 @@ fn main() -> ExitCode {
                                     "dataflow_runs": summary.dataflow_runs,
                                     "dataflow_failures": summary.dataflow_failures,
                                     "analysis_profile": summary.analysis_profile,
+                                    "stages_ms": summary.stages_ms,
+                                    "cache_dir": cache_path,
                                 });
                                 let env = ResultEnvelope::new(
                                     "analyze",
@@ -5085,6 +5098,15 @@ fn main() -> ExitCode {
                                 }
                                 if let Some(p) = summary.analysis_profile {
                                     println!("  analysis profile: {p}");
+                                }
+                                if !summary.stages_ms.is_empty() {
+                                    let stages = summary
+                                        .stages_ms
+                                        .iter()
+                                        .map(|(k, v)| format!("{k}={v}ms"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    println!("  stages: {stages}");
                                 }
                                 println!("facts stored in {db}");
                                 for l in analyze::limitations(with_dataflow, with_callgraph) {

@@ -1324,6 +1324,17 @@ impl FactStore {
     /// Open or create a fact store at the given path.
     pub fn open(path: &Path) -> SqliteResult<Self> {
         let conn = Connection::open(path)?;
+        // Derived-facts store pragmas (decision:
+        // docs/decisions/fact-store-pragmas.md): WAL lets readers
+        // proceed during write transactions and `synchronous=NORMAL`
+        // drops the per-commit fsync — safe because every fact family
+        // is reproducible by re-running its producer. Best-effort:
+        // read-only filesystems or `:memory:` connections keep the
+        // defaults.
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;",
+        );
         let store = FactStore { conn };
         store.init_schema()?;
         Ok(store)
