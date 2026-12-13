@@ -157,6 +157,11 @@ struct LoweredProfile {
     doc: String,
     source: String,
     language: String,
+    calls: Vec<String>,
+    called_by: Vec<String>,
+    stages: Vec<String>,
+    depends_on: Vec<String>,
+    required_by: Vec<String>,
 }
 
 impl LoweredProfile {
@@ -166,6 +171,19 @@ impl LoweredProfile {
             doc: profile.doc.to_lowercase(),
             source: profile.source.to_lowercase(),
             language: profile.language.clone().unwrap_or_default().to_lowercase(),
+            calls: profile.calls.iter().map(|c| c.to_lowercase()).collect(),
+            called_by: profile.called_by.iter().map(|c| c.to_lowercase()).collect(),
+            stages: profile.stages.iter().map(|s| s.to_lowercase()).collect(),
+            depends_on: profile
+                .depends_on
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect(),
+            required_by: profile
+                .required_by
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect(),
         }
     }
 
@@ -305,33 +323,25 @@ impl Predicate {
                 "build stage is required by other stages".to_string(),
             ),
             Predicate::StageDependsOn(pat) => {
-                let hit = profile
-                    .depends_on
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.depends_on.iter().any(|t| t.contains(&needle));
                 (hit, format!("build stage depends on \"{pat}\""))
             }
             Predicate::StageRequiredBy(pat) => {
-                let hit = profile
-                    .required_by
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.required_by.iter().any(|t| t.contains(&needle));
                 (hit, format!("build stage is required by \"{pat}\""))
             }
             Predicate::Generated => (profile.generated, "entity is generated".to_string()),
             Predicate::EntryPoint => (profile.entry_point, "entity is an entry point".to_string()),
             Predicate::Calls(pat) => {
-                let hit = profile
-                    .calls
-                    .iter()
-                    .any(|c| c.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.calls.iter().any(|c| c.contains(&needle));
                 (hit, format!("calls \"{pat}\""))
             }
             Predicate::CalledBy(pat) => {
-                let hit = profile
-                    .called_by
-                    .iter()
-                    .any(|c| c.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.called_by.iter().any(|c| c.contains(&needle));
                 (hit, format!("called by \"{pat}\""))
             }
             Predicate::Any(subs) => {
@@ -377,10 +387,8 @@ impl Predicate {
                 (!m, format!("not ({d})"))
             }
             Predicate::StageNameContains(pat) => {
-                let hit = profile
-                    .stages
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.stages.iter().any(|s| s.contains(&needle));
                 (hit, format!("build stage name contains \"{pat}\""))
             }
             Predicate::VariantContains(pat) => {
