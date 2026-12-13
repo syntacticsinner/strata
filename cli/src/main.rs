@@ -27,7 +27,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, discover_config, engine_disabled, engine_disabled_quiet, entities, explain,
-    facts, findings, ingest, oracles, summaries,
+    facts, findings, ingest, oracles, summaries, workarounds,
 };
 
 fn usage() -> ! {
@@ -131,9 +131,13 @@ fn usage() -> ! {
     eprintln!("  explain-debt <facts.db> [--json]");
     eprintln!("                           per-fact-family provenance-field coverage report (X35)");
     eprintln!("  clusters <facts.db> [--json]");
-    eprintln!("                           root-cause clusters of tainted_use findings by source definition (X29)");
+    eprintln!(
+        "                           root-cause clusters of findings by shared cause identity (X29)"
+    );
     eprintln!("  dead-code <facts.db> [--store] [--json]");
     eprintln!("                           possibly-unreachable functions over call facts; --store persists findings as diagnostic facts (X2)");
+    eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--json]");
+    eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -3065,6 +3069,7 @@ fn main() -> ExitCode {
                             "symbols": summary.symbols,
                             "imports": summary.imports,
                             "references": summary.references,
+                            "comments": summary.comments,
                             "calls": summary.calls,
                         });
                         let env = ResultEnvelope::new(
@@ -3085,11 +3090,12 @@ fn main() -> ExitCode {
                     } else {
                         println!("{} files", summary.files);
                         println!(
-                            "{} entities, {} symbols, {} imports, {} references, {} call sites",
+                            "{} entities, {} symbols, {} imports, {} references, {} comments, {} call sites",
                             summary.entities,
                             summary.symbols,
                             summary.imports,
                             summary.references,
+                            summary.comments,
                             summary.calls
                         );
                         if let Some(p) = &db_path {
@@ -4016,6 +4022,40 @@ fn main() -> ExitCode {
                 }
             }
             deadcode::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("workarounds") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = workarounds::WorkaroundsOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    "--kind" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        opts.kind = match strata_core::workarounds::MarkerKind::parse(&value) {
+                            Some(kind) => Some(kind),
+                            None => {
+                                eprintln!(
+                                    "error: unknown --kind '{value}' (expected one of: {})",
+                                    strata_core::workarounds::KIND_LABELS.join(", ")
+                                );
+                                std::process::exit(2);
+                            }
+                        };
+                    }
+                    "--entity" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        opts.entity = Some(value);
+                    }
+                    _ => usage(),
+                }
+            }
+            workarounds::run(&db, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {

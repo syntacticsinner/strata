@@ -54,6 +54,8 @@ pub struct EntitiesSummary {
     pub imports: usize,
     /// `reference` facts (non-declaration name occurrences).
     pub references: usize,
+    /// `comment` facts (X18 workaround/suppression archaeology).
+    pub comments: usize,
     /// Total call sites seen (recorded on `semantic_entity` facts).
     pub calls: usize,
 }
@@ -101,6 +103,7 @@ pub fn extract_entities(
         let call_count: usize = sf.calls.iter().map(|c| c.calls.len()).sum();
         summary.calls += call_count;
         summary.references += sf.references().len();
+        summary.comments += sf.comments.len();
 
         if let Some(store) = store {
             // Replace-on-rerun: drop this file's prior entity facts.
@@ -387,7 +390,104 @@ fn entity_facts(
         ));
     }
 
+    // Comment facts (X18): raw comment text attributed to the
+    // innermost enclosing symbol, or to the nearest following symbol
+    // for leading doc/annotation comment blocks.
+    for (comment, entity) in attributed_comments(sf) {
+        let Some(fact_variant) = base_variant.merge(&extra_variant(&comment.range)) else {
+            continue;
+        };
+        facts.push((
+            Fact::Comment {
+                file_path: rel.to_string(),
+                row: comment.range.start_row,
+                col: comment.range.start_col,
+                text: comment.text.clone(),
+                entity,
+                provenance: provenance.clone(),
+            },
+            fact_variant,
+        ));
+    }
+
     facts
+}
+
+/// Maximum rows allowed between the end of a comment block and the
+/// start of the symbol it is attributed to (one intervening line).
+const COMMENT_ATTACH_GAP_ROWS: usize = 2;
+
+/// Attribute each comment in `sf` to a symbol qualified name:
+/// comments inside a symbol's range attach to the innermost
+/// containing symbol; contiguous comment blocks directly above a
+/// symbol (doc comments, leading annotations) attach to the nearest
+/// following symbol within [`COMMENT_ATTACH_GAP_ROWS`]. Returns
+/// `(comment, entity)` pairs in source order.
+fn attributed_comments(
+    sf: &SemanticFile,
+) -> Vec<(&strata_core::semantic_model::Comment, Option<String>)> {
+    // Group contiguous same-column comments into blocks so
+    // multi-line doc comments attribute as a unit to the symbol they
+    // precede. The column check keeps trailing comments on adjacent
+    // code lines (`import os  # noqa`) out of the block.
+    let mut blocks: Vec<(usize, usize)> = Vec::new(); // (first, last) comment indices
+    for (i, c) in sf.comments.iter().enumerate() {
+        match blocks.last_mut() {
+            Some((_, last))
+                if c.range.start_row <= sf.comments[*last].range.end_row + 1
+                    && c.range.start_col == sf.comments[*last].range.start_col =>
+            {
+                *last = i;
+            }
+            _ => blocks.push((i, i)),
+        }
+    }
+
+    // Symbols sorted by start position for containment/next-symbol
+    // lookups.
+    let mut symbols: Vec<&strata_core::semantic_model::Symbol> = sf.symbols.iter().collect();
+    symbols.sort_by_key(|s| (s.range.start_row, s.range.start_col));
+
+    let span = |s: &strata_core::semantic_model::Symbol| {
+        (
+            s.range.end_row.saturating_sub(s.range.start_row),
+            s.range.end_col.saturating_sub(s.range.start_col),
+        )
+    };
+    // Innermost symbol whose range contains the row.
+    let container = |row: usize| -> Option<&strata_core::semantic_model::Symbol> {
+        symbols
+            .iter()
+            .filter(|s| s.range.start_row <= row && row <= s.range.end_row)
+            .min_by_key(|s| span(s))
+            .copied()
+    };
+    // First symbol starting after `end_row` within the attach gap.
+    // `use` bindings are skipped: doc/leading comments attach to
+    // declarations, not import statements.
+    let follower = |end_row: usize| -> Option<&strata_core::semantic_model::Symbol> {
+        symbols
+            .iter()
+            .find(|s| {
+                s.kind != strata_core::semantic_model::SymbolKind::Use
+                    && s.range.start_row > end_row
+            })
+            .filter(|s| s.range.start_row - end_row <= COMMENT_ATTACH_GAP_ROWS)
+            .copied()
+    };
+
+    let mut out = Vec::with_capacity(sf.comments.len());
+    for (first, last) in blocks {
+        let start = sf.comments[first].range.start_row;
+        let end = sf.comments[last].range.end_row;
+        let entity = container(start)
+            .or_else(|| follower(end))
+            .map(|s| s.qualified_name());
+        for c in &sf.comments[first..=last] {
+            out.push((c, entity.clone()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -457,6 +557,99 @@ mod tests {
             })
             .collect();
         assert_eq!(refs, vec![("call", "g", "a.py", 3, 4)]);
+    }
+
+    #[test]
+    fn comment_facts_carry_attributed_entity() {
+        use strata_core::semantic_model::Comment;
+
+        let range = |sr: usize, er: usize| TextRange {
+            start_byte: 0,
+            end_byte: 0,
+            start_row: sr,
+            start_col: 0,
+            end_row: er,
+            end_col: 0,
+        };
+        let mut sf = SemanticFile::empty(Language::Rust);
+        // `outer` spans rows 0-20; `inner` spans rows 5-10.
+        sf.symbols.push(Symbol {
+            name: "outer".into(),
+            kind: SymbolKind::Function,
+            range: range(0, 20),
+            detail: String::new(),
+            container: None,
+            signature: String::new(),
+        });
+        sf.symbols.push(Symbol {
+            name: "inner".into(),
+            kind: SymbolKind::Function,
+            range: range(5, 10),
+            detail: String::new(),
+            container: None,
+            signature: String::new(),
+        });
+        sf.symbols.push(Symbol {
+            name: "after".into(),
+            kind: SymbolKind::Function,
+            range: range(25, 30),
+            detail: String::new(),
+            container: None,
+            signature: String::new(),
+        });
+        // Comment inside `inner` → innermost container.
+        sf.comments.push(Comment {
+            range: range(6, 6),
+            text: "// TODO: inside inner".into(),
+        });
+        // Two contiguous doc lines above `after` → block attaches to `after`.
+        sf.comments.push(Comment {
+            range: range(22, 22),
+            text: "/// docs line one".into(),
+        });
+        sf.comments.push(Comment {
+            range: range(23, 23),
+            text: "/// docs line two".into(),
+        });
+        // File-level comment far from any symbol → None.
+        sf.comments.push(Comment {
+            range: range(40, 40),
+            text: "// stray note".into(),
+        });
+
+        let attributed = attributed_comments(&sf);
+        assert_eq!(attributed.len(), 4);
+        assert_eq!(attributed[0].1.as_deref(), Some("inner"));
+        assert_eq!(attributed[1].1.as_deref(), Some("after"));
+        assert_eq!(attributed[2].1.as_deref(), Some("after"));
+        assert_eq!(attributed[3].1, None);
+
+        // The facts themselves carry the entity through.
+        let prov = Provenance {
+            source: "a.rs".into(),
+            producer: PRODUCER.to_string(),
+            ..Default::default()
+        };
+        let agnostic = Variant::agnostic();
+        let facts = entity_facts(
+            "a.rs",
+            &sf,
+            0,
+            &prov,
+            &agnostic,
+            &Variant::agnostic(),
+            &|_| Variant::agnostic(),
+        );
+        let comments: Vec<_> = facts
+            .iter()
+            .filter_map(|(f, _)| match f {
+                Fact::Comment { text, entity, .. } => Some((text.as_str(), entity.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(comments.len(), 4);
+        assert_eq!(comments[0], ("// TODO: inside inner", Some("inner")));
+        assert_eq!(comments[3], ("// stray note", None));
     }
 
     #[test]

@@ -47,7 +47,7 @@ L–XL complexity; each unlocks a cluster of dependent ideas:
 | X15 | Macro/template expansion model | Breadth | Speculative | `macro_rules!` expansion-tree spike on Rust | LT1 compiler-backed producers likely required |
 | X16 | Test-impact mapping (tests → exercised entities) | Breadth | Proposed | Test-entity recognition + `reference` join on one language | Per-language test conventions |
 | X17 | Churn × complexity risk scoring | Breadth | Research needed | Git churn joined to entity metrics on corpus | LT6 temporal identity; metric validation |
-| X18 | Workaround/suppression archaeology (`TODO`/`FIXME`/`allow`/`nolint`) | Breadth | Proposed | Comment-fact query over `SemanticFile` comments | Comment facts (landed); age needs LT6 |
+| X18 | Workaround/suppression archaeology (`TODO`/`FIXME`/`allow`/`nolint`) | Breadth | Implemented (comment-fact slice, 2026-12-12 — [`../decisions/workaround-comment-facts.md`](../decisions/workaround-comment-facts.md)) | `comment` facts from `SemanticFile.comments` via `strata entities --db` (entity-attributed); `core::workarounds` marker taxonomy + `strata workarounds <db> [--kind/--entity]` | Attribute-level suppressions (`#[allow]`/`#[expect]`); age needs LT6 |
 | X19 | Public API/ABI surface per variant | Breadth | Proposed | Exported-symbol extraction for one language | Symbol visibility model gaps per language |
 | X20 | Clone/bag-of-patterns detection (CFG fingerprints × finding signatures) | Breadth | Speculative | Fingerprint normalization + self-bug signature match | Normalization scheme; precision unknown |
 | X21 | Bounded symbolic execution (D6 item 6) | Depth | Proposed | Solver spike on recorded `Expr` trees | Solver choice (research backlog); path explosion bounds |
