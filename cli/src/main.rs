@@ -27,8 +27,8 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, disagree, discover_config, dossier, engine_disabled, engine_disabled_quiet,
-    entities, eval, explain, facts, findings, impact, ingest, oracles, summaries, testimpact,
-    workarounds,
+    entities, eval, explain, facts, findings, impact, ingest, mutate, oracles, summaries,
+    testimpact, workarounds,
 };
 
 fn usage() -> ! {
@@ -101,6 +101,8 @@ fn usage() -> ! {
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
     eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
+    eprintln!("  corpus mutate <file-or-dir> [--out DIR] [--operators a,b,...] [--json]");
+    eprintln!("                           generate planted-defect mutants + expect.toml for `strata eval` (X36)");
     eprintln!("  search <facts.db> <query> [--limit N] [--cursor CURSOR] [--json]");
     eprintln!("                           full-text search over stored facts (FTS5)");
     eprintln!(
@@ -4616,19 +4618,28 @@ fn main() -> ExitCode {
             let mut json = false;
             let mut strict = false;
             let mut run_mode = false;
+            let mut mutate_mode = false;
             let mut checkout_dir: Option<PathBuf> = None;
             let mut only: Vec<String> = Vec::new();
             let mut baselines_dir: Option<PathBuf> = None;
             let mut with_callgraph = false;
             let mut with_dataflow = false;
             let mut with_concepts = false;
+            let mut mutate_out: Option<PathBuf> = None;
+            let mut mutate_operators: Option<Vec<String>> = None;
             let args_vec: Vec<String> = args.by_ref().collect();
             let mut args_vec = args_vec;
-            // `strata corpus run <manifest>` selects the runner; flags
-            // may appear in any order.
-            if args_vec.first().map(String::as_str) == Some("run") {
-                run_mode = true;
-                args_vec.remove(0);
+            // `strata corpus run <manifest>` / `strata corpus mutate
+            // <path>` select the sub-mode; flags may appear in any
+            // order.
+            if let Some(first) = args_vec.first().map(String::as_str) {
+                if first == "run" {
+                    run_mode = true;
+                    args_vec.remove(0);
+                } else if first == "mutate" {
+                    mutate_mode = true;
+                    args_vec.remove(0);
+                }
             }
             let mut i = 0;
             while i < args_vec.len() {
@@ -4659,12 +4670,41 @@ fn main() -> ExitCode {
                             None => usage(),
                         }
                     }
+                    "--out" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(d) => mutate_out = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    "--operators" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(list) => {
+                                mutate_operators = Some(
+                                    list.split(',')
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect(),
+                                );
+                            }
+                            None => usage(),
+                        }
+                    }
                     _ => positional.push(args_vec[i].clone()),
                 }
                 i += 1;
             }
             if positional.len() != 1 {
                 usage();
+            }
+            if mutate_mode {
+                let opts = mutate::MutateOptions {
+                    out: mutate_out,
+                    operators: mutate_operators,
+                    json,
+                };
+                return mutate::run(&positional[0], &opts, &mut std::io::stdout());
             }
             let path = Path::new(&positional[0]);
             if run_mode {
