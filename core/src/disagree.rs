@@ -3,13 +3,20 @@
 //!
 //! Compares `diagnostic` facts produced by Strata's own engines
 //! against diagnostics ingested from external tools (`rustc`,
-//! `ruff`, `eslint` — see `core::ingest`). Agreement is *positional*:
-//! an external diagnostic agrees with a Strata diagnostic when both
-//! name the same file and row. Semantic agreement (same underlying
-//! defect described differently) is future work — the report lists
-//! both sides so mismatched kinds/messages stay visible.
+//! `ruff`, `eslint` — see `core::ingest`). Two agreement signals are
+//! reported:
+//!
+//! - **Positional** — an external diagnostic agrees with a Strata
+//!   diagnostic when both name the same file and row.
+//! - **Semantic** — [`RULE_FAMILIES`] maps Strata `{area}.{rule}`
+//!   rule ids onto external native ids (`E999`, `dead_code`,
+//!   `no-unreachable`, ...) that flag the same defect class; a
+//!   diagnostic pair agrees semantically when both name the same
+//!   file and their rule ids land in the same family, regardless of
+//!   row. Semantic agreement catches the same defect reported at
+//!   different positions or under different names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -54,12 +61,158 @@ pub struct Agreement {
     pub strata_only: Vec<DiagRef>,
     /// External diagnostics no Strata diagnostic coincides with.
     pub external_only: Vec<DiagRef>,
-    /// Rule-id histogram over the Strata side (empty until Strata
-    /// producers populate `rule_id`).
+    /// Rule-id histogram over the Strata side.
     pub strata_rule_ids: std::collections::BTreeMap<String, usize>,
     /// Rule-id histogram over the external side — which external
     /// rules fired, independent of positional agreement.
     pub external_rule_ids: std::collections::BTreeMap<String, usize>,
+    /// Per-family semantic agreement (rule-id mapping, same file,
+    /// position-agnostic). Families with no diagnostics on either
+    /// side are omitted.
+    pub semantic: Vec<SemanticFamily>,
+}
+
+/// A semantic rule family: Strata `{area}.{rule}` ids and external
+/// native rule ids that flag the same defect class. The mapping is
+/// deliberately conservative — only defect classes both sides can
+/// actually emit belong here.
+#[derive(Debug, Clone, Copy)]
+pub struct RuleFamily {
+    /// Family label used in reports.
+    pub name: &'static str,
+    /// Strata-side rule ids (`Diagnostic.rule_id`).
+    pub strata: &'static [&'static str],
+    /// External-side rule ids (ingested `rustc`/`ruff`/`eslint`
+    /// native ids).
+    pub external: &'static [&'static str],
+}
+
+/// Known Strata ↔ external rule-id families. Strata parse-error ids
+/// are per-language (`{lang}.parse-error`/`{lang}.missing-token`,
+/// producers `rust`/`python`/`go`/`c`/`cpp`/`javascript`/
+/// `typescript`/`java`); ruff reports syntax errors as `E999`.
+/// `deadcode.unreachable-function` corresponds to rustc's `dead_code`
+/// lint and eslint's `no-unreachable` — all flag unreachable/dead
+/// code, at different granularities.
+pub const RULE_FAMILIES: &[RuleFamily] = &[
+    RuleFamily {
+        name: "dead-code",
+        strata: &["deadcode.unreachable-function"],
+        external: &["dead_code", "no-unreachable"],
+    },
+    RuleFamily {
+        name: "parse-error",
+        strata: &[
+            "rust.parse-error",
+            "rust.missing-token",
+            "python.parse-error",
+            "python.missing-token",
+            "go.parse-error",
+            "go.missing-token",
+            "c.parse-error",
+            "c.missing-token",
+            "cpp.parse-error",
+            "cpp.missing-token",
+            "javascript.parse-error",
+            "javascript.missing-token",
+            "typescript.parse-error",
+            "typescript.missing-token",
+            "java.parse-error",
+            "java.missing-token",
+        ],
+        external: &["E999"],
+    },
+];
+
+/// Semantic agreement for one rule family.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SemanticFamily {
+    /// Family label (see [`RULE_FAMILIES`]).
+    pub family: String,
+    /// Distinct Strata rule ids observed in this family.
+    pub strata_rules: BTreeSet<String>,
+    /// Distinct external rule ids observed in this family.
+    pub external_rules: BTreeSet<String>,
+    /// Strata diagnostics whose rule id maps to this family.
+    pub strata_count: usize,
+    /// External diagnostics whose rule id maps to this family.
+    pub external_count: usize,
+    /// Files where both sides reported this family.
+    pub files_agreeing: usize,
+    /// Strata diagnostics in files where the external side also
+    /// reported this family.
+    pub strata_matched: usize,
+    /// External diagnostics in files where the Strata side also
+    /// reported this family.
+    pub external_matched: usize,
+}
+
+/// Rule ids (either vocabulary) belonging to `family`.
+fn family_rules(family: &RuleFamily) -> BTreeSet<&'static str> {
+    family
+        .strata
+        .iter()
+        .chain(family.external.iter())
+        .copied()
+        .collect()
+}
+
+/// Compute semantic (rule-family) agreement: group each side's
+/// diagnostics by family and file, then count diagnostics on files
+/// where both sides appear.
+fn semantic_agreement(diags: &[DiagRef], external: &BTreeSet<String>) -> Vec<SemanticFamily> {
+    let mut out = Vec::new();
+    for family in RULE_FAMILIES {
+        let rules = family_rules(family);
+        let mut s_files: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut e_files: BTreeMap<&str, usize> = BTreeMap::new();
+        let (mut s_count, mut e_count) = (0usize, 0usize);
+        let (mut s_rules, mut e_rules) = (BTreeSet::new(), BTreeSet::new());
+        for d in diags {
+            let Some(r) = d.rule_id.as_deref() else {
+                continue;
+            };
+            if !rules.contains(r) {
+                continue;
+            }
+            if external.contains(&d.producer) {
+                e_count += 1;
+                *e_files.entry(d.file.as_str()).or_default() += 1;
+                e_rules.insert(r.to_string());
+            } else {
+                s_count += 1;
+                *s_files.entry(d.file.as_str()).or_default() += 1;
+                s_rules.insert(r.to_string());
+            }
+        }
+        if s_count + e_count == 0 {
+            continue;
+        }
+        let agreeing: BTreeSet<&str> = s_files
+            .keys()
+            .filter(|f| e_files.contains_key(*f))
+            .copied()
+            .collect();
+        out.push(SemanticFamily {
+            family: family.name.to_string(),
+            strata_rules: s_rules,
+            external_rules: e_rules,
+            strata_count: s_count,
+            external_count: e_count,
+            files_agreeing: agreeing.len(),
+            strata_matched: s_files
+                .iter()
+                .filter(|(f, _)| agreeing.contains(*f))
+                .map(|(_, n)| n)
+                .sum(),
+            external_matched: e_files
+                .iter()
+                .filter(|(f, _)| agreeing.contains(*f))
+                .map(|(_, n)| n)
+                .sum(),
+        });
+    }
+    out
 }
 
 /// Compute positional agreement between Strata-produced and
@@ -69,7 +222,8 @@ pub struct Agreement {
 ///
 /// Matching is many-to-many on `(file, row)`: one Strata diagnostic
 /// can agree with several external ones at the same position and
-/// vice versa.
+/// vice versa. [`Agreement::semantic`] additionally reports
+/// rule-family agreement per file (position-agnostic).
 pub fn agreement(diags: &[DiagRef], external: &BTreeSet<String>) -> Agreement {
     let mut strata: Vec<&DiagRef> = Vec::new();
     let mut ext: Vec<&DiagRef> = Vec::new();
@@ -115,6 +269,7 @@ pub fn agreement(diags: &[DiagRef], external: &BTreeSet<String>) -> Agreement {
             *report.external_rule_ids.entry(r.clone()).or_default() += 1;
         }
     }
+    report.semantic = semantic_agreement(diags, external);
     report
 }
 
@@ -199,5 +354,49 @@ mod tests {
         assert_eq!(r.external_rule_ids.get("F401"), Some(&2));
         assert_eq!(r.external_rule_ids.get("no-unused-vars"), Some(&1));
         assert_eq!(r.external_rule_ids.len(), 2);
+    }
+
+    #[test]
+    fn semantic_family_matches_same_file_any_row() {
+        // Strata dead-code finding on row 3, rustc dead_code on row
+        // 9 — different rows, same file, same family: semantic match.
+        let diags = vec![
+            drule("deadcode", "a.rs", 3, "deadcode.unreachable-function"),
+            drule("rustc", "a.rs", 9, "dead_code"),
+            // Different file: no semantic agreement.
+            drule("deadcode", "b.rs", 1, "deadcode.unreachable-function"),
+        ];
+        let r = agreement(&diags, &external_set());
+        assert_eq!(r.semantic.len(), 1);
+        let s = &r.semantic[0];
+        assert_eq!(s.family, "dead-code");
+        assert_eq!(s.strata_count, 2);
+        assert_eq!(s.external_count, 1);
+        assert_eq!(s.files_agreeing, 1);
+        assert_eq!(s.strata_matched, 1);
+        assert_eq!(s.external_matched, 1);
+    }
+
+    #[test]
+    fn semantic_family_ignores_unmapped_rule_ids() {
+        let diags = vec![
+            drule("oracles", "a.rs", 1, "oracles.spec-sanity"),
+            drule("ruff", "a.rs", 1, "F401"),
+        ];
+        let r = agreement(&diags, &external_set());
+        assert!(r.semantic.is_empty());
+    }
+
+    #[test]
+    fn semantic_parse_error_family_covers_all_languages() {
+        let diags = vec![
+            drule("entities.parse", "a.py", 2, "python.parse-error"),
+            drule("ruff", "a.py", 7, "E999"),
+        ];
+        let r = agreement(&diags, &external_set());
+        assert_eq!(r.semantic.len(), 1);
+        assert_eq!(r.semantic[0].family, "parse-error");
+        assert_eq!(r.semantic[0].strata_matched, 1);
+        assert_eq!(r.semantic[0].external_matched, 1);
     }
 }

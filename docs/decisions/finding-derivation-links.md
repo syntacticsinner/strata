@@ -44,6 +44,13 @@ A canonical stored-fact reference scheme owned by `core::explain`:
   - `strata dataflow` use-def-chain facts link to the premise
     `reaching_definition` use-position facts; `uninitialized_use`
     findings link to their premise `reaching_definition` fact.
+  - `strata dataflow` block-keyed facts link to their block-level
+    premises via `block_ref` (`fact:{type}:{function}|block:{n}`):
+    `unreachable_block` links to the `available_variables` and
+    `available_definitions` facts at the same block, `dead_branch`
+    links to the `available_definitions` fact at its `from` block
+    (X27 remainder, 2026-12-13). Links resolve only when the premise
+    analysis was also stored — the usual unresolved-link caveat.
 - **Bound:** producers cap links at `MAX_DERIVED_FROM` (32) and record
   the truncation as a `Provenance.assumptions` entry.
 - **Resolution:** `resolve_links` recomputes `fact_ref` over stored
@@ -73,5 +80,5 @@ A canonical stored-fact reference scheme owned by `core::explain`:
 - `explain-debt`'s `derived_from` coverage becomes meaningful for the
   oracle and dataflow families; other producers remain at zero until
   they adopt the scheme.
-- New `fact:` link emitters must use `fact_ref`/`positional_ref` so
-  `resolve_links` can match them.
+- New `fact:` link emitters must use `fact_ref`/`positional_ref`/
+  `block_ref` so `resolve_links` can match them.

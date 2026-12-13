@@ -39,7 +39,7 @@ use strata_core::findings::{
 };
 use strata_core::profiles::AnalysisProfile;
 use strata_core::result::ResultEnvelope;
-use strata_core::suppress::{partition_suppressed, Suppression};
+use strata_core::suppress::{partition_suppressed, MatchFields, Suppression};
 use strata_core::variant::Variant;
 
 use crate::{analyze, cli_error, discover_config};
@@ -127,25 +127,28 @@ fn fact_pairs(
     Ok(pairs)
 }
 
-/// Collect the sorted finding keys of every finding-type fact in the
-/// store, honoring the type/function filters.
-fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<FindingKey>, String> {
-    let mut keys: Vec<FindingKey> = fact_pairs(store, opts)?
+/// Collect `(finding key, source path)` pairs for every
+/// finding-type fact in the store, honoring the type/function
+/// filters. The path is the fact's provenance `source` — the
+/// `[[suppress]] path` glob matches against it (X28).
+fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<(FindingKey, String)>, String> {
+    let mut pairs: Vec<(FindingKey, String)> = fact_pairs(store, opts)?
         .iter()
-        .filter_map(|(t, f)| finding_key(f, t))
+        .filter_map(|(t, f)| finding_key(f, t).map(|k| (k, f.provenance().source.clone())))
         .collect();
-    keys.sort();
-    Ok(keys)
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(pairs)
 }
 
-/// `[[suppress]]` rules discovered from the config nearest `db_path`
-/// (X28 — `docs/decisions/finding-suppressions.md`). Suppression is a
-/// view-layer filter: it partitions keys out of list output and gate
-/// computations but never touches the store, and `--record` keeps the
-/// raw set so baselines stay suppression-agnostic.
-fn suppressions_for(db_path: &str) -> Vec<Suppression> {
+/// `[[suppress]]` rules plus the config root they were discovered
+/// under (X28 — `docs/decisions/finding-suppressions.md`).
+/// Suppression is a view-layer filter: it partitions keys out of
+/// list output and gate computations but never touches the store,
+/// and `--record` keeps the raw set so baselines stay
+/// suppression-agnostic.
+fn suppressions_for(db_path: &str) -> (Vec<Suppression>, std::path::PathBuf) {
     discover_config(Path::new(db_path))
-        .map(|c| c.suppress)
+        .map(|c| (c.suppress.clone(), c.root.clone()))
         .unwrap_or_default()
 }
 
@@ -155,16 +158,41 @@ fn entity_text(k: &FindingKey) -> String {
     format!("{} {} {}", k.function, k.subject, k.qualifier)
 }
 
-/// Partition `keys` into `(active, suppressed)` under `rules`.
-fn partition_keys(keys: &[FindingKey], rules: &[Suppression]) -> (Vec<FindingKey>, usize) {
+/// The path a suppression rule's `path` glob matches: the fact's
+/// recorded source, relativized to the config root when it is
+/// absolute and beneath it.
+fn match_path(source: &str, root: &Path) -> String {
+    let p = Path::new(source);
+    if p.is_absolute() {
+        if let Ok(rel) = p.strip_prefix(root) {
+            return rel.display().to_string();
+        }
+    }
+    source.to_string()
+}
+
+/// Partition `pairs` into `(active keys, suppressed count)` under
+/// `rules`. `root` is the config root used to relativize absolute
+/// source paths before glob matching.
+fn partition_keys(
+    pairs: &[(FindingKey, String)],
+    rules: &[Suppression],
+    root: &Path,
+) -> (Vec<FindingKey>, usize) {
     if rules.is_empty() {
-        return (keys.to_vec(), 0);
+        return (pairs.iter().map(|(k, _)| k.clone()).collect(), 0);
     }
     let today = strata_core::suppress::today();
-    let (active, suppressed) = partition_suppressed(keys, rules, today, |k| {
-        (k.fact_type.clone(), None, entity_text(k))
+    let (active, suppressed) = partition_suppressed(pairs, rules, today, |(k, src)| MatchFields {
+        rule: k.fact_type.clone(),
+        diag_kind: None,
+        entity_text: entity_text(k),
+        path: Some(match_path(src, root)),
     });
-    (active.into_iter().cloned().collect(), suppressed.len())
+    (
+        active.into_iter().map(|(k, _)| k.clone()).collect(),
+        suppressed.len(),
+    )
 }
 
 fn key_line(k: &FindingKey) -> String {
@@ -299,17 +327,17 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
     } else if opts.variant_diff {
         run_variant_diff(&store, db_path, opts, out)
     } else {
-        let keys = match collect(&store, opts) {
+        let pairs = match collect(&store, opts) {
             Ok(k) => k,
             Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
         };
         if let Some(other_path) = &opts.compare {
-            return run_compare(other_path, opts, &keys, db_path, out);
+            return run_compare(other_path, opts, &pairs, db_path, out);
         }
         if let Some(base_ref) = &opts.base {
-            return run_base(base_ref, opts, &keys, db_path, out);
+            return run_base(base_ref, opts, &pairs, db_path, out);
         }
-        run_text_modes(db_path, opts, &keys, out)
+        run_text_modes(db_path, opts, &pairs, out)
     }
 }
 
@@ -405,7 +433,7 @@ fn run_variant_diff(
 fn run_compare(
     other_path: &str,
     opts: &FindingsOptions,
-    keys: &[FindingKey],
+    pairs: &[(FindingKey, String)],
     db_path: &str,
     out: &mut dyn Write,
 ) -> ExitCode {
@@ -420,14 +448,16 @@ fn run_compare(
             );
         }
     };
-    let other_keys = match collect(&other, opts) {
+    let other_pairs = match collect(&other, opts) {
         Ok(k) => k,
         Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
     };
     // X28: each side's findings are filtered by its own store's
     // `[[suppress]]` rules before diffing.
-    let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
-    let (other_keys, other_suppressed) = partition_keys(&other_keys, &suppressions_for(other_path));
+    let (rules, root) = suppressions_for(db_path);
+    let (keys, suppressed) = partition_keys(pairs, &rules, &root);
+    let (other_rules, other_root) = suppressions_for(other_path);
+    let (other_keys, other_suppressed) = partition_keys(&other_pairs, &other_rules, &other_root);
     let diff = diff_findings(&keys, &other_keys);
     let request = serde_json::json!({
         "compare": other_path,
@@ -512,7 +542,7 @@ fn git(args: &[&str]) -> Result<String, String> {
 fn run_base(
     base_ref: &str,
     opts: &FindingsOptions,
-    keys: &[FindingKey],
+    pairs: &[(FindingKey, String)],
     db_path: &str,
     out: &mut dyn Write,
 ) -> ExitCode {
@@ -594,7 +624,8 @@ fn run_base(
         // tree's own `[[suppress]]` rules (the config `analyze` just
         // used), mirroring the current side.
         let base_rules = cfg.as_ref().map(|c| c.suppress.clone()).unwrap_or_default();
-        let (base_keys, _) = partition_keys(&collect(&store, opts)?, &base_rules);
+        let base_root = cfg.as_ref().map(|c| c.root.clone()).unwrap_or_default();
+        let (base_keys, _) = partition_keys(&collect(&store, opts)?, &base_rules, &base_root);
         Ok((base_keys, variant.to_canonical_string()))
     })();
 
@@ -608,7 +639,8 @@ fn run_base(
             return cli_error(opts.json, "base_error", ErrorClass::Internal, e);
         }
     };
-    let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
+    let (rules, root) = suppressions_for(db_path);
+    let (keys, suppressed) = partition_keys(pairs, &rules, &root);
     let diff = diff_findings(&keys, &base_keys);
     let label = format!("{base_ref} ({})", &sha[..sha.len().min(12)]);
     let request = serde_json::json!({
@@ -671,7 +703,7 @@ fn run_base(
 fn run_text_modes(
     db_path: &str,
     opts: &FindingsOptions,
-    keys: &[FindingKey],
+    pairs: &[(FindingKey, String)],
     out: &mut dyn Write,
 ) -> ExitCode {
     let request = serde_json::json!({
@@ -683,7 +715,7 @@ fn run_text_modes(
     });
 
     if let Some(path) = &opts.record {
-        let baseline = FindingBaseline::record(keys.to_vec());
+        let baseline = FindingBaseline::record(pairs.iter().map(|(k, _)| k.clone()).collect());
         let text = match baseline.to_json() {
             Ok(t) => t,
             Err(e) => {
@@ -745,7 +777,8 @@ fn run_text_modes(
         };
         // X28: suppressed findings are excluded from the "new
         // findings" gate; `--record` above keeps the raw set.
-        let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
+        let (rules, root) = suppressions_for(db_path);
+        let (keys, suppressed) = partition_keys(pairs, &rules, &root);
         let diff = baseline.diff(&keys);
         if opts.json {
             let env = ResultEnvelope::new(
@@ -792,7 +825,8 @@ fn run_text_modes(
 
     // X28: list output shows only unsuppressed findings; the count
     // stays visible so triage doesn't silently lose coverage.
-    let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
+    let (rules, root) = suppressions_for(db_path);
+    let (keys, suppressed) = partition_keys(pairs, &rules, &root);
     if opts.json {
         let env = ResultEnvelope::new(
             "findings",
@@ -859,7 +893,7 @@ mod tests {
 
         let keys = collect(&store, &FindingsOptions::default()).unwrap();
         assert_eq!(keys.len(), 2);
-        assert!(keys.iter().all(|k| k.fact_type == "dead_store"));
+        assert!(keys.iter().all(|(k, _)| k.fact_type == "dead_store"));
 
         let keys = collect(
             &store,
@@ -871,7 +905,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].function, "f");
+        assert_eq!(keys[0].0.function, "f");
 
         let opts = FindingsOptions {
             types: vec!["file".into()],
@@ -1138,6 +1172,46 @@ mod tests {
             strata_core::findings::FindingBaseline::parse(&fs::read_to_string(&baseline).unwrap())
                 .unwrap();
         assert_eq!(recorded.findings.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_scoped_suppress_rules_match_source() {
+        let dir = std::env::temp_dir().join(format!("strata-findings-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("strata.toml"),
+            "[[suppress]]\nfinding = \"dead_store\"\npath = \"legacy/**\"\n",
+        )
+        .unwrap();
+        let db = dir.join("facts.db");
+        let store = FactStore::open(&db).unwrap();
+        let with_source = |function: &str, source: &str| Fact::DeadStore {
+            analysis: "dead-stores".into(),
+            function: function.into(),
+            variable: "x".into(),
+            row: 1,
+            col: 1,
+            provenance: Provenance {
+                source: source.into(),
+                ..Provenance::default()
+            },
+        };
+        store.insert(&with_source("f", "legacy/old.rs")).unwrap();
+        store.insert(&with_source("g", "src/new.rs")).unwrap();
+        drop(store);
+        let db_s = db.to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(&db_s, &FindingsOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1 finding(s)"), "{text}");
+        assert!(text.contains("(1 suppressed)"), "{text}");
+        assert!(text.contains("dead_store g x"), "{text}");
+        assert!(!text.contains("dead_store f x"), "{text}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -85,5 +85,17 @@ Forces:
 - Suppression expiry uses the analysis host's local date — clock skew
   or `SOURCE_DATE_EPOCH`-style reproducible-build concerns are
   documented as accepted for v1.
+- **Amended 2026-12-13 — `path` glob field:** `[[suppress]]` entries
+  accept an optional `path` glob matched against the finding fact's
+  provenance `source`, relativized to the config root (`cli::findings`
+  passes `(FindingKey, path)` pairs through `suppressions_for`).
+  Matching uses a small dedicated glob matcher (`path_glob_match`):
+  `*`/`?` stay within a path component, `**` crosses directories
+  (a leading `**/` also matches zero directories), and slash-free
+  patterns match the basename — so `path = "legacy/**"`,
+  `path = "*.generated.c"`, and `path = "src/gen"` all behave as users
+  expect. Backslashes normalize to `/` and patterns match the
+  provenance `source` relativized to the config root. `path` composes
+  conjunctively with `finding`/`kind`/`entity`.
 - `--record` baselines include suppressed findings; the gate filters
   them at diff time, so baselines remain valid across config changes.

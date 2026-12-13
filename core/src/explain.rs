@@ -391,6 +391,17 @@ pub fn positional_ref(
     )
 }
 
+/// Canonical link for a block-keyed analysis fact
+/// (`liveness`, `available_variables`, `available_definitions`,
+/// `available_expressions`, `unreachable_block`, `dead_branch`):
+/// `fact:{type}:{function}|block:{block}`.
+pub fn block_ref(fact_type: &str, function: &str, block_index: usize) -> String {
+    format!(
+        "{FACT_REF_PREFIX}{fact_type}:{}",
+        block(function, block_index)
+    )
+}
+
 /// Resolution of one `derived_from` link against stored facts.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct LinkResolution {
