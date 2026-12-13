@@ -90,10 +90,34 @@ fn resolve(store: &FactStore, arg: &str) -> Result<Resolved, String> {
             _ => false,
         })
         .collect();
-    match matches.len() {
-        0 => Err(format!(
+    if matches.is_empty() {
+        // File/module anchors live on `semantic_entity` facts, not
+        // `symbol` facts — resolve canonical `file:`/`module:` ids
+        // there (AUDIT-CLI-001).
+        let anchors = store
+            .query_by_type("semantic_entity")
+            .map_err(|e| format!("error querying semantic_entity facts: {e}"))?;
+        for f in &anchors {
+            if let Fact::SemanticEntity { entity_id, .. } = f {
+                if entity_id == arg {
+                    let file = entity_id
+                        .strip_prefix("file:")
+                        .unwrap_or(entity_id)
+                        .to_string();
+                    return Ok(Resolved {
+                        id: entity_id.clone(),
+                        kind: None,
+                        name: file.clone(),
+                        file,
+                    });
+                }
+            }
+        }
+        return Err(format!(
             "error: no symbol matches '{arg}' (pass a canonical entity id, qualified name, or unique leaf name)"
-        )),
+        ));
+    }
+    match matches.len() {
         1 => {
             let Fact::Symbol {
                 id,
@@ -371,14 +395,28 @@ pub fn run(
         opts.limit.max(1)
     };
 
-    let incoming = store
-        .callers_of(&resolved.id)
-        .map_err(|e| e.to_string())
-        .unwrap_or_default();
-    let outgoing = store
-        .callees_of(&resolved.id)
-        .map_err(|e| e.to_string())
-        .unwrap_or_default();
+    let incoming = match store.callers_of(&resolved.id) {
+        Ok(f) => f,
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error querying callers of {}: {e}", resolved.id),
+            );
+        }
+    };
+    let outgoing = match store.callees_of(&resolved.id) {
+        Ok(f) => f,
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error querying callees of {}: {e}", resolved.id),
+            );
+        }
+    };
     let callers = edge_endpoints(incoming, true);
     let callees = edge_endpoints(outgoing, false);
 
@@ -585,6 +623,40 @@ mod tests {
         let mut out = Vec::new();
         let code = run(&db_s, "nope", &DossierOptions::default(), &mut out);
         assert_ne!(code, ExitCode::SUCCESS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dossier_resolves_file_anchor() {
+        // AUDIT-CLI-001: `file:` anchors live on `semantic_entity`
+        // facts, not `symbol` facts.
+        let (dir, store) = temp_store("anchor");
+        store
+            .insert(&Fact::SemanticEntity {
+                entity_id: "file:src/lib.py".into(),
+                language: "python".into(),
+                symbol_count: 1,
+                import_count: 0,
+                call_count: 0,
+                provenance: Provenance::default(),
+            })
+            .unwrap();
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            "file:src/lib.py",
+            &DossierOptions {
+                limit: 0,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("entity: file:src/lib.py"), "{text}");
+        assert!(text.contains("kind: anchor"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
