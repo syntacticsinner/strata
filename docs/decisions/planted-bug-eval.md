@@ -37,7 +37,7 @@ Constraints:
 - **`--min-recall`** (0.0–1.0) exits non-zero below threshold so the
   harness can gate CI once baselines stabilize.
 - **Fixture**: `tests/fixtures/planted-bugs/` — five language files
-  (rust/python/go/c/js) with ~23 injected defects across
+  (rust/python/go/c/js) with ~22 injected defects across
   dead-stores, unused-variables, uninitialized-uses,
   unreachable-blocks, taint-analysis, and branch-pruning.
 - **Known misses are signal, not noise**: expectations whose planted
@@ -45,7 +45,12 @@ Constraints:
   post-`return` statements are not CFG-orphan blocks;
   uninitialized declarations create no local binding) stay in the
   manifest and show up as MISS — that *is* the recall measurement.
-  Current baseline: 18/23 (78.3%).
+  Current baseline: 19/22 (86.4%) after the 2026-12-13
+  `Definition::uninitialized` fix closed the uninitialized-
+  declaration gap (the JS `let x;` expectation was removed —
+  `undefined`-initialization is not a defect); remaining misses are
+  all post-`return` dead statements vs the CFG-orphan scope of
+  `unreachable_blocks`.
 
 ## Consequences
 

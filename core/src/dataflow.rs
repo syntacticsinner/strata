@@ -335,6 +335,17 @@ pub struct Definition {
     /// raw return constant.
     #[serde(default, skip_serializing_if = "is_false")]
     pub rhs_is_call: bool,
+    /// `true` when the definition binds the name without assigning a
+    /// value — C/C++/Java `int x;`-style declarations. Such defs
+    /// still count for liveness, dead-store, and unused-variable
+    /// detection, but they do not satisfy definite-assignment: they
+    /// kill incoming reaching definitions of the variable yet
+    /// contribute none of their own, and they are excluded from the
+    /// must-assigned sets used by [`uninitialized_uses`]. Languages
+    /// that default-initialize declarations (Go `var x int`, JS/TS
+    /// `let x;` → `undefined`) leave this false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uninitialized: bool,
 }
 
 /// A variable use at a program point.
@@ -560,7 +571,13 @@ fn block_transfer(block: &BasicBlock) -> BlockTransfer {
     for stmt in &block.statements {
         for def in &stmt.defs {
             defined_vars.insert(def.variable.clone());
-            last_def.insert(def.variable.as_str(), def);
+            // Uninitialized declarations (`int x;`) bind the name but
+            // assign nothing: they kill incoming definitions of the
+            // variable (a fresh binding) yet contribute no reaching
+            // definition of their own.
+            if !def.uninitialized {
+                last_def.insert(def.variable.as_str(), def);
+            }
         }
     }
     BlockTransfer {
@@ -655,8 +672,14 @@ pub fn reaching_definitions(func: &FunctionGraph) -> Vec<ReachingDefinition> {
                 });
             }
             // Apply defs: kill all live defs of the variable, add new.
+            // Uninitialized declarations clear the variable's live set
+            // without contributing a definition.
             for def in &stmt.defs {
-                live.insert(def.variable.clone(), vec![def.id]);
+                if def.uninitialized {
+                    live.insert(def.variable.clone(), Vec::new());
+                } else {
+                    live.insert(def.variable.clone(), vec![def.id]);
+                }
             }
         }
     }
@@ -907,6 +930,12 @@ pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
         let mut live = live_out.get(&block.id).cloned().unwrap_or_default();
         for stmt in block.statements.iter().rev() {
             for def in &stmt.defs {
+                // Uninitialized declarations (`int x;`) bind the name
+                // but store nothing — they are not dead stores; a
+                // later real assignment owns the store finding.
+                if def.uninitialized {
+                    continue;
+                }
                 if !live.contains(&def.variable) && !is_intentional_unused(&def.variable) {
                     results.push(DeadStore {
                         function: func.name.clone(),
@@ -1133,7 +1162,14 @@ pub fn uninitialized_uses(func: &FunctionGraph) -> Vec<UninitializedUse> {
                 }
             }
             for def in &stmt.defs {
-                assigned.insert(def.variable.clone());
+                // Uninitialized declarations (`int x;`) reset the
+                // binding to unassigned rather than marking it
+                // defined.
+                if def.uninitialized {
+                    assigned.remove(&def.variable);
+                } else {
+                    assigned.insert(def.variable.clone());
+                }
             }
         }
     }
@@ -1201,7 +1237,12 @@ pub fn available_variables(func: &FunctionGraph) -> Vec<BlockAvailable> {
         .map(|b| {
             b.statements
                 .iter()
-                .flat_map(|s| s.defs.iter().map(|d| d.variable.clone()))
+                .flat_map(|s| {
+                    s.defs
+                        .iter()
+                        .filter(|d| !d.uninitialized)
+                        .map(|d| d.variable.clone())
+                })
                 .collect()
         })
         .collect();
@@ -2891,6 +2932,13 @@ fn taint_def_sources(def: &Definition, env: &TaintEnv) -> BTreeSet<DefId> {
 /// before defs, matching reaching-definitions ordering).
 fn taint_apply_defs(env: &mut TaintEnv, stmt: &Statement) {
     for def in &stmt.defs {
+        // Uninitialized declarations (`int x;`) bind a fresh,
+        // value-less name: they kill prior taint without becoming a
+        // source themselves — `uninitialized_uses` owns that finding.
+        if def.uninitialized {
+            env.remove(&def.variable);
+            continue;
+        }
         let sources = taint_def_sources(def, env);
         if sources.is_empty() {
             env.remove(&def.variable);
@@ -4929,6 +4977,16 @@ mod tests {
             pos: pos(row),
             value: None,
             rhs_is_call: false,
+            uninitialized: false,
+        }
+    }
+
+    /// A definition that binds without assigning (`int x;`-style
+    /// declarations lowered by C/C++/Java frontends).
+    fn udef(id: usize, var: &str, row: usize) -> Definition {
+        Definition {
+            uninitialized: true,
+            ..def(id, var, row)
         }
     }
 
@@ -5349,6 +5407,30 @@ mod tests {
         // used; z is never used either.
         assert_eq!(dead_vars(&stores), vec!["y", "z"]);
         assert!(stores.iter().all(|d| d.function == "f"));
+    }
+
+    /// An uninitialized declaration (`int x;`) binds the name but
+    /// stores nothing: it is not a dead store even when the variable
+    /// is read only after a later real assignment.
+    #[test]
+    fn dead_store_ignores_uninitialized_declaration() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![udef(1, "x", 0)]),
+                    stmt(vec![], vec![def(2, "x", 1)]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        assert!(dead_stores(&func).is_empty());
     }
 
     /// Redefinition without an intervening use kills the first store.
@@ -5904,6 +5986,7 @@ mod tests {
             pos: pos(row),
             value,
             rhs_is_call: false,
+            uninitialized: false,
         }
     }
 
@@ -6735,6 +6818,95 @@ mod tests {
                 statements: vec![
                     stmt(vec![], vec![def(1, "x", 0)]),
                     stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        assert!(uninitialized_uses(&func).is_empty());
+    }
+
+    /// `int x;`-style declarations bind without assigning: a use
+    /// after the declaration with no intervening assignment is a
+    /// *definite* uninitialized use (the declaration contributes no
+    /// reaching definition).
+    #[test]
+    fn uninitialized_uses_flags_use_after_bare_declaration() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![udef(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        let results = uninitialized_uses(&func);
+        assert_eq!(results.len(), 1, "results: {results:?}");
+        assert_eq!(results[0].variable, "x");
+        assert!(results[0].definite);
+    }
+
+    /// Declaration then assignment on one arm only: the join use is
+    /// a *possible* uninitialized use.
+    #[test]
+    fn uninitialized_uses_decl_assign_on_one_arm_is_possible() {
+        // 0 (decl) -> 1; 1 -> 2 (assign) and 3 (use); 2 -> 3.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![udef(1, "x", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![2, 3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![def(2, "x", 2)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        let results = uninitialized_uses(&func);
+        assert_eq!(results.len(), 1, "results: {results:?}");
+        assert!(!results[0].definite);
+    }
+
+    /// A later real assignment clears the uninitialized state: no
+    /// report.
+    #[test]
+    fn uninitialized_uses_decl_then_assign_is_clean() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![udef(1, "x", 0)]),
+                    stmt(vec![], vec![def(2, "x", 1)]),
+                    stmt(vec![use_("x", 2)], vec![]),
                 ],
                 successors: vec![],
             }],

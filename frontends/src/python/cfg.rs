@@ -350,6 +350,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             pos,
             value: None,
             rhs_is_call: false,
+            uninitialized: false,
         }
     }
 

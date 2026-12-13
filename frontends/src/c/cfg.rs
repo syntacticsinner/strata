@@ -463,6 +463,7 @@ impl<'a> CfgBuilder<'a> {
             pos,
             value: None,
             rhs_is_call: false,
+            uninitialized: false,
         }
     }
 
@@ -1749,6 +1750,12 @@ impl<'a> CfgBuilder<'a> {
                 }
             }
         }
+        // `int x;` binds without assigning: mark the definition
+        // uninitialized so definite-assignment analyses do not treat
+        // the declaration as an assignment (C `int x;` has no
+        // implicit value, unlike Go `var x int` or JS `let x;`).
+        def.uninitialized = !(declarator.kind() == "init_declarator"
+            && declarator.child_by_field_name("value").is_some());
         defs.push(def);
         self.emit(Statement {
             uses,
@@ -3525,5 +3532,46 @@ int f(int n) {
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
         assert_eq!(g.function_id.as_deref(), Some("function:t.c::f"));
+    }
+
+    /// `int x;` binds without assigning: the declaration def is
+    /// marked `uninitialized`, so a read before any assignment is a
+    /// definite uninitialized use while `int x = 1` stays clean.
+    #[test]
+    fn bare_declaration_is_uninitialized_def() {
+        use strata_core::dataflow::uninitialized_uses;
+
+        let f = parse_str(
+            "int f(int flag) {\n    int x;\n    if (flag) { x = 1; }\n    return x;\n}\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let results = uninitialized_uses(g);
+        assert_eq!(results.len(), 1, "results: {results:?}");
+        assert_eq!(results[0].variable, "x");
+        assert!(!results[0].definite);
+
+        // The declaration def itself carries the marker.
+        let decl_def = g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .find(|d| d.variable == "x" && d.pos.row == 1)
+            .expect("declaration def for x");
+        assert!(decl_def.uninitialized);
+
+        let f2 = parse_str("int g(void) { int y = 1; return y; }\n");
+        let graphs2 = function_graphs(&f2);
+        let g2 = graph_for(&graphs2, "g");
+        assert!(uninitialized_uses(g2).is_empty());
+        let init_def = g2
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.defs.iter())
+            .find(|d| d.variable == "y")
+            .expect("def for y");
+        assert!(!init_def.uninitialized);
     }
 }

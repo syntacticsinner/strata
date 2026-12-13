@@ -132,12 +132,6 @@ contains = "jsUnused"
 
 [[expect]]
 file = "js/planted.js"
-analysis = "uninitialized-uses"
-fact = "uninitialized_use"
-contains = "jsMaybe"
-
-[[expect]]
-file = "js/planted.js"
 analysis = "taint-analysis"
 fact = "tainted_use"
 contains = "jsTaint"

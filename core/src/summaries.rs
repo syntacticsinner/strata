@@ -310,6 +310,7 @@ mod tests {
             pos: pos(row),
             value,
             rhs_is_call: false,
+            uninitialized: false,
         }
     }
 
