@@ -26,8 +26,9 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
     analyze, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
-    diagnostics, diff, discover_config, dossier, engine_disabled, engine_disabled_quiet, entities,
-    eval, explain, facts, findings, impact, ingest, oracles, summaries, testimpact, workarounds,
+    diagnostics, diff, disagree, discover_config, dossier, engine_disabled, engine_disabled_quiet,
+    entities, eval, explain, facts, findings, impact, ingest, oracles, summaries, testimpact,
+    workarounds,
 };
 
 fn usage() -> ! {
@@ -130,6 +131,7 @@ fn usage() -> ! {
     eprintln!("                           render finding provenance/derivation envelopes (X27)");
     eprintln!("  explain-debt <facts.db> [--json]");
     eprintln!("  eval <expect.toml> [--root DIR] [--min-recall F] [--json]");
+    eprintln!("  disagree <facts.db> [--json]");
     eprintln!("                           per-fact-family provenance-field coverage report (X35)");
     eprintln!("  clusters <facts.db> [--json]");
     eprintln!(
@@ -4061,6 +4063,19 @@ fn main() -> ExitCode {
                 }
             }
             eval::run(&manifest, &opts, &mut std::io::stdout())
+        }
+        Some("disagree") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = disagree::DisagreeOptions::default();
+            for arg in args.by_ref() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            disagree::run(&db, &opts, &mut std::io::stdout())
         }
         Some("clusters") => {
             let Some(db) = args.next() else {
