@@ -77,6 +77,11 @@ pub struct AnalyzeSummary {
     pub dataflow_runs: usize,
     /// `dataflow::<analysis>` runs that failed (`--with-dataflow`).
     pub dataflow_failures: usize,
+    /// `dataflow::<analysis>` runs skipped because the file's input
+    /// digest matched the stored one (`--with-dataflow`, roadmap 4.1
+    /// B8) — existing facts were kept untouched. Counted in the same
+    /// file×analysis units as `dataflow_runs`.
+    pub dataflow_skipped: usize,
     /// Analysis profile selected via `--profile` (2D/D5), when given.
     pub analysis_profile: Option<&'static str>,
     /// Per-pass elapsed milliseconds (`entities`, `versions`, `deps`,
@@ -458,7 +463,7 @@ fn run_dataflow(
     // same contract `entities::extract_entities` follows.
     // Chunks bound peak memory of collected `(fact, variant)` pairs.
     const COMPUTE_CHUNK: usize = 128;
-    for chunk in repo
+    let files: Vec<_> = repo
         .files
         .iter()
         .filter(|file| {
@@ -467,15 +472,54 @@ fn run_dataflow(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| DATAFLOW_EXTENSIONS.contains(&e))
         })
-        .collect::<Vec<_>>()
-        .chunks(COMPUTE_CHUNK)
-    {
+        .collect();
+    // Digest-skip incremental reruns (roadmap 4.1 B8): hash every
+    // file's dataflow inputs in parallel (content bytes, extension,
+    // compile-command defines, config provenance) and skip files
+    // whose stored digest matches — their facts are already correct,
+    // so no parse, analysis, delete, or insert runs for them. The
+    // digest covers every input the compute can observe; anything
+    // not covered would be a correctness bug, not a perf issue.
+    let digest_ctx = crate::dataflow::DigestContext::new(
+        &analyses,
+        &variant,
+        profile_name.as_deref(),
+        &rel_base,
+        opts.cache_dir,
+    );
+    let config_memo = std::sync::Mutex::new(std::collections::HashMap::new());
+    let digests: Vec<crate::dataflow::FileDigest> = files
+        .par_iter()
+        .map(|file| crate::dataflow::file_digest(&file.absolute_path, &digest_ctx, &config_memo))
+        .collect();
+    let stored = match store.input_digests(crate::dataflow::ANALYZE_DIGEST_SCOPE) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("warning: cannot read input digests ({e}); recomputing all files");
+            std::collections::HashMap::new()
+        }
+    };
+    let mut skipped = 0usize;
+    let mut todo: Vec<&crate::dataflow::FileDigest> = Vec::with_capacity(digests.len());
+    for d in &digests {
+        // `digest: None` (unreadable file) is a forced miss so the
+        // compute path reports the error exactly as before.
+        if d.digest
+            .as_ref()
+            .is_some_and(|dg| stored.get(&d.source) == Some(dg))
+        {
+            skipped += analyses.len();
+        } else {
+            todo.push(d);
+        }
+    }
+    summary.dataflow_skipped += skipped;
+    for chunk in todo.chunks(COMPUTE_CHUNK) {
         let comps: Vec<Result<crate::dataflow::FileComputation, std::process::ExitCode>> = chunk
             .par_iter()
-            .map(|file| {
-                let path = file.absolute_path.display().to_string();
+            .map(|d| {
                 crate::dataflow::compute_file(
-                    &path,
+                    &d.source,
                     &analyses,
                     crate::dataflow::DataflowOptions {
                         db_path: db_path.clone(),
@@ -491,7 +535,7 @@ fn run_dataflow(
                 )
             })
             .collect();
-        for comp in comps {
+        for (d, comp) in chunk.iter().zip(comps) {
             match comp {
                 Ok(comp) => {
                     let mut sink = std::io::sink();
@@ -500,11 +544,24 @@ fn run_dataflow(
                     }) {
                         // Per-analysis exit codes.
                         Ok(Ok(codes)) => {
-                            for code in codes {
-                                if code == std::process::ExitCode::SUCCESS {
+                            for code in &codes {
+                                if *code == std::process::ExitCode::SUCCESS {
                                     summary.dataflow_runs += 1;
                                 } else {
                                     summary.dataflow_failures += 1;
+                                }
+                            }
+                            // Record the input digest only when every
+                            // analysis succeeded — a partial failure
+                            // must retry the file next run rather than
+                            // skip it forever.
+                            if codes.iter().all(|c| *c == std::process::ExitCode::SUCCESS) {
+                                if let Some(dg) = &d.digest {
+                                    let _ = store.put_input_digest(
+                                        crate::dataflow::ANALYZE_DIGEST_SCOPE,
+                                        &d.source,
+                                        dg,
+                                    );
                                 }
                             }
                         }

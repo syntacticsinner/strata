@@ -437,19 +437,22 @@ After the vertical slice works for one project:
 - Improve caching effectiveness
 - Add parallel processing where beneficial
 
-**Status (2026-12-13):** Lossless batches through the ninth increment
+**Status (2026-12-13):** Lossless batches through the tenth increment
 have landed — `FactStore::transact` batch transactions +
 `prepare_cached` statement reuse collapsed per-fact autocommits;
 `cli::dataflow::run_many` shares one parse + CFG lowering + store
 connection per file across the analysis set; `tree_key` memoizes
-content digests across overlapping project-loader roots; and `rayon`
+content digests across overlapping project-loader roots; `rayon`
 parallelism now covers `entities` per-file compute, call-graph seed
 project loads (`analyze --with-callgraph`, `corpus run
 --with-callgraph`), concepts profile/entity-variant extraction,
 corpus data-flow metric compute, and the `analyze --with-dataflow`
 compute/store split (per-file compute in `par_iter` chunks, analyses
 within a file in `par_iter`, serial ordered fact writes) — all with
-ordered collects and serial fact writes/merges. The forward
+ordered collects and serial fact writes/merges; and B8 digest-skip
+incremental reruns landed for `analyze --with-dataflow` (per-file
+input digests in the `input_digests` fact-store table skip unchanged
+files entirely on warm runs). The forward
 performance plan — measured corpus baseline, shared analysis-session
 design, cache completion, store read/write paths, parallelism, and
 incremental reruns — is in
@@ -499,6 +502,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.1 tenth lossless performance batch — B8 digest-skip incremental: `analyze --with-dataflow` computes each file's dataflow input digest in `par_iter` (`cli::dataflow::file_digest`/`DigestContext` — content bytes, extension, compile-command defines + db path for C/C++, effective project-config provenance string, variant, profile, entity base, cache dir, ordered analysis set, crate version) and skips files whose digest matches the new `input_digests` fact-store table (`FactStore::input_digests`/`put_input_digest`/`delete_input_digest`, keyed `(scope, source)` with the variant folded into the digest value since fact replacement is variant-agnostic); digests record only after a fully successful per-file emit, and every store-backed `emit_file_computation` invalidates the row so `strata dataflow`/`eval` rewrites can never leave a stale skip justification; `summary.dataflow_skipped` reports file×analysis skips in text/`--json`; verified lossless — warm ripgrep fact-store set identical to a fresh cold run (112,666 unique rows excl. `id`/`created_at`, 0 diffs), warm dataflow stage 30.06s → 0.003s (1785 runs → 1785 skipped), a `strata dataflow --db` rewrite of one file invalidated exactly that file's digest (17 runs / 1768 skipped next analyze), total analyze 45.3s → 18.1s warm with entities/concepts now dominant; remaining: B6 re-scoped, unsupported-language cache-key skip, digest-skip for the other analyze passes)
 
 2026-12-13 (roadmap 4.1 ninth lossless performance batch — B7 dataflow compute/store split: `cli::dataflow::run_analysis_inner` no longer touches `FactStore` — a `FactDestination` (`Collect`/`Sink`) gathers `(fact, variant)` pairs while output renders into a buffer; new `compute_file`/`compute_prepared`/`emit_file_computation` API computes analyses per file under `par_iter` (ordered collect) and `analyze --with-dataflow` fans file compute across `par_iter` chunks (128 files) with serial per-file `transact` writes; `strata dataflow`/`eval` route through the same compute→emit pipeline; verified lossless — ripgrep `analyze --with-dataflow` fact store identical excl. `created_at` (114,581 rows), pytest identical modulo pre-existing `use-def-chains` nondeterminism (baseline differs from itself); warm ripgrep dataflow stage 34.55s → 30.19s (debug, 6 cores) — serial emit (~72k inserts) is now co-dominant; remaining: B6 re-scoped, B8 digest-skip, unsupported-language cache-key skip)
 

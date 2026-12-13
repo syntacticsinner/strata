@@ -306,6 +306,11 @@ cached graphs. The next step is skipping unchanged work entirely:
   Lossless iff the digest covers every input — this needs a careful
   audit per fact family and is the riskiest item here; land it only
   after the caches prove warm-run parity.
+  **Landed (tenth batch, dataflow slice):** `analyze
+  --with-dataflow` skips unchanged files via the `input_digests`
+  fact-store table — see §7's tenth-batch entry for the covered
+  input set and measurements. The per-fact-family audit for the
+  remaining `analyze` passes is still open.
 - **Cheaper intermediate:** even without digest facts, the disk cache
   makes recompute cheap; the residual is fact rewriting. If profiling
   shows rewriting dominates warm runs, digest-skip targets exactly
@@ -437,6 +442,42 @@ volume:
 B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
+
+### Landed status (2026-12-13, tenth batch)
+
+- **B8 digest-skip incremental done (dataflow slice)** —
+  `analyze --with-dataflow` computes each file's dataflow input
+  digest in `par_iter` (`cli::dataflow::file_digest` +
+  `DigestContext`) and skips files whose digest matches the new
+  `input_digests` fact-store table — no parse, analysis, delete, or
+  insert for them. The digest folds every input the compute can
+  observe: content bytes, extension (frontend + CFG assumptions),
+  compile-command defines and database path (C/C++ graph variants +
+  provenance), effective project-config provenance (engine gates +
+  assumption strings, via `ProjectConfig::provenance_assumption` —
+  path + content fingerprints of project and user-global configs),
+  variant, profile, entity-id base, cache dir, the ordered analysis
+  set, and the crate version. Digests are recorded only after a
+  fully successful per-file emit; every store-backed
+  `emit_file_computation` invalidates the row, so `strata
+  dataflow`/`eval` rewrites can never leave a stale skip
+  justification. The key is `(scope, source)` — no variant column —
+  because fact replacement is variant-agnostic; the variant is
+  folded into the digest value instead.
+- **Verified lossless + measured** — ripgrep `analyze
+  --with-dataflow`: warm dataflow stage 30.06s → 0.003s (1785
+  file×analysis runs → 1785 skipped, 0 failures); fact-store set
+  identical to a fresh cold run (112,666 unique rows excl.
+  `id`/`created_at`, 0 diffs); a `strata dataflow --db` rewrite of
+  one file invalidated exactly that file's digest (17 runs / 1768
+  skipped on the next analyze). Total analyze 45.3s → 18.1s warm —
+  `entities` (~11s) and `concepts` (~6.9s) now dominate.
+- **Still open:** B6 (re-scoped — only if a measured consumer needs
+  it), possible unsupported-language cache-key skip, and extending
+  digest-skip to the other `analyze` passes (entities/concepts/
+  callgraph/versions/deps) — the dataflow slice was the dominant
+  warm-run cost and the riskiest correctness surface called out in
+  §6.
 
 ### Landed status (2026-12-13, ninth batch)
 

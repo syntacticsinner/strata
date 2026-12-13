@@ -5044,6 +5044,7 @@ fn main() -> ExitCode {
                                     "call_edges": summary.call_edges,
                                     "dataflow_runs": summary.dataflow_runs,
                                     "dataflow_failures": summary.dataflow_failures,
+                                    "dataflow_skipped": summary.dataflow_skipped,
                                     "analysis_profile": summary.analysis_profile,
                                     "stages_ms": summary.stages_ms,
                                     "cache_dir": cache_path,
@@ -5092,8 +5093,10 @@ fn main() -> ExitCode {
                                 }
                                 if with_dataflow {
                                     println!(
-                                        "  dataflow runs: {} ({} failed)",
-                                        summary.dataflow_runs, summary.dataflow_failures
+                                        "  dataflow runs: {} ({} skipped, {} failed)",
+                                        summary.dataflow_runs,
+                                        summary.dataflow_skipped,
+                                        summary.dataflow_failures
                                     );
                                 }
                                 if let Some(p) = summary.analysis_profile {

@@ -202,6 +202,170 @@ pub struct AnalysisComputation {
     pub facts: Vec<(Fact, Variant)>,
 }
 
+/// `input_digests` scope for `analyze --with-dataflow` runs (roadmap
+/// 4.1 B8). `strata dataflow`/`eval` emits invalidate this scope's
+/// rows for the files they rewrite (see [`emit_file_computation`]),
+/// so a recorded digest always means "an analyze run last stored
+/// these facts under these inputs".
+pub const ANALYZE_DIGEST_SCOPE: &str = "dataflow.analyze";
+
+/// Extensions whose CFG lowering consumes compile-command defines —
+/// mirrors the `compile_defines` gate in [`prepare`].
+const COMPILE_DEFINE_EXTENSIONS: &[&str] = &["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx"];
+
+/// Run-constant inputs folded into every per-file dataflow input
+/// digest (roadmap 4.1 B8): crate version, variant, profile,
+/// entity-id base, artifact cache dir, and the ordered analysis set —
+/// every input outside per-file state that can change stored facts.
+/// Built once per `analyze --with-dataflow`; [`file_digest`] appends
+/// the per-file components (extension, compile-command defines,
+/// config provenance, content hash).
+pub struct DigestContext {
+    /// Pre-rendered constant component, unit-separator delimited.
+    constant: String,
+}
+
+impl DigestContext {
+    pub fn new(
+        analyses: &[String],
+        variant: &Variant,
+        profile: Option<&str>,
+        entity_base: &Path,
+        cache_dir: Option<&str>,
+    ) -> Self {
+        let variant_string = variant.to_canonical_string();
+        let base_string = entity_base.display().to_string();
+        let mut s = String::with_capacity(256);
+        s.push_str("dataflow-input-v1");
+        for field in [
+            env!("CARGO_PKG_VERSION"),
+            variant_string.as_str(),
+            base_string.as_str(),
+        ] {
+            s.push('\x1f');
+            s.push_str(field);
+        }
+        // Options get an explicit marker so `None` can never collide
+        // with `Some("")` (e.g. `--cache ""` vs the default cache dir
+        // resolve differently).
+        for field in [profile, cache_dir] {
+            s.push('\x1f');
+            match field {
+                Some(v) => {
+                    s.push('1');
+                    s.push('\x1f');
+                    s.push_str(v);
+                }
+                None => s.push('0'),
+            }
+        }
+        s.push('\x1f');
+        s.push_str(&analyses.len().to_string());
+        for a in analyses {
+            s.push('\x1f');
+            s.push_str(a);
+        }
+        Self { constant: s }
+    }
+}
+
+/// One file's dataflow input digest plus the `source` string its
+/// facts are stored under (roadmap 4.1 B8).
+pub struct FileDigest {
+    /// `path.display()` — identical to [`FileComputation::source`].
+    pub source: String,
+    /// Composite digest over every input that can change this file's
+    /// stored dataflow facts; `None` when the file could not be read —
+    /// callers treat it as a forced miss so the normal compute path
+    /// reports the error.
+    pub digest: Option<String>,
+}
+
+/// Provenance string of the project config `path` discovers, memoized
+/// per parent directory. Config discovery depends only on the
+/// ancestor chain, so files sharing a directory share one result.
+/// `None` covers both "no config" and discovery errors — matching
+/// [`compute_file`]'s effective `cfg = None` (unfiltered, no config
+/// provenance assumption).
+fn config_provenance(
+    path: &Path,
+    memo: &std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>>,
+) -> Option<String> {
+    let dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(""));
+    if let Ok(m) = memo.lock() {
+        if let Some(v) = m.get(&dir) {
+            return v.clone();
+        }
+    }
+    let prov = strata_core::config::ProjectConfig::discover(path)
+        .ok()
+        .flatten()
+        .map(|c| c.provenance_assumption());
+    if let Ok(mut m) = memo.lock() {
+        m.insert(dir, prov.clone());
+    }
+    prov
+}
+
+/// Compute `path`'s dataflow input digest — the skip check
+/// `analyze --with-dataflow` runs before paying for parse + CFG +
+/// analyses + fact rewrites (roadmap 4.1 B8). The digest covers every
+/// input [`prepare`]/[`run_analysis_inner`] can observe: content
+/// bytes, extension (language → frontend + CFG assumptions),
+/// compile-command defines and database path (C/C++ variants +
+/// provenance), effective project-config provenance (engine gates +
+/// assumption strings), and the [`DigestContext`] run constants.
+/// `--cache` state is covered by `cache_dir` membership: a cache hit
+/// changes only parse diagnostics (a documented cache limitation),
+/// never analysis facts.
+pub fn file_digest(
+    path: &Path,
+    ctx: &DigestContext,
+    config_memo: &std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>>,
+) -> FileDigest {
+    let source = path.display().to_string();
+    let digest = (|| {
+        let bytes = fs::read(path).ok()?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // Mirrors `prepare`'s compile_defines gate: `Some` vs `None`
+        // selects different graph lowering, so both the marker and
+        // the effective defines + database path (which lands in
+        // provenance assumptions) are folded in.
+        let defines = if COMPILE_DEFINE_EXTENSIONS.contains(&ext) {
+            match compile_commands::find_for_file(path) {
+                Some((db, entry)) => format!(
+                    "1\x1f{}\x1f{}",
+                    entry
+                        .defined_macros()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    db.display()
+                ),
+                None => "0".to_string(),
+            }
+        } else {
+            "0".to_string()
+        };
+        let prov = config_provenance(path, config_memo).unwrap_or_default();
+        let content = strata_core::config::fnv1a64(&bytes);
+        Some(format!(
+            "{:016x}",
+            strata_core::config::fnv1a64(
+                format!(
+                    "{}\x1f{}\x1f{}\x1f{}\x1f{:016x}",
+                    ctx.constant, ext, defines, prov, content
+                )
+                .as_bytes()
+            )
+        ))
+    })();
+    FileDigest { source, digest }
+}
+
 /// Parse `path`, lower its CFGs — the work `strata dataflow` used
 /// to redo once per `--analysis`. `cfg` is the already-discovered
 /// project config (engine gating + provenance).
@@ -624,6 +788,19 @@ pub fn emit_file_computation(
     let mut codes = Vec::with_capacity(comp.analyses.len());
     if let Some(s) = store {
         const DIAG_PRODUCER: &str = "dataflow.parse";
+        // Any store-backed emit rewrites this file's dataflow facts,
+        // so a recorded analyze input digest is stale by definition —
+        // drop it (roadmap 4.1 B8). `analyze` re-records its digest
+        // after a fully successful emit; `strata dataflow`/`eval`
+        // runs simply leave the file uncached for the next analyze.
+        if let Err(e) = s.delete_input_digest(ANALYZE_DIGEST_SCOPE, &comp.source) {
+            return Err(cli_error(
+                comp.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error clearing input digest: {e}"),
+            ));
+        }
         if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &comp.source) {
             return Err(cli_error(
                 comp.json,

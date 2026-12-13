@@ -805,7 +805,10 @@ fn parse_variant(v: &toml::Value, warnings: &mut Vec<String>) -> Result<Variant,
 }
 
 /// FNV-1a 64-bit hash — a stable, dependency-free content fingerprint.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// Shared with CLI-side input digests (roadmap 4.1 B8) so every
+/// digest component uses the same construction as config
+/// fingerprints.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for &b in bytes {
         hash ^= b as u64;

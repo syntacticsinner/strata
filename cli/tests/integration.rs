@@ -1781,6 +1781,62 @@ fn analyze_dataflow_function_ids_are_repo_relative() {
 }
 
 #[test]
+fn analyze_dataflow_digest_skip_rerun() {
+    // Roadmap 4.1 B8: a second `analyze --with-dataflow` over an
+    // unchanged tree skips every file whose input digest matches —
+    // zero runs, all skipped — and a content change invalidates only
+    // that file's digest.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-digest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 1 }\n").unwrap();
+    std::fs::write(dir.join("src/other.rs"), "fn g() -> i32 { 2 }\n").unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let run = || {
+        strata_cli::analyze::run(
+            &dir,
+            &store,
+            &strata_cli::analyze::AnalyzeOptions {
+                variant: Some(&variant),
+                extra_definitions: &[],
+                config: None,
+                with_callgraph: false,
+                with_dataflow: true,
+                dataflow_db: Some(db.to_str().unwrap()),
+                cache_dir: None,
+                profile: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let first = run();
+    assert_eq!(first.dataflow_failures, 0);
+    assert_eq!(first.dataflow_skipped, 0);
+    assert!(first.dataflow_runs > 0);
+    let runs_per_file = first.dataflow_runs / 2;
+
+    // Unchanged rerun: every file×analysis skipped, nothing recomputed.
+    let second = run();
+    assert_eq!(second.dataflow_runs, 0);
+    assert_eq!(second.dataflow_failures, 0);
+    assert_eq!(second.dataflow_skipped, first.dataflow_runs);
+
+    // Touch one file: only its analyses rerun (2 files → half the
+    // previous run count recomputes, the rest skip).
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 2 }\n").unwrap();
+    let third = run();
+    assert_eq!(third.dataflow_failures, 0);
+    assert_eq!(third.dataflow_runs, runs_per_file);
+    assert_eq!(third.dataflow_skipped, first.dataflow_runs - runs_per_file);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyze_deep_profile_seeds_interprocedural_constants() {
     // 2D/D4 consumer: under the `deep` profile, `constant-propagation`
     // seeds call results from context-insensitive summaries, so `x`
