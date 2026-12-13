@@ -437,17 +437,19 @@ After the vertical slice works for one project:
 - Improve caching effectiveness
 - Add parallel processing where beneficial
 
-**Status (2026-12-13):** First lossless batch landed — `FactStore::transact`
-batch transactions + `prepare_cached` statement reuse collapsed per-fact
-autocommits across `strata analyze`, `entities`, `dataflow --db`,
-`concepts --db`, `calls --db`, and `eval`; `cli::dataflow::run_many`
-shares one parse + CFG lowering + store connection per file across the
-analysis set. Measured on the ripgrep corpus checkout (267 files):
-29m13s → 8m28s wall-clock (3.4×) with an identical 137,034-fact store.
-Parallel processing remains open. The forward performance plan —
-measured corpus baseline, shared analysis-session design, cache
-completion, store read/write paths, parallelism, and incremental
-reruns — is in
+**Status (2026-12-13):** Lossless batches through the seventh increment
+have landed — `FactStore::transact` batch transactions +
+`prepare_cached` statement reuse collapsed per-fact autocommits;
+`cli::dataflow::run_many` shares one parse + CFG lowering + store
+connection per file across the analysis set; `tree_key` memoizes
+content digests across overlapping project-loader roots; and `rayon`
+parallelism now covers `entities` per-file compute, call-graph seed
+project loads (`analyze --with-callgraph`, `corpus run
+--with-callgraph`), and concepts profile/entity-variant extraction —
+all with ordered collects and serial fact writes/merges. The forward
+performance plan — measured corpus baseline, shared analysis-session
+design, cache completion, store read/write paths, parallelism, and
+incremental reruns — is in
 [`../planning/performance-and-efficiency.md`](../planning/performance-and-efficiency.md).
 
 ### 4.2 Real-project corpus
@@ -494,6 +496,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.1 seventh lossless performance batch — B7 continuation: `rayon` now parallelizes call-graph seed project loads for `strata analyze --with-callgraph` and `corpus run --with-callgraph` (ordered collect, serial fact writes/merge) and concepts per-file profile construction + entity-variant extraction (`compute_file_profiles`/`file_entity_variants` via `par_iter`, serial variant attach/merge); verified lossless — ripgrep `corpus run --with-callgraph --with-dataflow --with-concepts` metrics identical excluding runtime/memory (7966 edges / 71492 dataflow facts / 3251 classifications / 3767 profiles), `c-sample` `concepts --export` byte-identical, fmt warm concepts stage 3.23s → 2.70s; warm ripgrep corpus only 18.75s → 18.26s because dataflow and a generated `.strata/facts.db` scan outlier dominate — remaining: B6 re-scoped, B7 dataflow compute/store split, B8 digest-skip)
 
 2026-12-13 (roadmap 4.1 sixth lossless performance batch — `tree_key` memoization: `ContentCache::tree_key` is now an instance method that memoizes per-file content digests for the cache's lifetime (shared across clones), so overlapping project-loader roots read each file once per run instead of once per seed; call-graph cache keys fold digests under a `tree-digest-v1` scheme marker (pre-change `calls`-kind entries are never reused; file-kind keys unchanged); simulated exact walk on the postgres checkout's 290 C seeds: ~1.44M file reads / ~31 GB per run → ~10.8k reads / ~230 MB — pytest `analyze` A/B neutral as expected (6.6 MB of seed-walk reads); remaining: B6 re-scoped, B7 dataflow compute/store split, B8 digest-skip)
 

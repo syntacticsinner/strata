@@ -15,6 +15,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use strata_core::config::ProjectConfig;
 use strata_core::deps;
 use strata_core::fact_store::{Certainty, Fact, FactStore, Provenance};
@@ -361,12 +363,26 @@ fn run_callgraph(
         return Ok(());
     };
     let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    for seed in crate::corpus::callgraph_seeds(&repo.files) {
-        let built = match cache {
-            Some(c) => crate::calls::cached_call_graph(c, &seed),
-            None => crate::calls::build_call_graph(&seed),
-        };
-        let Ok(graph) = built else {
+    let seeds = crate::corpus::callgraph_seeds(&repo.files);
+    // Build graphs in parallel (ordered collect), then store serially
+    // in seed order — project loaders/JSON decodes are the expensive
+    // part and are independent per seed; fact writes stay ordered
+    // (roadmap 4.1 rayon contract).
+    let built: Vec<(
+        PathBuf,
+        Result<strata_frontends::callgraph::CallGraph, std::io::Error>,
+    )> = seeds
+        .par_iter()
+        .map(|seed| {
+            let graph = match cache {
+                Some(c) => crate::calls::cached_call_graph(c, seed),
+                None => crate::calls::build_call_graph(seed),
+            };
+            (seed.clone(), graph)
+        })
+        .collect();
+    for (seed, graph) in built {
+        let Ok(graph) = graph else {
             // A seed whose loader fails (e.g. no buildable package)
             // is skipped, not fatal — mirrors corpus metrics.
             continue;
