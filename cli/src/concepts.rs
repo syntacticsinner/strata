@@ -804,6 +804,19 @@ pub fn build_profiles(ctx: &ProjectContext, dataflow: &DataflowEvidence) -> Vec<
     build_profiles_and_variants(ctx, dataflow).0
 }
 
+/// Env-gated stage timer for corpus/concepts profiling
+/// (`STRATA_CORPUS_TRACE=1`); mirrors the corpus stage tracing so
+/// sub-stage costs inside profile building are visible.
+fn trace_time<T>(stage: &str, f: impl FnOnce() -> T) -> T {
+    let enabled = std::env::var_os("STRATA_CORPUS_TRACE").is_some();
+    let start = enabled.then(std::time::Instant::now);
+    let out = f();
+    if let Some(start) = start {
+        eprintln!("[concepts] {stage}: {:?}", start.elapsed());
+    }
+    out
+}
+
 /// [`build_profiles`] plus the per-entity [`Variant`] map it already
 /// computes for profile tagging — [`classify_repository`] reuses it
 /// for `concept_classification` fact variants instead of recomputing
@@ -812,27 +825,52 @@ pub fn build_profiles_and_variants(
     ctx: &ProjectContext,
     dataflow: &DataflowEvidence,
 ) -> (Vec<EntityProfile>, BTreeMap<String, Variant>) {
-    let mut call_evidence = rust_call_evidence(ctx);
-    merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, cpp_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, java_call_evidence(ctx));
+    let mut call_evidence = trace_time("call-evidence/rust", || rust_call_evidence(ctx));
     merge_call_evidence(
         &mut call_evidence,
-        js_family_call_evidence(ctx, Language::JavaScript),
+        trace_time("call-evidence/python", || python_call_evidence(ctx)),
     );
     merge_call_evidence(
         &mut call_evidence,
-        js_family_call_evidence(ctx, Language::TypeScript),
+        trace_time("call-evidence/go", || go_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/c", || c_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/cpp", || cpp_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/java", || java_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/js", || {
+            js_family_call_evidence(ctx, Language::JavaScript)
+        }),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/ts", || {
+            js_family_call_evidence(ctx, Language::TypeScript)
+        }),
     );
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
+    let agg_start = std::env::var_os("STRATA_CORPUS_TRACE")
+        .is_some()
+        .then(std::time::Instant::now);
     for ((rel, _), ev) in &call_evidence {
         let agg = file_calls.entry(rel.clone()).or_default();
         agg.calls.extend(ev.calls.iter().cloned());
         agg.called_by.extend(ev.called_by.iter().cloned());
+    }
+    if let Some(start) = agg_start {
+        eprintln!("[concepts] file-calls-agg: {:?}", start.elapsed());
     }
     // File-level data-flow aggregation is already computed by
     // `load_dataflow_evidence` (`files` sums every function's counts).
@@ -841,20 +879,21 @@ pub fn build_profiles_and_variants(
     // lowering, stage evidence) runs in parallel; indexed collect +
     // flatten preserves file/symbol order so classifications and fact
     // row order stay deterministic (roadmap 4.1 rayon contract).
-    let mut profiles: Vec<EntityProfile> = ctx
-        .repo
-        .files
-        .par_iter()
-        .map(|file| compute_file_profiles(file, ctx, dataflow, &call_evidence, &file_calls))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut profiles: Vec<EntityProfile> = trace_time("file-profiles", || {
+        ctx.repo
+            .files
+            .par_iter()
+            .map(|file| compute_file_profiles(file, ctx, dataflow, &call_evidence, &file_calls))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect()
+    });
     // Attach per-entity variant constraints (planning 2F/F2 variant
     // applicability): `entity_variants` records only non-agnostic
     // variants keyed by the same canonical entity ids profiles use;
     // absent keys stay `None` (agnostic or no variant evidence).
-    let variants = entity_variants(ctx);
+    let variants = trace_time("entity-variants", || entity_variants(ctx));
     for p in &mut profiles {
         p.variant = variants.get(&p.entity.id).cloned();
     }

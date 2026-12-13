@@ -989,7 +989,13 @@ fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Result<Concept
         .map_err(|e| format!("load concept definitions: {e}"))?;
     let profiles =
         crate::concepts::build_profiles(&ctx, &crate::concepts::DataflowEvidence::default());
+    let classify_start = std::env::var_os("STRATA_CORPUS_TRACE")
+        .is_some()
+        .then(std::time::Instant::now);
     let classifications = strata_core::concepts::classify(&defs, &profiles);
+    if let Some(start) = classify_start {
+        eprintln!("[concepts] classify: {:?}", start.elapsed());
+    }
     let mut out = ConceptMetrics {
         profiles: profiles.len() as u64,
         classifications: classifications.len() as u64,
