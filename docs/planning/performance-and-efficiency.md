@@ -432,6 +432,27 @@ B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
 
+### Landed status (2026-12-13, fifth batch)
+
+- **B5 done** — `load_dataflow_evidence` now uses
+  `FactStore::query_index_rows_for_types`, a `fact_type IN (...)`
+  projection of `fact_type`/`function`/`source`/`variant` that skips
+  all `data` payload transfer/deserialization (the loader only ever
+  needed those columns).
+- **B7 partial** — `rayon` added
+  ([`../decisions/rayon-parallelism.md`](../decisions/rayon-parallelism.md));
+  `entities::extract_entities` computes per-file products in parallel
+  (ordered collect) with serial store writes — analyze `entities`
+  stage 26.4s → 15.2s on ripgrep. **Measurement finding:** warm
+  `analyze --with-dataflow --with-callgraph` is now dominated by fact
+  writes + analysis compute, not parsing (dataflow ~70s, concepts
+  ~11s, callgraph ~7s, scans ~0.1s) — the §3.1 `ParsedFile` session's
+  marginal value dropped sharply post-cache; **B6 is re-scoped to
+  "only if a measured consumer still needs it"** and B7's
+  compute/store split in `cli::dataflow::run_analysis_inner` is the
+  next high-value batch.
+- **B8 not started** — digest-skip incremental.
+
 ### Landed status (2026-12-13, fourth batch)
 
 - **B2 remainder done** — shared default cache dir
