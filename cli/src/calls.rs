@@ -384,11 +384,12 @@ pub fn analyze_pass_input_digest(
 }
 
 /// Recursively collect regular files under `dir` whose extension is
-/// in `exts`, pruning hidden directories and
-/// [`strata_core::cache::SKIP_DIRS`] — the same walk
-/// [`ContentCache::tree_key`] performs, used here to fingerprint
-/// loader-scope files the repository scan does not cover.
-fn collect_loader_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+/// in `exts` (`exts` empty matches all files), pruning hidden
+/// directories and [`strata_core::cache::SKIP_DIRS`] — the same walk
+/// [`ContentCache::tree_key`] performs. Shared by the pass-level
+/// input digests to fingerprint loader-scope files the repository
+/// scan does not cover (roadmap 4.1).
+pub(crate) fn collect_loader_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -645,12 +646,12 @@ fn store_call_edges_inner(
     store.delete_for_source(producer, &root.display().to_string())?;
     // Any store-backed call-edge rewrite invalidates the analyze
     // whole-pass input digest (roadmap 4.1): `analyze` re-records it
-    // after `run_callgraph`, while `strata calls --db` rewrites force
-    // the next `analyze` run to recompute once rather than skip over
-    // rewritten facts. `rel_base` is the canonical analysis root for
-    // `analyze` (the digest key) and the canonical cwd/parent for
-    // `strata calls` — a DELETE of a nonexistent row is harmless.
-    store.delete_input_digest(ANALYZE_DIGEST_SCOPE, &rel_base.display().to_string())?;
+    // after `run_callgraph`. The whole scope is cleared — not just
+    // the `rel_base` key — because `strata calls --db` rewrites the
+    // same per-seed fact rows from any working directory, and a
+    // surviving row could otherwise justify skipping over facts this
+    // command just rewrote under different provenance.
+    store.clear_input_digests(ANALYZE_DIGEST_SCOPE)?;
     let mut all_assumptions: Vec<String> = assumptions.iter().map(|s| s.to_string()).collect();
     if let Some(cfg) = config {
         all_assumptions.push(cfg.provenance_assumption());

@@ -1885,6 +1885,11 @@ pub const DIGEST_SCOPE: &str = "concepts";
 ///   content-addressed — so scanning them would only churn the
 ///   digest on every run.
 ///
+/// - every file under the scan root the scanner does *not* cover —
+///   call-evidence project loaders walk the raw filesystem and reach
+///   gitignored, generated-, or config-excluded sources — hashed by
+///   content so loader inputs outside `repo.files` cannot go stale,
+///
 /// The artifact cache needs no input: `semantic`/`variants`/
 /// `call-graph` entries are content-addressed, so hits and misses
 /// produce identical products.
@@ -1920,6 +1925,42 @@ pub fn pass_input_digest(
     // Per-file fingerprints in parallel, sorted so scan order cannot
     // perturb the digest.
     let file_fps = scanned_file_fps(&repo, &excluded_files, &excluded_dirs)?;
+
+    // Files the scan does not cover but project loaders can still
+    // read: call-evidence loaders (`cached_concept_call_graph` per
+    // language) walk the raw filesystem — `mod` declarations, package
+    // trees, quoted includes — and reach gitignored, generated-, or
+    // config-excluded sources that `repo.files` omits. Hash every
+    // non-scanned file under the root (any extension: loaders also
+    // read manifests) so those inputs cannot go stale; scanned files
+    // are skipped (already fingerprinted above) as are the excluded
+    // pass outputs.
+    let scanned: BTreeSet<PathBuf> = repo.files.iter().map(|f| f.absolute_path.clone()).collect();
+    let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut walked = Vec::new();
+    crate::calls::collect_loader_files(&abs_root, &[], &mut walked);
+    let mut extra_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in walked {
+        if scanned.contains(&p)
+            || excluded_files.contains(&p)
+            || excluded_dirs.iter().any(|d| p.starts_with(d))
+        {
+            continue;
+        }
+        extra_paths.insert(p);
+    }
+    let mut extra_fps: Vec<String> = extra_paths
+        .par_iter()
+        .map(|p| {
+            let bytes = fs::read(p).ok()?;
+            Some(format!(
+                "O\x1f{}\x1f{:016x}",
+                p.display(),
+                strata_core::config::fnv1a64(&bytes)
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    extra_fps.sort();
 
     // Concept-definition inputs, mirroring `concept_file::load_paths`:
     // directories contribute their direct `*.toml` children sorted by
@@ -1965,7 +2006,6 @@ pub fn pass_input_digest(
     // probe mirrors `CompileCommandResolver::find_for_file`: eight
     // ancestor levels, `.git` stop.
     let mut cc_fps: Vec<String> = Vec::new();
-    let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for (i, anc) in abs_root.ancestors().enumerate() {
         if i > 8 {
             break;
@@ -2042,7 +2082,12 @@ pub fn pass_input_digest(
         s.push('\x1f');
         s.push_str(field);
     }
-    for fp in file_fps.iter().chain(def_fps.iter()).chain(cc_fps.iter()) {
+    for fp in file_fps
+        .iter()
+        .chain(def_fps.iter())
+        .chain(cc_fps.iter())
+        .chain(extra_fps.iter())
+    {
         s.push('\x1e');
         s.push_str(fp);
     }
