@@ -437,8 +437,8 @@ After the vertical slice works for one project:
 - Improve caching effectiveness
 - Add parallel processing where beneficial
 
-**Status (2026-12-13):** Lossless batches through the tenth increment
-have landed — `FactStore::transact` batch transactions +
+**Status (2026-12-13):** Lossless batches through the eleventh
+increment have landed — `FactStore::transact` batch transactions +
 `prepare_cached` statement reuse collapsed per-fact autocommits;
 `cli::dataflow::run_many` shares one parse + CFG lowering + store
 connection per file across the analysis set; `tree_key` memoizes
@@ -450,9 +450,11 @@ corpus data-flow metric compute, and the `analyze --with-dataflow`
 compute/store split (per-file compute in `par_iter` chunks, analyses
 within a file in `par_iter`, serial ordered fact writes) — all with
 ordered collects and serial fact writes/merges; and B8 digest-skip
-incremental reruns landed for `analyze --with-dataflow` (per-file
-input digests in the `input_digests` fact-store table skip unchanged
-files entirely on warm runs). The forward
+incremental reruns landed for every `analyze` pass — per-file input
+digests for `entities` and `--with-dataflow`, whole-pass input
+digests for `concepts` and `--with-callgraph` (all in the
+`input_digests` fact-store table, invalidated on any store-backed
+rewrite) — plus the unsupported-language cache-key skip. The forward
 performance plan — measured corpus baseline, shared analysis-session
 design, cache completion, store read/write paths, parallelism, and
 incremental reruns — is in
@@ -502,6 +504,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.1 eleventh lossless performance batch — B8 digest-skip extension to the remaining `analyze` passes: `entities` gained per-file input digests (`entities` scope — content, compile-command provenance, config provenance, semantic-model cache inputs; unsupported-language files excluded from digest inputs since they produce no entity facts, landing the recorded unsupported-language cache-key skip for this pass); `concepts` gained a whole-pass digest (`concepts` scope — scanned file set+contents, definition files, dataflow evidence, constants provenance, compile_commands ancestors; the fact store and its SQLite `-wal`/`-shm`/`-journal` sidecars excluded as pass outputs); `callgraph` gained a whole-pass digest (`callgraph.analyze` scope keyed by canonical root — scanned file fingerprints plus loader-scope files the scan misses, seeds, C/C++ compile-command fingerprints, variant, config provenance) with `store_call_edges` invalidating the row on every store-backed rewrite; semantic-model cache keys skip reading files in languages without a semantic model; new `entities_skipped`/`concepts_skipped`/`callgraph_skipped` summary fields; verified lossless — warm ripgrep `analyze --with-dataflow --with-callgraph` 18.1s → 0.93s (all passes skipped), a `build.rs` content change invalidated exactly the affected passes, integration tests cover rerun skip + invalidation for all three passes; remaining: B6 re-scoped — every analyze pass now has digest-skip coverage)
 
 2026-12-13 (roadmap 4.1 tenth lossless performance batch — B8 digest-skip incremental: `analyze --with-dataflow` computes each file's dataflow input digest in `par_iter` (`cli::dataflow::file_digest`/`DigestContext` — content bytes, extension, compile-command defines + db path for C/C++, effective project-config provenance string, variant, profile, entity base, cache dir, ordered analysis set, crate version) and skips files whose digest matches the new `input_digests` fact-store table (`FactStore::input_digests`/`put_input_digest`/`delete_input_digest`, keyed `(scope, source)` with the variant folded into the digest value since fact replacement is variant-agnostic); digests record only after a fully successful per-file emit, and every store-backed `emit_file_computation` invalidates the row so `strata dataflow`/`eval` rewrites can never leave a stale skip justification; `summary.dataflow_skipped` reports file×analysis skips in text/`--json`; verified lossless — warm ripgrep fact-store set identical to a fresh cold run (112,666 unique rows excl. `id`/`created_at`, 0 diffs), warm dataflow stage 30.06s → 0.003s (1785 runs → 1785 skipped), a `strata dataflow --db` rewrite of one file invalidated exactly that file's digest (17 runs / 1768 skipped next analyze), total analyze 45.3s → 18.1s warm with entities/concepts now dominant; remaining: B6 re-scoped, unsupported-language cache-key skip, digest-skip for the other analyze passes)
 

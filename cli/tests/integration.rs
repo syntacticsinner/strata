@@ -1837,6 +1837,178 @@ fn analyze_dataflow_digest_skip_rerun() {
 }
 
 #[test]
+fn analyze_entities_digest_skip_rerun() {
+    // Roadmap 4.1 digest-skip extension: a second `analyze` over an
+    // unchanged tree skips every file whose entity input digest
+    // matches — no recompute, facts kept — and a content change
+    // invalidates only that file's digest.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-entdigest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 1 }\n").unwrap();
+    std::fs::write(dir.join("src/other.rs"), "fn g() -> i32 { 2 }\n").unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let run = || {
+        strata_cli::analyze::run(
+            &dir,
+            &store,
+            &strata_cli::analyze::AnalyzeOptions {
+                variant: Some(&variant),
+                extra_definitions: &[],
+                config: None,
+                with_callgraph: false,
+                with_dataflow: false,
+                dataflow_db: None,
+                cache_dir: None,
+                profile: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let first = run();
+    assert_eq!(first.entities_skipped, 0);
+    assert!(first.files > 0);
+
+    // Unchanged rerun: every previously-lowered file skipped.
+    let second = run();
+    assert_eq!(second.entities_skipped, first.files);
+    assert_eq!(second.files, 0);
+    assert_eq!(second.entities, 0);
+
+    // Touch one file: only it recomputes; the rest stay skipped.
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 2 }\n").unwrap();
+    let third = run();
+    assert_eq!(third.files, 1);
+    assert_eq!(third.entities_skipped, first.files - 1);
+
+    // The fact store still holds both files' entity facts (skipped
+    // files kept theirs; the touched file was replaced).
+    let symbols = store.query_by_type("symbol").unwrap().len();
+    assert!(symbols >= 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyze_concepts_digest_skip_rerun() {
+    // Roadmap 4.1 digest-skip extension: a second `analyze` over an
+    // unchanged tree skips the whole concepts pass — the stored
+    // whole-pass input digest matches — and a content change
+    // invalidates it. The fact store itself is excluded from the
+    // digest's file set (a pass output, not an input).
+    let dir =
+        std::env::temp_dir().join(format!("strata-analyze-concdigest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 1 }\n").unwrap();
+    std::fs::write(dir.join("src/other.rs"), "fn g() -> i32 { 2 }\n").unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let run = || {
+        strata_cli::analyze::run(
+            &dir,
+            &store,
+            &strata_cli::analyze::AnalyzeOptions {
+                variant: Some(&variant),
+                extra_definitions: &[],
+                config: None,
+                with_callgraph: false,
+                with_dataflow: false,
+                dataflow_db: Some(db.to_str().unwrap()),
+                cache_dir: None,
+                profile: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let first = run();
+    assert_eq!(first.concepts_skipped, 0);
+    assert!(first.classifications > 0);
+
+    // Unchanged rerun: the whole concepts pass skipped.
+    let second = run();
+    assert_eq!(second.concepts_skipped, 1);
+    assert_eq!(second.classifications, 0);
+
+    // Touch one file: the pass recomputes.
+    std::fs::write(dir.join("src/lib.rs"), "fn f(x: i32) -> i32 { x + 2 }\n").unwrap();
+    let third = run();
+    assert_eq!(third.concepts_skipped, 0);
+    assert_eq!(third.classifications, first.classifications);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyze_callgraph_digest_skip_rerun() {
+    // Roadmap 4.1 digest-skip extension: a second `analyze
+    // --with-callgraph` over an unchanged tree skips every seed —
+    // the stored whole-pass input digest matches — keeping the
+    // `call_edge` facts untouched, and a content change invalidates
+    // the digest.
+    let dir = std::env::temp_dir().join(format!("strata-analyze-cgdigest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn two() -> i32 { 2 }\nfn caller() -> i32 { two() + 1 }\n",
+    )
+    .unwrap();
+
+    let db = dir.join("facts.db");
+    let store = strata_core::fact_store::FactStore::open(&db).unwrap();
+    let variant = strata_core::variant::Variant::agnostic();
+    let run = || {
+        strata_cli::analyze::run(
+            &dir,
+            &store,
+            &strata_cli::analyze::AnalyzeOptions {
+                variant: Some(&variant),
+                extra_definitions: &[],
+                config: None,
+                with_callgraph: true,
+                with_dataflow: false,
+                dataflow_db: Some(db.to_str().unwrap()),
+                cache_dir: None,
+                profile: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let first = run();
+    assert_eq!(first.callgraph_skipped, 0);
+    assert!(first.call_graphs > 0);
+    assert!(first.call_edges > 0);
+
+    // Unchanged rerun: every seed skipped; stored edges kept.
+    let second = run();
+    assert_eq!(second.call_graphs, 0);
+    assert_eq!(second.call_edges, 0);
+    assert_eq!(second.callgraph_skipped, first.call_graphs);
+    assert!(!store.query_by_type("call_edge").unwrap().is_empty());
+
+    // Touch the crate: the pass recomputes.
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "fn two() -> i32 { 3 }\nfn caller() -> i32 { two() + 1 }\n",
+    )
+    .unwrap();
+    let third = run();
+    assert_eq!(third.callgraph_skipped, 0);
+    assert_eq!(third.call_graphs, first.call_graphs);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyze_deep_profile_seeds_interprocedural_constants() {
     // 2D/D4 consumer: under the `deep` profile, `constant-propagation`
     // seeds call results from context-insensitive summaries, so `x`

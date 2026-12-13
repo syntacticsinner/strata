@@ -2783,6 +2783,19 @@ impl FactStore {
         Ok(())
     }
 
+    /// Drop every input digest under `scope`. Passes whose stored
+    /// facts are not keyed by the digest's `source` (e.g. the analyze
+    /// callgraph pass, whose whole-pass row is keyed by the analysis
+    /// root while `strata calls --db` rewrites the same per-seed fact
+    /// rows from any working directory) call this on every
+    /// store-backed rewrite so a stale digest can never justify a
+    /// skip over rewritten facts.
+    pub fn clear_input_digests(&self, scope: &str) -> SqliteResult<()> {
+        self.conn
+            .execute("DELETE FROM input_digests WHERE scope = ?1", params![scope])?;
+        Ok(())
+    }
+
     /// List the distinct fact types present in the store.
     ///
     /// [`FactStore::query_by_type`] can only deserialize fact types this

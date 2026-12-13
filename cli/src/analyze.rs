@@ -82,6 +82,18 @@ pub struct AnalyzeSummary {
     /// B8) — existing facts were kept untouched. Counted in the same
     /// file×analysis units as `dataflow_runs`.
     pub dataflow_skipped: usize,
+    /// Files skipped by the `entities` pass because their stored
+    /// input digest matched (roadmap 4.1 digest-skip extension) —
+    /// their facts were kept untouched.
+    pub entities_skipped: usize,
+    /// `1` when the `concepts` pass was skipped because the stored
+    /// whole-pass input digest matched (roadmap 4.1 digest-skip
+    /// extension) — classifications were kept untouched.
+    pub concepts_skipped: usize,
+    /// Call-graph seeds skipped by the `callgraph` pass because the
+    /// stored whole-pass input digest matched (roadmap 4.1 digest-skip
+    /// extension) — their `call_edge` facts were kept untouched.
+    pub callgraph_skipped: usize,
     /// Analysis profile selected via `--profile` (2D/D5), when given.
     pub analysis_profile: Option<&'static str>,
     /// Per-pass elapsed milliseconds (`entities`, `versions`, `deps`,
@@ -107,7 +119,9 @@ pub struct AnalyzeOptions<'a> {
     /// and store facts (same pipeline as `strata dataflow --db`).
     pub with_dataflow: bool,
     /// Fact-store path handed to the per-file dataflow runs so they
-    /// store into the same database `analyze` writes to.
+    /// store into the same database `analyze` writes to. Also excluded
+    /// from the concepts pass digest's file set (a pass output, not an
+    /// input — roadmap 4.1 digest-skip extension).
     pub dataflow_db: Option<&'a str>,
     /// Optional content-addressed artifact cache dir (`--cache`):
     /// semantic models, entity variants, CFGs, and project call
@@ -202,6 +216,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.symbols = es.symbols;
         summary.imports = es.imports;
         summary.call_sites = es.calls;
+        summary.entities_skipped = es.skipped;
     }
     summary
         .stages_ms
@@ -304,22 +319,70 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         let definitions = concepts::load_definitions_filtered(&definition_paths, disabled)?;
         let evidence =
             concepts::load_dataflow_evidence(store, root, &variant).map_err(io::Error::other)?;
-        let (classifications, entity_variants) = concepts::classify_repository_with_cache(
+        // Whole-pass digest skip (roadmap 4.1): hash every input the
+        // classification can observe — scanned file contents, config
+        // + definition + evidence inputs — and skip
+        // `load_context`/profiles/classification/fact rewrites when
+        // the stored digest matches. `store_classifications`
+        // invalidates the row on every store-backed write, so a
+        // matching digest always means "analyze last stored these
+        // facts under these inputs".
+        // Pass outputs (the fact store, the artifact cache dir) are
+        // excluded from the digest's file set — they churn every run
+        // without being classification inputs.
+        let mut excluded_paths: Vec<PathBuf> = Vec::new();
+        if let Some(p) = opts.dataflow_db {
+            excluded_paths.push(PathBuf::from(p));
+        }
+        if let Some(d) = opts.cache_dir {
+            excluded_paths.push(PathBuf::from(d));
+        }
+        let pass_digest = concepts::pass_input_digest(
             root,
-            &definitions,
-            &evidence,
-            cache.as_ref(),
-        )?;
-        concepts::store_classifications(
-            store,
-            &classifications,
             &variant,
-            &entity_variants,
+            &definition_paths,
             config,
-            root,
-        )
-        .map_err(io::Error::other)?;
-        summary.classifications = classifications.len();
+            &evidence,
+            &excluded_paths,
+        );
+        let digest_key = {
+            let s = root.display().to_string();
+            s.trim_end_matches('/').to_string()
+        };
+        let stored_digests = match store.input_digests(concepts::DIGEST_SCOPE) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("warning: cannot read input digests ({e}); recomputing concepts");
+                None
+            }
+        };
+        let skip = match (&pass_digest, &stored_digests) {
+            (Some(dg), Some(m)) => m.get(&digest_key).is_some_and(|s| s == dg),
+            _ => false,
+        };
+        if skip {
+            summary.concepts_skipped += 1;
+        } else {
+            let (classifications, entity_variants) = concepts::classify_repository_with_cache(
+                root,
+                &definitions,
+                &evidence,
+                cache.as_ref(),
+            )?;
+            concepts::store_classifications(
+                store,
+                &classifications,
+                &variant,
+                &entity_variants,
+                config,
+                root,
+            )
+            .map_err(io::Error::other)?;
+            summary.classifications = classifications.len();
+            if let Some(dg) = &pass_digest {
+                let _ = store.put_input_digest(concepts::DIGEST_SCOPE, &digest_key, dg);
+            }
+        }
     }
     summary
         .stages_ms
@@ -328,6 +391,13 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     // Opt-in expensive passes.
     let t = std::time::Instant::now();
     if opts.with_callgraph && !engine_disabled(config, "callgraph") {
+        let mut excluded_paths: Vec<PathBuf> = Vec::new();
+        if let Some(p) = opts.dataflow_db {
+            excluded_paths.push(PathBuf::from(p));
+        }
+        if let Some(d) = opts.cache_dir {
+            excluded_paths.push(PathBuf::from(d));
+        }
         run_callgraph(
             root,
             store,
@@ -335,6 +405,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
             config,
             cache.as_ref(),
             plain_repo.as_ref(),
+            &excluded_paths,
             &mut summary,
         )?;
     }
@@ -350,6 +421,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
 /// their edges — the same `calls::build_call_graph` +
 /// `store_call_edges` pipeline `strata calls --db` uses, applied to a
 /// bounded seed set rather than one user-chosen entry point.
+#[allow(clippy::too_many_arguments)]
 fn run_callgraph(
     root: &Path,
     store: &FactStore,
@@ -357,6 +429,7 @@ fn run_callgraph(
     config: Option<&ProjectConfig>,
     cache: Option<&strata_core::cache::ContentCache>,
     repo: Option<&strata_core::scan::Repository>,
+    excluded_paths: &[PathBuf],
     summary: &mut AnalyzeSummary,
 ) -> io::Result<()> {
     // Entity ids are relativized against the (canonicalized) analyze
@@ -369,6 +442,41 @@ fn run_callgraph(
     };
     let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let seeds = crate::corpus::callgraph_seeds(&repo.files);
+    // Whole-pass digest skip (roadmap 4.1): hash every input the
+    // graphs + fact writes can observe — scanned file contents,
+    // per-seed loader scopes (including files the scan does not
+    // cover), compile-command databases, config + variant provenance
+    // — and skip `tree_key` walks, cache reads, project loads, and
+    // fact rewrites when the stored digest matches.
+    // `store_call_edges` invalidates the row on every store-backed
+    // rewrite, so a matching digest always means "analyze last stored
+    // these facts under these inputs". The digest key is the
+    // canonical root (`rel_base`), the same value
+    // `store_call_edges_inner` deletes on rewrite.
+    let digest_key = rel_base.display().to_string();
+    let pass_digest = crate::calls::analyze_pass_input_digest(
+        root,
+        &rel_base,
+        repo,
+        variant,
+        config,
+        excluded_paths,
+    );
+    let stored_digests = match store.input_digests(crate::calls::ANALYZE_DIGEST_SCOPE) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!("warning: cannot read input digests ({e}); recomputing call graphs");
+            None
+        }
+    };
+    let skip = match (&pass_digest, &stored_digests) {
+        (Some(dg), Some(m)) => m.get(&digest_key).is_some_and(|s| s == dg),
+        _ => false,
+    };
+    if skip {
+        summary.callgraph_skipped = seeds.len();
+        return Ok(());
+    }
     // Build graphs in parallel (ordered collect), then store serially
     // in seed order — project loaders/JSON decodes are the expensive
     // part and are independent per seed; fact writes stay ordered
@@ -409,6 +517,9 @@ fn run_callgraph(
         .map_err(io::Error::other)?;
         summary.call_graphs += 1;
         summary.call_edges += edge_count;
+    }
+    if let Some(dg) = &pass_digest {
+        let _ = store.put_input_digest(crate::calls::ANALYZE_DIGEST_SCOPE, &digest_key, dg);
     }
     Ok(())
 }

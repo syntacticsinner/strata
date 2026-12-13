@@ -443,6 +443,48 @@ B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
 
+### Landed status (2026-12-13, eleventh batch)
+
+- **B8 digest-skip extension done — entities, concepts, callgraph** —
+  the remaining `analyze` passes now skip on warm runs:
+  - `entities`: per-file input digests (`entities` scope in
+    `input_digests`) skip re-extraction when file content,
+    compile-command provenance, project-config provenance, and
+    semantic-model cache inputs are unchanged; files in languages
+    without a semantic model are excluded from digest inputs (they
+    can never produce entity facts — this also lands the recorded
+    unsupported-language cache-key skip for this pass).
+  - `concepts`: whole-pass input digest (`concepts` scope) over the
+    scanned file set+contents, concept definition files, dataflow
+    evidence, constants provenance, and `compile_commands.json`
+    ancestors; the fact store and its SQLite `-wal`/`-shm`/
+    `-journal` sidecars are excluded as pass outputs.
+  - `callgraph`: whole-pass input digest (`callgraph.analyze` scope,
+    keyed by canonical root) over scanned file fingerprints plus
+    per-seed loader-scope files the scan does not cover
+    (gitignored/generated sources loaders reach via `mod`
+    declarations, package trees, quoted includes), seed list,
+    C/C++ compile-command fingerprints, variant, and config
+    provenance; `store_call_edges` invalidates the row on every
+    store-backed rewrite so `strata calls --db` cannot leave a stale
+    skip justification.
+  - semantic-model cache keys skip reading files whose language has
+    no semantic model (`language_has_semantic_model`).
+  - New summary fields `entities_skipped`/`concepts_skipped`/
+    `callgraph_skipped` surface the skips in text and `--json`.
+- **Verified lossless + measured** — ripgrep `analyze
+  --with-dataflow --with-callgraph`: warm total 18.1s → **0.93s**
+  (debug build): entities 105 files skipped, concepts whole-pass
+  skipped, callgraph 8 seeds skipped, dataflow 1785 file×analysis
+  runs skipped; a one-line `build.rs` change invalidated exactly the
+  affected passes (per-file entities digest + both whole-pass
+  digests) and rebuilt identically. Integration tests cover rerun
+  skip + invalidation for all three passes.
+- **Still open:** B6 (re-scoped — only if a measured consumer needs
+  it). Every `analyze` pass now has digest-skip coverage; remaining
+  warm-run cost is the scan + digest hashing itself (~0.5s on
+  ripgrep) plus store reads for evidence.
+
 ### Landed status (2026-12-13, tenth batch)
 
 - **B8 digest-skip incremental done (dataflow slice)** —

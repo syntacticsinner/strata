@@ -43,6 +43,116 @@ use crate::concepts::semantic_file_and_diagnostics_cached;
 /// Provenance producer tag for entity-extraction facts.
 pub const PRODUCER: &str = "strata entities";
 
+/// `input_digests` scope for entity-extraction runs (roadmap 4.1
+/// digest-skip extension). `strata entities --db` and `strata analyze`
+/// share this scope: both store identical facts for identical inputs,
+/// so a recorded digest means "an entities pass last stored this
+/// file's facts under these inputs". Only this module writes the
+/// `strata entities`/`entities.parse` producers, so no external
+/// emit path needs to invalidate the rows.
+pub const DIGEST_SCOPE: &str = "entities";
+
+/// Run-constant inputs folded into every per-file entity input
+/// digest: crate version, semantic-model schema version (it lands in
+/// every fact's provenance assumptions), the invocation variant, and
+/// the effective project-config provenance (engine gates, `[scan]`
+/// settings, assumption strings — path + content fingerprints of the
+/// project and user-global configs). The artifact cache needs no
+/// input: `semantic` cache entries store the `(SemanticFile,
+/// diagnostics)` pair verbatim under a content+version key, so hits
+/// and misses produce identical facts.
+pub struct DigestContext {
+    /// Pre-rendered constant component, unit-separator delimited.
+    constant: String,
+}
+
+impl DigestContext {
+    pub fn new(variant: &Variant, cfg: Option<&ProjectConfig>) -> Self {
+        let variant_string = variant.to_canonical_string();
+        let config = cfg.map(|c| c.provenance_assumption()).unwrap_or_default();
+        let mut s = String::with_capacity(256);
+        s.push_str("entities-input-v1");
+        for field in [
+            env!("CARGO_PKG_VERSION"),
+            &SEMANTIC_SCHEMA_VERSION.to_string(),
+            variant_string.as_str(),
+            config.as_str(),
+        ] {
+            s.push('\x1f');
+            s.push_str(field);
+        }
+        Self { constant: s }
+    }
+}
+
+/// One scanned file's entity input digest plus the `source` string
+/// its facts are stored under — `file.path`, the repo-relative path
+/// every entity fact uses.
+pub struct FileDigest {
+    /// Repo-relative path — identical to [`FileComputation::rel`].
+    pub source: String,
+    /// Composite digest over every input that can change this file's
+    /// stored entity facts; `None` when the file could not be read —
+    /// callers treat it as a forced miss so the normal compute path
+    /// reports the error.
+    pub digest: Option<String>,
+}
+
+/// Compute `file`'s entity input digest — the skip check
+/// [`extract_entities`] runs before paying for parse + variant
+/// derivation + fact rewrites (roadmap 4.1 digest-skip extension).
+/// The digest covers every input [`compute_file_entities`] can
+/// observe: content bytes, language (frontend + diagnostic
+/// extraction), compile-command defines and database path (C/C++
+/// per-declaration variants + provenance), and the [`DigestContext`]
+/// run constants.
+fn file_digest(
+    file: &scan::FileEntry,
+    compile: Option<&(std::path::PathBuf, BTreeSet<String>)>,
+    ctx: &DigestContext,
+) -> FileDigest {
+    let source = file.path.clone();
+    // Languages without a semantic model never produce entity facts —
+    // skip the content read entirely (they stay forced misses so the
+    // compute path's `None` result is preserved).
+    if !crate::concepts::language_has_semantic_model(file.language) {
+        return FileDigest {
+            source,
+            digest: None,
+        };
+    }
+    let digest = std::fs::read(&file.absolute_path).ok().map(|bytes| {
+        // Mirrors `compute_file_entities`'s compile-command gate:
+        // `Some` vs `None` selects different per-declaration variant
+        // derivation, so both the marker and the effective defines +
+        // database path (which lands in provenance assumptions) are
+        // folded in.
+        let defines = match compile {
+            Some((db, defs)) => format!(
+                "1\x1f{}\x1f{}",
+                db.display(),
+                defs.iter().cloned().collect::<Vec<_>>().join(",")
+            ),
+            None => "0".to_string(),
+        };
+        let content = strata_core::config::fnv1a64(&bytes);
+        format!(
+            "{:016x}",
+            strata_core::config::fnv1a64(
+                format!(
+                    "{}\x1f{}\x1f{}\x1f{:016x}",
+                    ctx.constant,
+                    file.language.name(),
+                    defines,
+                    content
+                )
+                .as_bytes()
+            )
+        )
+    });
+    FileDigest { source, digest }
+}
+
 /// Counts of what was extracted, for CLI reporting.
 #[derive(Debug, Default)]
 pub struct EntitiesSummary {
@@ -60,6 +170,10 @@ pub struct EntitiesSummary {
     pub comments: usize,
     /// Total call sites seen (recorded on `semantic_entity` facts).
     pub calls: usize,
+    /// Files skipped because their stored input digest matched
+    /// (roadmap 4.1 digest-skip extension) — their facts were kept
+    /// untouched, so they contribute nothing to the other counters.
+    pub skipped: usize,
 }
 
 /// Map a semantic-model symbol kind onto the canonical entity kind.
@@ -114,17 +228,61 @@ pub fn extract_entities(
         vec![None; repo.files.len()]
     };
 
+    // Digest-skip incremental reruns (roadmap 4.1): hash every
+    // file's entity inputs in parallel and skip files whose stored
+    // digest matches — their facts are already correct, so no parse,
+    // variant derivation, delete, or insert runs for them. Only
+    // store-backed runs participate; `--db`-less reporting always
+    // lowers every file.
+    let want_facts = store.is_some();
+    let digest_ctx = store.map(|_| DigestContext::new(variant, cfg));
+    let digests: Vec<FileDigest> = match &digest_ctx {
+        Some(ctx) => repo
+            .files
+            .par_iter()
+            .enumerate()
+            .map(|(i, file)| file_digest(file, compile_pre.get(i).and_then(|o| o.as_ref()), ctx))
+            .collect(),
+        None => Vec::new(),
+    };
+    let stored = match store {
+        Some(s) => match s.input_digests(DIGEST_SCOPE) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("warning: cannot read input digests ({e}); recomputing all files");
+                None
+            }
+        },
+        None => None,
+    };
+    // Indices of files that still need compute. `digest: None`
+    // (unreadable file) is a forced miss so the compute path reports
+    // the error exactly as before.
+    let todo: Vec<usize> = match (&digest_ctx, &stored) {
+        (Some(_), Some(stored)) => (0..repo.files.len())
+            .filter(|&i| {
+                digests[i]
+                    .digest
+                    .as_ref()
+                    .is_none_or(|dg| stored.get(&digests[i].source) != Some(dg))
+            })
+            .collect(),
+        _ => (0..repo.files.len()).collect(),
+    };
+    let mut summary = EntitiesSummary {
+        skipped: repo.files.len() - todo.len(),
+        ..Default::default()
+    };
+
     // Per-file compute (semantic lowering — cache-backed — plus
     // `VariantFile` parsing and fact construction) runs in parallel;
     // fact-store writes stay serial in file order so rowids and
     // replace-on-rerun semantics are unchanged (roadmap 4.1,
     // decisions/rayon-parallelism.md).
-    let want_facts = store.is_some();
-    let works: Vec<Option<FileComputation>> = repo
-        .files
+    let works: Vec<Option<FileComputation>> = todo
         .par_iter()
-        .enumerate()
-        .map(|(i, file)| {
+        .map(|&i| {
+            let file = &repo.files[i];
             compute_file_entities(
                 file,
                 compile_pre.get(i).and_then(|o| o.as_ref()),
@@ -136,8 +294,8 @@ pub fn extract_entities(
         })
         .collect();
 
-    let mut summary = EntitiesSummary::default();
-    for work in works.into_iter().flatten() {
+    for (&i, work) in todo.iter().zip(works) {
+        let Some(work) = work else { continue };
         summary.files += 1;
         summary.calls += work.calls;
         summary.references += work.references;
@@ -170,6 +328,12 @@ pub fn extract_entities(
                     Ok(())
                 })
                 .map_err(io::Error::other)??;
+            // Record the input digest only after the file's facts were
+            // fully rewritten — a failed store leaves the file eligible
+            // for recompute next run.
+            if let Some(dg) = &digests[i].digest {
+                let _ = store.put_input_digest(DIGEST_SCOPE, &digests[i].source, dg);
+            }
         }
         summary.entities += 1;
         summary.symbols += work.symbols;
