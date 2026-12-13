@@ -609,7 +609,7 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
     // still yields a project for the header's own definitions.
     let seeds: Vec<PathBuf> = members_by_dir
         .into_values()
-        .map(|members| {
+        .filter_map(|members| {
             members
                 .iter()
                 .find(|p| {
@@ -619,7 +619,6 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
                 })
                 .or_else(|| members.first())
                 .cloned()
-                .expect("member lists are never empty")
         })
         .collect();
     for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
@@ -660,7 +659,7 @@ fn cpp_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvi
     // definitions.
     let seeds: Vec<PathBuf> = members_by_dir
         .into_values()
-        .map(|members| {
+        .filter_map(|members| {
             members
                 .iter()
                 .find(|p| {
@@ -670,7 +669,6 @@ fn cpp_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvi
                 })
                 .or_else(|| members.first())
                 .cloned()
-                .expect("member lists are never empty")
         })
         .collect();
     for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
