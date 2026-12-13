@@ -24,6 +24,7 @@ pub mod facts;
 pub mod findings;
 pub mod impact;
 pub mod ingest;
+pub mod mutate;
 pub mod oracles;
 pub mod summaries;
 pub mod testimpact;
