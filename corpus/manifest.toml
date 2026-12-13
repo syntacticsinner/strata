@@ -137,6 +137,28 @@ known_limitations = [
     "implicit default constructors and unresolved receiver types stay unresolved",
 ]
 
+# --- Adversarial fixture: vendored hostile constructs (X38) ---
+# Local `path` entry — synthetic sources exercising constructs the
+# frontends are expected to under-approximate (macro/include
+# expansion, dynamic dispatch, computed goto, _Generic, statement
+# expressions, reflect/eval). Not a real project; exists so corpus
+# runs measure robustness, not coverage of idiomatic code.
+
+[[entries]]
+project = "adversarial-sample"
+path = "../tests/fixtures/adversarial-sample"
+license = "MIT"
+languages = ["rust", "python", "javascript", "go", "c"]
+build_systems = []
+expected_capabilities = ["entities"]
+known_limitations = [
+    "macro_rules!/include!-generated items partially invisible",
+    "python exec/eval/getattr/module __getattr__ unresolvable",
+    "js eval/Function-ctor/dynamic import/computed member calls unresolvable",
+    "go reflect.Value calls and interface{} dispatch approximate",
+    "c computed goto, _Generic, and statement expressions unsupported",
+]
+
 # --- Candidates: declared for screening, not part of pilot runs ---
 
 [[entries]]

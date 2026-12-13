@@ -1055,13 +1055,27 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     );
                 }
                 if let Some(s) = &store {
+                    // Same premise shape as `dead_store`: the
+                    // use-def chain at the binding position records
+                    // the (empty) use set that makes the variable
+                    // unused (X27 remainder).
                     let fact = Fact::UnusedVariable {
                         analysis: analysis.clone(),
                         function: u.function.clone(),
                         variable: u.variable.clone(),
                         row: u.pos.row,
                         col: u.pos.col,
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![positional_ref(
+                                "use_def_chain",
+                                &u.function,
+                                &u.variable,
+                                u.pos.row,
+                                u.pos.col,
+                            )],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {

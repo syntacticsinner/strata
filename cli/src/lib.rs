@@ -6,6 +6,7 @@
 
 pub mod analyze;
 pub mod buildmodel;
+pub mod bundle;
 pub mod calls;
 pub mod clusters;
 pub mod concepts;

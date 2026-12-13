@@ -25,7 +25,7 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
-    analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
+    analyze, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, discover_config, dossier, engine_disabled, engine_disabled_quiet, entities,
     explain, facts, findings, impact, ingest, oracles, summaries, testimpact, workarounds,
 };
@@ -144,6 +144,8 @@ fn usage() -> ! {
     eprintln!("                           test→entity coverage: which entities stored tests transitively call (X16)");
     eprintln!("  impact <facts.db> <entity> [--depth N] [--limit N] [--json]");
     eprintln!("                           counterfactual impact: transitive callers + covering tests if the entity changed (X32)");
+    eprintln!("  bundle <facts.db> <entity> [--limit N] [--out FILE] [--json]");
+    eprintln!("                           budgeted strata-bundle/1 evidence export: identity, call edges, findings + provenance, classifications (X40)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -4115,6 +4117,27 @@ fn main() -> ExitCode {
                 }
             }
             dossier::run(&db, &entity, &opts, &mut std::io::stdout())
+        }
+        Some("bundle") => {
+            let (Some(db), Some(entity)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut opts = bundle::BundleOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--limit" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = n,
+                        None => usage(),
+                    },
+                    "--out" => match args.next() {
+                        Some(v) => opts.out = Some(v),
+                        None => usage(),
+                    },
+                    "--json" => opts.json = true,
+                    _ => usage(),
+                }
+            }
+            bundle::run(&db, &entity, &opts, &mut std::io::stdout())
         }
         Some("test-impact") => {
             let Some(db) = args.next() else {
