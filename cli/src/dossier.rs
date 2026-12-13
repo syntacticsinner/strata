@@ -46,11 +46,11 @@ pub(crate) struct Resolved {
     pub(crate) id: String,
     /// `symbol` fact kind (`function`, `class`, ...), when resolved
     /// through a symbol fact; `None` for `file:`/`module:` anchors.
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
     /// Repo-relative file the entity lives in.
-    file: String,
+    pub(crate) file: String,
     /// Leaf display name.
-    name: String,
+    pub(crate) name: String,
 }
 
 /// Resolve `arg` to a canonical entity id. Accepts a canonical id,

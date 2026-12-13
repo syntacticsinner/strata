@@ -930,6 +930,13 @@ pub struct FactQuery {
     /// Restrict to `diagnostic` facts whose normalized `diag_kind`
     /// column equals this value (roadmap 2.3).
     pub diag_kind: Option<String>,
+    /// Restrict to `call_edge` rows whose normalized `caller` column
+    /// equals this canonical entity id (exact match — capability X40
+    /// evidence bundles resolve entities before querying).
+    pub caller: Option<String>,
+    /// Restrict to `call_edge` rows whose normalized `callee` column
+    /// equals this canonical entity id.
+    pub callee: Option<String>,
     /// Restrict to facts extracted under this variant (canonical
     /// matching: untagged rows match only the agnostic variant).
     pub variant: Option<Variant>,
@@ -2325,6 +2332,14 @@ impl FactStore {
         if let Some(k) = &query.diag_kind {
             sql.push_str(" AND diag_kind = ?");
             params.push(Box::new(k.clone()));
+        }
+        if let Some(c) = &query.caller {
+            sql.push_str(" AND caller = ?");
+            params.push(Box::new(c.clone()));
+        }
+        if let Some(c) = &query.callee {
+            sql.push_str(" AND callee = ?");
+            params.push(Box::new(c.clone()));
         }
         if let Some(v) = &query.variant {
             // NULL-variant rows (pre-variant stores) match only the

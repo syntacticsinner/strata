@@ -85,6 +85,7 @@ Each decision record should contain:
 | [`dead-code-entry-points.md`](dead-code-entry-points.md) | Accepted | 2026-12-12 | Dead-code entry-point model: `main` + test-attributed roots, `call_edge`+`call_candidate` over-approximate reachability, `strata-dead-code` diagnostics at `Likely` certainty (capability X2 first slice) |
 | [`workaround-comment-facts.md`](workaround-comment-facts.md) | Accepted | 2026-12-12 | `comment` fact family from `SemanticFile.comments` with symbol entity attribution; query-side `core::workarounds` marker taxonomy + `strata workarounds` command (capability X18 first slice) |
 | [`finding-suppressions.md`](finding-suppressions.md) | Accepted | 2026-12-13 | `[[suppress]]` strata.toml rules (finding/kind/entity/until/note) as a view-layer filter over `strata findings` list + gate modes; facts never deleted, `--record` stays suppression-agnostic (capability X28 first slice) |
+| [`evidence-bundles.md`](evidence-bundles.md) | Accepted | 2026-12-13 | `strata-bundle/1` budgeted entity evidence export reusing `strata export` row shape; `FactQuery` caller/callee endpoint filters; per-section limit/total/truncated budgets (capability X40 first slice) |
 
 ## Creating a decision record
 
