@@ -23,9 +23,11 @@
 //! needing config/variant sensitivity fold those into the `seed`/key
 //! inputs themselves (e.g. [`ContentCache::tree_key`]).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,10 +38,24 @@ use crate::variant::Variant;
 /// way that would make old entries unsafe to reuse.
 const CACHE_FORMAT_VERSION: &str = "2";
 
+/// Hit/miss counters for one artifact kind (`semantic`, `graphs`,
+/// `calls`, `variants`, …). Recorded by [`ContentCache::get_graphs`]
+/// and [`ContentCache::get_entry`]; shared across clones of the same
+/// cache so callers that fan the cache out (e.g. `ProjectContext`)
+/// still report into one counter set (roadmap 4.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheKindStats {
+    /// Lookups that returned a decodable entry.
+    pub hits: u64,
+    /// Lookups that missed (absent or undecodable entry).
+    pub misses: u64,
+}
+
 /// An on-disk content-addressed cache directory.
 #[derive(Clone)]
 pub struct ContentCache {
     dir: PathBuf,
+    stats: Arc<Mutex<BTreeMap<String, CacheKindStats>>>,
 }
 
 /// Serialized form of one cached CFG plus its derived variant.
@@ -62,7 +78,28 @@ impl ContentCache {
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        Ok(ContentCache { dir })
+        Ok(ContentCache {
+            dir,
+            stats: Arc::new(Mutex::new(BTreeMap::new())),
+        })
+    }
+
+    /// Snapshot of per-kind lookup counters accumulated since this
+    /// cache (or any clone sharing its stats) was opened. Diff two
+    /// snapshots to attribute lookups to a phase or entry.
+    pub fn stats(&self) -> BTreeMap<String, CacheKindStats> {
+        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn record(&self, kind: &str, hit: bool) {
+        if let Ok(mut s) = self.stats.lock() {
+            let e = s.entry(kind.to_string()).or_default();
+            if hit {
+                e.hits += 1;
+            } else {
+                e.misses += 1;
+            }
+        }
     }
 
     /// Cache key for a file's lowered CFGs: FNV-1a over the cache
@@ -96,8 +133,10 @@ impl ContentCache {
     /// Look up cached lowered CFGs. Returns `None` on a miss or on any
     /// read/decode error (the cache is best-effort).
     pub fn get_graphs(&self, key: &str) -> Option<(bool, Vec<(FunctionGraph, Variant)>)> {
-        let bytes = fs::read(self.entry_path(key)).ok()?;
-        let entry: GraphsEntry = serde_json::from_slice(&bytes).ok()?;
+        let bytes = fs::read(self.entry_path(key)).ok();
+        let entry = bytes.and_then(|b| serde_json::from_slice::<GraphsEntry>(&b).ok());
+        self.record("graphs", entry.is_some());
+        let entry = entry?;
         let graphs = entry
             .graphs
             .into_iter()
@@ -138,8 +177,10 @@ impl ContentCache {
     where
         T: for<'de> Deserialize<'de>,
     {
-        let bytes = fs::read(self.dir.join(format!("{kind}-{key}.json"))).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let bytes = fs::read(self.dir.join(format!("{kind}-{key}.json"))).ok();
+        let value = bytes.and_then(|b| serde_json::from_slice::<T>(&b).ok());
+        self.record(kind, value.is_some());
+        value
     }
 
     /// Store a JSON-serialized cache entry of any serde type under
@@ -349,6 +390,33 @@ mod tests {
         );
         // Wrong kind misses.
         assert!(cache.get_entry::<Vec<String>>("graphs", "k1").is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stats_track_hits_and_misses_per_kind() {
+        let dir = std::env::temp_dir().join(format!("strata-cache-stats-{}", std::process::id()));
+        let cache = ContentCache::open(&dir).unwrap();
+        let key = ContentCache::graphs_key("js", "a.js", b"const x = 1;");
+        assert!(cache.get_graphs(&key).is_none());
+        let graphs = vec![(sample_graph(), Variant::agnostic())];
+        cache.put_graphs(&key, false, &graphs).unwrap();
+        assert!(cache.get_graphs(&key).is_some());
+        cache
+            .put_entry("calls", "k", &vec!["a".to_string()])
+            .unwrap();
+        let _ = cache.get_entry::<Vec<String>>("calls", "k");
+        let _ = cache.get_entry::<Vec<String>>("calls", "absent");
+
+        let stats = cache.stats();
+        assert_eq!(stats["graphs"].hits, 1);
+        assert_eq!(stats["graphs"].misses, 1);
+        assert_eq!(stats["calls"].hits, 1);
+        assert_eq!(stats["calls"].misses, 1);
+        // Clones share the same counters.
+        let clone = cache.clone();
+        let _ = clone.get_entry::<Vec<String>>("calls", "absent");
+        assert_eq!(cache.stats()["calls"].misses, 2);
         fs::remove_dir_all(&dir).ok();
     }
 

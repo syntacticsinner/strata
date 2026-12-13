@@ -145,6 +145,12 @@ pub struct EntryMetrics {
     /// Semantic-artifact cache misses during extraction.
     #[serde(default)]
     pub cache_misses: u64,
+    /// Per-artifact-kind cache hit/miss counters (`semantic`,
+    /// `graphs`, `calls`, `calls-concepts`, `variants`, …) recorded by
+    /// the shared [`ContentCache`] during this entry's stages
+    /// (roadmap 4.1). Empty when no cache was used.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cache_kinds: BTreeMap<String, strata_core::cache::CacheKindStats>,
     /// Stage name -> elapsed milliseconds.
     pub stages_ms: BTreeMap<String, u64>,
     pub runtime_ms: u64,
@@ -519,6 +525,10 @@ fn collect_metrics(
     cache: Option<&ContentCache>,
 ) -> EntryMetrics {
     let total_start = Instant::now();
+    // Snapshot cache counters up front; the delta at the end is this
+    // entry's per-kind hit/miss profile (the cache is shared across
+    // entries and clones share the same counters).
+    let cache_before = cache.map(|c| c.stats());
     let mut metrics = EntryMetrics {
         root: entry.subdir.clone().unwrap_or_else(|| ".".to_string()),
         ..Default::default()
@@ -616,6 +626,19 @@ fn collect_metrics(
             .insert("concepts".into(), t.elapsed().as_millis() as u64);
     }
 
+    if let (Some(before), Some(c)) = (cache_before, cache) {
+        let after = c.stats();
+        for (kind, a) in after {
+            let b = before.get(&kind).copied().unwrap_or_default();
+            let hits = a.hits - b.hits;
+            let misses = a.misses - b.misses;
+            if hits > 0 || misses > 0 {
+                metrics
+                    .cache_kinds
+                    .insert(kind, strata_core::cache::CacheKindStats { hits, misses });
+            }
+        }
+    }
     metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
     metrics.memory_bytes = peak_memory_bytes();
     metrics

@@ -77,6 +77,11 @@ pub struct AnalyzeSummary {
     pub dataflow_failures: usize,
     /// Analysis profile selected via `--profile` (2D/D5), when given.
     pub analysis_profile: Option<&'static str>,
+    /// Per-pass elapsed milliseconds (`entities`, `versions`, `deps`,
+    /// `build-model`, `scan`, `dataflow`, `concepts`, `callgraph`),
+    /// mirroring `corpus run`'s `stages_ms` so perf regressions are
+    /// measurable from `--json` output (roadmap 4.1).
+    pub stages_ms: std::collections::BTreeMap<String, u64>,
 }
 
 /// Options for [`run`], grouped to keep the signature readable.
@@ -182,6 +187,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         .and_then(|d| strata_core::cache::ContentCache::open(d).ok());
 
     // Semantic entities: files, symbols, imports, parse diagnostics.
+    let t = std::time::Instant::now();
     if !engine_disabled(config, "entities") {
         let es = entities::extract_entities(root, Some(store), &variant, config, cache.as_ref())?;
         summary.files = es.files;
@@ -190,21 +196,32 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.imports = es.imports;
         summary.call_sites = es.calls;
     }
+    summary
+        .stages_ms
+        .insert("entities".into(), t.elapsed().as_millis() as u64);
 
     // Language/tool version declarations.
+    let t = std::time::Instant::now();
     if !engine_disabled(config, "versions") {
         let found_versions = versions::detect_versions(root)?;
         summary.language_versions = found_versions.len();
         summary.language_capabilities =
             store_versions(store, root, &found_versions, &variant, config)?;
     }
+    summary
+        .stages_ms
+        .insert("versions".into(), t.elapsed().as_millis() as u64);
 
     // Dependency versions from lockfiles/requirements files.
+    let t = std::time::Instant::now();
     if !engine_disabled(config, "deps") {
         let found_deps = deps::detect_dependencies(root)?;
         store_dependencies(store, root, &found_deps, &variant, config)?;
         summary.dependency_versions = found_deps.len();
     }
+    summary
+        .stages_ms
+        .insert("deps".into(), t.elapsed().as_millis() as u64);
 
     // Build-manifest facts (2B/B5 + fact-family persistence): every
     // recognized manifest under the repo is parsed and lowered into
@@ -213,6 +230,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     // project/target/edge/package fragments persist as `build_project`/
     // `build_target`/`build_edge`/`package_dependency` facts — all
     // under the `build-model` producer with one scoped replace.
+    let t = std::time::Instant::now();
     if !engine_disabled(config, "build-model") {
         let scan_opts = config.map(|c| c.scan_options()).unwrap_or_default();
         let repo = strata_core::scan::scan_repository_opts(root, &scan_opts)?;
@@ -227,6 +245,9 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.build_commands = counts.commands;
         summary.build_variant_sources = counts.variant_sources;
     }
+    summary
+        .stages_ms
+        .insert("build-model".into(), t.elapsed().as_millis() as u64);
 
     // Opt-in expensive passes share one plain scan (neither honors
     // config excludes — the same file set `scan_repository` produced
@@ -235,6 +256,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     // failures while `run_dataflow` skipped silently.
     let callgraph_enabled = opts.with_callgraph && !engine_disabled(config, "callgraph");
     let needs_plain_scan = opts.with_dataflow || callgraph_enabled;
+    let t = std::time::Instant::now();
     let plain_repo = if needs_plain_scan {
         match strata_core::scan::scan_repository(root) {
             Ok(r) => Some(r),
@@ -248,16 +270,24 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     } else {
         None
     };
+    summary
+        .stages_ms
+        .insert("scan".into(), t.elapsed().as_millis() as u64);
 
     // Opt-in data-flow pass runs before concept classification so
     // `--with-dataflow` findings are visible to `dataflow_evidence`
     // predicates in the same invocation (2F/F2); without the flag,
     // classification still sees data-flow facts already in the store.
+    let t = std::time::Instant::now();
     if opts.with_dataflow {
         run_dataflow(root, store, opts, plain_repo.as_ref(), &mut summary);
     }
+    summary
+        .stages_ms
+        .insert("dataflow".into(), t.elapsed().as_millis() as u64);
 
     // Concept classification (builtin + config + --definitions).
+    let t = std::time::Instant::now();
     if !engine_disabled(config, "concepts") {
         let mut definition_paths = opts.extra_definitions.to_vec();
         let disabled: &[String] = config.map(|c| c.concept_disable.as_slice()).unwrap_or(&[]);
@@ -284,8 +314,12 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         .map_err(io::Error::other)?;
         summary.classifications = classifications.len();
     }
+    summary
+        .stages_ms
+        .insert("concepts".into(), t.elapsed().as_millis() as u64);
 
     // Opt-in expensive passes.
+    let t = std::time::Instant::now();
     if opts.with_callgraph && !engine_disabled(config, "callgraph") {
         run_callgraph(
             root,
@@ -297,6 +331,9 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
             &mut summary,
         )?;
     }
+    summary
+        .stages_ms
+        .insert("callgraph".into(), t.elapsed().as_millis() as u64);
     summary.analysis_profile = opts.profile.map(|p| p.name());
 
     Ok(summary)
