@@ -52,6 +52,7 @@ fn collect(store: &FactStore) -> Result<Vec<DiagRef>, String> {
                 col: diagnostic.col,
                 kind: serde_label(&diagnostic.kind),
                 severity: serde_label(&diagnostic.severity),
+                rule_id: diagnostic.rule_id.clone(),
                 message: diagnostic.message,
             });
         }
@@ -101,6 +102,8 @@ pub fn run(db_path: &str, opts: &DisagreeOptions, out: &mut dyn Write) -> ExitCo
                 "external_matched": report.external_matched,
                 "strata_only": report.strata_only,
                 "external_only": report.external_only,
+                "strata_rule_ids": report.strata_rule_ids,
+                "external_rule_ids": report.external_rule_ids,
             }),
         );
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
@@ -116,6 +119,26 @@ pub fn run(db_path: &str, opts: &DisagreeOptions, out: &mut dyn Write) -> ExitCo
             "  external: {} diagnostic(s), {} matched to a Strata diagnostic on the same file+row",
             report.external_total, report.external_matched
         );
+        if !report.external_rule_ids.is_empty() {
+            let rules = report
+                .external_rule_ids
+                .iter()
+                .take(10)
+                .map(|(r, n)| format!("{r}×{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "  external rule ids: {rules}");
+        }
+        if !report.strata_rule_ids.is_empty() {
+            let rules = report
+                .strata_rule_ids
+                .iter()
+                .take(10)
+                .map(|(r, n)| format!("{r}×{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "  strata rule ids:   {rules}");
+        }
         if !report.strata_only.is_empty() {
             let _ = writeln!(out, "\nstrata-only:");
             for d in report.strata_only.iter().take(20) {

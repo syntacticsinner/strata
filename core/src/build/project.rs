@@ -389,6 +389,7 @@ impl BuildProject {
             end_row: None,
             end_col: None,
             snippet: None,
+            rule_id: None,
             producer: "build-project".to_string(),
         });
     }
@@ -2174,6 +2175,7 @@ tasks.register('shadowJar')
             end_row: None,
             end_col: None,
             snippet: None,
+            rule_id: None,
             producer: "build-project".to_string(),
         });
         let mut b = BuildProject::new(
@@ -2195,6 +2197,7 @@ tasks.register('shadowJar')
             end_row: None,
             end_col: None,
             snippet: None,
+            rule_id: None,
             producer: "build-project".to_string(),
         });
         b.diagnostics.push(Diagnostic {
@@ -2207,6 +2210,7 @@ tasks.register('shadowJar')
             end_row: None,
             end_col: None,
             snippet: None,
+            rule_id: None,
             producer: "build-project".to_string(),
         });
         a.merge(b);

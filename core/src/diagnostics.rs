@@ -68,6 +68,13 @@ pub struct Diagnostic {
     /// collapsed, for display only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// Stable rule identifier (`producer.rule`-style, e.g.
+    /// `dataflow.dead-store`, `E0106`, `F401`, `no-unused-vars`) when
+    /// the producer has one — the machine-readable contract consumers
+    /// should match on instead of `message`. `None` for producers
+    /// without rule identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     /// Producer that emitted the diagnostic (frontend name or
     /// analysis engine id).
     pub producer: String,
@@ -95,6 +102,7 @@ impl Diagnostic {
             end_row: None,
             end_col: None,
             snippet: None,
+            rule_id: None,
             producer: producer.into(),
         }
     }
@@ -110,6 +118,7 @@ mod tests {
             end_row: Some(3),
             end_col: Some(9),
             snippet: Some("let x = ;".to_string()),
+            rule_id: Some("rust.parse.unexpected-token".to_string()),
             ..Diagnostic::new(
                 DiagnosticKind::ParseError,
                 Severity::Error,

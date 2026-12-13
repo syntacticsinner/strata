@@ -189,6 +189,7 @@ impl CFile {
                     end_row: Some(r.end_row),
                     end_col: Some(r.end_col),
                     snippet: None,
+                    rule_id: Some("c.preproc.include-next".to_string()),
                     producer: "c".to_string(),
                 });
             }
