@@ -399,58 +399,57 @@ pub fn load_dataflow_evidence(
     let Ok(root) = repo_root.canonicalize() else {
         return Ok(out);
     };
-    for family in DATAFLOW_FINDING_FAMILIES {
-        let facts = store
-            .query_by_type_for_configuration(family, variant)
-            .map_err(io::Error::other)?;
-        for fact in facts {
-            let (source, function) = match &fact {
-                Fact::DeadStore {
-                    function,
-                    provenance,
-                    ..
-                }
-                | Fact::UnusedVariable {
-                    function,
-                    provenance,
-                    ..
-                }
-                | Fact::UnreachableBlock {
-                    function,
-                    provenance,
-                    ..
-                }
-                | Fact::DeadBranch {
-                    function,
-                    provenance,
-                    ..
-                }
-                | Fact::TaintedUse {
-                    function,
-                    provenance,
-                    ..
-                } => (provenance.source.clone(), function.clone()),
-                _ => continue,
-            };
-            let Some(rel) = fact_source_rel(&root, &source) else {
-                continue;
-            };
-            *out.files
-                .entry(rel.clone())
-                .or_default()
-                .entry((*family).to_string())
-                .or_default() += 1;
-            let leaf = function
-                .rsplit("::")
-                .next()
-                .unwrap_or(&function)
-                .to_string();
-            *out.functions
-                .entry((rel, leaf))
-                .or_default()
-                .entry((*family).to_string())
-                .or_default() += 1;
+    // Index-column projection: this loader only needs `source`,
+    // `function`, and the stored variant — `data` payloads are never
+    // deserialized (roadmap 4.1 read-path pushdown). Variant
+    // satisfaction stays in Rust exactly as
+    // `query_by_type_for_configuration` performed it.
+    let rows = store
+        .query_index_rows_for_types(DATAFLOW_FINDING_FAMILIES)
+        .map_err(io::Error::other)?;
+    for row in rows {
+        // Only the five finding families below contribute counts —
+        // `null_use` rows are fetched (they share the family list)
+        // but skipped, matching the previous `Fact` match arms.
+        if !matches!(
+            row.fact_type.as_str(),
+            "dead_store" | "unused_variable" | "unreachable_block" | "dead_branch" | "tainted_use"
+        ) {
+            continue;
         }
+        let fact_variant = match row.variant.as_deref() {
+            Some(s) => Variant::from_canonical_string(s).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid stored variant: {s}"),
+                )
+            })?,
+            None => Variant::agnostic(),
+        };
+        if !fact_variant.allows(variant) {
+            continue;
+        }
+        let Some(function) = row.function else {
+            continue;
+        };
+        let Some(rel) = fact_source_rel(&root, &row.source) else {
+            continue;
+        };
+        *out.files
+            .entry(rel.clone())
+            .or_default()
+            .entry(row.fact_type.clone())
+            .or_default() += 1;
+        let leaf = function
+            .rsplit("::")
+            .next()
+            .unwrap_or(&function)
+            .to_string();
+        *out.functions
+            .entry((rel, leaf))
+            .or_default()
+            .entry(row.fact_type)
+            .or_default() += 1;
     }
     Ok(out)
 }
