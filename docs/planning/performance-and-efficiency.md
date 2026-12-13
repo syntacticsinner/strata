@@ -438,6 +438,31 @@ B2–B5 can land in any order after B1; B6 should follow B2 so the
 session can be validated against warm-cache parity; B7 after B6;
 B8 after everything else is measured.
 
+### Landed status (2026-12-13, ninth batch)
+
+- **B7 dataflow compute/store split done** — `cli::dataflow` now
+  splits into `compute_file`/`compute_prepared` (parse + CFG + all
+  analyses → `FileComputation` of rendered output plus
+  `(fact, variant)` pairs, no `FactStore`) and
+  `emit_file_computation` (serial replace-on-rerun deletes,
+  ordered inserts, rendered output). `run_analysis_inner` writes
+  through a `FactDestination` (`Collect`/`Sink`); the analyses
+  within a file run under `par_iter` with ordered collect, and
+  `analyze --with-dataflow` computes files in `par_iter` chunks of
+  128 with a serial `transact` emit per file. `strata dataflow`
+  and `strata eval` route through the same compute→emit pipeline.
+- **Verified lossless** — ripgrep `analyze --with-dataflow` fact
+  store identical excluding `created_at` (114,581 rows, 0 diffs);
+  pytest 246,674 rows identical except two `use-def-chains` rows
+  that differ run-to-run on the baseline binary too (pre-existing
+  nondeterminism, not this change); text/`--json`/`--db` outputs on
+  fixtures identical. Warm ripgrep dataflow stage 34.55s → 30.19s
+  (debug, 6 cores): the serial emit (~72k inserts + ~1.8k scoped
+  deletes) is now co-dominant with compute.
+- **Still open:** B6 (re-scoped — only if a measured consumer needs
+  it), possible unsupported-language cache-key skip, B8
+  digest-skip.
+
 ### Landed status (2026-12-13, eighth batch)
 
 - **B7 continuation — corpus dataflow metric compute parallel** —

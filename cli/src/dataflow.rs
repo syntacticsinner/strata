@@ -9,6 +9,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use rayon::prelude::*;
+
 use strata_core::build::compile_commands;
 use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
@@ -115,35 +117,20 @@ fn chain_premise_links(c: &strata_core::dataflow::UseDefChain) -> (Vec<String>, 
     (links, truncated)
 }
 
-/// Storage handle for [`Prepared`]: either a store opened from
-/// `--db` or one shared by the caller (`strata analyze` writes
-/// through its own store so all passes share a connection).
-enum StoreRef<'a> {
-    Owned(FactStore),
-    Borrowed(&'a FactStore),
-}
-
-impl StoreRef<'_> {
-    fn get(&self) -> &FactStore {
-        match self {
-            Self::Owned(s) => s,
-            Self::Borrowed(s) => s,
-        }
-    }
-}
-
 /// Per-file data-flow preparation shared across analyses
 /// (roadmap 4.1 lossless batching): parse + CFG lowering +
-/// compile-command variant discovery + fact-store open happen once
-/// per file instead of once per `--analysis`. `strata dataflow`
-/// runs one analysis; `strata analyze --with-dataflow` and
-/// `strata eval` run many against the same lowered graphs.
-struct Prepared<'a> {
+/// compile-command variant discovery happen once per file instead
+/// of once per `--analysis`. `strata dataflow` runs one analysis;
+/// `strata analyze --with-dataflow` and `strata eval` run many
+/// against the same lowered graphs. Fact-store writes are NOT part
+/// of preparation — [`compute_prepared`] collects them and
+/// [`emit_file_computation`] inserts them serially (roadmap 4.1
+/// B7 compute/store split).
+struct Prepared {
     path: PathBuf,
     ext: Option<String>,
     graphs: Vec<(strata_core::dataflow::FunctionGraph, Variant)>,
     parse_diags: Vec<strata_core::diagnostics::Diagnostic>,
-    store: Option<StoreRef<'a>>,
     variant: Variant,
     profile: Option<String>,
     json: bool,
@@ -156,23 +143,73 @@ struct Prepared<'a> {
     config: Option<strata_core::config::ProjectConfig>,
 }
 
-impl Prepared<'_> {
-    fn store(&self) -> Option<&FactStore> {
-        self.store.as_ref().map(StoreRef::get)
+/// Destination for facts computed by [`run_analysis_inner`]: either
+/// collected into a vector for later serial store insertion (the
+/// parallel-compute path) or discarded when no store was requested.
+enum FactDestination<'a> {
+    Collect(&'a mut Vec<(Fact, Variant)>),
+    Sink,
+}
+
+impl FactDestination<'_> {
+    /// `true` when computed facts are being collected for storage.
+    fn active(&self) -> bool {
+        matches!(self, Self::Collect(_))
+    }
+
+    /// Record one computed fact under its merged variant.
+    fn insert(&mut self, fact: Fact, variant: Variant) {
+        if let Self::Collect(v) = self {
+            v.push((fact, variant));
+        }
     }
 }
 
-/// Parse `path`, lower its CFGs, and open the fact store — the work
-/// `strata dataflow` used to redo once per `--analysis`. `cfg` is
-/// the already-discovered project config (engine gating +
-/// provenance); `store_override` shares a caller-owned store
-/// instead of opening `opts.db_path`.
-fn prepare<'a>(
+/// One file's computed dataflow products — rendered output plus
+/// ready-to-insert facts — produced without touching a `FactStore`
+/// so callers can fan compute out and serialize writes (roadmap
+/// 4.1 B7; mirrors `entities::FileComputation`).
+pub struct FileComputation {
+    /// `path.display()` — the `source` column for deletes/inserts.
+    pub source: String,
+    /// `--db` path for the "facts stored in" trailer.
+    pub db_path: Option<String>,
+    /// `--json` mode flag (error envelopes + trailer gating).
+    pub json: bool,
+    /// Base `--variant` tagging `dataflow.parse` diagnostic facts.
+    pub variant: Variant,
+    /// `dataflow.parse` diagnostic facts for this file.
+    pub diagnostics: Vec<Fact>,
+    /// Per-analysis computations in input order.
+    pub analyses: Vec<AnalysisComputation>,
+}
+
+/// One analysis's computed products over one file.
+pub struct AnalysisComputation {
+    /// Analysis name — also the fact `producer` for replace-on-rerun.
+    pub analysis: String,
+    /// Exit code the serial path would return (`SUCCESS` for every
+    /// validated analysis; defensive failures stay visible).
+    pub code: ExitCode,
+    /// `false` when the `dataflow.<name>` engine gate skipped the
+    /// pass — no output, facts, or store delete (matches the serial
+    /// path's early return).
+    pub ran: bool,
+    /// Rendered text output, or the `strata-result/1` envelope in
+    /// `--json` mode.
+    pub output: String,
+    /// `(fact, variant)` pairs in result order.
+    pub facts: Vec<(Fact, Variant)>,
+}
+
+/// Parse `path`, lower its CFGs — the work `strata dataflow` used
+/// to redo once per `--analysis`. `cfg` is the already-discovered
+/// project config (engine gating + provenance).
+fn prepare(
     path: &Path,
     opts: DataflowOptions,
     cfg: Option<strata_core::config::ProjectConfig>,
-    store_override: Option<&'a FactStore>,
-) -> Result<Prepared<'a>, ExitCode> {
+) -> Result<Prepared, ExitCode> {
     let DataflowOptions {
         db_path,
         cache_dir,
@@ -454,23 +491,6 @@ fn prepare<'a>(
         }
     }
 
-    let store = match store_override {
-        Some(s) => Some(StoreRef::Borrowed(s)),
-        None => match &db_path {
-            Some(p) => match FactStore::open(Path::new(p)) {
-                Ok(s) => Some(StoreRef::Owned(s)),
-                Err(e) => {
-                    return Err(cli_error(
-                        json,
-                        "store_error",
-                        ErrorClass::Internal,
-                        format!("error opening fact store {}: {e}", p),
-                    ));
-                }
-            },
-            None => None,
-        },
-    };
     let mut all_assumptions = assumptions;
     if let Some(c) = &cfg {
         all_assumptions.push(c.provenance_assumption());
@@ -481,50 +501,12 @@ fn prepare<'a>(
             db.display()
         ));
     }
-    // Parse diagnostics are file-level facts under a dedicated
-    // producer so any dataflow run replaces the previous set
-    // regardless of --analysis (2E/E3); stored once per file here
-    // rather than once per analysis.
-    if let Some(s) = store.as_ref().map(StoreRef::get) {
-        const DIAG_PRODUCER: &str = "dataflow.parse";
-        let source = path.display().to_string();
-        if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &source) {
-            return Err(cli_error(
-                json,
-                "parse_failed",
-                ErrorClass::AnalysisFailed,
-                format!("error invalidating prior diagnostics: {e}"),
-            ));
-        }
-        for d in &parse_diags {
-            let fact = Fact::Diagnostic {
-                diagnostic: d.clone(),
-                provenance: Provenance {
-                    producer: DIAG_PRODUCER.to_string(),
-                    certainty: Certainty::Certain,
-                    source: source.clone(),
-                    configuration: profile.as_ref().map(|p| format!("analysis-profile={p}")),
-                    assumptions: all_assumptions.clone(),
-                    ..Default::default()
-                },
-            };
-            if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                return Err(cli_error(
-                    json,
-                    "store_error",
-                    ErrorClass::Internal,
-                    format!("error storing diagnostic: {e}"),
-                ));
-            }
-        }
-    }
 
     Ok(Prepared {
         path: path.to_path_buf(),
         ext: ext.map(str::to_string),
         graphs,
         parse_diags,
-        store,
         variant,
         profile,
         json,
@@ -532,6 +514,179 @@ fn prepare<'a>(
         assumptions: all_assumptions,
         config: cfg,
     })
+}
+
+/// Compute all `analyses` over `path` without a fact store —
+/// parse + CFG lowering once, then each analysis's rendered output
+/// and `(fact, variant)` pairs collected in order (roadmap 4.1 B7
+/// compute/store split). `want_facts` mirrors the old
+/// `store.is_some()` guard: `false` skips fact construction
+/// entirely for store-less runs. `cfg` is the already-discovered
+/// project config; pass `None` to discover inside (this prints
+/// config warnings, so callers that already discovered should pass
+/// their result through [`compute_prepared`] instead).
+pub fn compute_file(
+    path: &str,
+    analyses: &[String],
+    opts: DataflowOptions,
+    want_facts: bool,
+    cfg: Option<strata_core::config::ProjectConfig>,
+) -> Result<FileComputation, ExitCode> {
+    let cfg = match cfg {
+        Some(c) => Some(c),
+        None => discover_config(Path::new(path)),
+    };
+    let p = prepare(Path::new(path), opts, cfg)?;
+    Ok(compute_prepared(&p, analyses, want_facts))
+}
+
+/// Store-free half of [`compute_file`]: run every analysis against
+/// an already-prepared file.
+fn compute_prepared(p: &Prepared, analyses: &[String], want_facts: bool) -> FileComputation {
+    let source = p.path.display().to_string();
+    // Parse diagnostics are file-level facts under a dedicated
+    // producer so any dataflow run replaces the previous set
+    // regardless of --analysis (2E/E3); stored once per file here
+    // rather than once per analysis.
+    const DIAG_PRODUCER: &str = "dataflow.parse";
+    let diagnostics = if want_facts {
+        p.parse_diags
+            .iter()
+            .map(|d| Fact::Diagnostic {
+                diagnostic: d.clone(),
+                provenance: Provenance {
+                    producer: DIAG_PRODUCER.to_string(),
+                    certainty: Certainty::Certain,
+                    source: source.clone(),
+                    configuration: p
+                        .profile
+                        .as_ref()
+                        .map(|pr| format!("analysis-profile={pr}")),
+                    assumptions: p.assumptions.clone(),
+                    ..Default::default()
+                },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Analyses are independent pure compute over the shared
+    // prepared graphs — run them in parallel with an ordered
+    // collect so `analyze --with-dataflow` gets files × analyses
+    // tasks across the rayon pool (nested inside the caller's
+    // per-file `par_iter`; same determinism contract).
+    let out_analyses: Vec<AnalysisComputation> = analyses
+        .par_iter()
+        .map(|analysis| {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut facts: Vec<(Fact, Variant)> = Vec::new();
+            let (code, ran) = {
+                let mut dest = if want_facts {
+                    FactDestination::Collect(&mut facts)
+                } else {
+                    FactDestination::Sink
+                };
+                run_analysis_inner(p, analysis, &mut dest, &mut buf)
+            };
+            AnalysisComputation {
+                analysis: analysis.clone(),
+                code,
+                ran,
+                output: String::from_utf8_lossy(&buf).into_owned(),
+                facts,
+            }
+        })
+        .collect();
+    FileComputation {
+        source,
+        db_path: p.db_path.clone(),
+        json: p.json,
+        variant: p.variant.clone(),
+        diagnostics,
+        analyses: out_analyses,
+    }
+}
+
+/// Write one file's computed dataflow products to `out` and `store`
+/// — the serial half of the compute/store split (roadmap 4.1 B7).
+/// Deletes are replace-on-rerun scoped per producer+file; fact
+/// inserts and rendered output stay in file/analysis/result order
+/// so rowids and output are unchanged versus the serial path. One
+/// call is meant to run inside a single `FactStore::transact` per
+/// file. `Err` means a file-level store failure was already
+/// reported — callers treat it like the old `run_many`
+/// preparation failure (every analysis for the file fails).
+pub fn emit_file_computation(
+    store: Option<&FactStore>,
+    comp: &FileComputation,
+    out: &mut dyn Write,
+) -> Result<Vec<ExitCode>, ExitCode> {
+    let mut codes = Vec::with_capacity(comp.analyses.len());
+    if let Some(s) = store {
+        const DIAG_PRODUCER: &str = "dataflow.parse";
+        if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &comp.source) {
+            return Err(cli_error(
+                comp.json,
+                "parse_failed",
+                ErrorClass::AnalysisFailed,
+                format!("error invalidating prior diagnostics: {e}"),
+            ));
+        }
+        for fact in &comp.diagnostics {
+            if let Err(e) = s.insert_with_variant(fact, &comp.variant) {
+                return Err(cli_error(
+                    comp.json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error storing diagnostic: {e}"),
+                ));
+            }
+        }
+    }
+    for a in &comp.analyses {
+        if !a.ran {
+            codes.push(a.code);
+            continue;
+        }
+        if let Some(s) = store {
+            // Replace-on-rerun: drop this analysis's prior facts
+            // for the file before inserting fresh ones (roadmap
+            // 2.3).
+            if let Err(e) = s.delete_for_source(&a.analysis, &comp.source) {
+                codes.push(cli_error(
+                    comp.json,
+                    "parse_failed",
+                    ErrorClass::AnalysisFailed,
+                    format!("error invalidating prior facts: {e}"),
+                ));
+                continue;
+            }
+            let mut insert_failed = false;
+            for (fact, fact_variant) in &a.facts {
+                if let Err(e) = s.insert_with_variant(fact, fact_variant) {
+                    codes.push(cli_error(
+                        comp.json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error storing fact: {e}"),
+                    ));
+                    insert_failed = true;
+                    break;
+                }
+            }
+            if insert_failed {
+                continue;
+            }
+        }
+        let _ = write!(out, "{}", a.output);
+        if store.is_some() && !comp.json {
+            if let Some(db) = &comp.db_path {
+                let _ = writeln!(out, "facts stored in {db}");
+            }
+        }
+        codes.push(a.code);
+    }
+    Ok(codes)
 }
 
 /// Run one data-flow analysis over `path`, writing human-readable
@@ -561,34 +716,57 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
     if engine_disabled(&cfg, &engine) {
         return ExitCode::SUCCESS;
     }
-    let p = match prepare(Path::new(path), opts, cfg, None) {
+    let want_facts = opts.db_path.is_some();
+    let db_path = opts.db_path.clone();
+    let p = match prepare(Path::new(path), opts, cfg) {
         Ok(p) => p,
         Err(code) => return code,
     };
-    match p.store() {
+    let comp = compute_prepared(&p, std::slice::from_ref(&analysis), want_facts);
+    let owned: FactStore;
+    let store = match &db_path {
+        Some(p) => match FactStore::open(Path::new(p)) {
+            Ok(s) => {
+                owned = s;
+                Some(&owned)
+            }
+            Err(e) => {
+                return cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error opening fact store {p}: {e}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let codes = match store {
         // One transaction per file collapses the per-fact
         // autocommits into a single commit (roadmap 4.1).
         Some(s) => s
-            .transact(|_| run_analysis_inner(&p, &analysis, out))
+            .transact(|_| emit_file_computation(Some(s), &comp, out))
             .unwrap_or_else(|e| {
-                cli_error(
+                Err(cli_error(
                     json,
                     "store_error",
                     ErrorClass::Internal,
                     format!("error storing facts: {e}"),
-                )
-            }),
-        None => run_analysis_inner(&p, &analysis, out),
-    }
+                ))
+            })
+            .unwrap_or_else(|code| vec![code]),
+        None => emit_file_computation(None, &comp, out).unwrap_or_else(|code| vec![code]),
+    };
+    codes.into_iter().next().unwrap_or(ExitCode::SUCCESS)
 }
 
 /// Run several data-flow analyses over `path` sharing one parse +
-/// CFG lowering + store connection (roadmap 4.1 lossless batching).
-/// `opts.analysis` is ignored — `analyses` selects the pass set.
-/// `store`, when given, is used instead of opening
-/// `opts.db_path`, so `strata analyze` writes through its own
-/// store. Returns one exit code per analysis in input order; `Err`
-/// means preparation itself failed (already reported).
+/// CFG lowering (roadmap 4.1 lossless batching). `opts.analysis`
+/// is ignored — `analyses` selects the pass set. `store`, when
+/// given, is used instead of opening `opts.db_path`, so
+/// `strata analyze` writes through its own store. Returns one exit
+/// code per analysis in input order; `Err` means preparation or a
+/// file-level store failure itself failed (already reported).
 pub fn run_many(
     path: &str,
     analyses: &[String],
@@ -613,17 +791,33 @@ pub fn run_many(
     if analyses.is_empty() {
         return Ok(Vec::new());
     }
-    let cfg = discover_config(Path::new(path));
-    let p = prepare(Path::new(path), opts, cfg, store)?;
-    match p.store() {
-        Some(s) => s
-            .transact(|_| {
-                let mut codes = Vec::with_capacity(analyses.len());
-                for analysis in analyses {
-                    codes.push(run_analysis_inner(&p, analysis, &mut *out));
+    let want_facts = store.is_some() || opts.db_path.is_some();
+    let db_path = opts.db_path.clone();
+    let comp = compute_file(path, analyses, opts, want_facts, None)?;
+    let owned: FactStore;
+    let s: Option<&FactStore> = match store {
+        Some(s) => Some(s),
+        None => match &db_path {
+            Some(p) => match FactStore::open(Path::new(p)) {
+                Ok(st) => {
+                    owned = st;
+                    Some(&owned)
                 }
-                codes
-            })
+                Err(e) => {
+                    return Err(cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening fact store {p}: {e}"),
+                    ));
+                }
+            },
+            None => None,
+        },
+    };
+    match s {
+        Some(st) => st
+            .transact(|_| emit_file_computation(Some(st), &comp, out))
             .map_err(|e| {
                 cli_error(
                     json,
@@ -631,41 +825,47 @@ pub fn run_many(
                     ErrorClass::Internal,
                     format!("error storing facts: {e}"),
                 )
-            }),
-        None => {
-            let mut codes = Vec::with_capacity(analyses.len());
-            for analysis in analyses {
-                codes.push(run_analysis_inner(&p, analysis, &mut *out));
-            }
-            Ok(codes)
-        }
+            })?,
+        None => emit_file_computation(None, &comp, out),
     }
 }
 
 /// Run one analysis against prepared graphs — the per-analysis half
-/// of the historical [`run`] body (engine gate, provenance,
-/// replace-on-rerun delete, dispatch, output).
-fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> ExitCode {
+/// of the historical [`run`] body (engine gate, provenance, dispatch,
+/// output). Facts are collected into `dest` rather than inserted, so
+/// callers can compute in parallel and serialize store writes;
+/// replace-on-rerun deletes live in [`emit_file_computation`].
+/// Returns `(exit code, ran)`: `ran` is `false` when validation or
+/// the engine gate skipped the pass.
+fn run_analysis_inner(
+    p: &Prepared,
+    analysis: &str,
+    dest: &mut FactDestination,
+    out: &mut dyn Write,
+) -> (ExitCode, bool) {
     let json = p.json;
     // Pass names are validated against `core::dataflow::ANALYSES` —
     // the same list `core::passes::PASSES` registers as `dataflow.*`
     // (2D/D1) — so an unknown name cannot silently fall through to
     // the default dispatch arm.
     if !strata_core::dataflow::ANALYSES.contains(&analysis) {
-        return cli_error(
-            json,
-            "unknown_analysis",
-            ErrorClass::Usage,
-            format!(
-                "unknown data-flow analysis '{analysis}'; expected one of: {}",
-                strata_core::dataflow::ANALYSES.join("|")
+        return (
+            cli_error(
+                json,
+                "unknown_analysis",
+                ErrorClass::Usage,
+                format!(
+                    "unknown data-flow analysis '{analysis}'; expected one of: {}",
+                    strata_core::dataflow::ANALYSES.join("|")
+                ),
             ),
+            false,
         );
     }
     let pass_meta = strata_core::passes::pass(&format!("dataflow.{analysis}"));
     let engine = format!("dataflow.{analysis}");
     if engine_disabled(&p.config, &engine) {
-        return ExitCode::SUCCESS;
+        return (ExitCode::SUCCESS, false);
     }
     let provenance = Provenance {
         source: p.path.display().to_string(),
@@ -678,29 +878,15 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
         certainty: Certainty::Likely,
         ..Default::default()
     };
-    // Replace-on-rerun: drop this analysis's prior facts for the
-    // file before inserting fresh ones (roadmap 2.3).
-    if let Some(s) = p.store() {
-        if let Err(e) = s.delete_for_source(&provenance.producer, &provenance.source) {
-            return cli_error(
-                json,
-                "parse_failed",
-                ErrorClass::AnalysisFailed,
-                format!("error invalidating prior facts: {e}"),
-            );
-        }
-    }
 
     // Aliases keeping the dispatch body verbatim: everything below
     // reads through the prepared per-file state.
     let variant = p.variant.clone();
     let profile = &p.profile;
-    let store = p.store();
     let graphs = &p.graphs;
     let parse_diags = &p.parse_diags;
     let path = &p.path;
     let ext = p.ext.as_deref();
-    let db_path = p.db_path.as_deref();
 
     // `--json`: collect per-function result payloads instead of
     // printing text; emitted as one document after all facts
@@ -711,7 +897,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     if analysis == "use-def-chains" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let chains = use_def_chains(graph);
             if chains.is_empty() {
                 continue;
@@ -746,7 +936,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         );
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     // `use_def_chains` inverts `reaching_definitions`
                     // results — link each chain fact to the premise
                     // use-position facts it was derived from (X27
@@ -771,14 +961,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance_with_links(&provenance, links, truncated),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -789,7 +972,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "dead-stores" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let stores = dead_stores(graph);
             if stores.is_empty() {
                 continue;
@@ -814,7 +1001,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         d.pos.col
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     // A dead store's premise evidence is the
                     // use-def chain at the same definition position
                     // (the uses the definition reaches — empty for a
@@ -840,14 +1027,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -858,7 +1038,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "liveness" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let live_blocks: Vec<_> = liveness(graph)
                 .into_iter()
                 .filter(|b| !b.live_in.is_empty() || !b.live_out.is_empty())
@@ -898,7 +1082,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         );
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::Liveness {
                         analysis: analysis.to_string(),
                         function: graph.name.clone(),
@@ -917,14 +1101,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -935,7 +1112,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "available-variables" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let avail_blocks: Vec<_> = available_variables(graph)
                 .into_iter()
                 .filter(|b| !b.available_in.is_empty() || !b.available_out.is_empty())
@@ -971,7 +1152,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                             .join(", ")
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::AvailableVariables {
                         analysis: analysis.to_string(),
                         function: graph.name.clone(),
@@ -981,14 +1162,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -999,7 +1173,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "available-definitions" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let avail_blocks: Vec<_> = available_definitions(graph)
                 .into_iter()
                 .filter(|b| !b.available_in.is_empty() || !b.available_out.is_empty())
@@ -1034,7 +1212,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         fmt(&b.available_out)
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::AvailableDefinitions {
                         analysis: analysis.to_string(),
                         function: graph.name.clone(),
@@ -1044,14 +1222,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1062,7 +1233,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "available-expressions" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let avail_blocks: Vec<_> = available_expressions(graph)
                 .into_iter()
                 .filter(|b| {
@@ -1125,7 +1300,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         );
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::AvailableExpressions {
                         analysis: analysis.to_string(),
                         function: graph.name.clone(),
@@ -1137,14 +1312,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1180,7 +1348,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
         };
         let mut total = 0usize;
         for ((graph, graph_variant), facts) in graphs.iter().zip(per_graph) {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             if facts.is_empty() {
                 continue;
             }
@@ -1205,7 +1377,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         f.value
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::ConstantPropagation {
                         analysis: analysis.to_string(),
                         function: f.function.clone(),
@@ -1216,14 +1388,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: fact_provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1234,7 +1399,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "unused-variables" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let unused = unused_variables(graph);
             if unused.is_empty() {
                 continue;
@@ -1259,7 +1428,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         u.pos.col
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     // Same premise shape as `dead_store`: the
                     // use-def chain at the binding position records
                     // the (empty) use set that makes the variable
@@ -1283,14 +1452,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1301,7 +1463,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "unreachable-blocks" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let unreachable = unreachable_blocks(graph);
             if unreachable.is_empty() {
                 continue;
@@ -1329,7 +1495,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         );
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::UnreachableBlock {
                         analysis: analysis.to_string(),
                         function: u.function.clone(),
@@ -1345,14 +1511,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1363,7 +1522,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "branch-pruning" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let dead = branch_pruning(graph);
             if dead.is_empty() {
                 continue;
@@ -1386,7 +1549,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         d.from, d.to, d.guard
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::DeadBranch {
                         analysis: analysis.to_string(),
                         function: d.function.clone(),
@@ -1400,14 +1563,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1418,7 +1574,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "interval-analysis" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let facts = interval_analysis(graph);
             if facts.is_empty() {
                 continue;
@@ -1445,7 +1605,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         f.hi.map_or("+inf".to_string(), |v| v.to_string()),
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::IntervalBound {
                         analysis: analysis.to_string(),
                         function: f.function.clone(),
@@ -1457,14 +1617,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1475,7 +1628,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "taint-analysis" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let facts = taint_analysis(graph);
             if facts.is_empty() {
                 continue;
@@ -1510,7 +1667,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         let _ = writeln!(out, "    call context: {}", f.call_context.join(", "));
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     // Taint/null findings refine the may-reach
                     // premise family — link each to the
                     // `reaching_definition` fact at the same use
@@ -1537,14 +1694,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1555,7 +1705,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "null-analysis" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let facts = null_analysis(graph);
             if facts.is_empty() {
                 continue;
@@ -1583,7 +1737,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         let _ = writeln!(out, "    call context: {}", f.call_context.join(", "));
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     // Null findings refine the may-reach premise
                     // family — link each to the
                     // `reaching_definition` fact at the same use
@@ -1608,14 +1762,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1626,7 +1773,11 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
     } else if analysis == "uninitialized-uses" {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let facts = uninitialized_uses(graph);
             if facts.is_empty() {
                 continue;
@@ -1656,7 +1807,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         f.use_pos.col,
                     );
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     // `uninitialized_uses` consumes
                     // `reaching_definitions` results — link each
                     // finding to the premise use-position fact (X27
@@ -1681,14 +1832,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         ),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1744,7 +1888,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                 if set.ambiguous_calls == 1 { "" } else { "s" },
             );
         }
-        if let Some(s) = &store {
+        if dest.active() {
             for summary in &set.summaries {
                 let fact = Fact::FunctionSummary {
                     analysis: analysis.to_string(),
@@ -1754,14 +1898,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                     ambiguous_calls: set.ambiguous_calls,
                     provenance: provenance.clone(),
                 };
-                if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                    return cli_error(
-                        json,
-                        "store_error",
-                        ErrorClass::Internal,
-                        format!("error storing fact: {e}"),
-                    );
-                }
+                dest.insert(fact, variant.clone());
             }
         }
     } else if analysis == "effect-analysis" {
@@ -1862,7 +1999,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                 if set.ambiguous_calls == 1 { "" } else { "s" },
             );
         }
-        if let Some(s) = &store {
+        if dest.active() {
             for summary in &set.summaries {
                 let fact = Fact::FunctionEffects {
                     analysis: analysis.to_string(),
@@ -1872,20 +2009,17 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                     ambiguous_calls: set.ambiguous_calls,
                     provenance: provenance.clone(),
                 };
-                if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                    return cli_error(
-                        json,
-                        "store_error",
-                        ErrorClass::Internal,
-                        format!("error storing fact: {e}"),
-                    );
-                }
+                dest.insert(fact, variant.clone());
             }
         }
     } else {
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
-            let stored_variant = variant.merge(graph_variant);
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
             let results = reaching_definitions(graph);
             if results.is_empty() {
                 continue;
@@ -1922,7 +2056,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         );
                     }
                 }
-                if let Some(s) = &store {
+                if dest.active() {
                     let fact = Fact::ReachingDefinition {
                         analysis: analysis.to_string(),
                         function: r.function.clone(),
@@ -1941,14 +2075,7 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
-                        if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
-                            return cli_error(
-                                json,
-                                "store_error",
-                                ErrorClass::Internal,
-                                format!("error storing fact: {e}"),
-                            );
-                        }
+                        dest.insert(fact, fact_variant.clone());
                     }
                 }
             }
@@ -1986,8 +2113,6 @@ fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> Exit
             ResultStatus::Partial
         });
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
-    } else if store.is_some() {
-        let _ = writeln!(out, "facts stored in {}", db_path.unwrap());
     }
-    ExitCode::SUCCESS
+    (ExitCode::SUCCESS, true)
 }
