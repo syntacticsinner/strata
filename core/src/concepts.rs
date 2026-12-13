@@ -666,16 +666,35 @@ pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<C
         }
     }
     // Alternatives: other non-rejected concepts for the same entity.
+    // Group row indices by entity once so each classification scans
+    // only its own entity's rows — the previous all-pairs scan was
+    // quadratic in the classification count and dominated `corpus
+    // run` concepts timing on large repos.
+    let mut rows_by_entity: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, c) in out.iter().enumerate() {
+        rows_by_entity
+            .entry(c.entity.id.clone())
+            .or_default()
+            .push(i);
+    }
     for i in 0..out.len() {
-        let entity_id = out[i].entity.id.clone();
-        let concept = out[i].concept.clone();
-        let alts: Vec<String> = out
-            .iter()
-            .filter(|o| {
-                o.entity.id == entity_id && o.concept != concept && o.verdict != Verdict::Rejected
-            })
-            .map(|o| o.concept.clone())
-            .collect();
+        let alts: Vec<String> = {
+            let entity_id = out[i].entity.id.as_str();
+            let concept = out[i].concept.as_str();
+            rows_by_entity
+                .get(entity_id)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|&&j| {
+                            let o = &out[j];
+                            o.concept != concept && o.verdict != Verdict::Rejected
+                        })
+                        .map(|&j| out[j].concept.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         out[i].alternatives = alts;
     }
     apply_relations(defs, &mut out);
