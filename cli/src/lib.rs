@@ -15,6 +15,7 @@ pub mod dataflow;
 pub mod deadcode;
 pub mod diagnostics;
 pub mod diff;
+pub mod disagree;
 pub mod dossier;
 pub mod entities;
 pub mod eval;

@@ -18,6 +18,7 @@ pub mod deadcode;
 pub mod deps;
 pub mod diagnostics;
 pub mod diff;
+pub mod disagree;
 pub mod entity;
 pub mod error;
 pub mod explain;

@@ -87,6 +87,7 @@ Each decision record should contain:
 | [`finding-suppressions.md`](finding-suppressions.md) | Accepted | 2026-12-13 | `[[suppress]]` strata.toml rules (finding/kind/entity/until/note) as a view-layer filter over `strata findings` list + gate modes; facts never deleted, `--record` stays suppression-agnostic (capability X28 first slice) |
 | [`evidence-bundles.md`](evidence-bundles.md) | Accepted | 2026-12-13 | `strata-bundle/1` budgeted entity evidence export reusing `strata export` row shape; `FactQuery` caller/callee endpoint filters; per-section limit/total/truncated budgets (capability X40 first slice) |
 | [`planted-bug-eval.md`](planted-bug-eval.md) | Accepted | 2026-12-13 | `strata eval <expect.toml>` scores planted-bug expectations through the real `dataflow::run` pipeline into per-file temp stores; `contains` substring matching over fact payloads; `--min-recall` CI gate; misses document coverage gaps (capability X36 first slice) |
+| [`inter-analyzer-agreement.md`](inter-analyzer-agreement.md) | Accepted | 2026-12-13 | `strata disagree <db>` positional `(file, row)` agreement between Strata-produced and ingested (`rustc`/`ruff`/`eslint`) `diagnostic` facts; per-side matched totals + only-lists; semantic matching deferred (capability X39 first slice) |
 
 ## Creating a decision record
 
