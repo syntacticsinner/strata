@@ -83,6 +83,7 @@ Each decision record should contain:
 | [`finding-explanation-surfaces.md`](finding-explanation-surfaces.md) | Accepted | 2026-12-12 | `strata explain` provenance/derivation endpoint, `strata explain-debt` per-family provenance coverage, `strata clusters` taint root-cause grouping (capabilities X27/X35/X29 first slices) |
 | [`finding-derivation-links.md`](finding-derivation-links.md) | Accepted | 2026-12-12 | Canonical `fact:{type}:{key}` `derived_from` link scheme (`core::explain::fact_ref`/`positional_ref`), oracle + dataflow premise producers, count-based `resolve_links` (capability X27 remainder) |
 | [`dead-code-entry-points.md`](dead-code-entry-points.md) | Accepted | 2026-12-12 | Dead-code entry-point model: `main` + test-attributed roots, `call_edge`+`call_candidate` over-approximate reachability, `strata-dead-code` diagnostics at `Likely` certainty (capability X2 first slice) |
+| [`workaround-comment-facts.md`](workaround-comment-facts.md) | Accepted | 2026-12-12 | `comment` fact family from `SemanticFile.comments` with symbol entity attribution; query-side `core::workarounds` marker taxonomy + `strata workarounds` command (capability X18 first slice) |
 
 ## Creating a decision record
 

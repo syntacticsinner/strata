@@ -22,8 +22,9 @@
 //!   temporary `git worktree` + `strata analyze` — and diff findings
 //!   against it (capability X34 first slice). `--with-dataflow` and
 //!   `--with-callgraph` forward the opt-in `analyze` passes so the
-//!   base store's finding coverage can match the current store's;
-//!   `--definitions`/`--profile`/`--variant` are not forwarded.
+//!   base store's finding coverage can match the current store's.
+//!   `--definitions`, `--profile`, and `--variant` likewise forward
+//!   to the base `analyze` invocation (X34 remainder).
 
 use std::fs;
 use std::io::Write;
@@ -36,6 +37,7 @@ use strata_core::findings::{
     diff_findings, finding_key, variant_diff, FindingBaseline, FindingKey, VariantDiff,
     FINDING_FACT_TYPES,
 };
+use strata_core::profiles::AnalysisProfile;
 use strata_core::result::ResultEnvelope;
 use strata_core::variant::Variant;
 
@@ -70,6 +72,16 @@ pub struct FindingsOptions {
     /// Run call graphs in the base store (`--with-callgraph`, only
     /// valid with `--base`).
     pub with_callgraph: bool,
+    /// Variant for the base `analyze` run (`--variant`, only valid
+    /// with `--base`); defaults to the base tree's
+    /// `[analysis] default_variant`.
+    pub variant: Option<Variant>,
+    /// Analysis profile narrowing the base `--with-dataflow` set
+    /// (`--profile`, only valid with `--base`).
+    pub profile: Option<AnalysisProfile>,
+    /// Extra concept definition paths for the base `analyze` run
+    /// (`--definitions`, only valid with `--base`).
+    pub definitions: Vec<std::path::PathBuf>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -192,6 +204,16 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             "usage",
             ErrorClass::Usage,
             "error: --with-dataflow/--with-callgraph require --base",
+        );
+    }
+    if (opts.variant.is_some() || opts.profile.is_some() || !opts.definitions.is_empty())
+        && opts.base.is_none()
+    {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --variant/--profile/--definitions require --base",
         );
     }
     let store = match FactStore::open(Path::new(db_path)) {
@@ -494,32 +516,41 @@ fn run_base(
     let base_db = tmp.join("facts.db");
     let base_db_s = base_db.to_string_lossy().to_string();
 
-    let result = (|| -> Result<Vec<FindingKey>, String> {
+    let result = (|| -> Result<(Vec<FindingKey>, String), String> {
         git(&["worktree", "add", "--detach", &wt_s, &sha])?;
         let store = FactStore::open(&base_db).map_err(|e| e.to_string())?;
         let cfg = discover_config(&worktree);
+        // Mirror `strata analyze` variant selection: explicit
+        // `--variant` wins, else the base tree's
+        // `[analysis] default_variant`, else agnostic.
+        let variant = opts.variant.clone().unwrap_or_else(|| {
+            cfg.as_ref()
+                .and_then(|c| c.analysis_default_variant.clone())
+                .unwrap_or_default()
+        });
         analyze::run(
             &worktree,
             &store,
             &analyze::AnalyzeOptions {
-                variant: None,
-                extra_definitions: &[],
+                variant: Some(&variant),
+                extra_definitions: &opts.definitions,
                 config: cfg.as_ref(),
                 with_callgraph: opts.with_callgraph,
                 with_dataflow: opts.with_dataflow,
                 dataflow_db: Some(base_db_s.as_str()),
-                profile: None,
+                profile: opts.profile,
             },
         )
         .map_err(|e| format!("analyze at {base_ref} ({sha}): {e}"))?;
-        collect(&store, opts)
+        let keys = collect(&store, opts)?;
+        Ok((keys, variant.to_canonical_string()))
     })();
 
     // Always detach the worktree and drop the scratch dir.
     let _ = git(&["worktree", "remove", "--force", &wt_s]);
     let _ = fs::remove_dir_all(&tmp);
 
-    let base_keys = match result {
+    let (base_keys, base_variant) = match result {
         Ok(k) => k,
         Err(e) => {
             return cli_error(opts.json, "base_error", ErrorClass::Internal, e);
@@ -534,6 +565,13 @@ fn run_base(
         "function": opts.function,
         "with_dataflow": opts.with_dataflow,
         "with_callgraph": opts.with_callgraph,
+        "variant": base_variant,
+        "profile": opts.profile.map(|p| p.name()),
+        "definitions": opts
+            .definitions
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>(),
     });
     if opts.json {
         let env = ResultEnvelope::new(

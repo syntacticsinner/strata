@@ -164,6 +164,12 @@ pub fn fact_ref(fact: &Fact, fact_type: &str) -> String {
             col,
             ..
         } => format!("{file_path}|{kind}|{text}|{row}|{col}"),
+        Fact::Comment {
+            file_path,
+            row,
+            col,
+            ..
+        } => format!("{file_path}|{row}|{col}"),
         Fact::BuildTarget { name, makefile, .. } => format!("{name}|{makefile}"),
         Fact::CanonicalTarget {
             project, target, ..

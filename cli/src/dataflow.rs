@@ -610,13 +610,29 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     );
                 }
                 if let Some(s) = &store {
+                    // A dead store's premise evidence is the
+                    // use-def chain at the same definition position
+                    // (the uses the definition reaches — empty for a
+                    // dead store); `dead_stores` itself runs on
+                    // liveness, which has no per-definition fact to
+                    // link (X27 remainder).
                     let fact = Fact::DeadStore {
                         analysis: analysis.clone(),
                         function: d.function.clone(),
                         variable: d.variable.clone(),
                         row: d.pos.row,
                         col: d.pos.col,
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![positional_ref(
+                                "use_def_chain",
+                                &d.function,
+                                &d.variable,
+                                d.pos.row,
+                                d.pos.col,
+                            )],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
@@ -1255,6 +1271,10 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     }
                 }
                 if let Some(s) = &store {
+                    // Taint/null findings refine the may-reach
+                    // premise family — link each to the
+                    // `reaching_definition` fact at the same use
+                    // position (X27 remainder).
                     let fact = Fact::TaintedUse {
                         analysis: analysis.clone(),
                         function: f.function.clone(),
@@ -1264,7 +1284,17 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                         sources: f.sources.clone(),
                         truncated: f.truncated,
                         call_context: f.call_context.clone(),
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![positional_ref(
+                                "reaching_definition",
+                                &f.function,
+                                &f.variable,
+                                f.use_pos.row,
+                                f.use_pos.col,
+                            )],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
@@ -1314,6 +1344,10 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     }
                 }
                 if let Some(s) = &store {
+                    // Null findings refine the may-reach premise
+                    // family — link each to the
+                    // `reaching_definition` fact at the same use
+                    // position (X27 remainder).
                     let fact = Fact::NullUse {
                         analysis: analysis.clone(),
                         function: f.function.clone(),
@@ -1321,7 +1355,17 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                         use_row: f.use_pos.row,
                         use_col: f.use_pos.col,
                         call_context: f.call_context.clone(),
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![positional_ref(
+                                "reaching_definition",
+                                &f.function,
+                                &f.variable,
+                                f.use_pos.row,
+                                f.use_pos.col,
+                            )],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {

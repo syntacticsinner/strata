@@ -27,7 +27,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, discover_config, engine_disabled, engine_disabled_quiet, entities, explain,
-    facts, findings, ingest, oracles, summaries,
+    facts, findings, ingest, oracles, summaries, workarounds,
 };
 
 fn usage() -> ! {
@@ -115,7 +115,7 @@ fn usage() -> ! {
     eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
     eprintln!("  findings <facts.db> --sarif   emit a SARIF 2.1.0 log over finding + diagnostic facts (X4)");
     eprintln!("  findings <facts.db> --variant-diff   group findings by stored variant; report config-conditional findings (X6)");
-    eprintln!("  findings <facts.db> --base <git-ref> [--with-dataflow] [--with-callgraph]");
+    eprintln!("  findings <facts.db> --base <git-ref> [--with-dataflow] [--with-callgraph] [--variant JSON] [--profile NAME] [--definitions DIR]...");
     eprintln!("                           diff findings vs a store analyzed at a git ref (temp worktree + analyze; X34)");
     eprintln!("                           finding-level view + baselines + SARIF export over analysis facts (X3/X4)");
     eprintln!("  ingest <tool> <file> [--db <facts.db>] [--json]");
@@ -131,9 +131,13 @@ fn usage() -> ! {
     eprintln!("  explain-debt <facts.db> [--json]");
     eprintln!("                           per-fact-family provenance-field coverage report (X35)");
     eprintln!("  clusters <facts.db> [--json]");
-    eprintln!("                           root-cause clusters of tainted_use findings by source definition (X29)");
+    eprintln!(
+        "                           root-cause clusters of findings by shared cause identity (X29)"
+    );
     eprintln!("  dead-code <facts.db> [--store] [--json]");
     eprintln!("                           possibly-unreachable functions over call facts; --store persists findings as diagnostic facts (X2)");
+    eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--json]");
+    eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
     eprintln!("  plugin list <dir> [--json]  list discovered plugins (plugin.toml manifests)");
     eprintln!(
         "  plugin run <dir> <command> [--input <file.json>] [--timeout <secs>] [--db <facts.db>] [--entity <id>] [--profile <name>]"
@@ -3065,6 +3069,7 @@ fn main() -> ExitCode {
                             "symbols": summary.symbols,
                             "imports": summary.imports,
                             "references": summary.references,
+                            "comments": summary.comments,
                             "calls": summary.calls,
                         });
                         let env = ResultEnvelope::new(
@@ -3085,11 +3090,12 @@ fn main() -> ExitCode {
                     } else {
                         println!("{} files", summary.files);
                         println!(
-                            "{} entities, {} symbols, {} imports, {} references, {} call sites",
+                            "{} entities, {} symbols, {} imports, {} references, {} comments, {} call sites",
                             summary.entities,
                             summary.symbols,
                             summary.imports,
                             summary.references,
+                            summary.comments,
                             summary.calls
                         );
                         if let Some(p) = &db_path {
@@ -3911,6 +3917,23 @@ fn main() -> ExitCode {
                     },
                     "--with-dataflow" => opts.with_dataflow = true,
                     "--with-callgraph" => opts.with_callgraph = true,
+                    "--variant" => match args.next().and_then(|v| {
+                        strata_core::variant::Variant::from_canonical_string(&v).map(|var| (v, var))
+                    }) {
+                        Some((_raw, var)) => opts.variant = Some(var),
+                        None => return variant_arg_error(opts.json),
+                    },
+                    "--profile" => match args
+                        .next()
+                        .and_then(|p| strata_core::profiles::AnalysisProfile::parse(&p))
+                    {
+                        Some(p) => opts.profile = Some(p),
+                        None => usage(),
+                    },
+                    "--definitions" => match args.next() {
+                        Some(p) => opts.definitions.push(std::path::PathBuf::from(p)),
+                        None => usage(),
+                    },
                     "--json" => opts.json = true,
                     _ => usage(),
                 }
@@ -4016,6 +4039,40 @@ fn main() -> ExitCode {
                 }
             }
             deadcode::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("workarounds") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = workarounds::WorkaroundsOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    "--kind" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        opts.kind = match strata_core::workarounds::MarkerKind::parse(&value) {
+                            Some(kind) => Some(kind),
+                            None => {
+                                eprintln!(
+                                    "error: unknown --kind '{value}' (expected one of: {})",
+                                    strata_core::workarounds::KIND_LABELS.join(", ")
+                                );
+                                std::process::exit(2);
+                            }
+                        };
+                    }
+                    "--entity" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        opts.entity = Some(value);
+                    }
+                    _ => usage(),
+                }
+            }
+            workarounds::run(&db, &opts, &mut std::io::stdout())
         }
         Some("diagnostics") => {
             let Some(db) = args.next() else {

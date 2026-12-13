@@ -193,8 +193,10 @@ none are committed roadmap items:
 - **Test rot / zombie tests** (S2) — test-intent facts.
 - **Hidden coupling / silent semantic violations** (S3) — cross-boundary
   interaction failures; static facts alone may not suffice.
-- **Workaround archaeology** (S4), **breakage surface** (P2),
-  **spec-anchored drift** (G4) — longitudinal/change-safety findings.
+- **Workaround archaeology** (S4 — comment-fact first slice landed as
+  capability X18: `comment` facts + `strata workarounds`), **breakage
+  surface** (P2), **spec-anchored drift** (G4) — longitudinal/
+  change-safety findings.
 - **"Why-does-this-fail" explainer** — connect build failures, analysis
   findings, and runtime traces back to causes (long-term vision).
 - **Contract inference and verification** at module/service boundaries.

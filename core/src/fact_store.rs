@@ -295,6 +295,23 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// A source comment extracted by the semantic model (capability
+    /// catalog X18 workaround/suppression archaeology). `entity` is the
+    /// qualified name of the innermost enclosing symbol, or the nearest
+    /// following symbol for leading doc/annotation comment blocks;
+    /// `None` for file-level comments.
+    Comment {
+        /// Repo-relative path of the file containing the comment.
+        file_path: String,
+        /// Source position of the comment start (zero-based row/col).
+        row: usize,
+        col: usize,
+        /// Raw comment text including the comment marker(s).
+        text: String,
+        /// Qualified name of the attributed symbol, when any.
+        entity: Option<String>,
+        provenance: Provenance,
+    },
     /// A build target.
     BuildTarget {
         name: String,
@@ -808,6 +825,7 @@ impl Fact {
             | Fact::SemanticEntity { provenance, .. }
             | Fact::Import { provenance, .. }
             | Fact::Reference { provenance, .. }
+            | Fact::Comment { provenance, .. }
             | Fact::BuildTarget { provenance, .. }
             | Fact::BuildProject { provenance, .. }
             | Fact::CanonicalTarget { provenance, .. }
@@ -1448,6 +1466,24 @@ impl FactStore {
                     "text": text,
                     "file_path": file_path,
                     "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::Comment {
+                file_path,
+                row,
+                col,
+                text,
+                entity,
+                provenance,
+            } => (
+                "comment",
+                serde_json::json!({
+                    "file_path": file_path,
+                    "text": text,
+                    "position": { "row": row, "col": col },
+                    "entity": entity
                 })
                 .to_string(),
                 provenance,
@@ -3467,6 +3503,25 @@ impl FactStore {
                     col: value["position"]["col"]
                         .as_u64()
                         .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "comment" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse comment fact: {}", e))?;
+                Ok(Fact::Comment {
+                    file_path: value["file_path"]
+                        .as_str()
+                        .ok_or("missing file_path")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    text: value["text"].as_str().ok_or("missing text")?.to_string(),
+                    entity: value["entity"].as_str().map(str::to_string),
                     provenance,
                 })
             }
@@ -6348,6 +6403,59 @@ mod tests {
                 row: 3,
                 ..
             } if kind == "call" && text == "format"
+        )));
+    }
+
+    #[test]
+    fn inserts_and_queries_comment_facts() {
+        // Capability catalog X18: `comment` facts carry raw comment
+        // text plus the attributed entity for archaeology queries.
+        let store = temp_store();
+        let provenance = Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "strata entities".to_string(),
+            configuration: None,
+            assumptions: vec![],
+            ..Default::default()
+        };
+        store
+            .insert(&Fact::Comment {
+                file_path: "src/lib.rs".to_string(),
+                row: 3,
+                col: 4,
+                text: "// TODO: fix later".to_string(),
+                entity: Some("foo".to_string()),
+                provenance: provenance.clone(),
+            })
+            .unwrap();
+        store
+            .insert(&Fact::Comment {
+                file_path: "src/lib.rs".to_string(),
+                row: 9,
+                col: 0,
+                text: "/* file note */".to_string(),
+                entity: None,
+                provenance,
+            })
+            .unwrap();
+
+        let facts = store.query_by_type("comment").unwrap();
+        assert_eq!(facts.len(), 2);
+        assert!(facts.iter().any(|f| matches!(
+            f,
+            Fact::Comment {
+                row: 3,
+                entity: Some(e),
+                ..
+            } if e == "foo"
+        )));
+        assert!(facts.iter().any(|f| matches!(
+            f,
+            Fact::Comment {
+                row: 9,
+                entity: None,
+                ..
+            }
         )));
     }
 
