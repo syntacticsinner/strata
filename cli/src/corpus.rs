@@ -172,6 +172,9 @@ pub struct CallgraphMetrics {
     pub edges: u64,
     pub resolved_edges: u64,
     pub unresolved_edges: u64,
+    /// First project-loader error encountered, when any seed failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_seed_error: Option<String>,
 }
 
 /// Data-flow coverage metrics (with `--with-dataflow`).
@@ -651,31 +654,41 @@ fn collect_callgraph(files: &[scan::FileEntry], cache: Option<&ContentCache>) ->
     // Build each seed's project graph in parallel (ordered collect);
     // merging stays serial in seed order so metrics are deterministic
     // (roadmap 4.1 rayon contract).
-    let graphs: Vec<Option<strata_frontends::callgraph::CallGraph>> = callgraph_seeds(files)
-        .par_iter()
-        .map(|seed| {
-            match cache {
-                Some(c) => crate::calls::cached_call_graph(c, seed),
-                None => crate::calls::build_call_graph(seed),
-            }
-            .ok()
-        })
-        .collect();
+    let graphs: Vec<Result<strata_frontends::callgraph::CallGraph, String>> =
+        callgraph_seeds(files)
+            .par_iter()
+            .map(|seed| {
+                match cache {
+                    Some(c) => crate::calls::cached_call_graph(c, seed),
+                    None => crate::calls::build_call_graph(seed),
+                }
+                .map_err(|e| e.to_string())
+            })
+            .collect();
     out.seeds = graphs.len() as u64;
-    for g in graphs.into_iter().flatten() {
-        out.seeds_ok += 1;
-        functions.extend(g.functions);
-        for e in g.edges {
-            edges.insert(
-                (
-                    e.caller_file.display().to_string(),
-                    e.caller.clone(),
-                    e.row,
-                    e.col,
-                    e.callee_text.clone(),
-                ),
-                e.callee.is_some(),
-            );
+    for graph in graphs {
+        match graph {
+            Ok(g) => {
+                out.seeds_ok += 1;
+                functions.extend(g.functions);
+                for e in g.edges {
+                    edges.insert(
+                        (
+                            e.caller_file.display().to_string(),
+                            e.caller.clone(),
+                            e.row,
+                            e.col,
+                            e.callee_text.clone(),
+                        ),
+                        e.callee.is_some(),
+                    );
+                }
+            }
+            Err(e) => {
+                if out.first_seed_error.is_none() {
+                    out.first_seed_error = Some(e);
+                }
+            }
         }
     }
     out.edges = edges.len() as u64;
@@ -1153,6 +1166,31 @@ mod tests {
         assert!(concepts.classifications > 0);
         assert!(!concepts.verdicts.is_empty());
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn collect_callgraph_reports_first_seed_error() {
+        let missing = PathBuf::from("/definitely/missing-corpus-seed.py");
+        let files = vec![scan::FileEntry {
+            path: "missing.py".to_string(),
+            absolute_path: missing,
+            language: Language::Python,
+            size_bytes: 0,
+            generated: false,
+        }];
+
+        let metrics = collect_callgraph(&files, None);
+        assert_eq!(metrics.seeds, 1);
+        assert_eq!(metrics.seeds_ok, 0);
+        let value = serde_json::to_value(&metrics).unwrap();
+        let error = value
+            .get("first_seed_error")
+            .and_then(serde_json::Value::as_str)
+            .expect("callgraph metrics should carry the first seed error");
+        assert!(
+            error.contains("missing-corpus-seed.py") || error.contains("No such file"),
+            "unexpected seed error: {error}"
+        );
     }
 
     #[test]
