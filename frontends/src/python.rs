@@ -12,6 +12,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::depth::DepthGuard;
 use strata_core::scan::Language;
 use strata_core::semantic_model::{attached_docs, file_doc_text, SEMANTIC_SCHEMA_VERSION};
 use tree_sitter::{Node, Parser, Tree};
@@ -324,6 +325,10 @@ fn dotted_text(node: &Node, source: &str) -> String {
 }
 
 fn flatten_dotted(node: &Node, source: &str, out: &mut Vec<String>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "identifier" => out.push(node_text(node, source).to_string()),
         "dotted_name" => {
@@ -361,6 +366,10 @@ fn collect_py_functions(
     scopes: &mut Vec<String>,
     out: &mut Vec<FunctionCalls>,
 ) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "function_definition" => {
             let name = node
@@ -414,6 +423,10 @@ fn collect_py_functions(
 /// `FunctionCalls` entries — while lambdas are descended into so their
 /// calls are attributed to the enclosing function.
 fn collect_py_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if node.kind() == "call" {
         if let Some(callee) = py_callee_for(&node, source) {
             out.push(CallSite {
@@ -505,6 +518,10 @@ fn type_alias_name(node: &Node, source: &str) -> String {
 }
 
 fn first_identifier<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     if node.kind() == "identifier" {
         return Some(node_text(node, source));
     }
@@ -522,6 +539,10 @@ fn first_identifier<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
 /// push their name before descending, mirroring the scope rules of
 /// [`collect_py_functions`].
 fn collect_py_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if let Some(mut sym) = symbol_for_node(&node, source) {
         sym.container = if scopes.is_empty() {
             None
@@ -918,5 +939,52 @@ def outer():
         assert_eq!(outer.calls[0].callee, Callee::Path("other".into()));
         assert_eq!(inner.calls.len(), 1);
         assert_eq!(inner.calls[0].callee, Callee::Path("target".into()));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn deep_file() -> PythonFile {
+        let depth = 200_000;
+        let src = format!("x = {}1{}", "(".repeat(depth), ")".repeat(depth));
+        PythonFile::parse_str(PathBuf::from("deep.py"), src)
+    }
+
+    #[test]
+    fn deep_parse_only() {
+        let f = deep_file();
+        assert!(!f.root_kind().is_empty());
+    }
+
+    #[test]
+    fn deep_symbols() {
+        let f = deep_file();
+        let _ = f.symbols();
+    }
+
+    #[test]
+    fn deep_call_sites() {
+        let f = deep_file();
+        let _ = f.call_sites();
+    }
+
+    #[test]
+    fn deep_semantic_model() {
+        let f = deep_file();
+        let _ = f.semantic_model();
+    }
+
+    #[test]
+    fn deep_function_graphs() {
+        let depth = 20_000;
+        let src = format!(
+            "def f():\n    x = {}1{}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let f = PythonFile::parse_str(PathBuf::from("deep_fn.py"), src);
+        let _ = cfg::function_graphs(&f);
     }
 }

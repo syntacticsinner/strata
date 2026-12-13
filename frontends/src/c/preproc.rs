@@ -45,6 +45,7 @@ use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{node_text, CFile};
+use crate::depth::DepthGuard;
 
 /// Feature atom marking a condition that can never be satisfied
 /// (e.g. `#if 0`).
@@ -74,6 +75,10 @@ impl Cond {
     /// Canonical text for this condition, used inside opaque `c:if:`
     /// atoms. Deterministic for equal conditions.
     fn canonical(&self) -> String {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return String::new();
+        }
         match self {
             Cond::Atom(name) => name.clone(),
             Cond::And(parts) => format!("all({})", join_canonical(parts)),
@@ -107,6 +112,10 @@ fn join_canonical(parts: &[Cond]) -> String {
 /// Lower a [`Cond`] to the set of `Variant::features` atoms it
 /// requires. `Cond::True` yields an empty set.
 fn atoms(cond: &Cond) -> BTreeSet<String> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return BTreeSet::new();
+    }
     match cond {
         Cond::Atom(name) => BTreeSet::from([name.clone()]),
         Cond::And(parts) => {
@@ -241,6 +250,10 @@ fn branch_condition(parent: &Node, in_alternative: bool, source: &str) -> Option
 
 /// Parse a `#if`/`#elif` condition expression node into a [`Cond`].
 fn parse_cond(node: &Node, source: &str) -> Cond {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return Cond::False;
+    }
     match node.kind() {
         "preproc_defined" => node
             .children(&mut node.walk())
@@ -304,6 +317,10 @@ fn parse_cond(node: &Node, source: &str) -> Cond {
 /// regardless of its `-D` value (the existing bare-identifier≈
 /// `defined(X)` approximation extends to values).
 fn eval_cond(cond: &Cond, defines: Option<&BTreeSet<String>>) -> Cond {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return Cond::False;
+    }
     let Some(defines) = defines else {
         return cond.clone();
     };

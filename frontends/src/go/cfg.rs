@@ -69,6 +69,7 @@ use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{node_text, GoFile};
+use crate::depth::DepthGuard;
 
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
@@ -381,6 +382,10 @@ impl<'a> CfgBuilder<'a> {
     /// unlowered dead siblings land in unreachable orphan blocks so
     /// `unreachable-blocks` sees post-terminator dead code.
     fn gen_seq(&mut self, container: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
             if self.current.is_none() {
@@ -391,6 +396,10 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn gen_node(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         match node.kind() {
             "statement_list" | "block" => self.gen_seq(node),
             "short_var_declaration" | "assignment_statement" => self.gen_assign(node),
@@ -571,6 +580,10 @@ impl<'a> CfgBuilder<'a> {
 
     /// `if [init]; cond { } [else { } | else if ...]`.
     fn gen_if(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         if self.current.is_none() {
             return;
         }
@@ -804,6 +817,10 @@ impl<'a> CfgBuilder<'a> {
     /// uses, every case body is reachable, and a no-match/continuation
     /// edge goes to the join.
     fn gen_switch(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let Some(c) = self.current else { return };
 
         if let Some(init) = node.child_by_field_name("initializer") {
@@ -1032,6 +1049,10 @@ impl<'a> CfgBuilder<'a> {
     /// lands exactly at the labeled statement. In dead code the label
     /// revives the path only when a `goto` targets it.
     fn gen_labeled(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let label = node
             .child_by_field_name("label")
             .map(|l| label_text(&l, self.source));
@@ -1215,6 +1236,10 @@ impl<'a> CfgBuilder<'a> {
         expr_uses: &mut Vec<ExprUse>,
         defs: &mut Vec<Definition>,
     ) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         match node.kind() {
             "var_spec" | "const_spec" => {
                 let mut cursor = node.walk();
@@ -1332,6 +1357,10 @@ fn case_falls_through(case: Node) -> bool {
 /// labels know whether they revive the path. `func_literal` bodies
 /// are separate scopes and are skipped.
 fn collect_goto_targets(node: Node, source: &str, out: &mut HashSet<String>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "goto_statement" => {
             if let Some(l) = node
@@ -1353,6 +1382,10 @@ fn collect_goto_targets(node: Node, source: &str, out: &mut HashSet<String>) {
 
 /// Collect variable-use positions from an expression subtree.
 fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "identifier" => {
             out.push(VariableUse {
@@ -1400,6 +1433,10 @@ fn func_literal_capture_uses(lit: Node, source: &str) -> Vec<VariableUse> {
 /// mirror [`collect_uses`]: `func_literal` interiors are a separate
 /// scope.
 fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "binary_expression" | "unary_expression" => {
             if let Some(DefValue::Expr(e @ (Expr::Unary { .. } | Expr::Binary { .. }))) =
@@ -1484,6 +1521,10 @@ fn call_record(node: Node, source: &str) -> Option<CallRecord> {
 /// recorded separately. `func_literal` interiors are skipped — their
 /// calls belong to their own graphs.
 fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "call_expression" => {
             if let Some(rec) = call_record(node, source) {
@@ -1505,6 +1546,10 @@ fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
 /// expressions stay `false`. Feeds [`Definition::rhs_is_call`] for
 /// the interprocedural constant-propagation consumer (AUDIT-DF-006).
 fn is_bare_call(node: Node) -> bool {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return false;
+    }
     match node.kind() {
         "parenthesized_expression" => node
             .named_children(&mut node.walk())
@@ -1521,6 +1566,10 @@ fn is_bare_call(node: Node) -> bool {
 /// unary `-`/`+` on integer literals negates; everything else (calls,
 /// floats, imaginary/complex literals, `iota`) is `None`.
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match node.kind() {
         "parenthesized_expression" => node
             .named_children(&mut node.walk())
@@ -1563,6 +1612,10 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
 /// Summarize a binary-operator node into [`DefValue::Expr`] when both
 /// operands are themselves summarizable.
 fn binary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     let (op_text, left, right) = binary_parts(node, source)?;
     let op = binop(op_text)?;
     Some(DefValue::Expr(Expr::Binary {
@@ -1627,6 +1680,10 @@ fn def_to_expr(d: DefValue) -> Expr {
 /// [`DefValue::Const`] fast path; general operands become
 /// [`DefValue::Expr`] trees evaluated during constant propagation.
 fn unary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     let op = node.child_by_field_name("operator")?;
     let arg = node.child_by_field_name("operand")?;
     let op_text = node_text(&op, source);
@@ -2266,6 +2323,10 @@ mod tests {
         // `x == 5 && flag` conjunction, which interval analysis now
         // proves false because `flag` is the constant `false`.
         fn mentions_flag(e: &Expr) -> bool {
+            let _depth = DepthGuard::enter();
+            if !_depth.is_active() {
+                return false;
+            }
             match e {
                 Expr::Var(v) => v == "flag",
                 Expr::Unary { expr, .. } => mentions_flag(expr),

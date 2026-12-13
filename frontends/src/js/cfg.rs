@@ -74,6 +74,7 @@ use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::{binding_name, declared_name, function_name, is_function_like, node_text, JsFile};
+use crate::depth::DepthGuard;
 
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
@@ -349,6 +350,10 @@ impl<'a> CfgBuilder<'a> {
     /// Dead fallthrough does not stop the scan: `return`/`throw` kill
     /// the path, but control-flow constructs create fresh blocks.
     fn gen_seq(&mut self, container: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
             if self.current.is_none() {
@@ -362,6 +367,10 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn gen_node(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         match node.kind() {
             "statement_block" => self.gen_seq(node),
             "lexical_declaration" | "variable_declaration" | "using_declaration" => {
@@ -423,6 +432,10 @@ impl<'a> CfgBuilder<'a> {
     /// assignments and updates produce definitions, sequences and
     /// parentheses recurse, everything else contributes uses.
     fn gen_effect_expr(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         match node.kind() {
             "assignment_expression" | "augmented_assignment_expression" => self.gen_assign(node),
             "update_expression" => self.gen_update(node),
@@ -695,6 +708,10 @@ impl<'a> CfgBuilder<'a> {
         node: Node,
         reads_target: bool,
     ) -> (Vec<VariableUse>, Vec<Definition>) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return Default::default();
+        }
         match node.kind() {
             "identifier" => {
                 let name = node_text(&node, self.source).to_string();
@@ -736,6 +753,10 @@ impl<'a> CfgBuilder<'a> {
     /// are definitions; `assignment_pattern` defaults contribute uses;
     /// member/subscript targets inside patterns contribute uses.
     fn pattern_parts(&mut self, node: Node) -> (Vec<VariableUse>, Vec<Definition>) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return Default::default();
+        }
         let mut uses = Vec::new();
         let mut defs = Vec::new();
         match node.kind() {
@@ -864,6 +885,10 @@ impl<'a> CfgBuilder<'a> {
 
     /// `if (cond) cons [else alt]`.
     fn gen_if(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         if self.current.is_none() {
             return;
         }
@@ -920,6 +945,10 @@ impl<'a> CfgBuilder<'a> {
 
     /// `for (init; cond; incr) body`, `for (x in/of y) body`.
     fn gen_for(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let Some(c) = self.current else { return };
 
         let init = node.child_by_field_name("initializer");
@@ -999,6 +1028,10 @@ impl<'a> CfgBuilder<'a> {
     /// `for (left in/of right) body` — `right` is evaluated once; the
     /// loop variable re-binds each iteration.
     fn gen_for_in_of(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let Some(c) = self.current else { return };
 
         let eval_b = self.new_block();
@@ -1049,6 +1082,10 @@ impl<'a> CfgBuilder<'a> {
     /// member/subscript left assigns into an existing target (uses
     /// only).
     fn for_left_parts(&mut self, left: Node) -> (Vec<VariableUse>, Vec<Definition>) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return Default::default();
+        }
         match left.kind() {
             "identifier" | "object_pattern" | "array_pattern" => self.pattern_parts(left),
             "parenthesized_expression" => {
@@ -1070,6 +1107,10 @@ impl<'a> CfgBuilder<'a> {
 
     /// `while (cond) body`.
     fn gen_while(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let Some(c) = self.current else { return };
 
         let done = self.new_block();
@@ -1116,6 +1157,10 @@ impl<'a> CfgBuilder<'a> {
 
     /// `do body while (cond)`.
     fn gen_do(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let Some(c) = self.current else { return };
 
         let done = self.new_block();
@@ -1165,6 +1210,10 @@ impl<'a> CfgBuilder<'a> {
     /// the discriminant (may-analysis approximation of ordered
     /// matching); clauses fall through to the next in source order.
     fn gen_switch(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let Some(c) = self.current else { return };
 
         let join = self.new_block();
@@ -1295,6 +1344,10 @@ impl<'a> CfgBuilder<'a> {
     /// `L: stmt` — arms label targets when the inner statement is a
     /// breakable construct.
     fn gen_labeled(&mut self, node: Node) {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return;
+        }
         let label = node
             .child_by_field_name("label")
             .map(|l| node_text(&l, self.source).to_string());
@@ -1475,6 +1528,10 @@ fn fn_capture_uses(func: Node, source: &str) -> Vec<VariableUse> {
 
 /// Collect variable-use positions from an expression subtree.
 fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "identifier" | "shorthand_property_identifier" => {
             out.push(VariableUse {
@@ -1533,6 +1590,10 @@ fn collect_uses(node: Node, source: &str, out: &mut Vec<VariableUse>) {
 /// transparent, nested function/class bodies and type positions are
 /// skipped.
 fn collect_expr_uses(node: Node, source: &str, out: &mut Vec<ExprUse>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "binary_expression" | "unary_expression" => {
             if let Some(DefValue::Expr(
@@ -1628,6 +1689,10 @@ fn ts_value_child(node: Node) -> Option<Node> {
 /// [`Definition::rhs_is_call`] for the interprocedural
 /// constant-propagation consumer (AUDIT-DF-006).
 fn is_bare_call(node: Node) -> bool {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return false;
+    }
     match node.kind() {
         "parenthesized_expression" => node
             .named_children(&mut node.walk())
@@ -1644,6 +1709,10 @@ fn is_bare_call(node: Node) -> bool {
 }
 
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match node.kind() {
         // TypeScript wrappers are transparent for the summarized value.
         "non_null_expression"
@@ -1682,6 +1751,10 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
 /// Summarize a binary-operator node into [`DefValue::Expr`] when both
 /// operands are themselves summarizable.
 fn binary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     let (op_text, left, right) = binary_parts(node, source)?;
     let op = binop(op_text)?;
     Some(DefValue::Expr(Expr::Binary {
@@ -1756,6 +1829,10 @@ fn expr_summary(node: Node, source: &str) -> Option<Expr> {
 /// caller records a `<paramN>` placeholder so positional alignment is
 /// preserved).
 fn param_name(param: Node, source: &str) -> Option<String> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match param.kind() {
         "identifier" => Some(node_text(&param, source).to_string()),
         "assignment_pattern" => param
@@ -1873,6 +1950,10 @@ fn new_record(node: Node, source: &str) -> Option<CallRecord> {
 /// rules mirror [`collect_uses`]: nested function-likes lower to their
 /// own graphs, class bodies and type positions are skipped.
 fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "call_expression" => {
             if let Some(rec) = call_record(node, source) {
@@ -1912,6 +1993,10 @@ fn collect_calls(node: Node, source: &str, out: &mut Vec<CallRecord>) {
 /// [`DefValue::Const`] fast path; general operands become
 /// [`DefValue::Expr`] trees evaluated during constant propagation.
 fn unary_def_value(node: Node, source: &str) -> Option<DefValue> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     if let Some(v) = unary_int(node, source) {
         return Some(v);
     }

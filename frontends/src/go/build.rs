@@ -55,6 +55,7 @@ use strata_core::variant::Variant;
 use tree_sitter::Node;
 
 use super::GoFile;
+use crate::depth::DepthGuard;
 
 /// GOOS values recognized by the Go toolchain. Positive occurrences in
 /// a conjunction lower to [`Variant::platform`].
@@ -129,6 +130,10 @@ impl Expr {
     /// Canonical text for this expression, used inside opaque
     /// `go:build:` atoms. Deterministic for equal expressions.
     fn canonical(&self) -> String {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return String::new();
+        }
         match self {
             Expr::Tag(name) => name.clone(),
             Expr::And(parts) => format!("all({})", join_canonical(parts)),
@@ -285,6 +290,10 @@ fn unparsed_variant(expr: &str) -> Variant {
 /// Lower a parsed [`Expr`] to a [`Variant`]. See module docs for the
 /// encoding.
 fn variant_from_expr(expr: &Expr) -> Variant {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return Variant::default();
+    }
     match expr {
         Expr::Tag(tag) => {
             if GOOS.contains(&tag.as_str()) {
@@ -372,6 +381,10 @@ fn package_clause<'a>(file: &'a GoFile) -> Option<Node<'a>> {
 }
 
 fn collect_comments<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if node.kind() == "comment" {
         out.push(node);
     }
@@ -495,6 +508,10 @@ impl<'a> GoBuildParser<'a> {
     }
 
     fn parse_unary(&mut self) -> Option<Expr> {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return None;
+        }
         self.skip_ws();
         if self.eat('!') {
             return Some(Expr::Not(Box::new(self.parse_unary()?)));

@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use strata_core::variant::Variant;
 
 use crate::callgraph::{CallEdge, CallGraph};
+use crate::depth::DepthGuard;
 use crate::js::{JsExport, JsFile, JsRequire};
 use crate::model::{Callee, FunctionCalls, Import, Symbol, SymbolKind};
 use crate::ts::TsFile;
@@ -477,6 +478,10 @@ impl<F: ModuleFile> ModuleProject<F> {
         exported: &str,
         visited: &mut BTreeSet<PathBuf>,
     ) -> Option<Resolved> {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return None;
+        }
         if !visited.insert(file.to_path_buf()) {
             return None;
         }

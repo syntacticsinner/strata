@@ -31,6 +31,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::depth::DepthGuard;
 use strata_core::scan::Language;
 use strata_core::semantic_model::{attached_docs, file_doc_text, SEMANTIC_SCHEMA_VERSION};
 use tree_sitter::{Node, Parser, Tree};
@@ -297,6 +298,10 @@ fn is_doc_comment(_text: &str) -> bool {
 
 /// Direct named children of a node.
 pub(crate) fn named_children<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return Vec::new();
+    }
     node.named_children(&mut node.walk()).collect()
 }
 
@@ -440,6 +445,10 @@ pub(crate) fn collect_symbols(
     symbol_for: &dyn Fn(&Node, &str) -> Option<Symbol>,
     scope_name: &dyn Fn(&Node, &str) -> Option<String>,
 ) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if let Some(mut sym) = symbol_for(&node, source) {
         sym.container = if scopes.is_empty() {
             None
@@ -901,6 +910,10 @@ pub(crate) fn collect_require(decl: &Node, source: &str, out: &mut Vec<JsRequire
 /// `member` is `Some(name)` for `require('x').name` and `None` for a
 /// plain `require('x')`.
 pub(crate) fn require_shape(node: &Node, source: &str) -> Option<(String, Option<String>)> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match node.kind() {
         "call_expression" => require_specifier(node, source).map(|s| (s, None)),
         "member_expression" => {
@@ -992,6 +1005,10 @@ pub(crate) fn collect_functions(
     callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
     new_callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
 ) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if is_fn(node.kind()) {
         let name = function_name(&node, source);
         let container = if scopes.is_empty() {
@@ -1081,6 +1098,10 @@ pub(crate) fn collect_calls(
     callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
     new_callee_for: &dyn Fn(&Node, &str) -> Option<Callee>,
 ) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     match node.kind() {
         "call_expression" => {
             if let Some(callee) = callee_for(&node, source) {
@@ -1183,6 +1204,10 @@ pub(crate) fn new_callee_for_ctor(ctor: &Node, source: &str) -> Option<Callee> {
 /// Dotted text of an expression node for receiver positions
 /// (`a.b.c`, `this`, `ns.obj`).
 pub(crate) fn member_text(node: &Node, source: &str) -> String {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return String::new();
+    }
     match node.kind() {
         "identifier" | "this" | "super" => node_trimmed(node, source).to_string(),
         "member_expression" => {
@@ -1334,5 +1359,31 @@ mod tests {
         let sf = f.semantic_model();
         assert_eq!(sf.language, Language::JavaScript);
         assert_eq!(sf.symbols.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DEPTH: usize = 20_000;
+
+    fn deep_file() -> JsFile {
+        let mut src = String::from("function f() { return ");
+        src.push_str(&"(".repeat(DEPTH));
+        src.push('1');
+        src.push_str(&")".repeat(DEPTH));
+        src.push_str("; }");
+        JsFile::parse_str(PathBuf::from("deep.js"), src)
+    }
+
+    #[test]
+    fn deep_semantic_entry_points() {
+        let f = deep_file();
+        let _ = f.symbols();
+        let _ = f.call_sites();
+        let _ = f.semantic_model();
+        let _ = cfg::function_graphs(&f);
     }
 }

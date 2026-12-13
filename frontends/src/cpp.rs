@@ -84,6 +84,8 @@ use crate::c::{
     variable_signature_for, IncludeDirective,
 };
 
+use crate::depth::DepthGuard;
+
 /// Highest frontend tier this module currently supports.
 pub const SUPPORTED_TIER: Tier = Tier::Two;
 
@@ -135,6 +137,10 @@ impl CppFile {
     /// S-expression rendering of the syntax tree, for debugging and
     /// tests that assert on parse shape.
     pub fn to_sexp(&self) -> String {
+        let _depth = DepthGuard::enter();
+        if !_depth.is_active() {
+            return String::new();
+        }
         self.tree.root_node().to_sexp()
     }
 
@@ -513,6 +519,10 @@ fn join_container(scopes: &[String], qualified_scope: &str) -> Option<String> {
 /// `primitive_type`, or returns the `destructor_name`/`operator_name`
 /// node itself so `~Cls`/`operator+` keep their sigil text.
 fn declarator_name_node<'a>(node: &Node<'a>, source: &str) -> Option<(Node<'a>, String)> {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return None;
+    }
     match node.kind() {
         "identifier" | "type_identifier" | "field_identifier" | "primitive_type"
         | "destructor_name" | "operator_name" => Some((*node, String::new())),
@@ -545,6 +555,10 @@ fn declarator_name_node<'a>(node: &Node<'a>, source: &str) -> Option<(Node<'a>, 
 /// `::`-joined source text of a possibly-nested `qualified_identifier`
 /// (`a::b::f` stays `a::b::f`).
 fn qualified_text(node: &Node, source: &str) -> String {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return String::new();
+    }
     match node.kind() {
         "qualified_identifier" => {
             if let (Some(scope), Some(name)) = (
@@ -911,6 +925,10 @@ fn namespace_text(node: &Node, source: &str) -> String {
 /// `function_definition`s (local-class methods) are not descended into;
 /// their calls form their own [`FunctionCalls`] entry.
 fn collect_cpp_calls(node: Node, source: &str, out: &mut Vec<CallSite>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
     if node.kind() == "call_expression" {
         if let Some(callee) = cpp_callee_for(&node, source) {
             out.push(CallSite {
@@ -1202,5 +1220,31 @@ mod tests {
         let node = f.function_node(&gated.range).expect("function node");
         let v = f.variant_for(&node);
         assert!(v.features.contains("FEATURE_X"), "{:?}", v.features);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DEPTH: usize = 20_000;
+
+    fn deep_file() -> CppFile {
+        let mut src = String::from("int f() { return ");
+        src.push_str(&"(".repeat(DEPTH));
+        src.push('1');
+        src.push_str(&")".repeat(DEPTH));
+        src.push_str("; }");
+        CppFile::parse_str(PathBuf::from("deep.cpp"), src)
+    }
+
+    #[test]
+    fn deep_semantic_entry_points() {
+        let f = deep_file();
+        let _ = f.symbols();
+        let _ = f.call_sites();
+        let _ = f.semantic_model();
+        let _ = cfg::function_graphs(&f);
     }
 }
