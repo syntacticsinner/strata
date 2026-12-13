@@ -39,6 +39,7 @@ use strata_core::findings::{
 };
 use strata_core::profiles::AnalysisProfile;
 use strata_core::result::ResultEnvelope;
+use strata_core::suppress::{partition_suppressed, Suppression};
 use strata_core::variant::Variant;
 
 use crate::{analyze, cli_error, discover_config};
@@ -135,6 +136,35 @@ fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<FindingKey>,
         .collect();
     keys.sort();
     Ok(keys)
+}
+
+/// `[[suppress]]` rules discovered from the config nearest `db_path`
+/// (X28 — `docs/decisions/finding-suppressions.md`). Suppression is a
+/// view-layer filter: it partitions keys out of list output and gate
+/// computations but never touches the store, and `--record` keeps the
+/// raw set so baselines stay suppression-agnostic.
+fn suppressions_for(db_path: &str) -> Vec<Suppression> {
+    discover_config(Path::new(db_path))
+        .map(|c| c.suppress)
+        .unwrap_or_default()
+}
+
+/// The entity text a suppression rule's `entity` substring matches:
+/// the finding's function, subject, and qualifier.
+fn entity_text(k: &FindingKey) -> String {
+    format!("{} {} {}", k.function, k.subject, k.qualifier)
+}
+
+/// Partition `keys` into `(active, suppressed)` under `rules`.
+fn partition_keys(keys: &[FindingKey], rules: &[Suppression]) -> (Vec<FindingKey>, usize) {
+    if rules.is_empty() {
+        return (keys.to_vec(), 0);
+    }
+    let today = strata_core::suppress::today();
+    let (active, suppressed) = partition_suppressed(keys, rules, today, |k| {
+        (k.fact_type.clone(), None, entity_text(k))
+    });
+    (active.into_iter().cloned().collect(), suppressed.len())
 }
 
 fn key_line(k: &FindingKey) -> String {
@@ -274,10 +304,10 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
         };
         if let Some(other_path) = &opts.compare {
-            return run_compare(other_path, opts, &keys, out);
+            return run_compare(other_path, opts, &keys, db_path, out);
         }
         if let Some(base_ref) = &opts.base {
-            return run_base(base_ref, opts, &keys, out);
+            return run_base(base_ref, opts, &keys, db_path, out);
         }
         run_text_modes(db_path, opts, &keys, out)
     }
@@ -376,6 +406,7 @@ fn run_compare(
     other_path: &str,
     opts: &FindingsOptions,
     keys: &[FindingKey],
+    db_path: &str,
     out: &mut dyn Write,
 ) -> ExitCode {
     let other = match FactStore::open(Path::new(other_path)) {
@@ -393,7 +424,11 @@ fn run_compare(
         Ok(k) => k,
         Err(e) => return cli_error(opts.json, "usage", ErrorClass::Usage, e),
     };
-    let diff = diff_findings(keys, &other_keys);
+    // X28: each side's findings are filtered by its own store's
+    // `[[suppress]]` rules before diffing.
+    let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
+    let (other_keys, other_suppressed) = partition_keys(&other_keys, &suppressions_for(other_path));
+    let diff = diff_findings(&keys, &other_keys);
     let request = serde_json::json!({
         "compare": other_path,
         "types": opts.types,
@@ -408,16 +443,19 @@ fn run_compare(
                 "new": diff.new,
                 "resolved": diff.resolved,
                 "unchanged": diff.unchanged,
+                "suppressed": suppressed,
+                "other_suppressed": other_suppressed,
             }),
         );
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(
             out,
-            "{} new, {} resolved, {} unchanged (vs {other_path})",
+            "{} new, {} resolved, {} unchanged (vs {other_path}){}",
             diff.new.len(),
             diff.resolved.len(),
-            diff.unchanged
+            diff.unchanged,
+            suppressed_suffix(suppressed + other_suppressed)
         );
         if !diff.new.is_empty() {
             let _ = writeln!(out, "new findings:");
@@ -436,6 +474,15 @@ fn run_compare(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// ` (N suppressed)` suffix for text summaries, empty when zero.
+fn suppressed_suffix(n: usize) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        format!(" ({n} suppressed)")
     }
 }
 
@@ -466,6 +513,7 @@ fn run_base(
     base_ref: &str,
     opts: &FindingsOptions,
     keys: &[FindingKey],
+    db_path: &str,
     out: &mut dyn Write,
 ) -> ExitCode {
     let sha = match git(&[
@@ -542,8 +590,12 @@ fn run_base(
             },
         )
         .map_err(|e| format!("analyze at {base_ref} ({sha}): {e}"))?;
-        let keys = collect(&store, opts)?;
-        Ok((keys, variant.to_canonical_string()))
+        // X28: the base store's findings are filtered by the base
+        // tree's own `[[suppress]]` rules (the config `analyze` just
+        // used), mirroring the current side.
+        let base_rules = cfg.as_ref().map(|c| c.suppress.clone()).unwrap_or_default();
+        let (base_keys, _) = partition_keys(&collect(&store, opts)?, &base_rules);
+        Ok((base_keys, variant.to_canonical_string()))
     })();
 
     // Always detach the worktree and drop the scratch dir.
@@ -556,7 +608,8 @@ fn run_base(
             return cli_error(opts.json, "base_error", ErrorClass::Internal, e);
         }
     };
-    let diff = diff_findings(keys, &base_keys);
+    let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
+    let diff = diff_findings(&keys, &base_keys);
     let label = format!("{base_ref} ({})", &sha[..sha.len().min(12)]);
     let request = serde_json::json!({
         "base": base_ref,
@@ -582,16 +635,18 @@ fn run_base(
                 "new": diff.new,
                 "resolved": diff.resolved,
                 "unchanged": diff.unchanged,
+                "suppressed": suppressed,
             }),
         );
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(
             out,
-            "{} new, {} resolved, {} unchanged (vs base {label})",
+            "{} new, {} resolved, {} unchanged (vs base {label}){}",
             diff.new.len(),
             diff.resolved.len(),
-            diff.unchanged
+            diff.unchanged,
+            suppressed_suffix(suppressed)
         );
         if !diff.new.is_empty() {
             let _ = writeln!(out, "new findings:");
@@ -688,7 +743,10 @@ fn run_text_modes(
                 );
             }
         };
-        let diff = baseline.diff(keys);
+        // X28: suppressed findings are excluded from the "new
+        // findings" gate; `--record` above keeps the raw set.
+        let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
+        let diff = baseline.diff(&keys);
         if opts.json {
             let env = ResultEnvelope::new(
                 "findings",
@@ -698,16 +756,18 @@ fn run_text_modes(
                     "new": diff.new,
                     "resolved": diff.resolved,
                     "unchanged": diff.unchanged,
+                    "suppressed": suppressed,
                 }),
             );
             let _ = writeln!(out, "{}", env.to_json_string_pretty());
         } else {
             let _ = writeln!(
                 out,
-                "{} new, {} resolved, {} unchanged (baseline: {path})",
+                "{} new, {} resolved, {} unchanged (baseline: {path}){}",
                 diff.new.len(),
                 diff.resolved.len(),
-                diff.unchanged
+                diff.unchanged,
+                suppressed_suffix(suppressed)
             );
             if !diff.new.is_empty() {
                 let _ = writeln!(out, "new findings:");
@@ -730,16 +790,29 @@ fn run_text_modes(
         };
     }
 
+    // X28: list output shows only unsuppressed findings; the count
+    // stays visible so triage doesn't silently lose coverage.
+    let (keys, suppressed) = partition_keys(keys, &suppressions_for(db_path));
     if opts.json {
         let env = ResultEnvelope::new(
             "findings",
             request,
-            serde_json::json!({"db": db_path, "count": keys.len(), "findings": keys}),
+            serde_json::json!({
+                "db": db_path,
+                "count": keys.len(),
+                "suppressed": suppressed,
+                "findings": keys,
+            }),
         );
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
-        let _ = writeln!(out, "{} finding(s) in {db_path}:", keys.len());
-        for k in keys {
+        let _ = writeln!(
+            out,
+            "{} finding(s) in {db_path}{}:",
+            keys.len(),
+            suppressed_suffix(suppressed)
+        );
+        for k in &keys {
             let _ = writeln!(out, "  {}", key_line(k));
         }
     }
@@ -1015,6 +1088,57 @@ mod tests {
             &mut out,
         );
         assert_eq!(code, ExitCode::FAILURE);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suppress_rules_filter_list_but_record_stays_raw() {
+        let dir = std::env::temp_dir().join(format!("strata-findings-sup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // `[[suppress]]` in the config nearest the store suppresses
+        // `dead_store` findings whose entity text contains "f".
+        fs::write(
+            dir.join("strata.toml"),
+            "[[suppress]]\nfinding = \"dead_store\"\nentity = \"f\"\n",
+        )
+        .unwrap();
+        let db = dir.join("facts.db");
+        let store = FactStore::open(&db).unwrap();
+        store.insert(&dead_store("f", "x")).unwrap();
+        store.insert(&dead_store("g", "y")).unwrap();
+        drop(store);
+        let db_s = db.to_string_lossy().to_string();
+
+        // List shows only the unsuppressed finding and reports the
+        // suppressed count.
+        let mut out = Vec::new();
+        let code = run(&db_s, &FindingsOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1 finding(s)"), "{text}");
+        assert!(text.contains("(1 suppressed)"), "{text}");
+        assert!(text.contains("dead_store g y"), "{text}");
+        assert!(!text.contains("dead_store f x"), "{text}");
+
+        // --record keeps the raw set: baselines stay
+        // suppression-agnostic.
+        let baseline = dir.join("baseline.json").to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &FindingsOptions {
+                record: Some(baseline.clone()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let recorded =
+            strata_core::findings::FindingBaseline::parse(&fs::read_to_string(&baseline).unwrap())
+                .unwrap();
+        assert_eq!(recorded.findings.len(), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

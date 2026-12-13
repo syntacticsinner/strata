@@ -84,6 +84,7 @@ Each decision record should contain:
 | [`finding-derivation-links.md`](finding-derivation-links.md) | Accepted | 2026-12-12 | Canonical `fact:{type}:{key}` `derived_from` link scheme (`core::explain::fact_ref`/`positional_ref`), oracle + dataflow premise producers, count-based `resolve_links` (capability X27 remainder) |
 | [`dead-code-entry-points.md`](dead-code-entry-points.md) | Accepted | 2026-12-12 | Dead-code entry-point model: `main` + test-attributed roots, `call_edge`+`call_candidate` over-approximate reachability, `strata-dead-code` diagnostics at `Likely` certainty (capability X2 first slice) |
 | [`workaround-comment-facts.md`](workaround-comment-facts.md) | Accepted | 2026-12-12 | `comment` fact family from `SemanticFile.comments` with symbol entity attribution; query-side `core::workarounds` marker taxonomy + `strata workarounds` command (capability X18 first slice) |
+| [`finding-suppressions.md`](finding-suppressions.md) | Accepted | 2026-12-13 | `[[suppress]]` strata.toml rules (finding/kind/entity/until/note) as a view-layer filter over `strata findings` list + gate modes; facts never deleted, `--record` stays suppression-agnostic (capability X28 first slice) |
 
 ## Creating a decision record
 
@@ -126,4 +127,4 @@ Decision records are based on the technical blueprint and subsequent implementat
 
 ## Last updated
 
-2026-12-12
+2026-12-13

@@ -34,6 +34,7 @@ pub mod sarif;
 pub mod scan;
 pub mod semantic_model;
 pub mod summaries;
+pub mod suppress;
 pub mod testimpact;
 pub mod variant;
 pub mod vcs;
