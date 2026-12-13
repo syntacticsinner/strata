@@ -1624,6 +1624,28 @@ pub fn store_classifications(
     config: Option<&ProjectConfig>,
     scope: &Path,
 ) -> Result<(), rusqlite::Error> {
+    // One transaction for the whole classification set collapses
+    // the per-fact autocommits into a single commit (roadmap 4.1).
+    store.transact(|_| {
+        store_classifications_inner(
+            store,
+            classifications,
+            variant,
+            entity_variants,
+            config,
+            scope,
+        )
+    })?
+}
+
+fn store_classifications_inner(
+    store: &FactStore,
+    classifications: &[Classification],
+    variant: &Variant,
+    entity_variants: &BTreeMap<String, Variant>,
+    config: Option<&ProjectConfig>,
+    scope: &Path,
+) -> Result<(), rusqlite::Error> {
     let scope_source = scope.display().to_string();
     let scope_source = scope_source.trim_end_matches('/');
     store.delete_for_source(concepts::PRODUCER, scope_source)?;

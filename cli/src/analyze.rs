@@ -223,7 +223,7 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     // predicates in the same invocation (2F/F2); without the flag,
     // classification still sees data-flow facts already in the store.
     if opts.with_dataflow {
-        run_dataflow(root, opts, &mut summary);
+        run_dataflow(root, store, opts, &mut summary);
     }
 
     // Concept classification (builtin + config + --definitions).
@@ -304,9 +304,18 @@ fn run_callgraph(
 }
 
 /// Run every data-flow analysis over every supported source file via
-/// `cli::dataflow::run` with output sent to a sink. Failures are
-/// counted, not fatal — one bad file must not abort the suite.
-fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary) {
+/// `cli::dataflow::run_many` with output sent to a sink — one parse +
+/// CFG lowering + store connection per file shared across the whole
+/// analysis set (roadmap 4.1 lossless batching; previously each
+/// (file, analysis) pair re-parsed and re-opened the store).
+/// Failures are counted, not fatal — one bad file must not abort
+/// the suite.
+fn run_dataflow(
+    root: &Path,
+    store: &FactStore,
+    opts: &AnalyzeOptions,
+    summary: &mut AnalyzeSummary,
+) {
     let repo = match strata_core::scan::scan_repository(root) {
         Ok(r) => r,
         Err(_) => return,
@@ -315,7 +324,7 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
     // `strata dataflow --analysis <name>`; the profile narrows the
     // candidate set first (2D/D5).
     let profile_name = opts.profile.map(|p| p.name().to_string());
-    let analyses: Vec<&str> = dataflow_analyses(opts.profile)
+    let analyses: Vec<String> = dataflow_analyses(opts.profile)
         .iter()
         .copied()
         .filter(|a| {
@@ -323,6 +332,7 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
                 .map(|c| c.engine_enabled(&format!("dataflow.{a}")))
                 .unwrap_or(true)
         })
+        .map(str::to_string)
         .collect();
     if analyses.is_empty() {
         return;
@@ -332,6 +342,7 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
     // analyze root — the same base `run_callgraph` uses — so
     // `function_summary` entities match `entities`/`call_edge` ids.
     let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let variant = opts.variant.cloned().unwrap_or_default();
     for file in &repo.files {
         let supported = file
             .absolute_path
@@ -341,25 +352,36 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
         if !supported {
             continue;
         }
-        for analysis in &analyses {
-            let code = crate::dataflow::run(
-                &file.absolute_path.display().to_string(),
-                crate::dataflow::DataflowOptions {
-                    db_path: db_path.clone(),
-                    cache_dir: None,
-                    analysis: (*analysis).to_string(),
-                    variant: opts.variant.cloned().unwrap_or_default(),
-                    profile: profile_name.clone(),
-                    entity_base: Some(rel_base.clone()),
-                    json: false,
-                },
-                &mut std::io::sink(),
-            );
-            if code == std::process::ExitCode::SUCCESS {
-                summary.dataflow_runs += 1;
-            } else {
-                summary.dataflow_failures += 1;
+        let path = file.absolute_path.display().to_string();
+        let codes = crate::dataflow::run_many(
+            &path,
+            &analyses,
+            crate::dataflow::DataflowOptions {
+                db_path: db_path.clone(),
+                cache_dir: None,
+                analysis: String::new(),
+                variant: variant.clone(),
+                profile: profile_name.clone(),
+                entity_base: Some(rel_base.clone()),
+                json: false,
+            },
+            Some(store),
+            &mut std::io::sink(),
+        );
+        match codes {
+            Ok(codes) => {
+                for code in codes {
+                    if code == std::process::ExitCode::SUCCESS {
+                        summary.dataflow_runs += 1;
+                    } else {
+                        summary.dataflow_failures += 1;
+                    }
+                }
             }
+            // Preparation failed (unreadable file, store error):
+            // every analysis for this file fails, matching the
+            // per-analysis `run` behavior.
+            Err(_) => summary.dataflow_failures += analyses.len(),
         }
     }
 }
@@ -367,6 +389,20 @@ fn run_dataflow(root: &Path, opts: &AnalyzeOptions, summary: &mut AnalyzeSummary
 /// Store `language_version` facts, replacing prior facts for this
 /// producer/scope/variant (same policy as `strata versions --db`).
 fn store_versions(
+    store: &FactStore,
+    root: &Path,
+    found: &[versions::LanguageVersion],
+    variant: &Variant,
+    config: Option<&ProjectConfig>,
+) -> io::Result<usize> {
+    // One transaction for the version + capability facts collapses
+    // the per-fact autocommits into a single commit (roadmap 4.1).
+    store
+        .transact(|_| store_versions_inner(store, root, found, variant, config))
+        .map_err(io::Error::other)?
+}
+
+fn store_versions_inner(
     store: &FactStore,
     root: &Path,
     found: &[versions::LanguageVersion],
@@ -433,6 +469,20 @@ fn store_versions(
 /// Store `dependency_version` facts, replacing prior facts for this
 /// producer/scope/variant (same policy as `strata deps --db`).
 fn store_dependencies(
+    store: &FactStore,
+    root: &Path,
+    found: &[deps::DependencyVersion],
+    variant: &Variant,
+    config: Option<&ProjectConfig>,
+) -> io::Result<()> {
+    // One transaction for the dependency facts collapses the
+    // per-fact autocommits into a single commit (roadmap 4.1).
+    store
+        .transact(|_| store_dependencies_inner(store, root, found, variant, config))
+        .map_err(io::Error::other)?
+}
+
+fn store_dependencies_inner(
     store: &FactStore,
     root: &Path,
     found: &[deps::DependencyVersion],

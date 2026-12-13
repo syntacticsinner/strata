@@ -115,42 +115,73 @@ fn chain_premise_links(c: &strata_core::dataflow::UseDefChain) -> (Vec<String>, 
     (links, truncated)
 }
 
-/// Run one data-flow analysis over `path`, writing human-readable
-/// results to `out` and optionally storing facts. Mirrors the
-/// historical inline command arm; `strata analyze` passes a sink to
-/// run the same pipeline without emitting per-file output.
-pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
+/// Storage handle for [`Prepared`]: either a store opened from
+/// `--db` or one shared by the caller (`strata analyze` writes
+/// through its own store so all passes share a connection).
+enum StoreRef<'a> {
+    Owned(FactStore),
+    Borrowed(&'a FactStore),
+}
+
+impl StoreRef<'_> {
+    fn get(&self) -> &FactStore {
+        match self {
+            Self::Owned(s) => s,
+            Self::Borrowed(s) => s,
+        }
+    }
+}
+
+/// Per-file data-flow preparation shared across analyses
+/// (roadmap 4.1 lossless batching): parse + CFG lowering +
+/// compile-command variant discovery + fact-store open happen once
+/// per file instead of once per `--analysis`. `strata dataflow`
+/// runs one analysis; `strata analyze --with-dataflow` and
+/// `strata eval` run many against the same lowered graphs.
+struct Prepared<'a> {
+    path: PathBuf,
+    ext: Option<String>,
+    graphs: Vec<(strata_core::dataflow::FunctionGraph, Variant)>,
+    parse_diags: Vec<strata_core::diagnostics::Diagnostic>,
+    store: Option<StoreRef<'a>>,
+    variant: Variant,
+    profile: Option<String>,
+    json: bool,
+    db_path: Option<String>,
+    /// Final provenance assumptions: per-language CFG assumptions
+    /// followed by the project-config and compile-command notes.
+    assumptions: Vec<String>,
+    /// Discovered project config, kept for per-analysis engine
+    /// gating (`dataflow.<name>` under `[analysis] enabled`).
+    config: Option<strata_core::config::ProjectConfig>,
+}
+
+impl Prepared<'_> {
+    fn store(&self) -> Option<&FactStore> {
+        self.store.as_ref().map(StoreRef::get)
+    }
+}
+
+/// Parse `path`, lower its CFGs, and open the fact store — the work
+/// `strata dataflow` used to redo once per `--analysis`. `cfg` is
+/// the already-discovered project config (engine gating +
+/// provenance); `store_override` shares a caller-owned store
+/// instead of opening `opts.db_path`.
+fn prepare<'a>(
+    path: &Path,
+    opts: DataflowOptions,
+    cfg: Option<strata_core::config::ProjectConfig>,
+    store_override: Option<&'a FactStore>,
+) -> Result<Prepared<'a>, ExitCode> {
     let DataflowOptions {
         db_path,
         cache_dir,
-        analysis,
         variant,
         profile,
         entity_base,
         json,
+        ..
     } = opts;
-    let path = Path::new(&path);
-    let cfg = discover_config(path);
-    // Pass names are validated against `core::dataflow::ANALYSES` —
-    // the same list `core::passes::PASSES` registers as `dataflow.*`
-    // (2D/D1) — so an unknown name cannot silently fall through to
-    // the default dispatch arm.
-    if !strata_core::dataflow::ANALYSES.contains(&analysis.as_str()) {
-        return cli_error(
-            json,
-            "unknown_analysis",
-            ErrorClass::Usage,
-            format!(
-                "unknown data-flow analysis '{analysis}'; expected one of: {}",
-                strata_core::dataflow::ANALYSES.join("|")
-            ),
-        );
-    }
-    let pass_meta = strata_core::passes::pass(&format!("dataflow.{analysis}"));
-    let engine = format!("dataflow.{analysis}");
-    if engine_disabled(&cfg, &engine) {
-        return ExitCode::SUCCESS;
-    }
     let ext = path.extension().and_then(|e| e.to_str());
 
     // Compile-command-driven preprocessor variants (C/C++):
@@ -194,7 +225,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
             eprintln!(
                     "error: dataflow supports .rs, .py, .go, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, .js, .ts, and .java files only"
                 );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
@@ -206,12 +237,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         Some(d) => match ContentCache::open(d) {
             Ok(c) => Some(c),
             Err(e) => {
-                return cli_error(
+                return Err(cli_error(
                     json,
                     "store_error",
                     ErrorClass::Internal,
                     format!("error opening cache dir {}: {e}", d),
-                );
+                ));
             }
         },
         None => None,
@@ -258,12 +289,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match RustFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -274,12 +305,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match PythonFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -297,12 +328,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match GoFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -313,12 +344,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match CFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -333,12 +364,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match CppFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -353,12 +384,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match JsFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -369,12 +400,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match TsFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -385,12 +416,12 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     let file = match JavaFile::parse(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            return cli_error(
+                            return Err(cli_error(
                                 json,
                                 "io_error",
                                 ErrorClass::Internal,
                                 format!("error reading {}: {e}", path.display()),
-                            );
+                            ));
                         }
                     };
                     let he = file.has_error();
@@ -423,40 +454,233 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     }
 
-    let store = match &db_path {
-        Some(p) => match FactStore::open(Path::new(p)) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                return cli_error(
-                    json,
-                    "store_error",
-                    ErrorClass::Internal,
-                    format!("error opening fact store {}: {e}", p),
-                );
-            }
+    let store = match store_override {
+        Some(s) => Some(StoreRef::Borrowed(s)),
+        None => match &db_path {
+            Some(p) => match FactStore::open(Path::new(p)) {
+                Ok(s) => Some(StoreRef::Owned(s)),
+                Err(e) => {
+                    return Err(cli_error(
+                        json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error opening fact store {}: {e}", p),
+                    ));
+                }
+            },
+            None => None,
         },
-        None => None,
     };
-    let mut provenance = Provenance {
-        source: path.display().to_string(),
-        producer: analysis.clone(),
-        configuration: profile.as_ref().map(|p| format!("analysis-profile={p}")),
-        assumptions,
-        certainty: Certainty::Likely,
-        ..Default::default()
-    };
+    let mut all_assumptions = assumptions;
     if let Some(c) = &cfg {
-        provenance.assumptions.push(c.provenance_assumption());
+        all_assumptions.push(c.provenance_assumption());
     }
     if let Some((_, db)) = &compile_defines {
-        provenance.assumptions.push(format!(
+        all_assumptions.push(format!(
             "compile-command defines applied from {} (first matching entry)",
             db.display()
         ));
     }
+    // Parse diagnostics are file-level facts under a dedicated
+    // producer so any dataflow run replaces the previous set
+    // regardless of --analysis (2E/E3); stored once per file here
+    // rather than once per analysis.
+    if let Some(s) = store.as_ref().map(StoreRef::get) {
+        const DIAG_PRODUCER: &str = "dataflow.parse";
+        let source = path.display().to_string();
+        if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &source) {
+            return Err(cli_error(
+                json,
+                "parse_failed",
+                ErrorClass::AnalysisFailed,
+                format!("error invalidating prior diagnostics: {e}"),
+            ));
+        }
+        for d in &parse_diags {
+            let fact = Fact::Diagnostic {
+                diagnostic: d.clone(),
+                provenance: Provenance {
+                    producer: DIAG_PRODUCER.to_string(),
+                    certainty: Certainty::Certain,
+                    source: source.clone(),
+                    configuration: profile.as_ref().map(|p| format!("analysis-profile={p}")),
+                    assumptions: all_assumptions.clone(),
+                    ..Default::default()
+                },
+            };
+            if let Err(e) = s.insert_with_variant(&fact, &variant) {
+                return Err(cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error storing diagnostic: {e}"),
+                ));
+            }
+        }
+    }
+
+    Ok(Prepared {
+        path: path.to_path_buf(),
+        ext: ext.map(str::to_string),
+        graphs,
+        parse_diags,
+        store,
+        variant,
+        profile,
+        json,
+        db_path,
+        assumptions: all_assumptions,
+        config: cfg,
+    })
+}
+
+/// Run one data-flow analysis over `path`, writing human-readable
+/// results to `out` and optionally storing facts. Mirrors the
+/// historical inline command arm; `strata analyze` passes a sink to
+/// run the same pipeline without emitting per-file output.
+pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
+    let analysis = opts.analysis.clone();
+    let json = opts.json;
+    // Pass names are validated against `core::dataflow::ANALYSES` —
+    // the same list `core::passes::PASSES` registers as `dataflow.*`
+    // (2D/D1) — so an unknown name cannot silently fall through to
+    // the default dispatch arm.
+    if !strata_core::dataflow::ANALYSES.contains(&analysis.as_str()) {
+        return cli_error(
+            json,
+            "unknown_analysis",
+            ErrorClass::Usage,
+            format!(
+                "unknown data-flow analysis '{analysis}'; expected one of: {}",
+                strata_core::dataflow::ANALYSES.join("|")
+            ),
+        );
+    }
+    let cfg = discover_config(Path::new(path));
+    let engine = format!("dataflow.{analysis}");
+    if engine_disabled(&cfg, &engine) {
+        return ExitCode::SUCCESS;
+    }
+    let p = match prepare(Path::new(path), opts, cfg, None) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    match p.store() {
+        // One transaction per file collapses the per-fact
+        // autocommits into a single commit (roadmap 4.1).
+        Some(s) => s
+            .transact(|_| run_analysis_inner(&p, &analysis, out))
+            .unwrap_or_else(|e| {
+                cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error storing facts: {e}"),
+                )
+            }),
+        None => run_analysis_inner(&p, &analysis, out),
+    }
+}
+
+/// Run several data-flow analyses over `path` sharing one parse +
+/// CFG lowering + store connection (roadmap 4.1 lossless batching).
+/// `opts.analysis` is ignored — `analyses` selects the pass set.
+/// `store`, when given, is used instead of opening
+/// `opts.db_path`, so `strata analyze` writes through its own
+/// store. Returns one exit code per analysis in input order; `Err`
+/// means preparation itself failed (already reported).
+pub fn run_many(
+    path: &str,
+    analyses: &[String],
+    opts: DataflowOptions,
+    store: Option<&FactStore>,
+    out: &mut dyn Write,
+) -> Result<Vec<ExitCode>, ExitCode> {
+    let json = opts.json;
+    for analysis in analyses {
+        if !strata_core::dataflow::ANALYSES.contains(&analysis.as_str()) {
+            return Err(cli_error(
+                json,
+                "unknown_analysis",
+                ErrorClass::Usage,
+                format!(
+                    "unknown data-flow analysis '{analysis}'; expected one of: {}",
+                    strata_core::dataflow::ANALYSES.join("|")
+                ),
+            ));
+        }
+    }
+    if analyses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cfg = discover_config(Path::new(path));
+    let p = prepare(Path::new(path), opts, cfg, store)?;
+    match p.store() {
+        Some(s) => s
+            .transact(|_| {
+                let mut codes = Vec::with_capacity(analyses.len());
+                for analysis in analyses {
+                    codes.push(run_analysis_inner(&p, analysis, &mut *out));
+                }
+                codes
+            })
+            .map_err(|e| {
+                cli_error(
+                    json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error storing facts: {e}"),
+                )
+            }),
+        None => {
+            let mut codes = Vec::with_capacity(analyses.len());
+            for analysis in analyses {
+                codes.push(run_analysis_inner(&p, analysis, &mut *out));
+            }
+            Ok(codes)
+        }
+    }
+}
+
+/// Run one analysis against prepared graphs — the per-analysis half
+/// of the historical [`run`] body (engine gate, provenance,
+/// replace-on-rerun delete, dispatch, output).
+fn run_analysis_inner(p: &Prepared, analysis: &str, out: &mut dyn Write) -> ExitCode {
+    let json = p.json;
+    // Pass names are validated against `core::dataflow::ANALYSES` —
+    // the same list `core::passes::PASSES` registers as `dataflow.*`
+    // (2D/D1) — so an unknown name cannot silently fall through to
+    // the default dispatch arm.
+    if !strata_core::dataflow::ANALYSES.contains(&analysis) {
+        return cli_error(
+            json,
+            "unknown_analysis",
+            ErrorClass::Usage,
+            format!(
+                "unknown data-flow analysis '{analysis}'; expected one of: {}",
+                strata_core::dataflow::ANALYSES.join("|")
+            ),
+        );
+    }
+    let pass_meta = strata_core::passes::pass(&format!("dataflow.{analysis}"));
+    let engine = format!("dataflow.{analysis}");
+    if engine_disabled(&p.config, &engine) {
+        return ExitCode::SUCCESS;
+    }
+    let provenance = Provenance {
+        source: p.path.display().to_string(),
+        producer: analysis.to_string(),
+        configuration: p
+            .profile
+            .as_ref()
+            .map(|pr| format!("analysis-profile={pr}")),
+        assumptions: p.assumptions.clone(),
+        certainty: Certainty::Likely,
+        ..Default::default()
+    };
     // Replace-on-rerun: drop this analysis's prior facts for the
     // file before inserting fresh ones (roadmap 2.3).
-    if let Some(s) = &store {
+    if let Some(s) = p.store() {
         if let Err(e) = s.delete_for_source(&provenance.producer, &provenance.source) {
             return cli_error(
                 json,
@@ -465,37 +689,18 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 format!("error invalidating prior facts: {e}"),
             );
         }
-        // Parse diagnostics are file-level facts under a
-        // dedicated producer so any dataflow run replaces the
-        // previous set regardless of --analysis (2E/E3).
-        const DIAG_PRODUCER: &str = "dataflow.parse";
-        if let Err(e) = s.delete_for_source(DIAG_PRODUCER, &provenance.source) {
-            return cli_error(
-                json,
-                "parse_failed",
-                ErrorClass::AnalysisFailed,
-                format!("error invalidating prior diagnostics: {e}"),
-            );
-        }
-        for d in &parse_diags {
-            let fact = Fact::Diagnostic {
-                diagnostic: d.clone(),
-                provenance: Provenance {
-                    producer: DIAG_PRODUCER.to_string(),
-                    certainty: Certainty::Certain,
-                    ..provenance.clone()
-                },
-            };
-            if let Err(e) = s.insert_with_variant(&fact, &variant) {
-                return cli_error(
-                    json,
-                    "store_error",
-                    ErrorClass::Internal,
-                    format!("error storing diagnostic: {e}"),
-                );
-            }
-        }
     }
+
+    // Aliases keeping the dispatch body verbatim: everything below
+    // reads through the prepared per-file state.
+    let variant = p.variant.clone();
+    let profile = &p.profile;
+    let store = p.store();
+    let graphs = &p.graphs;
+    let parse_diags = &p.parse_diags;
+    let path = &p.path;
+    let ext = p.ext.as_deref();
+    let db_path = p.db_path.as_deref();
 
     // `--json`: collect per-function result payloads instead of
     // printing text; emitted as one document after all facts
@@ -505,7 +710,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
 
     if analysis == "use-def-chains" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let chains = use_def_chains(graph);
             if chains.is_empty() {
@@ -549,7 +754,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     // reaching-definitions family is also stored).
                     let (links, truncated) = chain_premise_links(c);
                     let fact = Fact::UseDefChain {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: c.function.clone(),
                         variable: c.definition.variable.clone(),
                         def_row: c.definition.pos.row,
@@ -583,7 +788,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "dead-stores" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let stores = dead_stores(graph);
             if stores.is_empty() {
@@ -617,7 +822,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     // liveness, which has no per-definition fact to
                     // link (X27 remainder).
                     let fact = Fact::DeadStore {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: d.function.clone(),
                         variable: d.variable.clone(),
                         row: d.pos.row,
@@ -652,7 +857,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "liveness" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let live_blocks: Vec<_> = liveness(graph)
                 .into_iter()
@@ -695,7 +900,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::Liveness {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: graph.name.clone(),
                         block: b.block,
                         live_in: b.live_in.iter().cloned().collect(),
@@ -729,7 +934,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "available-variables" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let avail_blocks: Vec<_> = available_variables(graph)
                 .into_iter()
@@ -768,7 +973,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::AvailableVariables {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: graph.name.clone(),
                         block: b.block,
                         available_in: b.available_in.iter().cloned().collect(),
@@ -793,7 +998,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "available-definitions" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let avail_blocks: Vec<_> = available_definitions(graph)
                 .into_iter()
@@ -831,7 +1036,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::AvailableDefinitions {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: graph.name.clone(),
                         block: b.block,
                         available_in: b.available_in.clone(),
@@ -856,7 +1061,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "available-expressions" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let avail_blocks: Vec<_> = available_expressions(graph)
                 .into_iter()
@@ -922,7 +1127,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::AvailableExpressions {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: graph.name.clone(),
                         block: b.block,
                         available_in: b.available_in.clone(),
@@ -1002,7 +1207,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::ConstantPropagation {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: f.function.clone(),
                         variable: f.variable.clone(),
                         use_row: f.use_pos.row,
@@ -1028,7 +1233,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "unused-variables" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let unused = unused_variables(graph);
             if unused.is_empty() {
@@ -1060,7 +1265,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     // the (empty) use set that makes the variable
                     // unused (X27 remainder).
                     let fact = Fact::UnusedVariable {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: u.function.clone(),
                         variable: u.variable.clone(),
                         row: u.pos.row,
@@ -1095,7 +1300,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "unreachable-blocks" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let unreachable = unreachable_blocks(graph);
             if unreachable.is_empty() {
@@ -1126,7 +1331,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::UnreachableBlock {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: u.function.clone(),
                         block: u.block,
                         variables: u.variables.clone(),
@@ -1157,7 +1362,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "branch-pruning" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let dead = branch_pruning(graph);
             if dead.is_empty() {
@@ -1183,7 +1388,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::DeadBranch {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: d.function.clone(),
                         from: d.from,
                         to: d.to,
@@ -1212,7 +1417,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "interval-analysis" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let facts = interval_analysis(graph);
             if facts.is_empty() {
@@ -1242,7 +1447,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::IntervalBound {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: f.function.clone(),
                         variable: f.variable.clone(),
                         use_row: f.use_pos.row,
@@ -1269,7 +1474,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "taint-analysis" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let facts = taint_analysis(graph);
             if facts.is_empty() {
@@ -1311,7 +1516,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     // `reaching_definition` fact at the same use
                     // position (X27 remainder).
                     let fact = Fact::TaintedUse {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: f.function.clone(),
                         variable: f.variable.clone(),
                         use_row: f.use_pos.row,
@@ -1349,7 +1554,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "null-analysis" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let facts = null_analysis(graph);
             if facts.is_empty() {
@@ -1384,7 +1589,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     // `reaching_definition` fact at the same use
                     // position (X27 remainder).
                     let fact = Fact::NullUse {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: f.function.clone(),
                         variable: f.variable.clone(),
                         use_row: f.use_pos.row,
@@ -1420,7 +1625,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else if analysis == "uninitialized-uses" {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let facts = uninitialized_uses(graph);
             if facts.is_empty() {
@@ -1457,7 +1662,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                     // finding to the premise use-position fact (X27
                     // remainder).
                     let fact = Fact::UninitializedUse {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: f.function.clone(),
                         variable: f.variable.clone(),
                         use_row: f.use_pos.row,
@@ -1542,7 +1747,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         if let Some(s) = &store {
             for summary in &set.summaries {
                 let fact = Fact::FunctionSummary {
-                    analysis: analysis.clone(),
+                    analysis: analysis.to_string(),
                     function: summary.function.clone(),
                     summary: summary.clone(),
                     unresolved_calls: set.unresolved_calls,
@@ -1660,7 +1865,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         if let Some(s) = &store {
             for summary in &set.summaries {
                 let fact = Fact::FunctionEffects {
-                    analysis: analysis.clone(),
+                    analysis: analysis.to_string(),
                     function: summary.function.clone(),
                     effects: summary.clone(),
                     unresolved_calls: set.unresolved_calls,
@@ -1679,7 +1884,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
         }
     } else {
         let mut total = 0usize;
-        for (graph, graph_variant) in &graphs {
+        for (graph, graph_variant) in graphs {
             let stored_variant = variant.merge(graph_variant);
             let results = reaching_definitions(graph);
             if results.is_empty() {
@@ -1719,7 +1924,7 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                 }
                 if let Some(s) = &store {
                     let fact = Fact::ReachingDefinition {
-                        analysis: analysis.clone(),
+                        analysis: analysis.to_string(),
                         function: r.function.clone(),
                         variable: r.variable.clone(),
                         use_row: r.use_pos.row,

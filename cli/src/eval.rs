@@ -134,26 +134,37 @@ pub fn run(manifest_path: &str, opts: &EvalOptions, out: &mut dyn Write) -> Exit
         let db_str = db_path.to_string_lossy().to_string();
 
         // Run each required analysis through the real dataflow
-        // pipeline; failures mark every expectation for that pair.
+        // pipeline — one parse + CFG lowering shared across the
+        // file's analysis set via `run_many` (roadmap 4.1); failures
+        // mark every expectation for that pair.
         let mut failed: Vec<String> = Vec::new();
         let mut sink: Vec<u8> = Vec::new();
-        for analysis in &analyses {
-            let code = dataflow::run(
-                &file_path.to_string_lossy(),
-                DataflowOptions {
-                    db_path: Some(db_str.clone()),
-                    cache_dir: None,
-                    analysis: analysis.clone(),
-                    variant: Variant::agnostic(),
-                    profile: None,
-                    entity_base: None,
-                    json: false,
-                },
-                &mut sink,
-            );
-            if code != ExitCode::SUCCESS {
-                failed.push(analysis.clone());
+        let codes = dataflow::run_many(
+            &file_path.to_string_lossy(),
+            &analyses,
+            DataflowOptions {
+                db_path: Some(db_str.clone()),
+                cache_dir: None,
+                analysis: String::new(),
+                variant: Variant::agnostic(),
+                profile: None,
+                entity_base: None,
+                json: false,
+            },
+            None,
+            &mut sink,
+        );
+        match codes {
+            Ok(codes) => {
+                for (analysis, code) in analyses.iter().zip(codes) {
+                    if code != ExitCode::SUCCESS {
+                        failed.push(analysis.clone());
+                    }
+                }
             }
+            // Preparation failed: every analysis for this file
+            // fails, matching per-analysis `run` behavior.
+            Err(_) => failed.extend(analyses.iter().cloned()),
         }
 
         // Match expectations against exported facts: fact type plus
