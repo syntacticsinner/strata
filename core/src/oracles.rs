@@ -153,7 +153,8 @@ fn entity_file_anchor(
                 0,
                 0,
                 ORACLE_PRODUCER,
-            ),
+            )
+            .with_rule_id("oracles.entity-file-anchor"),
             refs,
         ));
     }
@@ -205,7 +206,8 @@ fn call_edge_file_anchor(
                 0,
                 0,
                 ORACLE_PRODUCER,
-            ),
+            )
+            .with_rule_id("oracles.call-edge-file-anchor"),
             refs,
         ));
     }
@@ -325,7 +327,8 @@ fn build_edge_endpoint(
                 0,
                 0,
                 ORACLE_PRODUCER,
-            ),
+            )
+            .with_rule_id("oracles.build-edge-endpoint"),
             refs,
         ));
     }
@@ -401,7 +404,8 @@ fn file_exists(
                     0,
                     0,
                     ORACLE_PRODUCER,
-                ),
+                )
+                .with_rule_id("oracles.file-existence"),
                 refs,
             ));
         }
@@ -572,7 +576,8 @@ fn dependency_spec_sanity(
                     0,
                     0,
                     ORACLE_PRODUCER,
-                ),
+                )
+                .with_rule_id("oracles.spec-sanity"),
                 vec![fact_ref(&fact, "dependency_version")],
             ));
         }
@@ -671,6 +676,10 @@ mod tests {
         assert_eq!(diags[0].diagnostic.file, "src/b.rs");
         assert!(diags[0].diagnostic.message.contains("symbol"));
         assert_eq!(diags[0].diagnostic.producer, ORACLE_PRODUCER);
+        assert_eq!(
+            diags[0].diagnostic.rule_id.as_deref(),
+            Some("oracles.entity-file-anchor")
+        );
         // The premise link names the offending symbol fact.
         assert_eq!(diags[0].derived_from.len(), 1);
         assert!(diags[0].derived_from[0].starts_with("fact:symbol:"));

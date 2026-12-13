@@ -46,8 +46,19 @@ Constraints:
   `#include_next` diagnostics carry `c.preproc.include-next` /
   `cpp.preproc.include-next`. `DiagRef`/`Agreement` expose the ids
   and per-side rule histograms — the substrate semantic matching
-  needs. Strata-side producers still emit `rule_id: None`; populating
-  `dataflow.<analysis>`-style ids is the remaining step.
+  needs.
+- **Amended 2026-12-13 — Strata-side ids populated:** every
+  Strata-produced diagnostic now carries a `rule_id`:
+  `{language}.parse-error` / `{language}.missing-token` from the
+  shared frontend diagnostics helper, `c.preproc.include-next` /
+  `cpp.preproc.include-next`, `oracles.entity-file-anchor` /
+  `oracles.call-edge-file-anchor` / `oracles.build-edge-endpoint` /
+  `oracles.file-existence` / `oracles.spec-sanity`,
+  `deadcode.unreachable-function`, and
+  `build-project.unsupported-construct`. Strata ids use the
+  `{area}.{rule}` convention while external ids keep native
+  spellings (`E0106`, `F401`); mapping between the two vocabularies
+  remains the deferred semantic-matching step.
 
 ## Consequences
 

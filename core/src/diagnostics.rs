@@ -106,6 +106,13 @@ impl Diagnostic {
             producer: producer.into(),
         }
     }
+
+    /// Attach a stable rule id (`{area}.{rule}`, see the `rule_id`
+    /// field docs) for `strata disagree` rule-level agreement.
+    pub fn with_rule_id(mut self, rule_id: &str) -> Self {
+        self.rule_id = Some(rule_id.to_string());
+        self
+    }
 }
 
 #[cfg(test)]

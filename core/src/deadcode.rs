@@ -211,7 +211,8 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
                 0,
                 0,
                 DEAD_CODE_PRODUCER,
-            ),
+            )
+            .with_rule_id("deadcode.unreachable-function"),
             derived_from,
         });
     }
