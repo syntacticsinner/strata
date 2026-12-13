@@ -285,6 +285,7 @@ mod tests {
                         pos: SourcePos { row: 0, col: 0 },
                         value: None,
                         rhs_is_call: false,
+                        uninitialized: false,
                     }],
 
                     expr_uses: Vec::new(),

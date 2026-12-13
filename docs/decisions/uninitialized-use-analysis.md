@@ -113,3 +113,16 @@ derived from `reaching_definitions` results:
 - Findings are heuristic leads, not defects: consumers should treat
   `uninitialized_use` facts like other may-analysis output — review
   before acting.
+- **Amended 2026-12-13 — uninitialized declarations:** C, C++, and
+  Java bare declarations (`int x;` without an initializer) previously
+  lowered to ordinary `value: None` definitions, indistinguishable
+  from real assignments, so reads of never-assigned locals went
+  unreported. `Definition` gained an `uninitialized` flag (serde
+  `default`, backward-compatible with stored CFGs): the C and Java
+  frontends mark bare declarators, and the flag excludes the def from
+  `reaching_definitions`/`available_variables` assignment semantics
+  and taint sources while still counting as a binding for
+  liveness/unused-variable detection. `dead_stores` skips uninit
+  defs (a bare declaration stores nothing). JS/TS `let x;` is
+  deliberately unmarked — it initializes to `undefined`, not an
+  uninitialized read.

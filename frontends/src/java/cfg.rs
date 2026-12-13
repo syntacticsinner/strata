@@ -307,6 +307,7 @@ impl<'a> CfgBuilder<'a> {
             pos,
             value: None,
             rhs_is_call: false,
+            uninitialized: false,
         }
     }
 
@@ -1306,6 +1307,12 @@ impl<'a> CfgBuilder<'a> {
                                 d.value = Some(v);
                             }
                         }
+                        // `int x;` binds without assigning (Java
+                        // definite-assignment rules make later reads
+                        // before assignment illegal); mark the def
+                        // uninitialized so analyses do not treat the
+                        // declaration as an assignment.
+                        d.uninitialized = decl.child_by_field_name("value").is_none();
                         defs.push(d);
                     }
                     "underscore_pattern" => {}

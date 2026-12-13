@@ -286,6 +286,7 @@ impl<'a> CfgBuilder<'a> {
             pos,
             value: None,
             rhs_is_call: false,
+            uninitialized: false,
         }
     }
 
