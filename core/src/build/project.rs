@@ -389,7 +389,7 @@ impl BuildProject {
             end_row: None,
             end_col: None,
             snippet: None,
-            rule_id: None,
+            rule_id: Some("build-project.unsupported-construct".to_string()),
             producer: "build-project".to_string(),
         });
     }

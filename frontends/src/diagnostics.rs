@@ -55,6 +55,7 @@ fn error_diagnostic(node: &Node, path: &Path, source: &str, producer: &str) -> D
         d.end_col = Some(end.column);
     }
     d.snippet = snippet(node, source);
+    d.rule_id = Some(format!("{producer}.parse-error"));
     d
 }
 
@@ -72,6 +73,7 @@ fn missing_diagnostic(node: &Node, path: &Path, source: &str, producer: &str) ->
     d.end_row = Some(end.row);
     d.end_col = Some(end.column);
     d.snippet = snippet(node, source);
+    d.rule_id = Some(format!("{producer}.missing-token"));
     d
 }
 
