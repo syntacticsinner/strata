@@ -1532,6 +1532,7 @@ fn analyze_stores_repository_facts() {
             with_callgraph: false,
             with_dataflow: false,
             dataflow_db: None,
+            cache_dir: None,
             profile: None,
         },
     )
@@ -1663,6 +1664,7 @@ fn analyze_with_callgraph_stores_call_edges() {
             with_callgraph: true,
             with_dataflow: false,
             dataflow_db: None,
+            cache_dir: None,
             profile: None,
         },
     )
@@ -1704,6 +1706,7 @@ fn analyze_profile_editor_limits_dataflow_analyses() {
             with_callgraph: false,
             with_dataflow: true,
             dataflow_db: Some(db.to_str().unwrap()),
+            cache_dir: None,
             profile: Some(strata_core::profiles::AnalysisProfile::Editor),
         },
     )
@@ -1751,6 +1754,7 @@ fn analyze_dataflow_function_ids_are_repo_relative() {
             with_callgraph: false,
             with_dataflow: true,
             dataflow_db: Some(db.to_str().unwrap()),
+            cache_dir: None,
             profile: None,
         },
     )
@@ -1805,6 +1809,7 @@ fn analyze_deep_profile_seeds_interprocedural_constants() {
                 with_callgraph: false,
                 with_dataflow: true,
                 dataflow_db: Some(db.to_str().unwrap()),
+                cache_dir: None,
                 profile: Some(profile),
             },
         )

@@ -37,6 +37,7 @@ use crate::variant::Variant;
 const CACHE_FORMAT_VERSION: &str = "2";
 
 /// An on-disk content-addressed cache directory.
+#[derive(Clone)]
 pub struct ContentCache {
     dir: PathBuf,
 }
@@ -77,6 +78,15 @@ impl ContentCache {
     /// [`ContentCache::graphs_key`] under a distinct kind seed.
     pub fn semantic_key(language: &str, file_name: &str, content: &[u8]) -> String {
         file_content_key("semantic", language, file_name, content)
+    }
+
+    /// Cache key for a file's derived per-entity [`Variant`] map
+    /// (roadmap 4.1): same inputs as [`ContentCache::graphs_key`]
+    /// under a distinct kind seed. Callers fold any extra inputs the
+    /// variant computation reads (e.g. compile-command defines) into
+    /// `file_name`, mirroring the `graphs` key contract.
+    pub fn variants_key(language: &str, file_name: &str, content: &[u8]) -> String {
+        file_content_key("variants", language, file_name, content)
     }
 
     fn entry_path(&self, key: &str) -> PathBuf {

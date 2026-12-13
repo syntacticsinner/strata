@@ -39,18 +39,11 @@ use strata_core::scan::{self, Language, Repository};
 use strata_core::semantic_model::{SemanticFile, Symbol, SymbolKind};
 use strata_core::variant::Variant;
 use strata_frontends::c::CFile;
-use strata_frontends::c_project::CProject;
 use strata_frontends::callgraph::CallGraph;
 use strata_frontends::cpp::CppFile;
-use strata_frontends::cpp_project::CppProject;
 use strata_frontends::go::GoFile;
-use strata_frontends::go_project::GoProject;
 use strata_frontends::java::JavaFile;
-use strata_frontends::java_project::JavaProject;
 use strata_frontends::js::JsFile;
-use strata_frontends::js_project::{ModuleFile, ModuleProject};
-use strata_frontends::project::RustProject;
-use strata_frontends::python_project::PythonProject;
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 /// repo-relative path -> canonical `(project index, target id)`
@@ -87,6 +80,24 @@ pub struct ProjectContext {
     /// Per canonical project: target id -> names of targets that
     /// transitively depend on it (excluding itself).
     canonical_dependents: Vec<TargetClosures>,
+    /// `(target name, expanded search text)` per Makefile target,
+    /// computed once at load — [`stage_evidence`] substring-matches
+    /// each file against these instead of re-expanding every target's
+    /// prerequisites/recipes per file (roadmap 4.1).
+    makefile_target_text: Vec<(String, String)>,
+    /// Optional content-addressed artifact cache (roadmap 4.1):
+    /// semantic models, per-file entity variants, and project call
+    /// graphs are reused across runs when set. `None` preserves the
+    /// always-fresh-parse behavior.
+    cache: Option<strata_core::cache::ContentCache>,
+}
+
+impl ProjectContext {
+    /// Attach a content cache so profile/variant/evidence passes reuse
+    /// previously computed per-file and per-project artifacts.
+    pub fn set_cache(&mut self, cache: strata_core::cache::ContentCache) {
+        self.cache = Some(cache);
+    }
 }
 
 /// Build the project context: scan the repo and parse the Makefile if present.
@@ -151,6 +162,25 @@ pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
     let canonical = crate::buildmodel::discover(&repo.files);
     let (canonical_mentions, canonical_deps, canonical_dependents) =
         canonical_indexes(&canonical, &repo.root);
+    let makefile_target_text = build
+        .as_ref()
+        .map(|model| {
+            model
+                .targets
+                .values()
+                .map(|target| {
+                    let mut text = model
+                        .expanded_prerequisites(&target.name, &BTreeMap::new())
+                        .join(" ");
+                    for line in &target.recipe {
+                        text.push(' ');
+                        text.push_str(&model.expand(line));
+                    }
+                    (target.name.clone(), text)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(ProjectContext {
         repo,
@@ -162,6 +192,8 @@ pub fn load_context(root: &Path) -> io::Result<ProjectContext> {
         canonical_mentions,
         canonical_deps,
         canonical_dependents,
+        makefile_target_text,
+        cache: None,
     })
 }
 
@@ -461,17 +493,18 @@ fn rust_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
         if !is_root {
             continue;
         }
-        let Ok(project) = RustProject::load(&file.absolute_path) else {
+        let Ok(cached) =
+            crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &file.absolute_path)
+        else {
             continue;
         };
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
 /// Build call-graph evidence for Python files. Each directory containing
-/// `.py` files seeds one [`PythonProject`] (its files' `sys.path[0]`
+/// `.py` files seeds one `PythonProject` (its files' `sys.path[0]`
 /// approximation), so sibling modules and packages resolve; nested
 /// directories get their own project in addition to any ancestor
 /// project that also reaches them.
@@ -500,17 +533,16 @@ fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), Call
             .map(|f| f.absolute_path.clone())
             .find(|p| p.parent() == Some(dir.as_path()));
         let Some(entry) = entry else { continue };
-        let Ok(project) = PythonProject::load(&entry) else {
+        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
             continue;
         };
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
 /// Build call-graph evidence for Go files. Each directory containing
-/// `.go` files seeds one [`GoProject`] from a member file; the project
+/// `.go` files seeds one `GoProject` from a member file; the project
 /// loader follows module imports, so overlapping seeds merge into the
 /// same evidence sets.
 fn go_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
@@ -538,17 +570,16 @@ fn go_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvid
             .map(|f| f.absolute_path.clone())
             .find(|p| p.parent() == Some(dir.as_path()));
         let Some(entry) = entry else { continue };
-        let Ok(project) = GoProject::load(&entry) else {
+        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
             continue;
         };
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
 /// Build call-graph evidence for C files. Each directory containing C
-/// sources seeds one [`CProject`] from a `.c` member (falling back to a
+/// sources seeds one `CProject` from a `.c` member (falling back to a
 /// `.h` when the directory has none); the project loader pulls in the
 /// sibling `.c` link cluster and the quoted-include closure, so
 /// overlapping seeds merge into the same evidence sets.
@@ -590,17 +621,16 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
             .or_else(|| members.first())
             .map(|f| f.absolute_path.clone());
         let Some(entry) = entry else { continue };
-        let Ok(project) = CProject::load(&entry) else {
+        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
             continue;
         };
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
 /// Build call-graph evidence for C++ files. Each directory containing
-/// C++ sources seeds one [`CppProject`] from a `.cpp`/`.cc`/`.cxx`
+/// C++ sources seeds one `CppProject` from a `.cpp`/`.cc`/`.cxx`
 /// member (falling back to a header when the directory has none); the
 /// project loader pulls in the sibling source link cluster and the
 /// quoted-include closure, so overlapping seeds merge into the same
@@ -644,17 +674,16 @@ fn cpp_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvi
             .or_else(|| members.first())
             .map(|f| f.absolute_path.clone());
         let Some(entry) = entry else { continue };
-        let Ok(project) = CppProject::load(&entry) else {
+        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
             continue;
         };
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
 /// Build call-graph evidence for Java files. Each directory containing
-/// `.java` files seeds one [`JavaProject`] from a member file; the
+/// `.java` files seeds one `JavaProject` from a member file; the
 /// project loader derives the source root from package declarations,
 /// so directories already covered by a seen source root are skipped.
 fn java_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
@@ -686,22 +715,23 @@ fn java_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
             .map(|f| f.absolute_path.clone())
             .find(|p| p.parent() == Some(dir.as_path()));
         let Some(entry) = entry else { continue };
-        let Ok(project) = JavaProject::load(&entry) else {
+        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
             continue;
         };
-        seen_roots.insert(project.src_root.clone());
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        if let Some(root) = cached.java_src_root {
+            seen_roots.insert(root);
+        }
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
 /// Build call-graph evidence for JavaScript/TypeScript files. Each
 /// directory containing files of `language` seeds one
-/// [`ModuleProject`] from a member file; nested directories get their
+/// `ModuleProject` from a member file; nested directories get their
 /// own project in addition to any ancestor project that also reaches
 /// them.
-fn js_family_call_evidence<F: ModuleFile>(
+fn js_family_call_evidence(
     ctx: &ProjectContext,
     language: Language,
 ) -> BTreeMap<(String, String), CallEvidence> {
@@ -729,11 +759,10 @@ fn js_family_call_evidence<F: ModuleFile>(
             .map(|f| f.absolute_path.clone())
             .find(|p| p.parent() == Some(dir.as_path()));
         let Some(entry) = entry else { continue };
-        let Ok(project) = ModuleProject::<F>::load(&entry) else {
+        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
             continue;
         };
-        let graph = project.call_graph();
-        collect_call_evidence(&graph, &rel_of, &fn_name, &mut out);
+        collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
@@ -805,11 +834,11 @@ pub fn build_profiles_and_variants(
     merge_call_evidence(&mut call_evidence, java_call_evidence(ctx));
     merge_call_evidence(
         &mut call_evidence,
-        js_family_call_evidence::<JsFile>(ctx, Language::JavaScript),
+        js_family_call_evidence(ctx, Language::JavaScript),
     );
     merge_call_evidence(
         &mut call_evidence,
-        js_family_call_evidence::<strata_frontends::ts::TsFile>(ctx, Language::TypeScript),
+        js_family_call_evidence(ctx, Language::TypeScript),
     );
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
@@ -828,7 +857,10 @@ pub fn build_profiles_and_variants(
         let rel = file.path.clone();
         let source = fs::read_to_string(&abs).unwrap_or_default();
 
-        let sf = semantic_file_for(&abs, file.language)
+        // Content-cached semantic model when a cache is attached
+        // (roadmap 4.1); identical lowering either way.
+        let sf = semantic_file_and_diagnostics_cached(&abs, file.language, ctx.cache.as_ref())
+            .map(|(sf, _)| sf)
             .unwrap_or_else(|| SemanticFile::empty(file.language));
         let file_doc = sf.file_doc.clone();
         let generated = file.generated
@@ -967,18 +999,9 @@ pub fn build_profiles_and_variants(
 /// edges.
 fn stage_evidence(ctx: &ProjectContext, rel_path: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut stages = BTreeSet::new();
-    if let Some(model) = &ctx.build {
-        for target in model.targets.values() {
-            let mut text = model
-                .expanded_prerequisites(&target.name, &BTreeMap::new())
-                .join(" ");
-            for line in &target.recipe {
-                text.push(' ');
-                text.push_str(&model.expand(line));
-            }
-            if target.name == rel_path || text.contains(rel_path) {
-                stages.insert(target.name.clone());
-            }
+    for (name, text) in &ctx.makefile_target_text {
+        if name == rel_path || text.contains(rel_path) {
+            stages.insert(name.clone());
         }
     }
     let mut depends_on = BTreeSet::new();
@@ -1233,7 +1256,22 @@ pub fn classify_repository(
     definitions: &[ConceptDefinition],
     evidence: &DataflowEvidence,
 ) -> io::Result<(Vec<Classification>, BTreeMap<String, Variant>)> {
-    let ctx = load_context(root)?;
+    classify_repository_with_cache(root, definitions, evidence, None)
+}
+
+/// [`classify_repository`] with an optional content cache for the
+/// per-file semantic models, entity variants, and project call graphs
+/// the profile pass computes (roadmap 4.1).
+pub fn classify_repository_with_cache(
+    root: &Path,
+    definitions: &[ConceptDefinition],
+    evidence: &DataflowEvidence,
+    cache: Option<&strata_core::cache::ContentCache>,
+) -> io::Result<(Vec<Classification>, BTreeMap<String, Variant>)> {
+    let mut ctx = load_context(root)?;
+    if let Some(c) = cache {
+        ctx.set_cache(c.clone());
+    }
     let (profiles, variants) = build_profiles_and_variants(&ctx, evidence);
     let classifications = concepts::classify(definitions, &profiles);
     Ok((classifications, variants))
@@ -1275,84 +1313,138 @@ pub fn export_entities(
 pub fn entity_variants(ctx: &ProjectContext) -> BTreeMap<String, Variant> {
     let mut out = BTreeMap::new();
     for file in &ctx.repo.files {
-        let abs = &file.absolute_path;
-        let rel = &file.path;
-        match file.language {
-            Language::Go => {
-                let Ok(f) = GoFile::parse(abs) else {
-                    continue;
-                };
-                let v = f.build_variant();
-                if v.is_agnostic() {
-                    continue;
-                }
-                out.insert(EntityKey::file(rel).to_string(), v.clone());
-                // Go's file-level build variant applies to every entity
-                // in the file (functions, the package module entity,
-                // and any type declarations).
-                for_each_entity_symbol(rel, &f.symbols(), |id, _| {
-                    out.insert(id, v.clone());
-                });
-            }
-            Language::Rust => {
-                let Ok(f) = RustFile::parse(abs) else {
-                    continue;
-                };
-                let fv = strata_frontends::rust::cfg::file_variant(&f);
-                if !fv.is_agnostic() {
-                    out.insert(EntityKey::file(rel).to_string(), fv);
-                }
-                let symbols = f.symbols();
-                for_each_function_entity(rel, &symbols, |id, sym| {
-                    if let Some(node) = f.function_node(&sym.range) {
-                        let v = strata_frontends::rust::cfg::function_variant(&f, &node);
-                        if !v.is_agnostic() {
-                            out.insert(id, v);
-                        }
-                    }
-                });
-            }
-            Language::C => {
-                let Ok(f) = CFile::parse(abs) else {
-                    continue;
-                };
-                // Compile-command defines resolve #ifdef/defined()
-                // atoms for this translation unit when a
-                // compile_commands.json entry exists.
-                let defines = compile_commands::find_for_file(abs).map(|(_, e)| e.defined_macros());
-                let symbols = f.symbols();
-                for_each_function_entity(rel, &symbols, |id, sym| {
-                    if let Some(node) = f.function_node(&sym.range) {
-                        let v = match &defines {
-                            Some(set) => f.variant_for_with_defines(&node, set),
-                            None => f.variant_for(&node),
-                        };
-                        if !v.is_agnostic() {
-                            out.insert(id, v);
-                        }
-                    }
-                });
-            }
-            Language::Cpp => {
-                let Ok(f) = CppFile::parse(abs) else {
-                    continue;
-                };
-                let defines = compile_commands::find_for_file(abs).map(|(_, e)| e.defined_macros());
-                let symbols = f.symbols();
-                for_each_function_entity(rel, &symbols, |id, sym| {
-                    if let Some(node) = f.function_node(&sym.range) {
-                        let v = match &defines {
-                            Some(set) => f.variant_for_with_defines(&node, set),
-                            None => f.variant_for(&node),
-                        };
-                        if !v.is_agnostic() {
-                            out.insert(id, v);
-                        }
-                    }
-                });
-            }
-            _ => {}
+        for (id, v) in file_entity_variants(ctx, file) {
+            out.insert(id, v);
         }
+    }
+    out
+}
+
+/// Non-agnostic `(entity id, variant)` pairs for one file, served from
+/// the `variants` cache artifact when `ctx.cache` is set (roadmap
+/// 4.1) — the per-file parse this replaces dominated repeat
+/// `concepts`/`analyze` runs. Only languages with variant-carrying
+/// entities are cached; others compute trivially.
+fn file_entity_variants(ctx: &ProjectContext, file: &scan::FileEntry) -> Vec<(String, Variant)> {
+    let cacheable = matches!(
+        file.language,
+        Language::Go | Language::Rust | Language::C | Language::Cpp
+    );
+    let Some(cache) = ctx.cache.as_ref().filter(|_| cacheable) else {
+        return compute_file_variants(file);
+    };
+    let (Ok(bytes), Some(name)) = (
+        std::fs::read(&file.absolute_path),
+        file.absolute_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return compute_file_variants(file);
+    };
+    // C/C++ variants depend on compile-command defines; fold them
+    // into the key name like the `graphs` cache does so define changes
+    // invalidate.
+    let mut key_name = name.to_string();
+    if matches!(file.language, Language::C | Language::Cpp) {
+        if let Some(defs) =
+            compile_commands::find_for_file(&file.absolute_path).map(|(_, e)| e.defined_macros())
+        {
+            if !defs.is_empty() {
+                key_name.push_str("|defines=");
+                key_name.push_str(&defs.iter().cloned().collect::<Vec<_>>().join(","));
+            }
+        }
+    }
+    let key =
+        strata_core::cache::ContentCache::variants_key(file.language.name(), &key_name, &bytes);
+    if let Some(entries) = cache.get_entry::<Vec<(String, Variant)>>("variants", &key) {
+        return entries;
+    }
+    let entries = compute_file_variants(file);
+    // Best-effort: a failed write must not fail classification.
+    let _ = cache.put_entry("variants", &key, &entries);
+    entries
+}
+
+/// Compute one file's non-agnostic `(entity id, variant)` pairs —
+/// the uncached body of [`entity_variants`].
+fn compute_file_variants(file: &scan::FileEntry) -> Vec<(String, Variant)> {
+    let abs = &file.absolute_path;
+    let rel = &file.path;
+    let mut out = Vec::new();
+    match file.language {
+        Language::Go => {
+            let Ok(f) = GoFile::parse(abs) else {
+                return out;
+            };
+            let v = f.build_variant();
+            if v.is_agnostic() {
+                return out;
+            }
+            out.push((EntityKey::file(rel).to_string(), v.clone()));
+            // Go's file-level build variant applies to every entity
+            // in the file (functions, the package module entity,
+            // and any type declarations).
+            for_each_entity_symbol(rel, &f.symbols(), |id, _| {
+                out.push((id, v.clone()));
+            });
+        }
+        Language::Rust => {
+            let Ok(f) = RustFile::parse(abs) else {
+                return out;
+            };
+            let fv = strata_frontends::rust::cfg::file_variant(&f);
+            if !fv.is_agnostic() {
+                out.push((EntityKey::file(rel).to_string(), fv));
+            }
+            let symbols = f.symbols();
+            for_each_function_entity(rel, &symbols, |id, sym| {
+                if let Some(node) = f.function_node(&sym.range) {
+                    let v = strata_frontends::rust::cfg::function_variant(&f, &node);
+                    if !v.is_agnostic() {
+                        out.push((id, v));
+                    }
+                }
+            });
+        }
+        Language::C => {
+            let Ok(f) = CFile::parse(abs) else {
+                return out;
+            };
+            // Compile-command defines resolve #ifdef/defined()
+            // atoms for this translation unit when a
+            // compile_commands.json entry exists.
+            let defines = compile_commands::find_for_file(abs).map(|(_, e)| e.defined_macros());
+            let symbols = f.symbols();
+            for_each_function_entity(rel, &symbols, |id, sym| {
+                if let Some(node) = f.function_node(&sym.range) {
+                    let v = match &defines {
+                        Some(set) => f.variant_for_with_defines(&node, set),
+                        None => f.variant_for(&node),
+                    };
+                    if !v.is_agnostic() {
+                        out.push((id, v));
+                    }
+                }
+            });
+        }
+        Language::Cpp => {
+            let Ok(f) = CppFile::parse(abs) else {
+                return out;
+            };
+            let defines = compile_commands::find_for_file(abs).map(|(_, e)| e.defined_macros());
+            let symbols = f.symbols();
+            for_each_function_entity(rel, &symbols, |id, sym| {
+                if let Some(node) = f.function_node(&sym.range) {
+                    let v = match &defines {
+                        Some(set) => f.variant_for_with_defines(&node, set),
+                        None => f.variant_for(&node),
+                    };
+                    if !v.is_agnostic() {
+                        out.push((id, v));
+                    }
+                }
+            });
+        }
+        _ => {}
     }
     out
 }

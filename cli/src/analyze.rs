@@ -97,6 +97,10 @@ pub struct AnalyzeOptions<'a> {
     /// Fact-store path handed to the per-file dataflow runs so they
     /// store into the same database `analyze` writes to.
     pub dataflow_db: Option<&'a str>,
+    /// Optional content-addressed artifact cache dir (`--cache`):
+    /// semantic models, entity variants, CFGs, and project call
+    /// graphs are reused across runs (roadmap 4.1).
+    pub cache_dir: Option<&'a str>,
     /// Analysis profile (`--profile`, roadmap 2D/D5) selecting the
     /// `--with-dataflow` analysis set and recorded in fact provenance.
     /// `None` runs every shipped analysis (the `cli`/`corpus`/`deep`
@@ -170,10 +174,16 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
     let mut summary = AnalyzeSummary::default();
     let variant = opts.variant.cloned().unwrap_or_default();
     let config = opts.config;
+    // One cache shared by every phase: semantic models (`entities` +
+    // `concepts`), entity variants, CFGs (`dataflow`), and project
+    // call graphs (`callgraph` + concepts call evidence).
+    let cache = opts
+        .cache_dir
+        .and_then(|d| strata_core::cache::ContentCache::open(d).ok());
 
     // Semantic entities: files, symbols, imports, parse diagnostics.
     if !engine_disabled(config, "entities") {
-        let es = entities::extract_entities(root, Some(store), &variant, config, None)?;
+        let es = entities::extract_entities(root, Some(store), &variant, config, cache.as_ref())?;
         summary.files = es.files;
         summary.entities = es.entities;
         summary.symbols = es.symbols;
@@ -218,12 +228,33 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         summary.build_variant_sources = counts.variant_sources;
     }
 
+    // Opt-in expensive passes share one plain scan (neither honors
+    // config excludes — the same file set `scan_repository` produced
+    // for each phase independently, roadmap 4.1). Error semantics
+    // match the old per-phase scans: `run_callgraph` propagated scan
+    // failures while `run_dataflow` skipped silently.
+    let callgraph_enabled = opts.with_callgraph && !engine_disabled(config, "callgraph");
+    let needs_plain_scan = opts.with_dataflow || callgraph_enabled;
+    let plain_repo = if needs_plain_scan {
+        match strata_core::scan::scan_repository(root) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                if callgraph_enabled {
+                    return Err(e);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Opt-in data-flow pass runs before concept classification so
     // `--with-dataflow` findings are visible to `dataflow_evidence`
     // predicates in the same invocation (2F/F2); without the flag,
     // classification still sees data-flow facts already in the store.
     if opts.with_dataflow {
-        run_dataflow(root, store, opts, &mut summary);
+        run_dataflow(root, store, opts, plain_repo.as_ref(), &mut summary);
     }
 
     // Concept classification (builtin + config + --definitions).
@@ -236,8 +267,12 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
         let definitions = concepts::load_definitions_filtered(&definition_paths, disabled)?;
         let evidence =
             concepts::load_dataflow_evidence(store, root, &variant).map_err(io::Error::other)?;
-        let (classifications, entity_variants) =
-            concepts::classify_repository(root, &definitions, &evidence)?;
+        let (classifications, entity_variants) = concepts::classify_repository_with_cache(
+            root,
+            &definitions,
+            &evidence,
+            cache.as_ref(),
+        )?;
         concepts::store_classifications(
             store,
             &classifications,
@@ -252,7 +287,15 @@ pub fn run(root: &Path, store: &FactStore, opts: &AnalyzeOptions) -> io::Result<
 
     // Opt-in expensive passes.
     if opts.with_callgraph && !engine_disabled(config, "callgraph") {
-        run_callgraph(root, store, &variant, config, &mut summary)?;
+        run_callgraph(
+            root,
+            store,
+            &variant,
+            config,
+            cache.as_ref(),
+            plain_repo.as_ref(),
+            &mut summary,
+        )?;
     }
     summary.analysis_profile = opts.profile.map(|p| p.name());
 
@@ -268,19 +311,28 @@ fn run_callgraph(
     store: &FactStore,
     variant: &Variant,
     config: Option<&ProjectConfig>,
+    cache: Option<&strata_core::cache::ContentCache>,
+    repo: Option<&strata_core::scan::Repository>,
     summary: &mut AnalyzeSummary,
 ) -> io::Result<()> {
     // Entity ids are relativized against the (canonicalized) analyze
     // root so `call_edge` endpoints match the repo-relative ids
-    // `entities`/`concepts` store for the same run.
+    // `entities`/`concepts` store for the same run. `repo` is the
+    // shared plain scan `run` already performed; `None` is unreachable
+    // here (a scan failure returned early), but treat it as empty.
+    let Some(repo) = repo else {
+        return Ok(());
+    };
     let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let repo = strata_core::scan::scan_repository(root)?;
     for seed in crate::corpus::callgraph_seeds(&repo.files) {
-        let graph = match crate::calls::build_call_graph(&seed) {
-            Ok(g) => g,
+        let built = match cache {
+            Some(c) => crate::calls::cached_call_graph(c, &seed),
+            None => crate::calls::build_call_graph(&seed),
+        };
+        let Ok(graph) = built else {
             // A seed whose loader fails (e.g. no buildable package)
             // is skipped, not fatal — mirrors corpus metrics.
-            Err(_) => continue,
+            continue;
         };
         let (producer, assumptions) = crate::calls::call_graph_producer(&seed);
         let edge_count = graph.edges.len();
@@ -314,11 +366,14 @@ fn run_dataflow(
     root: &Path,
     store: &FactStore,
     opts: &AnalyzeOptions,
+    repo: Option<&strata_core::scan::Repository>,
     summary: &mut AnalyzeSummary,
 ) {
-    let repo = match strata_core::scan::scan_repository(root) {
-        Ok(r) => r,
-        Err(_) => return,
+    // `repo` is the shared plain scan `run` already performed; `None`
+    // means the scan failed (or was skipped) — the old per-phase scan
+    // returned early on failure, so do the same.
+    let Some(repo) = repo else {
+        return;
     };
     // Honor per-analysis `dataflow.<name>` engine gates, matching
     // `strata dataflow --analysis <name>`; the profile narrows the
@@ -358,7 +413,7 @@ fn run_dataflow(
             &analyses,
             crate::dataflow::DataflowOptions {
                 db_path: db_path.clone(),
-                cache_dir: None,
+                cache_dir: opts.cache_dir.map(str::to_string),
                 analysis: String::new(),
                 variant: variant.clone(),
                 profile: profile_name.clone(),

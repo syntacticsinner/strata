@@ -67,15 +67,12 @@ fn collect_explained(store: &FactStore, opts: &ExplainOptions) -> Result<Vec<Exp
     let mut out = Vec::new();
     for t in types {
         for (fact, variant) in store
-            .query_by_type_with_variants(t)
+            .query_by_type_with_variants_and_function(t, opts.function.as_deref())
             .map_err(|e| e.to_string())?
         {
             let Some(k) = finding_key(&fact, t) else {
                 continue;
             };
-            if opts.function.as_deref().is_some_and(|f| k.function != f) {
-                continue;
-            }
             if opts.subject.as_deref().is_some_and(|s| k.subject != s) {
                 continue;
             }

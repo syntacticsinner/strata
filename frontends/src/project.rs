@@ -44,6 +44,11 @@ pub struct RustProject {
     /// `mod name;` declarations whose file could not be found (e.g. generated
     /// sources not yet produced). Recorded, not fatal.
     pub unresolved_modules: Vec<(PathBuf, String)>,
+    /// Reverse index for [`RustProject::module_of`]: canonicalized file
+    /// path -> module path. Built once at load; the first module path
+    /// (in `modules` order) wins on collisions, matching the previous
+    /// linear `find` semantics.
+    file_to_module: BTreeMap<PathBuf, String>,
 }
 
 impl RustProject {
@@ -83,21 +88,26 @@ impl RustProject {
             files.insert(path, file);
         }
 
+        let file_to_module = modules.iter().map(|(m, p)| (p.clone(), m.clone())).fold(
+            BTreeMap::new(),
+            |mut acc, (p, m)| {
+                acc.entry(p).or_insert(m);
+                acc
+            },
+        );
         Ok(RustProject {
             root,
             files,
             modules,
             unresolved_modules: unresolved,
+            file_to_module,
         })
     }
 
     /// Module path for a file, or `None` if the file is not part of the crate.
     pub fn module_of(&self, file: &Path) -> Option<&str> {
         let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        self.modules
-            .iter()
-            .find(|(_, p)| **p == canon)
-            .map(|(m, _)| m.as_str())
+        self.file_to_module.get(&canon).map(String::as_str)
     }
 
     /// Resolve all paths in a `use` declaration text (e.g.

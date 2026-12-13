@@ -31,6 +31,7 @@ The goal is to make future work easier to integrate safely. Before adding langua
 | [`long-term-vision.md`](long-term-vision.md) | Ambitious long-term directions and the conditions required to pursue them |
 | [`research-backlog.md`](research-backlog.md) | External research questions that should be answered before decisions |
 | [`integration-contracts.md`](integration-contracts.md) | Proposed contracts every new subsystem should satisfy |
+| [`performance-and-efficiency.md`](performance-and-efficiency.md) | Lossless performance plan: measured baseline, parse/product reuse, caching, store paths, parallelism, incremental reruns |
 
 ## Status labels
 

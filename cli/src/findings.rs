@@ -116,11 +116,16 @@ fn fact_pairs(
     let types = validated_types(opts)?;
     let mut pairs = Vec::new();
     for t in types {
-        for fact in store.query_by_type(t).map_err(|e| e.to_string())? {
-            if let Some(k) = finding_key(&fact, t) {
-                if opts.function.as_deref().is_none_or(|f| k.function == f) {
-                    pairs.push((t.to_string(), fact));
-                }
+        // The `function` filter is pushed into SQL on the normalized
+        // function column — equivalent to the post-filter on
+        // `finding_key`'s function (same payload field), but avoids
+        // deserializing discarded rows.
+        for fact in store
+            .query_by_type_and_function(t, opts.function.as_deref())
+            .map_err(|e| e.to_string())?
+        {
+            if finding_key(&fact, t).is_some() {
+                pairs.push((t.to_string(), fact));
             }
         }
     }
@@ -359,22 +364,21 @@ fn run_variant_diff(
     // (finding key, canonical variant) per finding fact instance.
     let mut pairs: Vec<(FindingKey, String)> = Vec::new();
     for t in types {
-        let facts = match store.query_by_type_with_variants(t) {
-            Ok(f) => f,
-            Err(e) => {
-                return cli_error(
-                    opts.json,
-                    "store_error",
-                    ErrorClass::Internal,
-                    format!("error querying {t} facts: {e}"),
-                );
-            }
-        };
+        let facts =
+            match store.query_by_type_with_variants_and_function(t, opts.function.as_deref()) {
+                Ok(f) => f,
+                Err(e) => {
+                    return cli_error(
+                        opts.json,
+                        "store_error",
+                        ErrorClass::Internal,
+                        format!("error querying {t} facts: {e}"),
+                    );
+                }
+            };
         for (fact, variant) in facts {
             if let Some(k) = finding_key(&fact, t) {
-                if opts.function.as_deref().is_none_or(|f| k.function == f) {
-                    pairs.push((k, variant.unwrap_or_else(|| agnostic.clone())));
-                }
+                pairs.push((k, variant.unwrap_or_else(|| agnostic.clone())));
             }
         }
     }
@@ -616,6 +620,7 @@ fn run_base(
                 with_callgraph: opts.with_callgraph,
                 with_dataflow: opts.with_dataflow,
                 dataflow_db: Some(base_db_s.as_str()),
+                cache_dir: None,
                 profile: opts.profile,
             },
         )
