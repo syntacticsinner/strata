@@ -85,8 +85,9 @@ use std::rc::Rc;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
-    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -162,6 +163,7 @@ pub fn function_graphs_with_variants(file: &RustFile) -> Vec<(FunctionGraph, Var
     }
     graphs.reverse();
     for (graph, _) in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
         graph.assign_function_id(file.path());
     }
     graphs
@@ -653,14 +655,17 @@ impl<'a> CfgBuilder<'a> {
         let saved = self.pending_result.take();
         let last = children.len().saturating_sub(1);
         for (i, child) in children.into_iter().enumerate() {
+            if self.current.is_none() {
+                // Dead fallthrough: lower remaining siblings into an
+                // unreachable orphan block so post-terminator dead
+                // code stays visible to `unreachable-blocks` (edges
+                // leaving unreachable blocks are pruned afterwards).
+                self.current = Some(self.new_block());
+            }
             if i == last {
                 self.pending_result = saved.clone();
             }
             self.gen_node(child);
-            if self.current.is_none() {
-                // Dead fallthrough: remaining statements are unreachable.
-                break;
-            }
         }
         self.pending_result = None;
     }
@@ -3483,6 +3488,20 @@ fn f() -> i32 {
             !dead.iter().any(|d| d.variable == "x"),
             "unexpected dead stores: {dead:?}"
         );
+    }
+
+    /// Statements after `return` lower into unreachable orphan blocks
+    /// so `unreachable-blocks` reports post-terminator dead code.
+    #[test]
+    fn dead_code_after_return_is_unreachable_block() {
+        use strata_core::dataflow::unreachable_blocks;
+
+        let src = "fn f() -> i32 {\n    return 1;\n    let dead_var = 2;\n    dead_var\n}\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let results = unreachable_blocks(&g);
+        assert_eq!(results.len(), 1, "results: {results:?}");
+        assert!(results[0].variables.iter().any(|v| v == "dead_var"));
     }
 
     /// `let x;` deferred initialization: a read before the first

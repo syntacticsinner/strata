@@ -918,6 +918,9 @@ pub struct DeadStore {
 /// store is only dead if no same-named variable is used later either.
 /// Intentionally-unused names (`_`, `_name`, `self`) are not reported.
 pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
+    // Blocks unreachable from the entry are dead code — `unreachable_blocks`
+    // owns that finding; their stores are not separately reported.
+    let reachable = reachable_blocks(func);
     // live_out per block from the block-level liveness fixpoint.
     let live_out: HashMap<usize, BTreeSet<String>> = liveness(func)
         .into_iter()
@@ -926,6 +929,9 @@ pub fn dead_stores(func: &FunctionGraph) -> Vec<DeadStore> {
 
     let mut results = Vec::new();
     for block in &func.blocks {
+        if !reachable.get(block.id).copied().unwrap_or(false) {
+            continue;
+        }
         // Variables live at the current point, walking backward.
         let mut live = live_out.get(&block.id).cloned().unwrap_or_default();
         for stmt in block.statements.iter().rev() {
@@ -984,9 +990,13 @@ pub struct UnusedVariable {
 /// a use. Intentionally-unused names (`_`, `_name`, `self`) are not
 /// reported.
 pub fn unused_variables(func: &FunctionGraph) -> Vec<UnusedVariable> {
+    // Only reachable blocks count: bindings and uses in dead code are
+    // reported by `unreachable_blocks`, not as unused variables.
+    let reachable = reachable_blocks(func);
     let used: HashSet<&str> = func
         .blocks
         .iter()
+        .filter(|b| reachable.get(b.id).copied().unwrap_or(false))
         .flat_map(|b| &b.statements)
         .flat_map(|s| &s.uses)
         .map(|u| u.variable.as_str())
@@ -994,6 +1004,9 @@ pub fn unused_variables(func: &FunctionGraph) -> Vec<UnusedVariable> {
 
     let mut results = Vec::new();
     for block in &func.blocks {
+        if !reachable.get(block.id).copied().unwrap_or(false) {
+            continue;
+        }
         for stmt in &block.statements {
             for def in &stmt.defs {
                 if !used.contains(def.variable.as_str()) && !is_intentional_unused(&def.variable) {
@@ -1019,18 +1032,22 @@ pub struct UnreachableBlock {
     pub function: String,
     /// Index into `FunctionGraph::blocks`.
     pub block: usize,
+    /// Sorted, deduplicated variable names used or defined by the
+    /// dead block's statements — identifies *what* is dead, not just
+    /// where (e.g. `cs_after` in `return 1; int cs_after = 2;`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<String>,
 }
 
 /// Run unreachable-block detection over a function CFG.
 ///
 /// Forward reachability from the entry block over successor edges;
 /// any block not visited is unreachable. Block granularity: all
-/// statements in an unreachable block are dead, but a reachable block
-/// may still contain dead statements (e.g., after a `return`) — that
-/// finer detection is out of scope. Frontends are expected to emit
-/// only structurally reachable blocks for straight-line lowering, so
-/// findings typically indicate genuine dead branches (constant-folded
-/// conditions the frontend did not eliminate, `if false` bodies, etc.).
+/// statements in an unreachable block are dead. Frontends lower
+/// dead fallthrough (statements after `return`/`break`/`continue`/
+/// `goto`) into predecessor-less orphan blocks, so post-terminator
+/// dead code is reported here too; a `goto`/label that revives a dead
+/// region adds a real edge and correctly restores reachability.
 /// Blocks with no statements (pure structural joins, e.g. unused
 /// loop-exit blocks) are not reported; any statement — including an
 /// inert `return`/`break`/`continue` — still counts as dead code.
@@ -1050,9 +1067,24 @@ pub fn unreachable_blocks(func: &FunctionGraph) -> Vec<UnreachableBlock> {
     func.blocks
         .iter()
         .filter(|b| !reachable[b.id] && !b.statements.is_empty())
-        .map(|b| UnreachableBlock {
-            function: func.name.clone(),
-            block: b.id,
+        .map(|b| {
+            let mut variables: Vec<String> = b
+                .statements
+                .iter()
+                .flat_map(|s| {
+                    s.uses
+                        .iter()
+                        .map(|u| u.variable.clone())
+                        .chain(s.defs.iter().map(|d| d.variable.clone()))
+                })
+                .collect();
+            variables.sort();
+            variables.dedup();
+            UnreachableBlock {
+                function: func.name.clone(),
+                block: b.id,
+                variables,
+            }
         })
         .collect()
 }
@@ -1730,6 +1762,29 @@ fn reachable_blocks(func: &FunctionGraph) -> Vec<bool> {
         }
     }
     reachable
+}
+
+/// Remove successor edges leaving blocks unreachable from the entry.
+///
+/// Frontends lower dead fallthrough into predecessor-less orphan
+/// blocks, but constructs inside dead code can still wire edges out
+/// of them (`break`/`continue`/`goto` to live targets, labeled
+/// statements revived by a `goto`). Those edges are fictitious — dead
+/// code never executes — and would let dead definitions pollute
+/// forward may/must analyses (`reaching_definitions`,
+/// `available_variables`, taint) through live successors. Call once
+/// per graph after lowering, before analysis.
+pub fn prune_unreachable_edges(func: &mut FunctionGraph) {
+    let reachable = reachable_blocks(func);
+    for (i, b) in func.blocks.iter_mut().enumerate() {
+        if !reachable.get(i).copied().unwrap_or(false) {
+            b.successors.clear();
+        }
+    }
+    func.branches.retain(|g| {
+        reachable.get(g.from).copied().unwrap_or(false)
+            && reachable.get(g.to).copied().unwrap_or(false)
+    });
 }
 
 /// Predecessor lists for every block of `func`.
@@ -6681,6 +6736,91 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].block, 2);
         assert_eq!(results[0].function, "f");
+        assert_eq!(results[0].variables, vec!["dead".to_string()]);
+    }
+
+    /// Dead code lowered into orphan blocks reports the variables it
+    /// touches, and `dead_stores`/`unused_variables` leave unreachable
+    /// blocks to `unreachable_blocks`.
+    #[test]
+    fn unreachable_orphan_block_variables_and_analysis_scope() {
+        // 0 (entry, `return`) -> nothing; block 1 is dead fallthrough.
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![Statement {
+                        returns: vec![ReturnValue {
+                            expr: None,
+                            unit: true,
+                            pos: pos(0),
+                        }],
+                        ..Default::default()
+                    }],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![
+                        stmt(vec![], vec![def(1, "x", 1)]),
+                        stmt(vec![use_("x", 2)], vec![]),
+                    ],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        let results = unreachable_blocks(&func);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].block, 1);
+        assert_eq!(results[0].variables, vec!["x".to_string()]);
+        // The dead `x` def/use pair is not a dead store or unused
+        // variable — `unreachable_blocks` owns the finding.
+        assert!(dead_stores(&func).is_empty());
+        assert!(unused_variables(&func).is_empty());
+    }
+
+    /// Edges leaving unreachable blocks are fictitious: pruning keeps
+    /// dead definitions out of live successors' reaching sets.
+    #[test]
+    fn prune_unreachable_edges_stops_dead_def_leak() {
+        // Orphan block 1 defines `x` and edges into live block 2,
+        // which uses `x` — without pruning the dead def would reach.
+        let mut func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![def(1, "x", 0)])],
+                    successors: vec![2],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: Vec::new(),
+
+            ..Default::default()
+        };
+        prune_unreachable_edges(&mut func);
+        assert!(func.blocks[1].successors.is_empty());
+        assert_eq!(func.blocks[2].successors, Vec::<usize>::new());
+        // Block 2's use of `x` now has no reaching definition.
+        let reaching = reaching_definitions(&func);
+        let r = reaching.iter().find(|r| r.use_pos.row == 1).unwrap();
+        assert!(r.reaching.is_empty());
     }
 
     /// Empty structural blocks (e.g. unused loop-exit joins) are not

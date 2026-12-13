@@ -41,16 +41,14 @@ Constraints:
   dead-stores, unused-variables, uninitialized-uses,
   unreachable-blocks, taint-analysis, and branch-pruning.
 - **Known misses are signal, not noise**: expectations whose planted
-  defect falls outside an analysis's documented scope (e.g.
-  post-`return` statements are not CFG-orphan blocks;
-  uninitialized declarations create no local binding) stay in the
+  defect falls outside an analysis's documented scope stay in the
   manifest and show up as MISS — that *is* the recall measurement.
-  Current baseline: 19/22 (86.4%) after the 2026-12-13
+  Current baseline: **22/22 (100%)** — the 2026-12-13
   `Definition::uninitialized` fix closed the uninitialized-
-  declaration gap (the JS `let x;` expectation was removed —
-  `undefined`-initialization is not a defect); remaining misses are
-  all post-`return` dead statements vs the CFG-orphan scope of
-  `unreachable_blocks`.
+  declaration gap and the dead-code-lowering change
+  ([`dead-code-lowering.md`](dead-code-lowering.md)) closed the
+  post-`return` dead-statement gap (the JS `let x;` expectation was
+  removed — `undefined`-initialization is not a defect).
 
 ## Consequences
 

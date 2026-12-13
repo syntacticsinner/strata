@@ -72,8 +72,9 @@
 use std::collections::HashSet;
 
 use strata_core::dataflow::{
-    reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord, ConstValue, DefId, DefValue,
-    Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
+    Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -108,6 +109,7 @@ pub fn function_graphs(file: &JavaFile) -> Vec<FunctionGraph> {
     }
     graphs.reverse();
     for graph in graphs.iter_mut() {
+        prune_unreachable_edges(graph);
         graph.assign_function_id(file.path());
     }
     graphs
@@ -383,11 +385,15 @@ impl<'a> CfgBuilder<'a> {
 
     /// Process all named children of a block-like node in order.
     /// Dead fallthrough does not stop the scan: `return`/`break` kill
-    /// the path, but a later sibling statement still lowers (its
-    /// statements emit into whatever `current` becomes).
+    /// the path, but a later sibling statement still lowers into an
+    /// unreachable orphan block so `unreachable-blocks` sees
+    /// post-terminator dead code.
     fn gen_seq(&mut self, container: Node) {
         let mut cursor = container.walk();
         for child in container.named_children(&mut cursor) {
+            if self.current.is_none() {
+                self.current = Some(self.new_block());
+            }
             self.gen_node(child);
         }
     }

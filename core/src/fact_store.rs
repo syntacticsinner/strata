@@ -511,6 +511,9 @@ pub enum Fact {
         function: String,
         /// Block index within the function CFG.
         block: usize,
+        /// Variable names used or defined by the dead block's
+        /// statements (sorted, deduplicated) — what is dead.
+        variables: Vec<String>,
         provenance: Provenance,
     },
     /// A branch-pruning result: a conditional CFG edge whose guard
@@ -1758,13 +1761,15 @@ impl FactStore {
                 analysis,
                 function,
                 block,
+                variables,
                 provenance,
             } => (
                 "unreachable_block",
                 serde_json::json!({
                     "analysis": analysis,
                     "function": function,
-                    "block": block
+                    "block": block,
+                    "variables": variables
                 })
                 .to_string(),
                 provenance,
@@ -3957,6 +3962,14 @@ impl FactStore {
                         .ok_or("missing function")?
                         .to_string(),
                     block: value["block"].as_u64().ok_or("missing block")? as usize,
+                    variables: value["variables"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     provenance,
                 })
             }

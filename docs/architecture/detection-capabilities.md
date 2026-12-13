@@ -48,7 +48,7 @@ persist as facts via `strata dataflow --db` and feed concept
 |---|---|---|---|
 | Store overwritten before any read on every path | `dead-stores` (from liveness) | `dead_store` | must-analysis — reported only when dead on *all* paths |
 | Binding never read (incl. parameters) | `unused-variables` | `unused_variable` | must-analysis; `_`-prefixed/`self`/variant-pattern noise suppressed |
-| CFG block unreachable from entry | `unreachable-blocks` | `unreachable_block` | reachability; empty structural join blocks suppressed |
+| CFG block unreachable from entry | `unreachable-blocks` | `unreachable_block` | reachability; empty structural join blocks suppressed; dead fallthrough (`return`/`throw`/`goto`) lowers into orphan blocks so post-terminator dead code is reported with its `variables` ([`../decisions/dead-code-lowering.md`](../decisions/dead-code-lowering.md)) |
 | Branch whose guard is provably constant | `branch-pruning` | `dead_branch` | constant propagation first, interval analysis retry |
 | Recomputed available expression (CSE candidate) | `available-expressions` | `available_expressions` + `expr_uses` | must-analysis; perf hint, not a defect |
 
