@@ -786,6 +786,17 @@ fn collect_call_evidence(
 /// findings for the data-flow evidence predicates (2F/F2); pass
 /// [`DataflowEvidence::default`] when no fact store is available.
 pub fn build_profiles(ctx: &ProjectContext, dataflow: &DataflowEvidence) -> Vec<EntityProfile> {
+    build_profiles_and_variants(ctx, dataflow).0
+}
+
+/// [`build_profiles`] plus the per-entity [`Variant`] map it already
+/// computes for profile tagging — [`classify_repository`] reuses it
+/// for `concept_classification` fact variants instead of recomputing
+/// (roadmap 4.1).
+pub fn build_profiles_and_variants(
+    ctx: &ProjectContext,
+    dataflow: &DataflowEvidence,
+) -> (Vec<EntityProfile>, BTreeMap<String, Variant>) {
     let mut call_evidence = rust_call_evidence(ctx);
     merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
     merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
@@ -944,7 +955,7 @@ pub fn build_profiles(ctx: &ProjectContext, dataflow: &DataflowEvidence) -> Vec<
     for p in &mut profiles {
         p.variant = variants.get(&p.entity.id).cloned();
     }
-    profiles
+    (profiles, variants)
 }
 
 /// Stage evidence for a repo-relative file path: which build targets
@@ -1223,9 +1234,8 @@ pub fn classify_repository(
     evidence: &DataflowEvidence,
 ) -> io::Result<(Vec<Classification>, BTreeMap<String, Variant>)> {
     let ctx = load_context(root)?;
-    let profiles = build_profiles(&ctx, evidence);
+    let (profiles, variants) = build_profiles_and_variants(&ctx, evidence);
     let classifications = concepts::classify(definitions, &profiles);
-    let variants = entity_variants(&ctx);
     Ok((classifications, variants))
 }
 
