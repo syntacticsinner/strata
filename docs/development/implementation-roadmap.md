@@ -445,8 +445,9 @@ connection per file across the analysis set; `tree_key` memoizes
 content digests across overlapping project-loader roots; and `rayon`
 parallelism now covers `entities` per-file compute, call-graph seed
 project loads (`analyze --with-callgraph`, `corpus run
---with-callgraph`), and concepts profile/entity-variant extraction —
-all with ordered collects and serial fact writes/merges. The forward
+--with-callgraph`), concepts profile/entity-variant extraction, and
+corpus data-flow metric compute — all with ordered collects and
+serial fact writes/merges. The forward
 performance plan — measured corpus baseline, shared analysis-session
 design, cache completion, store read/write paths, parallelism, and
 incremental reruns — is in
@@ -496,6 +497,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.1 eighth lossless performance batch — B7 continuation: `corpus run --with-dataflow` now computes per-file CFG lowering + the full analysis set in parallel (`collect_file_dataflow` via `par_iter`) with serial count merges; verified lossless — ripgrep corpus metrics identical excluding runtime/memory (71492 dataflow facts / 3341 graphs), warm dataflow stage 7.66s → 4.37s and total corpus 18.24s → 15.19s; the `strata analyze --with-dataflow` fact-store compute/store split remains open)
 
 2026-12-13 (roadmap 4.1 seventh lossless performance batch — B7 continuation: `rayon` now parallelizes call-graph seed project loads for `strata analyze --with-callgraph` and `corpus run --with-callgraph` (ordered collect, serial fact writes/merge) and concepts per-file profile construction + entity-variant extraction (`compute_file_profiles`/`file_entity_variants` via `par_iter`, serial variant attach/merge); verified lossless — ripgrep `corpus run --with-callgraph --with-dataflow --with-concepts` metrics identical excluding runtime/memory (7966 edges / 71492 dataflow facts / 3251 classifications / 3767 profiles), `c-sample` `concepts --export` byte-identical, fmt warm concepts stage 3.23s → 2.70s; warm ripgrep corpus only 18.75s → 18.26s because dataflow and a generated `.strata/facts.db` scan outlier dominate — remaining: B6 re-scoped, B7 dataflow compute/store split, B8 digest-skip)
 
