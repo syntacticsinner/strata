@@ -451,45 +451,76 @@ fn run_dataflow(
     // `function_summary` entities match `entities`/`call_edge` ids.
     let rel_base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let variant = opts.variant.cloned().unwrap_or_default();
-    for file in &repo.files {
-        let supported = file
-            .absolute_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| DATAFLOW_EXTENSIONS.contains(&e));
-        if !supported {
-            continue;
-        }
-        let path = file.absolute_path.display().to_string();
-        let codes = crate::dataflow::run_many(
-            &path,
-            &analyses,
-            crate::dataflow::DataflowOptions {
-                db_path: db_path.clone(),
-                cache_dir: opts.cache_dir.map(str::to_string),
-                analysis: String::new(),
-                variant: variant.clone(),
-                profile: profile_name.clone(),
-                entity_base: Some(rel_base.clone()),
-                json: false,
-            },
-            Some(store),
-            &mut std::io::sink(),
-        );
-        match codes {
-            Ok(codes) => {
-                for code in codes {
-                    if code == std::process::ExitCode::SUCCESS {
-                        summary.dataflow_runs += 1;
-                    } else {
-                        summary.dataflow_failures += 1;
+    // Compute/store split (roadmap 4.1 B7): parse + CFG lowering +
+    // all analysis compute runs in parallel across files (ordered
+    // collect per chunk); fact writes stay serial in file order so
+    // rowids and replace-on-rerun semantics are unchanged — the
+    // same contract `entities::extract_entities` follows.
+    // Chunks bound peak memory of collected `(fact, variant)` pairs.
+    const COMPUTE_CHUNK: usize = 128;
+    for chunk in repo
+        .files
+        .iter()
+        .filter(|file| {
+            file.absolute_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| DATAFLOW_EXTENSIONS.contains(&e))
+        })
+        .collect::<Vec<_>>()
+        .chunks(COMPUTE_CHUNK)
+    {
+        let comps: Vec<Result<crate::dataflow::FileComputation, std::process::ExitCode>> = chunk
+            .par_iter()
+            .map(|file| {
+                let path = file.absolute_path.display().to_string();
+                crate::dataflow::compute_file(
+                    &path,
+                    &analyses,
+                    crate::dataflow::DataflowOptions {
+                        db_path: db_path.clone(),
+                        cache_dir: opts.cache_dir.map(str::to_string),
+                        analysis: String::new(),
+                        variant: variant.clone(),
+                        profile: profile_name.clone(),
+                        entity_base: Some(rel_base.clone()),
+                        json: false,
+                    },
+                    true,
+                    None,
+                )
+            })
+            .collect();
+        for comp in comps {
+            match comp {
+                Ok(comp) => {
+                    let mut sink = std::io::sink();
+                    match store.transact(|s| {
+                        crate::dataflow::emit_file_computation(Some(s), &comp, &mut sink)
+                    }) {
+                        // Per-analysis exit codes.
+                        Ok(Ok(codes)) => {
+                            for code in codes {
+                                if code == std::process::ExitCode::SUCCESS {
+                                    summary.dataflow_runs += 1;
+                                } else {
+                                    summary.dataflow_failures += 1;
+                                }
+                            }
+                        }
+                        // File-level store failure or emit-side
+                        // preparation failure (already reported):
+                        // every analysis for this file fails,
+                        // matching the per-analysis `run` behavior.
+                        Ok(Err(_)) | Err(_) => {
+                            summary.dataflow_failures += analyses.len();
+                        }
                     }
                 }
+                // Preparation failed (unreadable file): every
+                // analysis for this file fails.
+                Err(_) => summary.dataflow_failures += analyses.len(),
             }
-            // Preparation failed (unreadable file, store error):
-            // every analysis for this file fails, matching the
-            // per-analysis `run` behavior.
-            Err(_) => summary.dataflow_failures += analyses.len(),
         }
     }
 }
