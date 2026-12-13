@@ -414,7 +414,7 @@ impl ProjectConfig {
                 for key in t.keys() {
                     if !matches!(
                         key.as_str(),
-                        "finding" | "kind" | "entity" | "until" | "note"
+                        "finding" | "kind" | "entity" | "path" | "until" | "note"
                     ) {
                         warnings.push(format!("unknown [[suppress]] key '{key}' (ignored)"));
                     }
@@ -456,6 +456,7 @@ impl ProjectConfig {
                     finding,
                     kind: opt_str("kind")?,
                     entity: opt_str("entity")?,
+                    path: opt_str("path")?,
                     until,
                     note: opt_str("note")?,
                 });

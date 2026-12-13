@@ -59,6 +59,19 @@ Constraints:
   `{area}.{rule}` convention while external ids keep native
   spellings (`E0106`, `F401`); mapping between the two vocabularies
   remains the deferred semantic-matching step.
+- **Amended 2026-12-13 — semantic rule-family matching:** the
+  mapping step landed as an explicit family table in
+  `core::disagree` (`RULE_FAMILIES`): Strata `{area}.{rule}` ids and
+  external native ids group into named families (e.g.
+  `{lang}.parse-error`/`missing-token` ↔ rustc `E0433`-style parse
+  errors and ruff/eslint syntax rules, `oracles.*` ↔ linter
+  correctness rules, `deadcode.unreachable-function` ↔
+  `no-unreachable`-style rules). `strata disagree` reports both the
+  positional `(file, row)` agreement and per-family semantic
+  agreement — a family matches when a Strata diagnostic and an
+  external diagnostic share a file (position-agnostic within the
+  family). Families with no mapped counterpart stay unmapped rather
+  than forcing false agreement.
 
 ## Consequences
 

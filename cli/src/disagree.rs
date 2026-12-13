@@ -3,8 +3,9 @@
 //!
 //! Compares `diagnostic` facts from Strata's own producers against
 //! diagnostics ingested from external tools (`rustc`, `ruff`,
-//! `eslint`). Agreement is positional — same file and row — per
-//! `core::disagree`; semantic agreement is future work.
+//! `eslint`). Reports positional agreement (same file and row, per
+//! `core::disagree`) plus semantic rule-family agreement
+//! (Strata `{area}.{rule}` ids mapped onto external native ids).
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -104,6 +105,7 @@ pub fn run(db_path: &str, opts: &DisagreeOptions, out: &mut dyn Write) -> ExitCo
                 "external_only": report.external_only,
                 "strata_rule_ids": report.strata_rule_ids,
                 "external_rule_ids": report.external_rule_ids,
+                "semantic": report.semantic,
             }),
         );
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
@@ -138,6 +140,21 @@ pub fn run(db_path: &str, opts: &DisagreeOptions, out: &mut dyn Write) -> ExitCo
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(out, "  strata rule ids:   {rules}");
+        }
+        if !report.semantic.is_empty() {
+            let _ = writeln!(out, "\nsemantic rule families:");
+            for s in &report.semantic {
+                let _ = writeln!(
+                    out,
+                    "  {}: strata {} ({} matched), external {} ({} matched), {} file(s) with both",
+                    s.family,
+                    s.strata_count,
+                    s.strata_matched,
+                    s.external_count,
+                    s.external_matched,
+                    s.files_agreeing
+                );
+            }
         }
         if !report.strata_only.is_empty() {
             let _ = writeln!(out, "\nstrata-only:");

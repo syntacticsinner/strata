@@ -18,7 +18,7 @@ use strata_core::dataflow::{
     taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
-use strata_core::explain::{positional_ref, MAX_DERIVED_FROM};
+use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
 use strata_core::fact_store::{Certainty, DefSite, Fact, FactStore, Provenance};
 use strata_core::result::{ResultEnvelope, ResultStatus, SnapshotInfo};
 use strata_core::variant::Variant;
@@ -1130,7 +1130,14 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                         function: u.function.clone(),
                         block: u.block,
                         variables: u.variables.clone(),
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![
+                                block_ref("available_variables", &u.function, u.block),
+                                block_ref("available_definitions", &u.function, u.block),
+                            ],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
@@ -1181,7 +1188,11 @@ pub fn run(path: &str, opts: DataflowOptions, out: &mut dyn Write) -> ExitCode {
                         from: d.from,
                         to: d.to,
                         guard: d.guard.clone(),
-                        provenance: provenance.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![block_ref("available_definitions", &d.function, d.from)],
+                            false,
+                        ),
                     };
                     if let Some(fact_variant) = &stored_variant {
                         if let Err(e) = s.insert_with_variant(&fact, fact_variant) {
