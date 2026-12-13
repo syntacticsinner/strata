@@ -22,6 +22,7 @@ pub mod findings;
 pub mod ingest;
 pub mod oracles;
 pub mod summaries;
+pub mod testimpact;
 pub mod workarounds;
 
 use std::path::Path;
