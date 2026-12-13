@@ -143,6 +143,10 @@ pub struct ProjectConfig {
     /// engines are enabled; `Some` restricts commands to the listed
     /// engines (see [`ProjectConfig::engine_enabled`]).
     pub analysis_enabled: Option<Vec<String>>,
+    /// `[[suppress]]` finding-suppression rules (capability X28 —
+    /// `docs/decisions/finding-suppressions.md`). Project configs only.
+    #[serde(skip)]
+    pub suppress: Vec<crate::suppress::Suppression>,
     /// Non-fatal problems (unknown keys, etc.) found while parsing.
     pub warnings: Vec<String>,
     /// `(path, fingerprint)` of the user-global `strata.toml` whose
@@ -237,7 +241,7 @@ impl ProjectConfig {
         for key in table.keys() {
             if !matches!(
                 key.as_str(),
-                "schema_version" | "root" | "scan" | "analysis" | "concepts"
+                "schema_version" | "root" | "scan" | "analysis" | "concepts" | "suppress"
             ) {
                 warnings.push(format!("unknown key '{key}' (ignored)"));
             }
@@ -395,6 +399,69 @@ impl ProjectConfig {
             }
         }
 
+        // `[[suppress]]` finding-suppression rules (X28). Entries
+        // missing the required `finding` key warn-and-skip; malformed
+        // field types are parse errors like the other sections.
+        let mut suppressions = Vec::new();
+        if let Some(v) = table.get("suppress") {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ConfigError::Parse("[[suppress]] must be an array".into()))?;
+            for item in arr {
+                let t = item.as_table().ok_or_else(|| {
+                    ConfigError::Parse("[[suppress]] entries must be tables".into())
+                })?;
+                for key in t.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "finding" | "kind" | "entity" | "until" | "note"
+                    ) {
+                        warnings.push(format!("unknown [[suppress]] key '{key}' (ignored)"));
+                    }
+                }
+                let opt_str = |key: &str| -> Result<Option<String>, ConfigError> {
+                    match t.get(key) {
+                        None => Ok(None),
+                        Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                            ConfigError::Parse(format!("[[suppress]] {key} must be a string"))
+                        }),
+                    }
+                };
+                let Some(finding) = opt_str("finding")? else {
+                    warnings.push(
+                        "[[suppress]] entry missing required 'finding' (ignored)".to_string(),
+                    );
+                    continue;
+                };
+                let until = match t.get("until") {
+                    None => None,
+                    Some(v) => {
+                        let s = v
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.as_datetime().map(|d| d.to_string()))
+                            .ok_or_else(|| {
+                                ConfigError::Parse(
+                                    "[[suppress]] until must be a date (YYYY-MM-DD)".into(),
+                                )
+                            })?;
+                        Some(s.parse::<jiff::civil::Date>().map_err(|_| {
+                            ConfigError::Parse(format!(
+                                "[[suppress]] until '{s}' is not a valid YYYY-MM-DD date"
+                            ))
+                        })?)
+                    }
+                };
+                suppressions.push(crate::suppress::Suppression {
+                    finding,
+                    kind: opt_str("kind")?,
+                    entity: opt_str("entity")?,
+                    until,
+                    note: opt_str("note")?,
+                });
+            }
+        }
+
         let root = path
             .parent()
             .map(Path::to_path_buf)
@@ -432,6 +499,7 @@ impl ProjectConfig {
             concept_disable,
             analysis_default_variant,
             analysis_enabled,
+            suppress: suppressions,
             warnings,
             global_source: None,
             matcher,
@@ -572,6 +640,7 @@ impl ProjectConfig {
             concept_disable: Vec::new(),
             analysis_default_variant: self.analysis_default_variant.clone(),
             analysis_enabled: self.analysis_enabled.clone(),
+            suppress: Vec::new(),
             warnings,
             global_source: Some((self.path.clone(), self.fingerprint)),
             matcher: builder.build().unwrap_or_else(|_| Gitignore::empty()),
@@ -636,6 +705,11 @@ fn global_scope_warnings(g: &ProjectConfig, label: &str) -> Vec<String> {
     if !g.concept_disable.is_empty() {
         out.push(format!(
             "{label}: [concepts] disable applies only to project configs (ignored)"
+        ));
+    }
+    if !g.suppress.is_empty() {
+        out.push(format!(
+            "{label}: [[suppress]] applies only to project configs (ignored)"
         ));
     }
     out
@@ -1162,6 +1236,81 @@ default_variant = { platform = "linux", build_type = "debug", features = ["serde
         assert!(ProjectConfig::discover_with_global(&root.join("src"), None)
             .unwrap()
             .is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_suppress_rules() {
+        let root = temp_dir("suppress");
+        write_config(
+            &root,
+            r#"
+schema_version = 1
+
+[[suppress]]
+finding = "dead_store"
+entity = "legacy.rs"
+until = 2026-12-31
+note = "tracked in #123"
+
+[[suppress]]
+finding = "diagnostic"
+kind = "parse_error"
+"#,
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(cfg.suppress.len(), 2);
+        let s = &cfg.suppress[0];
+        assert_eq!(s.finding, "dead_store");
+        assert_eq!(s.entity.as_deref(), Some("legacy.rs"));
+        assert_eq!(s.until, Some(jiff::civil::Date::new(2026, 12, 31).unwrap()));
+        assert_eq!(s.note.as_deref(), Some("tracked in #123"));
+        let d = &cfg.suppress[1];
+        assert_eq!(d.finding, "diagnostic");
+        assert_eq!(d.kind.as_deref(), Some("parse_error"));
+        assert!(cfg.warnings.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn suppress_rules_warn_and_reject() {
+        let root = temp_dir("suppress-bad");
+        // Missing required `finding` warns and skips the entry; an
+        // unknown key warns; a bad `until` is a parse error.
+        write_config(
+            &root,
+            "[[suppress]]\nentity = \"x\"\nbogus = 1\n\n[[suppress]]\nfinding = \"dead_store\"\n",
+        );
+        let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(cfg.suppress.len(), 1);
+        assert!(cfg
+            .warnings
+            .iter()
+            .any(|w| w.contains("missing required 'finding'")));
+        assert!(cfg
+            .warnings
+            .iter()
+            .any(|w| w.contains("unknown [[suppress]] key")));
+
+        write_config(
+            &root,
+            "[[suppress]]\nfinding = \"dead_store\"\nuntil = \"soon\"\n",
+        );
+        assert!(ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn global_suppress_rules_warn() {
+        let root = temp_dir("global-suppress");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let global = write_global(&root, "[[suppress]]\nfinding = \"dead_store\"\n");
+
+        let cfg = ProjectConfig::discover_with_global(&root.join("src"), Some(&global))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.suppress.is_empty());
+        assert!(cfg.warnings.iter().any(|w| w.contains("[[suppress]]")));
         fs::remove_dir_all(&root).unwrap();
     }
 }

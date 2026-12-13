@@ -630,6 +630,25 @@ fn main() -> ExitCode {
                     if let Some(list) = &c.analysis_enabled {
                         println!("  analysis.enabled: {}", list.join(", "));
                     }
+                    if !c.suppress.is_empty() {
+                        println!("  suppress:");
+                        for s in &c.suppress {
+                            let mut line = format!("    {}", s.finding);
+                            if let Some(k) = &s.kind {
+                                line.push_str(&format!(" kind={k}"));
+                            }
+                            if let Some(e) = &s.entity {
+                                line.push_str(&format!(" entity={e}"));
+                            }
+                            if let Some(u) = s.until {
+                                line.push_str(&format!(" until={u}"));
+                            }
+                            if let Some(n) = &s.note {
+                                line.push_str(&format!(" note={n:?}"));
+                            }
+                            println!("{line}");
+                        }
+                    }
                     for w in &c.warnings {
                         println!("  warning: {w}");
                     }
