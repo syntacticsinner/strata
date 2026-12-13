@@ -10,6 +10,7 @@
 //! The schema is designed for the vertical slice and will evolve.
 
 use rusqlite::{params, Connection, Result as SqliteResult};
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -1447,6 +1448,24 @@ impl FactStore {
             "CREATE INDEX IF NOT EXISTS idx_diag_kind ON facts(diag_kind)",
             [],
         )?;
+        // Per-file input digests for incremental reruns (roadmap 4.1
+        // B8): bookkeeping, not facts — never exported or queried as
+        // fact rows. `scope` namespaces the digest scheme (e.g.
+        // `dataflow.analyze`); `source` is the fact `source` string;
+        // `digest` covers every input that can change the facts a run
+        // stores for that source. No variant column: fact replacement
+        // is variant-agnostic (`delete_for_source` clears every
+        // variant), so one digest slot per source is the correct
+        // granularity — the digest value itself folds the variant.
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS input_digests (
+                scope TEXT NOT NULL,
+                source TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                PRIMARY KEY (scope, source)
+            )",
+            [],
+        )?;
         Ok(())
     }
 
@@ -2723,6 +2742,45 @@ impl FactStore {
         let out = f(self);
         tx.commit()?;
         Ok(out)
+    }
+
+    /// All recorded input digests for `scope`, keyed by fact `source`
+    /// (roadmap 4.1 B8). Callers compare against freshly computed
+    /// digests to skip recomputation; a missing entry always means
+    /// "recompute".
+    pub fn input_digests(&self, scope: &str) -> SqliteResult<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT source, digest FROM input_digests WHERE scope = ?1")?;
+        let rows = stmt.query_map(params![scope], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Record (or replace) the input digest for `source` under
+    /// `scope`. Callers write this only after the run's facts for the
+    /// source were stored successfully, so a matching digest later
+    /// guarantees the stored facts reflect the digested inputs.
+    pub fn put_input_digest(&self, scope: &str, source: &str, digest: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO input_digests (scope, source, digest)
+             VALUES (?1, ?2, ?3)",
+            params![scope, source, digest],
+        )?;
+        Ok(())
+    }
+
+    /// Drop the input digest for `source` under `scope`. Fact-writing
+    /// paths that bypass the digest-tracked run call this so a stale
+    /// digest can never justify skipping a file whose facts were
+    /// rewritten under different inputs.
+    pub fn delete_input_digest(&self, scope: &str, source: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "DELETE FROM input_digests WHERE scope = ?1 AND source = ?2",
+            params![scope, source],
+        )?;
+        Ok(())
     }
 
     /// List the distinct fact types present in the store.
@@ -7369,6 +7427,39 @@ mod tests {
         let deleted = store.delete_for_source("p", "weird%dir").unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(store.query_by_type("file").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn input_digests_roundtrip_and_scope() {
+        let store = temp_store();
+        assert!(store.input_digests("dataflow.analyze").unwrap().is_empty());
+
+        store
+            .put_input_digest("dataflow.analyze", "src/a.rs", "d1")
+            .unwrap();
+        store
+            .put_input_digest("dataflow.analyze", "src/b.rs", "d2")
+            .unwrap();
+        store
+            .put_input_digest("other.scope", "src/a.rs", "d3")
+            .unwrap();
+
+        let digests = store.input_digests("dataflow.analyze").unwrap();
+        assert_eq!(digests.len(), 2);
+        assert_eq!(digests["src/a.rs"], "d1");
+        assert_eq!(digests["src/b.rs"], "d2");
+
+        // put replaces; delete removes only its own scope+source.
+        store
+            .put_input_digest("dataflow.analyze", "src/a.rs", "d1b")
+            .unwrap();
+        store
+            .delete_input_digest("dataflow.analyze", "src/a.rs")
+            .unwrap();
+        let digests = store.input_digests("dataflow.analyze").unwrap();
+        assert_eq!(digests.len(), 1);
+        assert_eq!(digests["src/b.rs"], "d2");
+        assert_eq!(store.input_digests("other.scope").unwrap().len(), 1);
     }
 
     #[test]
