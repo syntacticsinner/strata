@@ -708,11 +708,17 @@ fn collect_callgraph(files: &[scan::FileEntry], cache: Option<&ContentCache>) ->
         callgraph_seeds(files)
             .par_iter()
             .map(|seed| {
-                match cache {
+                let trace = std::env::var_os("STRATA_CORPUS_TRACE").is_some();
+                let start = trace.then(std::time::Instant::now);
+                let result = match cache {
                     Some(c) => crate::calls::cached_call_graph(c, seed),
                     None => crate::calls::build_call_graph(seed),
                 }
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
+                if let Some(start) = start {
+                    eprintln!("[callgraph] seed {}: {:?}", seed.display(), start.elapsed());
+                }
+                result
             })
             .collect();
     out.seeds = graphs.len() as u64;

@@ -155,6 +155,13 @@ pub struct ModuleProject<F: ModuleFile> {
     pub dir: PathBuf,
     /// All discovered files keyed by canonicalized absolute path.
     pub files: BTreeMap<PathBuf, F>,
+    /// Memoized top-level `resolve_exported` results keyed by
+    /// `(file, exported name)`. Re-export/barrel chains are resolved
+    /// identically for every call site that reaches them, so caching
+    /// collapses repeated traversals on large projects (roadmap 4.2).
+    /// Only entries resolved with an empty `visited` set are stored —
+    /// recursive results can depend on the in-progress cycle guard.
+    export_cache: std::cell::RefCell<BTreeMap<(PathBuf, String), Option<Resolved>>>,
 }
 
 impl<F: ModuleFile> ModuleProject<F> {
@@ -202,6 +209,7 @@ impl<F: ModuleFile> ModuleProject<F> {
             root: entry,
             dir,
             files,
+            export_cache: std::cell::RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -471,8 +479,32 @@ impl<F: ModuleFile> ModuleProject<F> {
     }
 
     /// Resolve an exported name in `file` to a [`Resolved`] target,
-    /// following `export ... from` re-exports transitively.
+    /// following `export ... from` re-exports transitively. Top-level
+    /// resolutions (empty `visited`) are memoized in `export_cache`:
+    /// barrel files make the same `(file, name)` lookups recur for
+    /// every call site that imports through them.
     fn resolve_exported(
+        &self,
+        file: &Path,
+        exported: &str,
+        visited: &mut BTreeSet<PathBuf>,
+    ) -> Option<Resolved> {
+        if visited.is_empty() {
+            let key = (file.to_path_buf(), exported.to_string());
+            if let Some(hit) = self.export_cache.borrow().get(&key) {
+                return hit.clone();
+            }
+            let result = self.resolve_exported_uncached(file, exported, visited);
+            self.export_cache.borrow_mut().insert(key, result.clone());
+            return result;
+        }
+        self.resolve_exported_uncached(file, exported, visited)
+    }
+
+    /// `resolve_exported` body; see its docs for the memoization
+    /// contract. Recursive calls route back through
+    /// [`Self::resolve_exported`] so the cycle guard is shared.
+    fn resolve_exported_uncached(
         &self,
         file: &Path,
         exported: &str,
