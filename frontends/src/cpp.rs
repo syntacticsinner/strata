@@ -17,7 +17,8 @@
 //!   [`SymbolKind::Variable`]s. Named `class`/`struct`/`union`/`enum`
 //!   specifiers *with a body* (references without a body are ignored),
 //!   `typedef`s and `alias_declaration`s (`using X = ...`, recorded as
-//!   [`SymbolKind::TypeAlias`]s), `enum` constants, `namespace`
+//!   [`SymbolKind::TypeAlias`]s), `enum` constants (as `Variant` — X12;
+//!   `container` carries the enum's scope), `namespace`
 //!   definitions ([`SymbolKind::Module`]) and namespace aliases,
 //!   `using`/`using namespace` declarations ([`SymbolKind::Use`]),
 //!   `#define` object-like and function-like macros, file/namespace-scope
@@ -741,14 +742,19 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             }
         }
         "enumerator" => {
+            // X12: enum constants are variants of the enclosing enum;
+            // `container` already carries the enum's scope
+            // (`enum_specifier` contributes its name in
+            // `scope_prefix`). `detail` uses the Rust variant payload
+            // vocabulary — C++ enumerators have no payload.
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(&name_node, source).to_string();
                 if !name.is_empty() {
                     out.push(Symbol {
                         name,
-                        kind: SymbolKind::Const,
+                        kind: SymbolKind::Variant,
                         range: range_of(node),
-                        detail: String::new(),
+                        detail: "unit".to_string(),
                         container: join_container(&scope_prefix(node, source), ""),
                         signature: String::new(),
                     });
@@ -1041,6 +1047,31 @@ mod tests {
             .expect("compute method");
         assert_eq!(compute.container.as_deref(), Some("Widget"));
         assert!(main.signature.contains("int"));
+    }
+
+    #[test]
+    fn enum_constants_are_variant_symbols() {
+        // X12: `enumerator`s carry `Variant` kind, the enum's scope as
+        // container, and the unit payload tag.
+        let f = CppFile::parse_str(
+            PathBuf::from("e.cpp"),
+            "enum Color { RED, GREEN = 2 };\nenum class Dir { Up, Down };\n".to_string(),
+        );
+        let syms = f.symbols();
+        for (name, container) in [
+            ("RED", "Color"),
+            ("GREEN", "Color"),
+            ("Up", "Dir"),
+            ("Down", "Dir"),
+        ] {
+            let v = syms
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing variant {name}"));
+            assert_eq!(v.kind, SymbolKind::Variant, "{name}");
+            assert_eq!(v.detail, "unit", "{name}");
+            assert_eq!(v.container.as_deref(), Some(container), "{name}");
+        }
     }
 
     #[test]

@@ -77,8 +77,9 @@ pub enum SymbolKind {
     Macro,
     Variable,
     /// Enum/union variant declaration (X12 prerequisite slice —
-    /// currently produced by the Rust frontend for `enum_variant`
-    /// nodes; container carries the enum's qualified name).
+    /// produced by the Rust frontend for `enum_variant` nodes and by
+    /// the C++/Java frontends for `enumerator`/`enum_constant` nodes;
+    /// container carries the enum's qualified name).
     Variant,
 }
 
