@@ -573,7 +573,7 @@ fn collect_rust_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out:
 /// by `Type`), and function names for items declared inside bodies.
 fn rust_scope_name(node: &Node, source: &str) -> Option<String> {
     let name = match node.kind() {
-        "mod_item" | "trait_item" | "function_item" => node
+        "mod_item" | "trait_item" | "function_item" | "enum_item" => node
             .child_by_field_name("name")
             .map(|n| node_text(&n, source).trim().to_string())
             .unwrap_or_default(),
@@ -604,6 +604,10 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         "static_item" => SymbolKind::Static,
         "type_item" => SymbolKind::TypeAlias,
         "macro_definition" => SymbolKind::Macro,
+        // X12 prerequisite: enum variants become `variant` symbols
+        // whose `container` is the enum's qualified name (enum_item
+        // pushes a scope in `rust_scope_name`).
+        "enum_variant" => SymbolKind::Variant,
         _ => return None,
     };
 
@@ -626,6 +630,19 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
                 .trim()
                 .to_string();
             (path.clone(), path)
+        }
+        SymbolKind::Variant => {
+            // Unit / tuple / struct payload shape for X12 consumers.
+            let detail = match node.child_by_field_name("body").map(|b| b.kind()) {
+                Some("field_declaration_list") => "struct",
+                Some("ordered_field_declaration_list") => "tuple",
+                _ => "unit",
+            };
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(&n, source).to_string())
+                .unwrap_or_default();
+            (name, detail.to_string())
         }
         _ => {
             let name = node
@@ -785,6 +802,33 @@ fn outer() {
         assert_eq!(container_of("sig").as_deref(), Some("inner::u8"));
         assert_eq!(container_of("nested").as_deref(), Some("outer"));
         assert_eq!(container_of("outer"), None);
+    }
+
+    #[test]
+    fn extracts_enum_variants_with_payload_shape() {
+        let src = "pub enum E<T> {\n    Unit,\n    Tuple(i32, String),\n    Struct { x: T },\n    Disc = 4,\n}\n";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let symbols = f.symbols();
+        let variant = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.kind == SymbolKind::Variant && s.name == name)
+                .unwrap_or_else(|| panic!("missing variant {name}"))
+        };
+        for (name, detail) in [
+            ("Unit", "unit"),
+            ("Tuple", "tuple"),
+            ("Struct", "struct"),
+            ("Disc", "unit"),
+        ] {
+            let v = variant(name);
+            assert_eq!(v.detail, detail, "{name} payload shape");
+            assert_eq!(v.container.as_deref(), Some("E"), "{name} container");
+        }
+        // The enum itself is still an `enum` symbol.
+        assert!(symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Enum && s.name == "E"));
     }
 
     #[test]
