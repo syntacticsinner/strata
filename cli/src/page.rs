@@ -29,6 +29,20 @@ impl Page {
     pub fn slice<T>(items: &[T], limit: Option<usize>, cursor: Option<usize>) -> (Self, &[T]) {
         let total = items.len();
         let start = cursor.unwrap_or(0).min(total);
+        // `--limit 0` is an empty final page: reporting `truncated`
+        // with an unchanged `next_cursor` would loop paged clients.
+        if limit == Some(0) {
+            return (
+                Page {
+                    start,
+                    returned: 0,
+                    total,
+                    truncated: false,
+                    next_cursor: None,
+                },
+                &items[start..start],
+            );
+        }
         let end = match limit {
             Some(l) => start.saturating_add(l).min(total),
             None => total,
@@ -124,5 +138,13 @@ mod tests {
         assert_eq!(s, &[4, 5]);
         assert_eq!(p.returned, 2);
         assert!(!p.truncated);
+
+        // `--limit 0` is an empty final page — the cursor must not
+        // point back at the same offset (AUDIT-CLI-005).
+        let (p, s) = Page::slice(&items, Some(0), Some(2));
+        assert!(s.is_empty());
+        assert_eq!(p.returned, 0);
+        assert!(!p.truncated);
+        assert!(p.next_cursor.is_none());
     }
 }

@@ -285,6 +285,7 @@ fn prior_result(dir: &Path, entry: &CorpusEntry, fingerprint: &str) -> Option<En
     let path = dir.join(format!("{}.json", slug_for(&entry.project)));
     let run: EntryRun = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     if run.status == "ok"
+        && run.project == entry.project
         && run.revision == entry.revision
         && run.options_fingerprint == fingerprint
     {
@@ -1781,6 +1782,30 @@ mod tests {
             report.entries[0].metrics.as_ref().unwrap().symbols,
             424242,
             "matching ok result must be reused"
+        );
+
+        // A stored result whose `project` differs (slug collision —
+        // `c_sample` and `c-sample` share `<slug>.json`) must not be
+        // reused for this entry (AUDIT-CORPUS-003).
+        rewrite_result("ok", 424242);
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
+        v["project"] = serde_json::json!("c_sample");
+        std::fs::write(&result_file, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                results_dir: Some(results_dir.clone()),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].status, "ok");
+        assert_ne!(
+            report.entries[0].metrics.as_ref().unwrap().symbols,
+            424242,
+            "project-mismatched result must rerun"
         );
 
         // A different options fingerprint forces a rerun.
