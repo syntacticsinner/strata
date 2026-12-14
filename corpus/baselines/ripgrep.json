@@ -1,16 +1,16 @@
 {
   "project": "ripgrep",
   "revision": "669cb4c755db20b26c3af3d923c042ae224c7496",
-  "recorded_at": "2026-12-10T10:54:41.241058724+00:00",
+  "recorded_at": "2026-12-14T05:57:47.528925099Z",
   "metrics": {
     "root": ".",
-    "files_total": 202,
+    "files_total": 203,
     "files_by_language": {
       "Markdown": 23,
       "Rust": 88,
       "Shell": 3,
       "TOML": 14,
-      "Unknown": 68,
+      "Unknown": 69,
       "YAML": 6
     },
     "generated_files": 2,
@@ -32,38 +32,72 @@
     "dataflow": {
       "graphs": 3341,
       "facts_by_analysis": {
-        "available-definitions": 8914,
-        "available-expressions": 8914,
-        "available-variables": 8914,
+        "available-definitions": 8929,
+        "available-expressions": 8929,
+        "available-variables": 8929,
         "branch-pruning": 1,
-        "constant-propagation": 415,
-        "dead-stores": 94,
-        "interval-analysis": 8,
-        "liveness": 8914,
-        "reaching-definitions": 26989,
+        "constant-propagation": 398,
+        "dead-stores": 78,
+        "interval-analysis": 18,
+        "liveness": 8929,
+        "reaching-definitions": 26770,
         "unreachable-blocks": 3,
-        "unused-variables": 77,
-        "use-def-chains": 7492
+        "unused-variables": 61,
+        "use-def-chains": 8436
       },
-      "facts_total": 70735
+      "facts_total": 71481
+    },
+    "concepts": {
+      "profiles": 3767,
+      "classifications": 3251,
+      "verdicts": {
+        "candidate": 1726,
+        "match": 206,
+        "rejected": 1319
+      }
+    },
+    "cache_hits": 88,
+    "cache_misses": 0,
+    "cache_kinds": {
+      "calls": {
+        "hits": 18,
+        "misses": 0
+      },
+      "graphs": {
+        "hits": 203,
+        "misses": 0
+      },
+      "semantic": {
+        "hits": 193,
+        "misses": 0
+      },
+      "variants": {
+        "hits": 105,
+        "misses": 0
+      }
     },
     "stages_ms": {
-      "callgraph": 121871,
-      "dataflow": 7696,
-      "entities": 242,
-      "scan": 112
+      "callgraph": 55,
+      "concepts": 1168,
+      "dataflow": 2452,
+      "entities": 27,
+      "scan": 64
     },
-    "runtime_ms": 129924,
-    "memory_bytes": 35827712
+    "runtime_ms": 3768,
+    "memory_bytes": 626638848
   },
   "baseline": {
-    "files": 202,
+    "files": 203,
     "symbols": 4385,
     "call_edges": 7966,
     "resolved_call_edges": 1105,
-    "facts": 70735,
-    "runtime_ms": 129924,
-    "memory_bytes": 35827712,
-    "recorded_at": "2026-12-10T10:54:41.241058724+00:00"
+    "facts": 71481,
+    "runtime_ms": 3768,
+    "memory_bytes": 626638848,
+    "cache_hits": 88,
+    "cache_misses": 0,
+    "concept_profiles": 3767,
+    "concept_classifications": 3251,
+    "recorded_at": "2026-12-14T05:57:47.528925099Z"
   }
 }

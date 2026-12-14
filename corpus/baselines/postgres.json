@@ -1,7 +1,7 @@
 {
   "project": "postgres",
   "revision": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
-  "recorded_at": "2026-12-10T10:48:33.535108640+00:00",
+  "recorded_at": "2026-12-14T05:51:36.004442145Z",
   "metrics": {
     "root": "src/backend/utils",
     "files_total": 400,
@@ -17,18 +17,83 @@
     "symbols": 10284,
     "imports": 2703,
     "call_sites": 55500,
-    "stages_ms": {
-      "entities": 11812,
-      "scan": 212
+    "callgraph": {
+      "seeds": 8,
+      "seeds_ok": 8,
+      "functions": 6669,
+      "edges": 51234,
+      "resolved_edges": 14602,
+      "unresolved_edges": 36632
     },
-    "runtime_ms": 12024,
-    "memory_bytes": 26177536
+    "dataflow": {
+      "graphs": 6543,
+      "facts_by_analysis": {
+        "available-definitions": 59514,
+        "available-expressions": 59514,
+        "available-variables": 59514,
+        "branch-pruning": 171,
+        "constant-propagation": 1003,
+        "dead-stores": 1080,
+        "interval-analysis": 2271,
+        "liveness": 59514,
+        "reaching-definitions": 192999,
+        "unreachable-blocks": 95,
+        "unused-variables": 672,
+        "use-def-chains": 51778
+      },
+      "facts_total": 488125
+    },
+    "concepts": {
+      "profiles": 8797,
+      "classifications": 8333,
+      "verdicts": {
+        "candidate": 3954,
+        "match": 350,
+        "rejected": 4029
+      }
+    },
+    "cache_hits": 232,
+    "cache_misses": 0,
+    "cache_kinds": {
+      "calls": {
+        "hits": 42,
+        "misses": 0
+      },
+      "graphs": {
+        "hits": 400,
+        "misses": 0
+      },
+      "semantic": {
+        "hits": 464,
+        "misses": 0
+      },
+      "variants": {
+        "hits": 232,
+        "misses": 0
+      }
+    },
+    "stages_ms": {
+      "callgraph": 982,
+      "concepts": 2613,
+      "dataflow": 7236,
+      "entities": 76,
+      "scan": 111
+    },
+    "runtime_ms": 11019,
+    "memory_bytes": 244162560
   },
   "baseline": {
     "files": 400,
     "symbols": 10284,
-    "runtime_ms": 12024,
-    "memory_bytes": 26177536,
-    "recorded_at": "2026-12-10T10:48:33.535108640+00:00"
+    "call_edges": 51234,
+    "resolved_call_edges": 14602,
+    "facts": 488125,
+    "runtime_ms": 11019,
+    "memory_bytes": 244162560,
+    "cache_hits": 232,
+    "cache_misses": 0,
+    "concept_profiles": 8797,
+    "concept_classifications": 8333,
+    "recorded_at": "2026-12-14T05:51:36.004442145Z"
   }
 }

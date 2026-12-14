@@ -1,0 +1,100 @@
+{
+  "project": "adversarial-sample",
+  "revision": "9ee841cd90ab02053839e8f49e6c4069a8a2de75",
+  "recorded_at": "2026-12-14T05:51:46.792261294Z",
+  "metrics": {
+    "root": ".",
+    "files_total": 6,
+    "files_by_language": {
+      "C": 1,
+      "Go": 1,
+      "JavaScript": 1,
+      "Python": 1,
+      "Rust": 2
+    },
+    "generated_files": 0,
+    "files_parsed": 6,
+    "parse_errors": 1,
+    "files_with_parse_errors": 1,
+    "scan_warnings": 0,
+    "symbols": 50,
+    "imports": 5,
+    "call_sites": 40,
+    "callgraph": {
+      "seeds": 5,
+      "seeds_ok": 5,
+      "functions": 31,
+      "edges": 39,
+      "resolved_edges": 1,
+      "unresolved_edges": 38
+    },
+    "dataflow": {
+      "graphs": 34,
+      "facts_by_analysis": {
+        "available-definitions": 62,
+        "available-expressions": 62,
+        "available-variables": 62,
+        "branch-pruning": 0,
+        "constant-propagation": 3,
+        "dead-stores": 4,
+        "interval-analysis": 0,
+        "liveness": 62,
+        "reaching-definitions": 134,
+        "unreachable-blocks": 2,
+        "unused-variables": 2,
+        "use-def-chains": 80
+      },
+      "facts_total": 473
+    },
+    "concepts": {
+      "profiles": 41,
+      "classifications": 38,
+      "verdicts": {
+        "rejected": 38
+      }
+    },
+    "cache_hits": 0,
+    "cache_misses": 6,
+    "cache_kinds": {
+      "calls": {
+        "hits": 0,
+        "misses": 10
+      },
+      "graphs": {
+        "hits": 0,
+        "misses": 6
+      },
+      "semantic": {
+        "hits": 6,
+        "misses": 6
+      },
+      "variants": {
+        "hits": 0,
+        "misses": 4
+      }
+    },
+    "stages_ms": {
+      "callgraph": 51,
+      "concepts": 17,
+      "dataflow": 4,
+      "entities": 7,
+      "scan": 2
+    },
+    "runtime_ms": 83,
+    "memory_bytes": 17084416
+  },
+  "baseline": {
+    "files": 6,
+    "symbols": 50,
+    "call_edges": 39,
+    "resolved_call_edges": 1,
+    "facts": 473,
+    "runtime_ms": 83,
+    "memory_bytes": 17084416,
+    "cache_hits": 0,
+    "cache_misses": 6,
+    "concept_profiles": 41,
+    "concept_classifications": 38,
+    "recorded_at": "2026-12-14T05:51:46.792261294Z"
+  }
+}

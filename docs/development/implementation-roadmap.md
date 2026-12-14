@@ -465,6 +465,22 @@ incremental reruns — is in
 - Measure performance across corpus
 - Identify and fix scalability issues
 
+**Status (2026-12-14):** Full-corpus baselines refreshed for all nine
+manifest entries (`corpus/baselines/*.json`) with `--with-callgraph
+--with-dataflow --with-concepts` on the release binary. Scalability
+fixes landed along the way: data-flow const-env fixpoint is now a
+worklist (was O(n²) sweeps — hung on redis `cluster.c`), concept
+`classify` evaluates profiles in parallel with pre-lowered evidence,
+and JS/TS/Python call-evidence project seeds are deduplicated to
+top-level directories (was one recursive project per directory —
+~1.3k overlapping loads on vscode). JS/TS file accessors
+(symbols/imports/exports/requires/call_sites) and `resolve_exported`
+are memoized; each previously re-walked the tree per call. The
+vscode entry exceeds ~8 GiB host memory in the callgraph/concepts
+project loaders, so its baseline covers entities+dataflow only (see
+manifest `known_limitations`); a streaming or bounded project-load
+design is the follow-up for full coverage.
+
 ### 4.3 Reliability improvements
 - Improve error handling
 - Add better failure recovery

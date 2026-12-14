@@ -1,7 +1,7 @@
 {
   "project": "vscode",
   "revision": "c1c08d4bc39acf595a956a93846b9cd257d466af",
-  "recorded_at": "2026-12-10T10:51:13.793450738+00:00",
+  "recorded_at": "2026-12-14T05:55:49.085948031Z",
   "metrics": {
     "root": "src/vs",
     "files_total": 9485,
@@ -23,18 +23,52 @@
     "symbols": 613478,
     "imports": 102093,
     "call_sites": 617308,
-    "stages_ms": {
-      "entities": 199888,
-      "scan": 5465
+    "dataflow": {
+      "graphs": 185401,
+      "facts_by_analysis": {
+        "available-definitions": 638216,
+        "available-expressions": 638216,
+        "available-variables": 638216,
+        "branch-pruning": 438,
+        "constant-propagation": 4434,
+        "dead-stores": 24617,
+        "interval-analysis": 5920,
+        "liveness": 638216,
+        "reaching-definitions": 1491781,
+        "unreachable-blocks": 4463,
+        "unused-variables": 19126,
+        "use-def-chains": 489409
+      },
+      "facts_total": 4593052
     },
-    "runtime_ms": 205357,
-    "memory_bytes": 58290176
+    "cache_hits": 8543,
+    "cache_misses": 0,
+    "cache_kinds": {
+      "graphs": {
+        "hits": 3,
+        "misses": 9482
+      },
+      "semantic": {
+        "hits": 8543,
+        "misses": 0
+      }
+    },
+    "stages_ms": {
+      "dataflow": 45339,
+      "entities": 1748,
+      "scan": 2382
+    },
+    "runtime_ms": 49470,
+    "memory_bytes": 176807936
   },
   "baseline": {
     "files": 9485,
     "symbols": 613478,
-    "runtime_ms": 205357,
-    "memory_bytes": 58290176,
-    "recorded_at": "2026-12-10T10:51:13.793450738+00:00"
+    "facts": 4593052,
+    "runtime_ms": 49470,
+    "memory_bytes": 176807936,
+    "cache_hits": 8543,
+    "cache_misses": 0,
+    "recorded_at": "2026-12-14T05:55:49.085948031Z"
   }
 }
