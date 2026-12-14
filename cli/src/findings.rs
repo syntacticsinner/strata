@@ -38,7 +38,7 @@ use strata_core::findings::{
     FINDING_FACT_TYPES,
 };
 use strata_core::profiles::AnalysisProfile;
-use strata_core::result::{PageInfo, ResultEnvelope};
+use strata_core::result::ResultEnvelope;
 use strata_core::suppress::{partition_suppressed, MatchFields, Suppression};
 use strata_core::variant::Variant;
 
@@ -738,6 +738,8 @@ fn run_text_modes(
         "function": opts.function,
         "record": opts.record,
         "baseline": opts.baseline,
+        "limit": opts.limit,
+        "cursor": opts.cursor,
     });
 
     if let Some(path) = &opts.record {
@@ -854,21 +856,12 @@ fn run_text_modes(
     let (rules, root) = suppressions_for(db_path);
     let (keys, suppressed) = partition_keys(pairs, &rules, &root);
     // Offset pagination (`--limit`/`--cursor`): `keys` is sorted, so a
-    // plain slice is a stable page; the next cursor is the offset
-    // just past the returned page when more findings remain.
-    let total = keys.len();
-    let start = opts.cursor.unwrap_or(0).min(total);
-    let page: Vec<FindingKey> = match opts.limit {
-        Some(limit) => keys[start..].iter().take(limit).cloned().collect(),
-        None => keys[start..].to_vec(),
-    };
-    let truncated = start + page.len() < total;
-    let next_cursor = if truncated {
-        Some((start + page.len()).to_string())
-    } else {
-        None
-    };
-    let returned = page.len();
+    // plain slice is a stable page (shared `page::Page` helper).
+    let (page_meta, shown) = crate::page::Page::slice(&keys, opts.limit, opts.cursor);
+    let paginated = crate::page::Page::requested(opts.limit, opts.cursor);
+    let page: Vec<FindingKey> = shown.to_vec();
+    let returned = page_meta.returned;
+    let total = page_meta.total;
     if opts.json {
         let env = ResultEnvelope::new(
             "findings",
@@ -881,12 +874,7 @@ fn run_text_modes(
                 "findings": page,
             }),
         )
-        .page(PageInfo {
-            limit: opts.limit,
-            returned,
-            truncated,
-            cursor: next_cursor,
-        });
+        .page(page_meta.info(opts.limit));
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(
@@ -894,22 +882,13 @@ fn run_text_modes(
             "{} finding(s) in {db_path}{}{}:",
             total,
             suppressed_suffix(suppressed),
-            if opts.limit.is_some() || opts.cursor.is_some() {
-                format!(" (showing {}–{})", start + 1, start + page.len())
-            } else {
-                String::new()
-            }
+            page_meta.range_suffix(paginated)
         );
         for k in &page {
             let _ = writeln!(out, "  {}", key_line(k));
         }
-        if truncated {
-            let _ = writeln!(
-                out,
-                "  ... {} more (use --cursor {})",
-                total - start - page.len(),
-                start + page.len()
-            );
+        if let Some(line) = page_meta.more_line("finding(s)") {
+            let _ = writeln!(out, "{line}");
         }
     }
     ExitCode::SUCCESS

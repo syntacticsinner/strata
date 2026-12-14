@@ -11,6 +11,7 @@
 //! surfaces are disclosed as provenance assumptions — results are
 //! candidates at `Certainty::Likely`, never a gate.
 
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
@@ -23,7 +24,7 @@ pub const DEAD_CODE_PRODUCER: &str = "strata-dead-code";
 
 /// One dead-code finding: the diagnostic plus premise `derived_from`
 /// links (the entity's own `symbol` fact anchor, when stored).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeadCodeFinding {
     /// The `possibly unreachable` diagnostic.
     pub diagnostic: Diagnostic,

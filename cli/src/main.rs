@@ -27,7 +27,7 @@ use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 use strata_cli::{
     analyze, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
     diagnostics, diff, disagree, discover_config, dossier, engine_disabled, engine_disabled_quiet,
-    entities, eval, explain, facts, findings, impact, ingest, mutate, oracles, summaries,
+    entities, eval, explain, facts, findings, impact, ingest, mutate, oracles, page, summaries,
     testimpact, workarounds,
 };
 
@@ -89,7 +89,9 @@ fn usage() -> ! {
     );
     eprintln!("  confirm <facts.db> <entity> <concept> --verdict V [--note TEXT] [--json]");
     eprintln!("                           record a human concept verdict override (2F/F5)");
-    eprintln!("  overrides <facts.db> [--json]  list stored concept overrides");
+    eprintln!(
+        "  overrides <facts.db> [--limit N] [--cursor N] [--json]  list stored concept overrides"
+    );
     eprintln!(
         "  entities <dir> [--db <path>] [--cache <dir>] [--no-cache] [--variant JSON] [--json]"
     );
@@ -101,7 +103,7 @@ fn usage() -> ! {
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
-    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--results-dir DIR] [--max-rss-mb N] [--json]");
+    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--results-dir DIR] [--max-rss-mb N] [--resume] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
     eprintln!("  corpus mutate <file-or-dir> [--out DIR] [--operators a,b,...] [--json]");
     eprintln!("                           generate planted-defect mutants + expect.toml for `strata eval` (X36)");
@@ -139,13 +141,13 @@ fn usage() -> ! {
     eprintln!("  eval <expect.toml> [--root DIR] [--min-recall F] [--json]");
     eprintln!("  disagree <facts.db> [--json]");
     eprintln!("                           per-fact-family provenance-field coverage report (X35)");
-    eprintln!("  clusters <facts.db> [--json]");
+    eprintln!("  clusters <facts.db> [--limit N] [--cursor N] [--json]");
     eprintln!(
         "                           root-cause clusters of findings by shared cause identity (X29)"
     );
-    eprintln!("  dead-code <facts.db> [--store] [--json]");
+    eprintln!("  dead-code <facts.db> [--store] [--limit N] [--cursor N] [--json]");
     eprintln!("                           possibly-unreachable functions over call facts; --store persists findings as diagnostic facts (X2)");
-    eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--json]");
+    eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--limit N] [--cursor N] [--json]");
     eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
     eprintln!("  dossier <facts.db> <entity> [--limit N] [--json]");
     eprintln!("                           entity card: identity, callers/callees, findings, classifications, variants (X43)");
@@ -2987,9 +2989,19 @@ fn real_main() -> ExitCode {
                 usage();
             };
             let mut json = false;
-            for arg in args.by_ref() {
+            let mut limit: Option<usize> = None;
+            let mut cursor: Option<usize> = None;
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--json" => json = true,
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => cursor = Some(n),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -3006,8 +3018,12 @@ fn real_main() -> ExitCode {
             };
             match store.query_by_type("concept_override") {
                 Ok(facts) => {
+                    // Offset pagination over the `id`-ordered override
+                    // list (`--limit`/`--cursor`, findings convention).
+                    let (page, shown) = page::Page::slice(&facts, limit, cursor);
+                    let paginated = page::Page::requested(limit, cursor);
                     if json {
-                        let overrides: Vec<serde_json::Value> = facts
+                        let overrides: Vec<serde_json::Value> = shown
                             .iter()
                             .filter_map(|f| match f {
                                 Fact::ConceptOverride {
@@ -3025,15 +3041,34 @@ fn real_main() -> ExitCode {
                                 _ => None,
                             })
                             .collect();
-                        let doc = serde_json::json!({"db": db, "overrides": overrides});
-                        let env =
-                            ResultEnvelope::new("overrides", serde_json::json!({"db": db}), doc)
-                                .snapshot(SnapshotInfo::for_path(&db, None));
+                        let doc = serde_json::json!({
+                            "db": db,
+                            "count": facts.len(),
+                            "returned": page.returned,
+                            "overrides": overrides,
+                        });
+                        let mut env = ResultEnvelope::new(
+                            "overrides",
+                            serde_json::json!({
+                                "db": db,
+                                "limit": limit,
+                                "cursor": cursor,
+                            }),
+                            doc,
+                        )
+                        .snapshot(SnapshotInfo::for_path(&db, None));
+                        if paginated {
+                            env = env.page(page.info(limit));
+                        }
                         println!("{}", env.to_json_string_pretty());
                         return ExitCode::SUCCESS;
                     }
-                    println!("{} concept overrides", facts.len());
-                    for f in &facts {
+                    println!(
+                        "{} concept overrides{}",
+                        facts.len(),
+                        page.range_suffix(paginated)
+                    );
+                    for f in shown {
                         if let Fact::ConceptOverride {
                             concept,
                             entity_id,
@@ -3045,6 +3080,9 @@ fn real_main() -> ExitCode {
                             let note_str = note.as_deref().unwrap_or("");
                             println!("  {verdict:<10} {concept:<24} {entity_id}  {note_str}");
                         }
+                    }
+                    if let Some(line) = page.more_line("override(s)") {
+                        println!("{line}");
                     }
                     ExitCode::SUCCESS
                 }
@@ -4152,9 +4190,17 @@ fn real_main() -> ExitCode {
                 usage();
             };
             let mut opts = clusters::ClustersOptions::default();
-            for arg in args.by_ref() {
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--json" => opts.json = true,
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.cursor = Some(n),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -4165,10 +4211,18 @@ fn real_main() -> ExitCode {
                 usage();
             };
             let mut opts = deadcode::DeadCodeOptions::default();
-            for arg in args.by_ref() {
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--store" => opts.store = true,
                     "--json" => opts.json = true,
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.cursor = Some(n),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -4203,6 +4257,14 @@ fn real_main() -> ExitCode {
                         };
                         opts.entity = Some(value);
                     }
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.cursor = Some(n),
+                        None => usage(),
+                    },
                     _ => usage(),
                 }
             }
@@ -4695,6 +4757,7 @@ fn real_main() -> ExitCode {
             let mut with_concepts = false;
             let mut results_dir: Option<PathBuf> = None;
             let mut max_rss_mb: Option<u64> = None;
+            let mut resume = false;
             let mut mutate_out: Option<PathBuf> = None;
             let mut mutate_operators: Option<Vec<String>> = None;
             let args_vec: Vec<String> = args.by_ref().collect();
@@ -4754,6 +4817,7 @@ fn real_main() -> ExitCode {
                             None => usage(),
                         }
                     }
+                    "--resume" => resume = true,
                     "--out" => {
                         i += 1;
                         match args_vec.get(i) {
@@ -4792,6 +4856,14 @@ fn real_main() -> ExitCode {
             }
             let path = Path::new(&positional[0]);
             if run_mode {
+                if resume && results_dir.is_none() {
+                    return cli_error(
+                        json,
+                        "usage_error",
+                        ErrorClass::Usage,
+                        "error: --resume requires --results-dir",
+                    );
+                }
                 let opts = corpus::RunOptions {
                     checkout_dir,
                     only,
@@ -4801,6 +4873,7 @@ fn real_main() -> ExitCode {
                     baselines_dir,
                     results_dir,
                     max_rss_mb,
+                    resume,
                 };
                 // Text mode streams each entry's line as it finishes so
                 // long runs show progress (and partial results survive
