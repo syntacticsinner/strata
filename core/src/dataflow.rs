@@ -71,6 +71,7 @@ pub const ANALYSES: &[&str] = &[
     "interval-analysis",
     "taint-analysis",
     "null-analysis",
+    "maybe-null-analysis",
     "interprocedural-summaries",
     "effect-analysis",
     "uninitialized-uses",
@@ -103,10 +104,24 @@ pub enum ConstValue {
     Bool(bool),
     /// String/character literal (quotes stripped, escapes unprocessed).
     Str(String),
-    /// Null literal (`None`/`null`/`undefined`/`nil`/`NULL`/`nullptr`).
-    /// Recorded by frontends with a null literal; treated as falsy by
-    /// branch pruning and as non-integer by interval analysis.
+    /// Null literal (`None`/`null`/`nil`/`NULL`/`nullptr`). Recorded by
+    /// frontends with a null literal; treated as falsy by branch
+    /// pruning and as non-integer by interval analysis.
     Null,
+    /// `undefined` literal (JavaScript/TypeScript only). Behaves like
+    /// [`ConstValue::Null`] in every analysis — falsy, nullish, non-
+    /// integer — but stays distinct so summaries and facts can tell
+    /// `undefined` from `null` (roadmap 2D/D6 null-vs-undefined
+    /// distinction).
+    Undefined,
+}
+
+impl ConstValue {
+    /// Whether the value is a null-ish literal (`null`-family or
+    /// `undefined`) for nullness analyses and falsy checks.
+    pub fn is_nullish(&self) -> bool {
+        matches!(self, ConstValue::Null | ConstValue::Undefined)
+    }
 }
 
 impl std::fmt::Display for ConstValue {
@@ -116,6 +131,7 @@ impl std::fmt::Display for ConstValue {
             ConstValue::Bool(b) => write!(f, "{b}"),
             ConstValue::Str(s) => write!(f, "{s:?}"),
             ConstValue::Null => write!(f, "null"),
+            ConstValue::Undefined => write!(f, "undefined"),
         }
     }
 }
@@ -227,9 +243,10 @@ impl Expr {
                     // boolean (`!0` is true). Rust `!` only reaches
                     // here on bools, so this cannot mis-fold Rust code.
                     (UnOp::Not, ConstValue::Int(i)) => Some(ConstValue::Bool(i == 0)),
-                    // Null literals are falsy in every language that
-                    // records them (`not None`, `!null`, `!nil`-equivalents).
-                    (UnOp::Not, ConstValue::Null) => Some(ConstValue::Bool(true)),
+                    // Null-ish literals are falsy in every language
+                    // that records them (`not None`, `!null`, `!nil`,
+                    // `!undefined`-equivalents).
+                    (UnOp::Not, v) if v.is_nullish() => Some(ConstValue::Bool(true)),
                     _ => None,
                 }
             }
@@ -1962,10 +1979,7 @@ pub struct DeadBranch {
 /// (`Int(n != 0)`, non-empty `Str`) are truthy; non-constant results
 /// stay unknown.
 fn guard_is_false(v: &ConstValue) -> bool {
-    matches!(
-        v,
-        ConstValue::Bool(false) | ConstValue::Int(0) | ConstValue::Null
-    )
+    v.is_nullish() || matches!(v, ConstValue::Bool(false) | ConstValue::Int(0))
 }
 
 /// Run branch pruning over a function CFG.
@@ -2326,7 +2340,7 @@ impl Expr {
                     lo: Some(*b as i64),
                     hi: Some(*b as i64),
                 },
-                ConstValue::Str(_) | ConstValue::Null => IntervalLat::Top,
+                ConstValue::Str(_) | ConstValue::Null | ConstValue::Undefined => IntervalLat::Top,
             },
             Expr::Var(u) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
             Expr::Unary { op, expr } => {
@@ -2727,7 +2741,7 @@ fn interval_transfer(def: &Definition, env: &HashMap<String, IntervalLat>) -> In
                 lo: Some(*b as i64),
                 hi: Some(*b as i64),
             },
-            ConstValue::Str(_) | ConstValue::Null => IntervalLat::Top,
+            ConstValue::Str(_) | ConstValue::Null | ConstValue::Undefined => IntervalLat::Top,
         },
         Some(DefValue::Var(u)) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
         Some(DefValue::Expr(e)) => e.eval_interval(env),
@@ -3200,21 +3214,27 @@ pub fn taint_analysis(func: &FunctionGraph) -> Vec<TaintedUse> {
 // Null analysis (roadmap 2D/D6 item 4 first slice)
 // ---------------------------------------------------------------------
 
-/// A variable use of a value proven to be null on every path reaching
-/// it (roadmap 2D/D6 item 4 — null/optional-value reasoning, first
-/// slice).
+/// A variable use whose value may be null-ish, reported by either
+/// nullness analysis (roadmap 2D/D6 item 4 — null/optional-value
+/// reasoning; capability X11 first slice).
 ///
-/// **Definitely-null** is a must-property: a variable is reported only
-/// when every path reaching the use binds it to a null literal
-/// ([`ConstValue::Null`] — `None`/`null`/`undefined`/`nil`/`NULL`/
+/// [`null_analysis`] (`null-analysis`) reports the **definitely-null**
+/// subset: a variable is reported only when every path reaching the
+/// use binds it to a null-ish literal ([`ConstValue::Null`] or
+/// [`ConstValue::Undefined`] — `None`/`null`/`undefined`/`nil`/`NULL`/
 /// `nullptr` as recorded by the frontend lowerings). Nullness flows
 /// through [`DefValue::Var`] copies (`y = x` inherits `x`'s state) and
 /// is killed by every other definition shape — constants, summarized
 /// expressions, and unmodeled right-hand sides (calls, parameters,
 /// destructuring) are all treated as "not provably null". Joins
 /// intersect: a variable null on only some paths is not reported.
-/// Maybe-null tracking (unmodeled sources that *may* produce null) is
-/// deliberately out of scope for this slice.
+///
+/// [`maybe_null_analysis`] (`maybe-null-analysis`) reports the
+/// complementary **maybe-null** subset: variables a null-ish literal
+/// can reach on *some* but not all paths (union joins; unmodeled
+/// right-hand sides kill rather than seed). Uses already covered by
+/// the definite analysis are excluded, so the two partition the
+/// finding space.
 ///
 /// **Sinks** are every recorded [`VariableUse`] and every
 /// [`Expr::Var`] leaf inside [`ExprUse`]s, mirroring taint analysis;
@@ -3242,9 +3262,11 @@ pub struct NullUse {
 /// null on every path to this point.
 fn null_transfer_def(def: &Definition, env: &mut BTreeSet<String>) {
     let is_null = match &def.value {
-        Some(DefValue::Const(ConstValue::Null)) => true,
+        Some(DefValue::Const(c)) => c.is_nullish(),
         Some(DefValue::Var(v)) => env.contains(v),
-        Some(DefValue::Expr(e)) => matches!(e, Expr::Const(ConstValue::Null)),
+        Some(DefValue::Expr(e)) => {
+            matches!(e, Expr::Const(c) if c.is_nullish())
+        }
         _ => false,
     };
     if is_null {
@@ -3261,29 +3283,16 @@ fn null_apply_defs(env: &mut BTreeSet<String>, stmt: &Statement) {
     }
 }
 
-/// Run the definitely-null analysis over a function CFG.
-///
-/// Forward must-analysis over the set of variables bound to null on
-/// every incoming path: `in[b]` is the *intersection* of predecessor
-/// `out` sets (a variable stays null only when every path keeps it
-/// null); the entry block starts empty and unreachable blocks get the
-/// universe boundary like other must-analyses in this module (they are
-/// skipped when reporting). Iterates to a fixpoint — sets only shrink
-/// at joins, so termination is guaranteed.
-pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
-    // Universe: every variable mentioned anywhere (the must-boundary).
-    let mut universe = BTreeSet::new();
-    for block in &func.blocks {
-        for stmt in &block.statements {
-            for u in &stmt.uses {
-                universe.insert(u.variable.clone());
-            }
-            for d in &stmt.defs {
-                universe.insert(d.variable.clone());
-            }
-        }
-    }
+/// Per-block inputs and reachability for the nullness flow
+/// analyses: `ins[b]` is the lattice value flowing into block `b`.
+struct NullFlow {
+    ins: Vec<BTreeSet<String>>,
+    reachable: Vec<bool>,
+}
 
+/// Successor/predecessor lists and the set of blocks reachable from
+/// the entry block (dead code is never reported).
+fn null_cfg_shape(func: &FunctionGraph) -> (Vec<Vec<usize>>, Vec<bool>) {
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
     for block in &func.blocks {
         for &succ in &block.successors {
@@ -3293,8 +3302,6 @@ pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
         }
     }
 
-    // Reachable blocks (forward from entry) — dead code is not
-    // reported even though its boundary env is the universe.
     let mut reachable = vec![false; func.blocks.len()];
     if func.entry < reachable.len() {
         let mut stack = vec![func.entry];
@@ -3308,6 +3315,30 @@ pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
             }
         }
     }
+    (preds, reachable)
+}
+
+/// Definitely-null environments: forward must-analysis over the set of
+/// variables bound to null-ish literals on every incoming path.
+/// `in[b]` is the *intersection* of predecessor `out` sets; the entry
+/// block starts empty and unreachable blocks get the universe boundary
+/// like other must-analyses in this module. Iterates to a fixpoint —
+/// sets only shrink at joins, so termination is guaranteed.
+fn null_must_envs(func: &FunctionGraph) -> NullFlow {
+    // Universe: every variable mentioned anywhere (the must-boundary).
+    let mut universe = BTreeSet::new();
+    for block in &func.blocks {
+        for stmt in &block.statements {
+            for u in &stmt.uses {
+                universe.insert(u.variable.clone());
+            }
+            for d in &stmt.defs {
+                universe.insert(d.variable.clone());
+            }
+        }
+    }
+
+    let (preds, reachable) = null_cfg_shape(func);
 
     // Must-analyses iterate from the top (universe): intersection can
     // only shrink sets, so starting empty would under-approximate.
@@ -3341,6 +3372,17 @@ pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
             }
         }
     }
+
+    NullFlow { ins, reachable }
+}
+
+/// Run the definitely-null analysis over a function CFG.
+///
+/// Reports uses whose variable is bound to a null-ish literal on
+/// *every* path reaching it — see [`NullUse`] for the documented
+/// subset. Unreachable blocks are not reported.
+pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
+    let NullFlow { ins, reachable } = null_must_envs(func);
 
     // Result pass: report uses whose variable is definitely null,
     // mirroring taint's use/expr_use dedup and call-context attribution.
@@ -3404,6 +3446,159 @@ pub fn null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
                 }
             }
             null_apply_defs(&mut env, stmt);
+        }
+    }
+
+    results
+}
+
+/// Transfer one definition against the maybe-null set `env`:
+/// insert the variable when the definition may bind a null-ish
+/// literal, remove it when the definition provably binds something
+/// else. Mirrors [`null_transfer_def`] but for the may-lattice.
+fn maybe_null_transfer_def(def: &Definition, env: &mut BTreeSet<String>) {
+    let nullish = match &def.value {
+        Some(DefValue::Const(c)) => c.is_nullish(),
+        Some(DefValue::Var(v)) => env.contains(v),
+        Some(DefValue::Expr(e)) => matches!(e, Expr::Const(c) if c.is_nullish()),
+        _ => false,
+    };
+    if nullish {
+        env.insert(def.variable.clone());
+    } else {
+        env.remove(&def.variable);
+    }
+}
+
+/// Fold one statement's definitions into the maybe-null `env`.
+fn maybe_null_apply_defs(env: &mut BTreeSet<String>, stmt: &Statement) {
+    for def in &stmt.defs {
+        maybe_null_transfer_def(def, env);
+    }
+}
+
+/// Maybe-null environments: forward may-analysis over the set of
+/// variables that *may* be bound to a null-ish literal on some
+/// incoming path. `in[b]` is the *union* of predecessor `out` sets;
+/// the entry block and unreachable blocks start empty (the may-bottom).
+/// Sets only grow at joins, so the fixpoint terminates.
+fn maybe_null_envs(func: &FunctionGraph) -> NullFlow {
+    let (preds, reachable) = null_cfg_shape(func);
+    let mut ins: Vec<BTreeSet<String>> = vec![BTreeSet::new(); func.blocks.len()];
+    let mut outs: Vec<BTreeSet<String>> = vec![BTreeSet::new(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let new_in = if block.id == func.entry || preds[block.id].is_empty() {
+                BTreeSet::new()
+            } else {
+                let mut u = BTreeSet::new();
+                for &p in &preds[block.id] {
+                    u.extend(outs[p].iter().cloned());
+                }
+                u
+            };
+            let mut new_out = new_in.clone();
+            for stmt in &block.statements {
+                maybe_null_apply_defs(&mut new_out, stmt);
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    NullFlow { ins, reachable }
+}
+
+/// Run the maybe-null analysis over a function CFG (capability X11
+/// first slice).
+///
+/// Reports uses whose variable may evaluate to a null-ish literal on
+/// *some* path reaching it — the join cases [`null_analysis`]
+/// deliberately discards (null bound on only one branch). A variable
+/// stays maybe-null until a later definition provably binds a
+/// non-nullish value; unmodeled right-hand sides (calls, parameters,
+/// destructuring) kill maybe-nullness rather than seeding it, so call
+/// results that *may* return null are not yet sources — that needs
+/// interprocedural return summaries (X12 territory). Uses already
+/// reported as definitely-null by [`null_analysis`] are excluded, so
+/// the two analyses partition the finding space: `null-analysis`
+/// reports must-null uses, `maybe-null-analysis` reports the remaining
+/// may-null uses. Same use/expr_use dedup and call-context attribution
+/// as [`null_analysis`]; unreachable blocks are not reported.
+pub fn maybe_null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
+    let NullFlow {
+        ins: may_ins,
+        reachable,
+    } = maybe_null_envs(func);
+    // Definitely-null inputs, recomputed for the exclusion check —
+    // cheap relative to lowering and keeps the two result sets
+    // disjoint without threading both lattices through one pass.
+    let NullFlow { ins: must_ins, .. } = null_must_envs(func);
+
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut may_env = may_ins[block.id].clone();
+        let mut must_env = must_ins[block.id].clone();
+        for stmt in &block.statements {
+            let call_vars: Vec<(String, BTreeSet<&str>)> = stmt
+                .calls
+                .iter()
+                .map(|c| {
+                    let mut vars = BTreeSet::new();
+                    if let Some(r) = &c.receiver {
+                        expr_vars(r, &mut vars);
+                    }
+                    for arg in c.args.iter().flatten() {
+                        expr_vars(arg, &mut vars);
+                    }
+                    (c.callee.clone(), vars)
+                })
+                .collect();
+            let context_of = |variable: &str| -> Vec<String> {
+                let mut ctx: Vec<String> = call_vars
+                    .iter()
+                    .filter(|(_, vars)| vars.contains(variable))
+                    .map(|(callee, _)| callee.clone())
+                    .collect();
+                ctx.sort();
+                ctx.dedup();
+                ctx
+            };
+            let mut seen: BTreeSet<(String, SourcePos)> = BTreeSet::new();
+            let mut report = |variable: &str, pos: SourcePos| {
+                if seen.insert((variable.to_string(), pos))
+                    && may_env.contains(variable)
+                    && !must_env.contains(variable)
+                {
+                    results.push(NullUse {
+                        function: func.name.clone(),
+                        variable: variable.to_string(),
+                        use_pos: pos,
+                        call_context: context_of(variable),
+                    });
+                }
+            };
+            for u in &stmt.uses {
+                report(&u.variable, u.pos);
+            }
+            for eu in &stmt.expr_uses {
+                let mut vars = BTreeSet::new();
+                expr_vars(&eu.expr, &mut vars);
+                for v in vars {
+                    report(v, eu.pos);
+                }
+            }
+            maybe_null_apply_defs(&mut may_env, stmt);
+            null_apply_defs(&mut must_env, stmt);
         }
     }
 
@@ -8391,6 +8586,213 @@ mod tests {
             ..Default::default()
         };
         assert!(null_analysis(&func).is_empty());
+    }
+
+    // ---- maybe-null analysis (X11 first slice) ----
+
+    /// `if (c) { x = null } else { x = 5 }; use x` — the join case
+    /// `null_analysis` discards: null reaches on one path only, so the
+    /// use is maybe-null.
+    #[test]
+    fn maybe_null_reports_join_discarded_cases() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![null_def(1, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(null_analysis(&func).is_empty());
+        let uses = maybe_null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+        assert_eq!(uses[0].use_pos.row, 3);
+    }
+
+    /// `x = null; use x` — definitely-null on every path, so the
+    /// maybe-null analysis excludes it (the two analyses partition
+    /// the finding space).
+    #[test]
+    fn maybe_null_excludes_definitely_null_uses() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert_eq!(null_analysis(&func).len(), 1);
+        assert!(maybe_null_analysis(&func).is_empty());
+    }
+
+    /// `x = null; x = 5; use x` — a provable non-nullish rebind kills
+    /// maybe-nullness just like definite nullness.
+    #[test]
+    fn maybe_null_killed_by_non_nullish_rebind() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![null_def(1, "x", 0)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            1,
+                            Some(DefValue::Const(ConstValue::Int(5))),
+                        )],
+                    ),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(maybe_null_analysis(&func).is_empty());
+    }
+
+    /// `x = undefined` (JS/TS `ConstValue::Undefined`) is null-ish for
+    /// the maybe-null lattice too.
+    #[test]
+    fn maybe_null_treats_undefined_as_nullish() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Undefined)),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(1))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = maybe_null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+    }
+
+    /// `x = null` on one path, `y = x` copy, `use y` — maybe-nullness
+    /// propagates through `Var` copies like definite nullness.
+    #[test]
+    fn maybe_null_var_copy_propagates() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![null_def(1, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(
+                            2,
+                            "x",
+                            0,
+                            Some(DefValue::Const(ConstValue::Int(0))),
+                        )],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![
+                        stmt(
+                            vec![],
+                            vec![def_val(3, "y", 3, Some(DefValue::Var("x".into())))],
+                        ),
+                        stmt(vec![use_("y", 4)], vec![]),
+                    ],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = maybe_null_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "y");
     }
 
     /// `x = null` under `if (false)` — guard pruning records the

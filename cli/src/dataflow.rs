@@ -16,8 +16,9 @@ use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
     constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
-    interprocedural_summaries, interval_analysis, liveness, null_analysis, reaching_definitions,
-    taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables, use_def_chains,
+    interprocedural_summaries, interval_analysis, liveness, maybe_null_analysis, null_analysis,
+    reaching_definitions, taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables,
+    use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
@@ -1879,7 +1880,8 @@ fn run_analysis_inner(
         if !json {
             let _ = writeln!(out, "{} tainted uses", total);
         }
-    } else if analysis == "null-analysis" {
+    } else if analysis == "null-analysis" || analysis == "maybe-null-analysis" {
+        let maybe = analysis == "maybe-null-analysis";
         let mut total = 0usize;
         for (graph, graph_variant) in graphs {
             let stored_variant = if dest.active() {
@@ -1887,7 +1889,11 @@ fn run_analysis_inner(
             } else {
                 None
             };
-            let facts = null_analysis(graph);
+            let facts = if maybe {
+                maybe_null_analysis(graph)
+            } else {
+                null_analysis(graph)
+            };
             if facts.is_empty() {
                 continue;
             }
@@ -1905,10 +1911,15 @@ fn run_analysis_inner(
                 if !json {
                     let _ = writeln!(
                         out,
-                        "  use '{}' at {}:{} is definitely null",
+                        "  use '{}' at {}:{} {}",
                         f.variable,
                         f.use_pos.row + 1,
                         f.use_pos.col,
+                        if maybe {
+                            "may be null"
+                        } else {
+                            "is definitely null"
+                        },
                     );
                     if !f.call_context.is_empty() {
                         let _ = writeln!(out, "    call context: {}", f.call_context.join(", "));
@@ -1945,7 +1956,16 @@ fn run_analysis_inner(
             }
         }
         if !json {
-            let _ = writeln!(out, "{} definitely-null uses", total);
+            let _ = writeln!(
+                out,
+                "{} {} uses",
+                total,
+                if maybe {
+                    "maybe-null"
+                } else {
+                    "definitely-null"
+                }
+            );
         }
     } else if analysis == "uninitialized-uses" {
         let mut total = 0usize;
