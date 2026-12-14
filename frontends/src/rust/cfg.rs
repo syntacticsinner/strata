@@ -1407,14 +1407,17 @@ impl<'a> CfgBuilder<'a> {
         // and non-identifier patterns record nothing.
         if let (Some(range), Some(pat_node)) = (iter, pat) {
             if range.kind() == "range_expression" && pat_node.kind() == "identifier" {
-                let text = node_text(&range, self.source);
-                let inclusive = text.contains("..=") || text.contains("...");
                 let mut start = None;
                 let mut end = None;
                 let mut seen_op = false;
+                // `inclusive` comes from the operator token's kind —
+                // a substring search over the range text would also
+                // match `..=`/`...` nested inside a bound expression.
+                let mut inclusive = false;
                 for child in range.children(&mut range.walk()) {
                     if matches!(child.kind(), ".." | "..=" | "...") {
                         seen_op = true;
+                        inclusive = child.kind() != "..";
                         continue;
                     }
                     if !child.is_named() {
@@ -3600,6 +3603,21 @@ fn f() -> i32 {
         assert!(g.inductions[0].end.is_some());
         assert!(g.inductions[1].end.is_none(), "open range has no end");
         assert!(!g.inductions[1].inclusive);
+    }
+
+    #[test]
+    fn for_range_inclusive_ignores_nested_range_syntax() {
+        // A `..=` inside a bound expression must not mark the loop
+        // range inclusive — only the top-level operator counts.
+        let src = "fn f(n: usize) {\n    for i in g(1..=5)..n {\n        a(i)\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        let ind = &g.inductions[0];
+        assert!(!ind.inclusive, "nested ..= is not the loop operator");
+        // Bounds are best-effort `expr_summary`s — a call-expression
+        // start summarizes to `None`.
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
     }
 
     #[test]
