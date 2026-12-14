@@ -86,8 +86,8 @@ use std::rc::Rc;
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
-    SourcePos, Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    LoopInduction, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -280,6 +280,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         params,
         branches: b.branches,
         error_edges: b.error_edges,
+        inductions: b.inductions,
         ..Default::default()
     }
 }
@@ -366,6 +367,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         deferred: true,
         branches: b.branches,
         error_edges: b.error_edges,
+        inductions: b.inductions,
         ..Default::default()
     }
 }
@@ -399,6 +401,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         deferred: true,
         branches: b.branches,
         error_edges: b.error_edges,
+        inductions: b.inductions,
         ..Default::default()
     }
 }
@@ -459,6 +462,9 @@ struct CfgBuilder<'a> {
     /// Edges taken on the `?` error path (capability X9 first slice):
     /// `from -> to` where `to` is the shared early-return exit block.
     error_edges: Vec<ErrorEdge>,
+    /// Canonical `for i in a..b` induction bounds recognized while
+    /// lowering (capability X10 first slice).
+    inductions: Vec<LoopInduction>,
     /// A definition awaiting its value while a control-flow value
     /// expression lowers (`let x = if ..`, `x = match ..`): each
     /// leaf that produces the value emits `x = <leaf summary>` in its
@@ -483,6 +489,7 @@ impl<'a> CfgBuilder<'a> {
             pending_calls: Vec::new(),
             branches: Vec::new(),
             error_edges: Vec::new(),
+            inductions: Vec::new(),
             pending_result: None,
         }
     }
@@ -1393,6 +1400,42 @@ impl<'a> CfgBuilder<'a> {
         let pat = node.child_by_field_name("pattern");
         let pat_defs = pat.map(|p| self.pattern_defs(p)).unwrap_or_default();
         let pat_uses = pat.map(|p| self.pattern_uses_of(p)).unwrap_or_default();
+
+        // X10 first slice: `for i in <range>` with an identifier
+        // pattern records the canonical induction bounds for a
+        // future interval/trip-count consumer. Non-range iterables
+        // and non-identifier patterns record nothing.
+        if let (Some(range), Some(pat_node)) = (iter, pat) {
+            if range.kind() == "range_expression" && pat_node.kind() == "identifier" {
+                let text = node_text(&range, self.source);
+                let inclusive = text.contains("..=") || text.contains("...");
+                let mut start = None;
+                let mut end = None;
+                let mut seen_op = false;
+                for child in range.children(&mut range.walk()) {
+                    if matches!(child.kind(), ".." | "..=" | "...") {
+                        seen_op = true;
+                        continue;
+                    }
+                    if !child.is_named() {
+                        continue;
+                    }
+                    let e = expr_summary(child, self.source);
+                    if seen_op {
+                        end = e;
+                    } else {
+                        start = e;
+                    }
+                }
+                self.inductions.push(LoopInduction {
+                    var: node_text(&pat_node, self.source).to_string(),
+                    start,
+                    end,
+                    inclusive,
+                    pos: pos_of(&node),
+                });
+            }
+        }
 
         let header = self.new_block();
         self.edge(c, header);
@@ -3532,6 +3575,39 @@ fn f() -> i32 {
         // modeled — documented approximation).
         assert!(all_defs(&g).contains(&"a"));
         assert!(all_defs(&g).contains(&"x"));
+    }
+
+    #[test]
+    fn for_range_records_induction_bounds() {
+        let src = "fn f(n: usize) {\n    for i in 0..n {\n        use_i(i)\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+    }
+
+    #[test]
+    fn for_inclusive_and_open_ranges_record_bounds() {
+        let src = "fn f(n: usize) {\n    for i in 1..=n {\n        a(i)\n    }\n    for j in 0.. {\n        b(j)\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 2);
+        assert!(g.inductions[0].inclusive);
+        assert!(g.inductions[0].end.is_some());
+        assert!(g.inductions[1].end.is_none(), "open range has no end");
+        assert!(!g.inductions[1].inclusive);
+    }
+
+    #[test]
+    fn for_non_range_iterable_records_no_induction() {
+        let src = "fn f(v: Vec<i32>) {\n    for i in v.iter() {\n        a(i)\n    }\n    for (k, x) in v.iter().enumerate() {\n        b(k, x)\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(g.inductions.is_empty());
     }
 
     #[test]

@@ -501,6 +501,29 @@ pub struct ErrorEdge {
     pub to: usize,
 }
 
+/// Loop induction bounds recorded by a lowering (capability X10
+/// first slice): a canonical `for <var> in <start>..<end>`-style
+/// loop whose range iterable the frontend recognized syntactically.
+/// Parallel to [`ErrorEdge`]: the CFG itself stays unchanged; a
+/// future interval/trip-count consumer reads these annotations
+/// instead of re-deriving loop structure per frontend.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LoopInduction {
+    /// Induction variable name (the `for` pattern identifier).
+    pub var: String,
+    /// Range start expression summary (`None` for `..end`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Expr>,
+    /// Range end expression summary (`None` for `start..`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<Expr>,
+    /// `true` for inclusive ranges (`..=`/`...`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inclusive: bool,
+    /// Source position of the loop for evidence links.
+    pub pos: SourcePos,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -558,6 +581,12 @@ pub struct FunctionGraph {
     /// deserializable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_edges: Vec<ErrorEdge>,
+    /// Canonical loop-induction bounds recognized at lowering time
+    /// (X10 first slice). Empty for loops the frontend cannot
+    /// summarize; `#[serde(default)]` keeps older payloads
+    /// deserializable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inductions: Vec<LoopInduction>,
 }
 
 impl FunctionGraph {

@@ -187,6 +187,9 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         // Go error handling is value-based (`if err != nil`), not
         // exceptional edges — X9 slice records nothing here.
         error_edges: Vec::new(),
+        // Go range loops are value iterations, not recognized
+        // induction bounds — X10 slice records nothing here.
+        inductions: Vec::new(),
         function_id: None,
         deferred: func.kind() == "func_literal",
     }
