@@ -486,10 +486,17 @@ design is the follow-up for full coverage.
 - Add better failure recovery
 - Implement resource limits
 
-**Status (2026-12-13):** First reliability slices landed — `strata corpus run`
+**Status (2026-12-14):** First reliability slices landed — `strata corpus run`
 now reports scan and `--with-concepts` definition/context failures as
 per-entry errors instead of `ok` entries with empty or partial metrics, and
 call-graph metrics carry `first_seed_error` when a project-loader seed fails.
+Corpus-run resilience landed same-day: text mode streams per-entry report
+lines as entries finish (`run_with_progress`), `--results-dir` persists one
+atomic `<slug>.json` result per entry as it completes, `--baselines` files
+are written per entry inside the run loop, and `--max-rss-mb` skips
+remaining entries (`skipped` status, failing exit code) once peak RSS
+exceeds the limit — the guard motivated by the vscode entry's >8 GiB
+callgraph/concepts footprint on memory-constrained hosts.
 
 ### 4.4 Security hardening
 - Audit input handling
@@ -524,7 +531,7 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 
 ## Last updated
 
-2026-12-13
+2026-12-14
 
 2026-12-13 (roadmap 4.3 first reliability slices — corpus run failure propagation: `collect_metrics` now returns `Result`, so repository-scan failures mark the entry `error` with the IO detail instead of producing an `ok` entry containing only `scan_warnings=1`; `--with-concepts` context/definition load failures (`strata.toml [concepts] paths`, duplicate/missing concept files) likewise fail the entry rather than silently omitting `metrics.concepts`; call-graph metrics now retain `first_seed_error` for failed project-loader seeds; regression coverage exercises an unreadable scan root, a missing concept-definition path, and a missing call-graph seed)
 

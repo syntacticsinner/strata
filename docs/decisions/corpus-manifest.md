@@ -84,7 +84,10 @@ without failing the load):
   revisions to a checkout dir (default `<repo>/target/corpus-checkouts`,
   outside the scanned tree), runs scan/semantic metrics plus optional
   call-graph and data-flow coverage, and writes per-project baseline
-  JSON via `--baselines`.
+  JSON via `--baselines`. `--results-dir` additionally persists one
+  atomic per-entry result JSON as each entry finishes, `--max-rss-mb`
+  skips remaining entries once peak RSS exceeds the limit, and text
+  output streams each entry's line as it completes.
 
 ### 2. Pilot corpus (first slice: 6 projects, one per language family)
 
