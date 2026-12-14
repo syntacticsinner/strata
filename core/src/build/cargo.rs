@@ -52,11 +52,18 @@ use std::path::{Path, PathBuf};
 /// (roadmap 4.4).
 const MAX_GLOB_PATTERN_LEN: usize = 1024;
 
-/// Maximum directory expansions `descend_members` performs per member
-/// pattern. `**` components enumerate the directory tree, so nested
-/// `**` patterns are exponential in tree size without a budget; legit
-/// workspaces stay far below this.
+/// Maximum directory expansions `descend_members` performs across
+/// *all* member patterns of one manifest. `**` components enumerate
+/// the directory tree, so nested `**` patterns are exponential in
+/// tree size without a budget; the budget is shared so a manifest
+/// cannot multiply it with pattern count. Legit workspaces stay far
+/// below this.
 const MAX_MEMBER_EXPANSIONS: usize = 50_000;
+
+/// Maximum `members`/`exclude` glob patterns evaluated per manifest.
+/// Both lists are attacker-controlled arrays; without a count bound
+/// the per-pattern budgets above still multiply by list length.
+const MAX_GLOB_PATTERNS: usize = 256;
 
 /// A Cargo build target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -940,12 +947,15 @@ fn resolve_workspace_members(
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut unmatched = Vec::new();
-    for pat in members {
-        if pat.len() > MAX_GLOB_PATTERN_LEN {
+    // One expansion budget shared across all member patterns — a
+    // manifest cannot multiply the bound with pattern count.
+    let mut budget = MAX_MEMBER_EXPANSIONS;
+    for (i, pat) in members.iter().enumerate() {
+        if i >= MAX_GLOB_PATTERNS || pat.len() > MAX_GLOB_PATTERN_LEN || budget == 0 {
             unmatched.push(pat.clone());
             continue;
         }
-        let found = expand_member_pattern(base, pat, exclude);
+        let found = expand_member_pattern(base, pat, exclude, &mut budget);
         let packages: Vec<PathBuf> = found
             .into_iter()
             .filter(|rel| base.join(rel).join("Cargo.toml").is_file())
@@ -962,7 +972,12 @@ fn resolve_workspace_members(
 }
 
 /// Expand one member pattern to base-relative directory paths.
-fn expand_member_pattern(base: &Path, pattern: &str, exclude: &[String]) -> Vec<PathBuf> {
+fn expand_member_pattern(
+    base: &Path,
+    pattern: &str,
+    exclude: &[String],
+    budget: &mut usize,
+) -> Vec<PathBuf> {
     let comps: Vec<&str> = pattern
         .split('/')
         .filter(|c| !c.is_empty() && *c != ".")
@@ -975,16 +990,7 @@ fn expand_member_pattern(base: &Path, pattern: &str, exclude: &[String]) -> Vec<
         }
         return out;
     }
-    let mut budget = MAX_MEMBER_EXPANSIONS;
-    descend_members(
-        base,
-        Path::new(""),
-        &comps,
-        0,
-        exclude,
-        &mut out,
-        &mut budget,
-    );
+    descend_members(base, Path::new(""), &comps, 0, exclude, &mut out, budget);
     out
 }
 
@@ -1073,7 +1079,7 @@ fn descend_members(
 /// Whether a base-relative member path matches any `exclude` pattern.
 fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    exclude.iter().any(|pat| {
+    exclude.iter().take(MAX_GLOB_PATTERNS).any(|pat| {
         let pat = pat.trim_end_matches('/');
         pat.len() <= MAX_GLOB_PATTERN_LEN && glob_path_match(pat, &rel_str)
     })
@@ -2308,6 +2314,35 @@ exclude = ["crates/lib"]
         let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
         assert!(model.workspace_member_dirs.is_empty());
         assert_eq!(model.workspace_unmatched_members.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn member_pattern_count_is_capped() {
+        // Patterns beyond MAX_GLOB_PATTERNS are reported unmatched
+        // rather than expanded — bounds total matcher work per
+        // manifest (roadmap 4.4).
+        let dir = std::env::temp_dir().join(format!("strata-cargo-manypat-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(
+            dir.join("tools").join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut pats: Vec<String> = (0..MAX_GLOB_PATTERNS)
+            .map(|i| format!("\"missing{i}\""))
+            .collect();
+        pats.push("\"tools\"".to_string());
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[workspace]\nmembers = [{}]\n", pats.join(", ")),
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert!(model.workspace_member_dirs.is_empty());
+        assert!(model
+            .workspace_unmatched_members
+            .contains(&"tools".to_string()));
         std::fs::remove_dir_all(&dir).ok();
     }
 

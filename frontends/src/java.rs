@@ -19,7 +19,8 @@
 //!   `method_declaration`s and `constructor_declaration`s/
 //!   `compact_constructor_declaration`s (as `Function`), `field_declaration`s
 //!   and `constant_declaration`s (one symbol per declarator), and
-//!   `enum_constant`s (as `Const`). JPMS `module` declarations are
+//!   `enum_constant`s (as `Variant` — X12; `container` carries the
+//!   enum's scope). JPMS `module` declarations are
 //!   recorded as `Module` symbols.
 //! - Imports: single-type (`import a.b.C` → module `a.b`, name `C`),
 //!   wildcard (`import a.b.*`), and `import static` forms. Static
@@ -456,6 +457,11 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
             return;
         }
         "enum_constant" => {
+            // X12: enum constants are variants of the enclosing enum;
+            // `container` already carries the enum's scope (the
+            // `enum_declaration` arm pushes its name before
+            // descending). `detail` uses the Rust variant payload
+            // vocabulary — Java constants have no payload.
             let name = node
                 .child_by_field_name("name")
                 .map(|n| node_text(&n, source).to_string())
@@ -463,9 +469,9 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
             if !name.is_empty() {
                 out.push(Symbol {
                     name,
-                    kind: SymbolKind::Const,
+                    kind: SymbolKind::Variant,
                     range: range_of(node),
-                    detail: String::new(),
+                    detail: "unit".to_string(),
                     container: container_of(scopes),
                     signature: String::new(),
                 });
@@ -888,8 +894,25 @@ mod tests {
         assert!(names.contains(&("Iface", "class", None)));
         assert!(names.contains(&("value", "function", Some("Iface"))));
         assert!(names.contains(&("Color", "enum", None)));
-        assert!(names.contains(&("RED", "const", Some("Color"))));
+        assert!(names.contains(&("RED", "variant", Some("Color"))));
         assert!(names.contains(&("Point", "class", None)));
+    }
+
+    #[test]
+    fn enum_constants_are_variant_symbols() {
+        // X12: `enum_constant`s carry `Variant` kind, the enum's scope
+        // as container, and the unit payload tag.
+        let f = parse("enum Level { LOW, HIGH(3); }\n");
+        let syms = f.symbols();
+        for name in ["LOW", "HIGH"] {
+            let v = syms
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing variant {name}"));
+            assert_eq!(v.kind, SymbolKind::Variant);
+            assert_eq!(v.detail, "unit");
+            assert_eq!(v.container.as_deref(), Some("Level"));
+        }
     }
 
     #[test]
