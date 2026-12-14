@@ -86,8 +86,14 @@ without failing the load):
   call-graph and data-flow coverage, and writes per-project baseline
   JSON via `--baselines`. `--results-dir` additionally persists one
   atomic per-entry result JSON as each entry finishes, `--max-rss-mb`
-  skips remaining entries once peak RSS exceeds the limit, and text
-  output streams each entry's line as it completes.
+  skips remaining entries once peak RSS exceeds the limit, text
+  output streams each entry's line as it completes, and `--resume`
+  (requires `--results-dir`) reuses a stored `ok` result only when
+  its manifest revision and run-options fingerprint
+  (`with_callgraph`/`with_dataflow`/`with_concepts`) still match —
+  `error`/`skipped` entries and changed pins/options rerun; `path`
+  entries carry no revision pin, so their freshness is
+  manifest+options only.
 
 ### 2. Pilot corpus (first slice: 6 projects, one per language family)
 
@@ -208,4 +214,4 @@ entries pinned 2026-12-10) and the runner (`strata corpus run`,
 
 ## Last updated
 
-2026-12-10
+2026-12-14

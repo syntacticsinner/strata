@@ -103,7 +103,7 @@ fn usage() -> ! {
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
-    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--results-dir DIR] [--max-rss-mb N] [--json]");
+    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--results-dir DIR] [--max-rss-mb N] [--resume] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
     eprintln!("  corpus mutate <file-or-dir> [--out DIR] [--operators a,b,...] [--json]");
     eprintln!("                           generate planted-defect mutants + expect.toml for `strata eval` (X36)");
@@ -4757,6 +4757,7 @@ fn real_main() -> ExitCode {
             let mut with_concepts = false;
             let mut results_dir: Option<PathBuf> = None;
             let mut max_rss_mb: Option<u64> = None;
+            let mut resume = false;
             let mut mutate_out: Option<PathBuf> = None;
             let mut mutate_operators: Option<Vec<String>> = None;
             let args_vec: Vec<String> = args.by_ref().collect();
@@ -4816,6 +4817,7 @@ fn real_main() -> ExitCode {
                             None => usage(),
                         }
                     }
+                    "--resume" => resume = true,
                     "--out" => {
                         i += 1;
                         match args_vec.get(i) {
@@ -4854,6 +4856,14 @@ fn real_main() -> ExitCode {
             }
             let path = Path::new(&positional[0]);
             if run_mode {
+                if resume && results_dir.is_none() {
+                    return cli_error(
+                        json,
+                        "usage_error",
+                        ErrorClass::Usage,
+                        "error: --resume requires --results-dir",
+                    );
+                }
                 let opts = corpus::RunOptions {
                     checkout_dir,
                     only,
@@ -4863,6 +4873,7 @@ fn real_main() -> ExitCode {
                     baselines_dir,
                     results_dir,
                     max_rss_mb,
+                    resume,
                 };
                 // Text mode streams each entry's line as it finishes so
                 // long runs show progress (and partial results survive

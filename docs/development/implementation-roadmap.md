@@ -498,6 +498,11 @@ are written per entry inside the run loop, and `--max-rss-mb` skips
 remaining entries (`skipped` status, failing exit code) once peak RSS
 exceeds the limit — the guard motivated by the vscode entry's >8 GiB
 callgraph/concepts footprint on memory-constrained hosts.
+`--resume` (requires `--results-dir`) reuses a stored `ok` per-entry
+result only when its manifest revision and run-options fingerprint
+(`with_callgraph`/`with_dataflow`/`with_concepts`) still match, so
+interrupted or OOM-skipped runs continue where they stopped while
+`error`/`skipped` entries and changed pins/options rerun.
 
 ### 4.4 Security hardening
 - Audit input handling

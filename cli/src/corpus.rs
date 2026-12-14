@@ -98,10 +98,19 @@ pub struct RunOptions {
     /// many MiB: remaining entries are reported `skipped` instead of
     /// risking an out-of-memory kill. `None`/`0` disables the guard.
     pub max_rss_mb: Option<u64>,
+    /// Reuse prior `ok` results from `results_dir` instead of
+    /// re-running those entries (`--resume`). Requires
+    /// `results_dir`; a stored result is reused only when its
+    /// manifest revision and run-options fingerprint match, so
+    /// `error`/`skipped` entries and changed pins/options rerun.
+    /// `path` entries carry no revision pin — their freshness is
+    /// manifest+options only (delete the results dir to force a
+    /// rerun after local edits).
+    pub resume: bool,
 }
 
 /// Serializable report for one corpus entry.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct EntryRun {
     pub project: String,
     /// Revision requested by the manifest.
@@ -124,6 +133,13 @@ pub struct EntryRun {
     /// both a prior baseline file and current metrics exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_delta: Option<BaselineDelta>,
+    /// FNV-1a fingerprint of the run options that produced this
+    /// result (`with_callgraph`/`with_dataflow`/`with_concepts`) —
+    /// `--resume` reuses a stored `ok` result only when it matches
+    /// the current run's fingerprint. Empty on result files written
+    /// before the field existed (never reused).
+    #[serde(default)]
+    pub options_fingerprint: String,
 }
 
 /// Metrics collected for one corpus entry.
@@ -234,6 +250,38 @@ pub fn run_with_progress(
     run_inner(manifest_path, opts, Some(on_entry))
 }
 
+/// FNV-1a fingerprint of the run options that affect entry metrics —
+/// recorded on every `EntryRun` so `--resume` can tell whether a
+/// stored result was produced under the same analysis flags.
+fn options_fingerprint(opts: &RunOptions) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for flag in [opts.with_callgraph, opts.with_dataflow, opts.with_concepts] {
+        for b in flag.to_string().bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Load a prior per-entry result for `--resume`: reusable only when
+/// it completed `ok`, its manifest revision still matches, and it was
+/// produced under the same run options.
+fn prior_result(dir: &Path, entry: &CorpusEntry, fingerprint: &str) -> Option<EntryRun> {
+    let path = dir.join(format!("{}.json", slug_for(&entry.project)));
+    let run: EntryRun = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    if run.status == "ok"
+        && run.revision == entry.revision
+        && run.options_fingerprint == fingerprint
+    {
+        Some(run)
+    } else {
+        None
+    }
+}
+
 fn run_inner(
     manifest_path: &Path,
     opts: &RunOptions,
@@ -292,8 +340,29 @@ fn run_inner(
         .collect();
 
     let rss_limit = opts.max_rss_mb.filter(|&mb| mb > 0);
+    let fingerprint = options_fingerprint(opts);
+    let resume_dir = if opts.resume {
+        opts.results_dir.as_deref()
+    } else {
+        None
+    };
     let mut entries: Vec<EntryRun> = Vec::with_capacity(enabled.len());
     for (i, entry) in enabled.iter().enumerate() {
+        // `--resume`: reuse a prior `ok` result for this entry —
+        // baseline deltas and the result file are still refreshed by
+        // `finish_entry` so the report reflects the current baselines.
+        if let Some(dir) = resume_dir {
+            if let Some(mut run) = prior_result(dir, entry, &fingerprint) {
+                run.previous_baseline = None;
+                run.baseline_delta = None;
+                finish_entry(&mut run, opts);
+                if let Some(cb) = on_entry.as_deref_mut() {
+                    cb(&run);
+                }
+                entries.push(run);
+                continue;
+            }
+        }
         // Memory guard (4.3 resource limits): the peak-RSS high-water
         // mark never decreases, so once it crosses the limit every
         // remaining entry would run under the same pressure — skip
@@ -413,6 +482,7 @@ fn skipped_run(entry: &CorpusEntry, reason: String) -> EntryRun {
         metrics: None,
         previous_baseline: None,
         baseline_delta: None,
+        options_fingerprint: String::new(),
     }
 }
 
@@ -565,6 +635,7 @@ fn run_entry(
         metrics: None,
         previous_baseline: None,
         baseline_delta: None,
+        options_fingerprint: options_fingerprint(opts),
     };
 
     // Resolve the scan root.
@@ -1611,6 +1682,115 @@ mod tests {
         assert_eq!(parsed["project"], "c-sample");
         assert_eq!(parsed["status"], "ok");
         assert!(parsed["metrics"].is_object());
+    }
+
+    #[test]
+    fn run_resume_reuses_ok_results_only() {
+        // `--resume`: a stored `ok` result with matching revision +
+        // options fingerprint is reused verbatim; `error` results and
+        // option changes rerun the entry.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let tag = format!(
+            "strata-corpus-resume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let manifest_path = std::env::temp_dir().join(format!("{tag}.toml"));
+        let results_dir = std::env::temp_dir().join(&tag);
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"c-sample\"\npath = \"{}\"\nlanguages = [\"c\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let result_file = results_dir.join(format!("{}.json", slug_for("c-sample")));
+        let rewrite_result = |status: &str, symbols: u64| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
+            v["status"] = serde_json::json!(status);
+            if status == "ok" {
+                v["metrics"]["symbols"] = serde_json::json!(symbols);
+            } else {
+                v["metrics"] = serde_json::Value::Null;
+                v["error"] = serde_json::json!("prior failure");
+            }
+            std::fs::write(&result_file, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        };
+
+        // Seed an `ok` result, then corrupt its status to `error`:
+        // resume must rerun (non-ok results are never reused).
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                results_dir: Some(results_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].status, "ok");
+        rewrite_result("error", 0);
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                results_dir: Some(results_dir.clone()),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].status, "ok", "error result must rerun");
+        assert_ne!(
+            report.entries[0].metrics.as_ref().unwrap().symbols,
+            0,
+            "rerun must produce real metrics"
+        );
+
+        // An `ok` result with a sentinel metric is reused verbatim.
+        rewrite_result("ok", 424242);
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                results_dir: Some(results_dir.clone()),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].status, "ok");
+        assert_eq!(
+            report.entries[0].metrics.as_ref().unwrap().symbols,
+            424242,
+            "matching ok result must be reused"
+        );
+
+        // A different options fingerprint forces a rerun.
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                results_dir: Some(results_dir.clone()),
+                resume: true,
+                with_dataflow: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].status, "ok");
+        assert_ne!(
+            report.entries[0].metrics.as_ref().unwrap().symbols,
+            424242,
+            "options change must rerun the entry"
+        );
+
+        std::fs::remove_file(&manifest_path).ok();
+        let _ = std::fs::remove_dir_all(&results_dir);
     }
 
     #[test]
