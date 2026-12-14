@@ -114,7 +114,9 @@ fn usage() -> ! {
         "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
     eprintln!("                           structured fact query over stored facts (2E); --cursor continues a --limit page");
-    eprintln!("  findings <facts.db> [--type T]... [--function F] [--json]");
+    eprintln!(
+        "  findings <facts.db> [--type T]... [--function F] [--limit N] [--cursor N] [--json]"
+    );
     eprintln!("  findings <facts.db> --record <baseline.json>   write current findings as a strata-findings-baseline/1 file");
     eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
     eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
@@ -4022,6 +4024,14 @@ fn real_main() -> ExitCode {
                     },
                     "--definitions" => match args.next() {
                         Some(p) => opts.definitions.push(std::path::PathBuf::from(p)),
+                        None => usage(),
+                    },
+                    "--limit" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.cursor = Some(n),
                         None => usage(),
                     },
                     "--json" => opts.json = true,

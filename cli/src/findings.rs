@@ -38,7 +38,7 @@ use strata_core::findings::{
     FINDING_FACT_TYPES,
 };
 use strata_core::profiles::AnalysisProfile;
-use strata_core::result::ResultEnvelope;
+use strata_core::result::{PageInfo, ResultEnvelope};
 use strata_core::suppress::{partition_suppressed, MatchFields, Suppression};
 use strata_core::variant::Variant;
 
@@ -83,6 +83,12 @@ pub struct FindingsOptions {
     /// Extra concept definition paths for the base `analyze` run
     /// (`--definitions`, only valid with `--base`).
     pub definitions: Vec<std::path::PathBuf>,
+    /// Maximum findings returned by the plain list mode
+    /// (`--limit`); offset-paginated like `strata search`/`reach`.
+    pub limit: Option<usize>,
+    /// Offset into the sorted finding list (`--cursor`, default 0);
+    /// only valid with `--limit`-style list pagination.
+    pub cursor: Option<usize>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -277,6 +283,21 @@ pub fn run(db_path: &str, opts: &FindingsOptions, out: &mut dyn Write) -> ExitCo
             "usage",
             ErrorClass::Usage,
             "error: --variant/--profile/--definitions require --base",
+        );
+    }
+    if (opts.limit.is_some() || opts.cursor.is_some())
+        && (opts.record.is_some()
+            || opts.baseline.is_some()
+            || opts.compare.is_some()
+            || opts.sarif
+            || opts.variant_diff
+            || opts.base.is_some())
+    {
+        return cli_error(
+            opts.json,
+            "usage",
+            ErrorClass::Usage,
+            "error: --limit/--cursor apply only to the plain findings list",
         );
     }
     let store = match FactStore::open(Path::new(db_path)) {
@@ -832,27 +853,63 @@ fn run_text_modes(
     // stays visible so triage doesn't silently lose coverage.
     let (rules, root) = suppressions_for(db_path);
     let (keys, suppressed) = partition_keys(pairs, &rules, &root);
+    // Offset pagination (`--limit`/`--cursor`): `keys` is sorted, so a
+    // plain slice is a stable page; the next cursor is the offset
+    // just past the returned page when more findings remain.
+    let total = keys.len();
+    let start = opts.cursor.unwrap_or(0).min(total);
+    let page: Vec<FindingKey> = match opts.limit {
+        Some(limit) => keys[start..].iter().take(limit).cloned().collect(),
+        None => keys[start..].to_vec(),
+    };
+    let truncated = start + page.len() < total;
+    let next_cursor = if truncated {
+        Some((start + page.len()).to_string())
+    } else {
+        None
+    };
+    let returned = page.len();
     if opts.json {
         let env = ResultEnvelope::new(
             "findings",
             request,
             serde_json::json!({
                 "db": db_path,
-                "count": keys.len(),
+                "count": total,
+                "returned": returned,
                 "suppressed": suppressed,
-                "findings": keys,
+                "findings": page,
             }),
-        );
+        )
+        .page(PageInfo {
+            limit: opts.limit,
+            returned,
+            truncated,
+            cursor: next_cursor,
+        });
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(
             out,
-            "{} finding(s) in {db_path}{}:",
-            keys.len(),
-            suppressed_suffix(suppressed)
+            "{} finding(s) in {db_path}{}{}:",
+            total,
+            suppressed_suffix(suppressed),
+            if opts.limit.is_some() || opts.cursor.is_some() {
+                format!(" (showing {}–{})", start + 1, start + page.len())
+            } else {
+                String::new()
+            }
         );
-        for k in &keys {
+        for k in &page {
             let _ = writeln!(out, "  {}", key_line(k));
+        }
+        if truncated {
+            let _ = writeln!(
+                out,
+                "  ... {} more (use --cursor {})",
+                total - start - page.len(),
+                start + page.len()
+            );
         }
     }
     ExitCode::SUCCESS
@@ -919,6 +976,69 @@ mod tests {
         assert!(collect(&store, &opts).is_err());
 
         let _ = fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn list_paginates_with_limit_and_cursor() {
+        let (dir, store) = temp_store("page");
+        for v in ["a", "b", "c"] {
+            store.insert(&dead_store("f", v)).unwrap();
+        }
+        drop(store);
+        let db = dir.join("facts.db").to_string_lossy().to_string();
+
+        // Page 1: limit 2 of 3 sorted findings.
+        let mut out = Vec::new();
+        let code = run(
+            &db,
+            &FindingsOptions {
+                limit: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let results = &doc["results"];
+        assert_eq!(results["count"], 3);
+        assert_eq!(results["returned"], 2);
+        assert_eq!(results["findings"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["page"]["truncated"], true);
+        assert_eq!(doc["page"]["cursor"], "2");
+
+        // Page 2: cursor 2 returns the remainder, untruncated.
+        let mut out = Vec::new();
+        let code = run(
+            &db,
+            &FindingsOptions {
+                limit: Some(2),
+                cursor: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["returned"], 1);
+        assert_eq!(doc["page"]["truncated"], false);
+        assert!(doc["page"]["cursor"].is_null());
+
+        // Pagination flags are rejected on non-list modes.
+        let mut out = Vec::new();
+        let code = run(
+            &db,
+            &FindingsOptions {
+                limit: Some(2),
+                record: Some(dir.join("b.json").to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
