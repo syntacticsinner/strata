@@ -323,6 +323,8 @@ After the vertical slice works for one project:
 - Rust closure/async capture recording (AUDIT-SELF-002, resolved across all eight lowerings): `rust::cfg::collect_uses` emits a deferred context's free variables as uses of the enclosing function, so `unused_variables`/`dead_stores` no longer flag captures; Python (`lambda`/`def`), JS/TS (function/arrow), C (GNU nested `function_definition`, C-gated), C++ (`lambda_expression` incl. init-captures), and Java (`lambda_expression`) do the same.
 - Rust path-head use recording (AUDIT-SELF-003, Rust slice): `is_variable_use` counts `a` in `a::b`, so `use` bindings and module/type heads (`HashMap::new`, `calls::store`) are not reported unused; trait-method (`.read_to_end()` via `Read`) and type-position (`Box<dyn SerializeMap>`) uses remain open.
 - Capability X9/X10 slices (2026-12-14): `FunctionGraph::error_edges` records Rust `?` failure edges ([`decisions/error-flow-edges.md`](../decisions/error-flow-edges.md)); `FunctionGraph::inductions` records Rust `for i in a..b` bounds, now with `LoopRegion` block ids, consumed by the nineteenth analysis `induction-bounds` (`strata dataflow --analysis induction-bounds`) which refines induction-variable intervals at in-body uses and persists `interval_bound` facts under `analysis="induction-bounds"` ([`decisions/loop-induction-bounds.md`](../decisions/loop-induction-bounds.md), [`decisions/induction-bounds-analysis.md`](../decisions/induction-bounds-analysis.md)).
+- Capability X9 consumer slice (2026-12-14): the twentieth analysis `error-path` (`strata dataflow --analysis error-path`) classifies each recorded `error_edges` entry by reachability — `reaches_exit` (destination can reach a sink, i.e. uncaught propagation) and `error_only_blocks` (region reachable only via error flow) — skipping annotations inconsistent with `successors` (first drift guard), persisting `error_path` facts under `analysis="error-path"` ([`decisions/error-path-analysis.md`](../decisions/error-path-analysis.md)).
+- Roadmap 4.4 hostile-input continuation (2026-12-14): `unwrap`/`expect`/`unreachable!` audit of `core::build` non-test code found all sites guarded or filesystem-only except the Cargo workspace glob matcher, which was exponential on crafted `members`/`exclude` patterns — `comp_match` is now an iterative O(p·n) wildcard matcher, `path_components_match` memoizes `**` splits, `descend_members` runs under a `MAX_MEMBER_EXPANSIONS` (50k) budget, and `MAX_GLOB_PATTERN_LEN` (1024) bounds pattern size.
 - Remaining: the documented per-language CFG subsets, finer dead-store granularity, richer abstract interpretation (interval analysis covers integer ranges with widening at cycle blocks only (acyclic joins take the exact fixpoint — late-numbered predecessors no longer widen to infinity) and per-edge guard strengthening for `var <cmp> const`/`&&`/`||`/`!` (hull-joined disjunctions) — sign/bitvector domains, narrowing iterations, `!=` refinement, and path-sensitive joins remain), context sensitivity, and additional languages.
 
 ### 2.3 Improved storage
@@ -528,10 +530,17 @@ branches, and unary chains — `eval`/`record_nested_calls` inherit the
 bound), and `parse_xml` gained `MAX_XML_DEPTH` (256) so hostile POMs
 cannot build drop-recursion-deep trees; serde-based parsers
 (tsconfig/package.json/cargo/compile_commands/tsconfig) inherit
-serde_json/toml recursion limits. Regression tests cover deep chains
-and deep expression/XML nesting in all touched parsers. Remaining:
-`unwrap`/`unreachable!` audit on hostile-input paths, sandbox
-improvements, dedicated security test suite.
+serde_json/toml recursion limits. Same-day continuation: the
+`unwrap`/`expect`/`unreachable!` audit of `core::build` non-test code
+found every site guarded or filesystem-derived except the Cargo
+workspace glob matcher, which was exponential on crafted
+`members`/`exclude` patterns — `comp_match` is now iterative O(p·n),
+`path_components_match` memoizes `**` splits,
+`MAX_MEMBER_EXPANSIONS` (50k) budgets `descend_members`, and
+`MAX_GLOB_PATTERN_LEN` (1024) bounds pattern size. Regression tests
+cover deep chains and deep expression/XML nesting in all touched
+parsers plus hostile glob patterns. Remaining: sandbox improvements,
+dedicated security test suite.
 
 ## Prioritization principles
 
