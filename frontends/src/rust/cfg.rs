@@ -87,7 +87,7 @@ use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
     ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
-    LoopInduction, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -1404,7 +1404,10 @@ impl<'a> CfgBuilder<'a> {
         // X10 first slice: `for i in <range>` with an identifier
         // pattern records the canonical induction bounds for a
         // future interval/trip-count consumer. Non-range iterables
-        // and non-identifier patterns record nothing.
+        // and non-identifier patterns record nothing. The region
+        // block ids are stamped once the loop's blocks exist (the
+        // consumer slice needs them to scope per-use refinement).
+        let mut induction = None;
         if let (Some(range), Some(pat_node)) = (iter, pat) {
             if range.kind() == "range_expression" && pat_node.kind() == "identifier" {
                 let mut start = None;
@@ -1430,13 +1433,12 @@ impl<'a> CfgBuilder<'a> {
                         start = e;
                     }
                 }
-                self.inductions.push(LoopInduction {
-                    var: node_text(&pat_node, self.source).to_string(),
+                induction = Some((
+                    node_text(&pat_node, self.source).to_string(),
                     start,
                     end,
                     inclusive,
-                    pos: pos_of(&node),
-                });
+                ));
             }
         }
 
@@ -1509,6 +1511,21 @@ impl<'a> CfgBuilder<'a> {
         // post-loop code.
         self.edge(next_b, exit);
         self.current = Some(exit);
+        if let Some((var, start, end, inclusive)) = induction {
+            self.inductions.push(LoopInduction {
+                var,
+                start,
+                end,
+                inclusive,
+                pos: pos_of(&node),
+                region: Some(LoopRegion {
+                    header: src,
+                    body: body_b,
+                    latch: next_b,
+                    exit,
+                }),
+            });
+        }
     }
 
     /// `match scrutinee { arms }`.
@@ -3591,6 +3608,12 @@ fn f() -> i32 {
         assert!(!ind.inclusive);
         assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
         assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+        // The consumer slice needs region block ids — all must be
+        // valid block indices.
+        let r = ind.region.expect("induction records region ids");
+        for id in [r.header, r.body, r.latch, r.exit] {
+            assert!(id < g.blocks.len(), "region id {id} out of range");
+        }
     }
 
     #[test]

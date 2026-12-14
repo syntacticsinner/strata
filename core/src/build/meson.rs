@@ -423,16 +423,48 @@ enum Stmt {
     EndFor,
 }
 
+/// Maximum expression nesting depth the parser accepts (roadmap
+/// 4.4 input hardening): the recursive-descent expression grammar
+/// recurses once per nesting level (parentheses, arrays, dicts,
+/// indexes, call args, ternary branches, unary chains), so a hostile
+/// `meson.build` with pathologically deep nesting must error rather
+/// than overflow the stack. Downstream `eval`/`record_nested_calls`
+/// recurse over the same `Expr` trees and inherit the bound. Each
+/// level costs ~10 recursive-descent frames, so the bound stays low
+/// enough to be safe on small thread stacks.
+const MAX_EXPR_DEPTH: usize = 64;
+
 struct Parser {
     toks: Vec<Tok>,
     i: usize,
+    depth: usize,
 }
 
 type ArgList = (Vec<Expr>, Vec<(String, Expr)>);
 
 impl Parser {
     fn new(toks: Vec<Tok>) -> Self {
-        Parser { toks, i: 0 }
+        Parser {
+            toks,
+            i: 0,
+            depth: 0,
+        }
+    }
+
+    /// Run `f` one expression-nesting level deeper, erroring past
+    /// [`MAX_EXPR_DEPTH`].
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            self.depth -= 1;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expression depth limit exceeded",
+            ));
+        }
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     fn peek(&self) -> &Tok {
@@ -587,7 +619,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> io::Result<Expr> {
-        self.parse_ternary()
+        self.nested(|p| p.parse_ternary())
     }
 
     fn parse_ternary(&mut self) -> io::Result<Expr> {
@@ -714,7 +746,7 @@ impl Parser {
     fn parse_unary(&mut self) -> io::Result<Expr> {
         if self.at_ident("not") {
             self.next();
-            let expr = self.parse_unary()?;
+            let expr = self.nested(|p| p.parse_unary())?;
             return Ok(Expr::Unary {
                 op: "not".to_string(),
                 expr: Box::new(expr),
@@ -726,7 +758,7 @@ impl Parser {
                     Tok::Punct("-") => "-",
                     _ => "+",
                 };
-                let expr = self.parse_unary()?;
+                let expr = self.nested(|p| p.parse_unary())?;
                 Ok(Expr::Unary {
                     op: op.to_string(),
                     expr: Box::new(expr),
@@ -2258,5 +2290,59 @@ custom_target('ct', input: files(run_command('echo', 'x').stdout()), output: 'o'
             .expect("meson_options.txt option");
         assert_eq!(opt.kind, "boolean");
         assert_eq!(opt.value, "false");
+    }
+
+    // ----- hostile-input hardening (roadmap 4.4) -----
+
+    #[test]
+    fn deep_parenthesized_expression_is_bounded() {
+        let src = format!(
+            "x = {}1{}\n",
+            "(".repeat(MAX_EXPR_DEPTH + 8),
+            ")".repeat(MAX_EXPR_DEPTH + 8)
+        );
+        assert!(parse_str(&src).is_err());
+    }
+
+    #[test]
+    fn deep_array_nesting_is_bounded() {
+        let src = format!(
+            "x = {}1{}\n",
+            "[".repeat(MAX_EXPR_DEPTH + 8),
+            "]".repeat(MAX_EXPR_DEPTH + 8)
+        );
+        assert!(parse_str(&src).is_err());
+    }
+
+    #[test]
+    fn deep_dict_nesting_is_bounded() {
+        let src = format!(
+            "x = {}1{}\n",
+            "{'k': ".repeat(MAX_EXPR_DEPTH + 8),
+            "}".repeat(MAX_EXPR_DEPTH + 8)
+        );
+        assert!(parse_str(&src).is_err());
+    }
+
+    #[test]
+    fn deep_call_nesting_is_bounded() {
+        let src = format!(
+            "x = {}1{}\n",
+            "f(".repeat(MAX_EXPR_DEPTH + 8),
+            ")".repeat(MAX_EXPR_DEPTH + 8)
+        );
+        assert!(parse_str(&src).is_err());
+    }
+
+    #[test]
+    fn deep_unary_chain_is_bounded() {
+        let src = format!("x = {}1\n", "-".repeat(MAX_EXPR_DEPTH + 8));
+        assert!(parse_str(&src).is_err());
+    }
+
+    #[test]
+    fn moderate_nesting_still_parses() {
+        let src = format!("x = {}1{}\n", "(".repeat(32), ")".repeat(32));
+        assert!(parse_str(&src).is_ok());
     }
 }

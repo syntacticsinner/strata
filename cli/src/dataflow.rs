@@ -16,9 +16,9 @@ use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
     constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
-    interprocedural_summaries, interval_analysis, liveness, maybe_null_analysis, null_analysis,
-    reaching_definitions, taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables,
-    use_def_chains,
+    induction_bounds, interprocedural_summaries, interval_analysis, liveness, maybe_null_analysis,
+    null_analysis, reaching_definitions, taint_analysis, uninitialized_uses, unreachable_blocks,
+    unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
@@ -1802,6 +1802,64 @@ fn run_analysis_inner(
         }
         if !json {
             let _ = writeln!(out, "{} bounded interval uses", total);
+        }
+    } else if analysis == "induction-bounds" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in graphs {
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
+            let facts = induction_bounds(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{} induction-bound [{}, {}]",
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                        f.lo.map_or("-inf".to_string(), |v| v.to_string()),
+                        f.hi.map_or("+inf".to_string(), |v| v.to_string()),
+                    );
+                }
+                if dest.active() {
+                    // Induction bounds refine the interval premise
+                    // family — same `interval_bound` fact type as
+                    // `interval-analysis`, distinguished by the
+                    // `analysis` field.
+                    let fact = Fact::IntervalBound {
+                        analysis: analysis.to_string(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        lo: f.lo,
+                        hi: f.hi,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        dest.insert(fact, fact_variant.clone());
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} induction-bounded uses", total);
         }
     } else if analysis == "taint-analysis" {
         let mut total = 0usize;
