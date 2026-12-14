@@ -53,6 +53,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Maximum `extends` chain depth (roadmap 4.4 input hardening): a
+/// chain of distinct base configs could otherwise recurse without
+/// bound and overflow the stack on hostile input. The `visited` set
+/// holds exactly the current DFS path, so its length is the depth.
+const MAX_EXTENDS_DEPTH: usize = 64;
+
 /// A normalized tsconfig/jsconfig model: effective (post-`extends`)
 /// settings plus provenance for the chain that produced them.
 #[derive(Debug, Clone, Serialize)]
@@ -346,6 +352,14 @@ fn load_merged(
                 // Circular extends — record and skip this branch.
                 if let Some(last) = extends_out.last_mut() {
                     last.note = Some("circular extends".to_string());
+                }
+                continue;
+            }
+            if visited.len() >= MAX_EXTENDS_DEPTH {
+                // Depth limit — record and skip this branch rather
+                // than recursing until the stack overflows.
+                if let Some(last) = extends_out.last_mut() {
+                    last.note = Some("extends depth limit exceeded".to_string());
                 }
                 continue;
             }
@@ -931,6 +945,33 @@ mod tests {
         assert_eq!(find_tsconfig(&file), None); // nonexistent file
         fs::write(&file, "{}").unwrap();
         assert_eq!(find_tsconfig(&file).unwrap(), file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extends_chain_depth_is_bounded() {
+        // A chain of distinct base configs deeper than
+        // MAX_EXTENDS_DEPTH must not recurse until the stack
+        // overflows; the over-deep link is recorded with a note and
+        // skipped (roadmap 4.4 input hardening).
+        let dir = fixture_dir("extends-depth");
+        let n = MAX_EXTENDS_DEPTH + 5;
+        for i in 0..n {
+            let text = if i + 1 < n {
+                format!(r#"{{"extends": "./c{}.json"}}"#, i + 1)
+            } else {
+                "{}".to_string()
+            };
+            fs::write(dir.join(format!("c{i}.json")), text).unwrap();
+        }
+        let cfg = parse_tsconfig(&dir.join("c0.json")).unwrap();
+        assert!(
+            cfg.extends
+                .iter()
+                .any(|e| e.note.as_deref() == Some("extends depth limit exceeded")),
+            "expected a depth-limit note in {:?}",
+            cfg.extends
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
