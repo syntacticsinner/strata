@@ -76,6 +76,10 @@ pub enum SymbolKind {
     TypeAlias,
     Macro,
     Variable,
+    /// Enum/union variant declaration (X12 prerequisite slice —
+    /// currently produced by the Rust frontend for `enum_variant`
+    /// nodes; container carries the enum's qualified name).
+    Variant,
 }
 
 impl SymbolKind {
@@ -95,6 +99,7 @@ impl SymbolKind {
             SymbolKind::TypeAlias => "type",
             SymbolKind::Macro => "macro",
             SymbolKind::Variable => "variable",
+            SymbolKind::Variant => "variant",
         }
     }
 }
@@ -247,8 +252,9 @@ pub struct Reference {
 /// Bump when the serialized shape changes in a way consumers must detect.
 /// Payloads written before versioning existed deserialize with
 /// `schema_version == 0` (unspecified). Version 2 added `diagnostics`;
-/// version 3 added `Diagnostic::rule_id`.
-pub const SEMANTIC_SCHEMA_VERSION: u32 = 3;
+/// version 3 added `Diagnostic::rule_id`; version 4 added
+/// `SymbolKind::Variant` (Rust enum-variant symbols, X12 prerequisite).
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 4;
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.

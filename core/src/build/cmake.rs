@@ -80,6 +80,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::MAX_INCLUDE_DEPTH;
+
 /// A CMake build target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CMakeTarget {
@@ -353,6 +355,10 @@ struct Processor<'a> {
     /// followed on disk (`parse_cmake_str` sets this false — there is
     /// no meaningful filesystem context for in-memory source).
     follow_files: bool,
+    /// Current include/subdirectory recursion depth — bounded by
+    /// [`MAX_INCLUDE_DEPTH`] so hostile include chains cannot
+    /// overflow the stack (roadmap 4.4 input hardening).
+    depth: usize,
 }
 
 /// Process one CMake file's commands into `model`, recursing into
@@ -364,17 +370,25 @@ fn process_file(
     model: &mut CMakeModel,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<(), CMakeError> {
-    process_file_scoped(path, model, visited, None)
+    process_file_scoped(path, model, visited, None, 0)
 }
 
 /// `process_file` with an optional `PARENT_SCOPE` write sink used
-/// when the file is a subdirectory's CMakeLists.txt.
+/// when the file is a subdirectory's CMakeLists.txt. `depth` is the
+/// include/subdirectory recursion level.
 fn process_file_scoped(
     path: &Path,
     model: &mut CMakeModel,
     visited: &mut HashSet<PathBuf>,
     parent_writes: Option<&mut Vec<(String, String)>>,
+    depth: usize,
 ) -> Result<(), CMakeError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(CMakeError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "include depth limit exceeded",
+        )));
+    }
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canon) {
         return Ok(());
@@ -404,6 +418,7 @@ fn process_file_scoped(
         visited,
         parent_writes,
         follow_files: true,
+        depth,
     };
     proc.process_commands(&cmds)?;
     Ok(())
@@ -545,6 +560,12 @@ impl Processor<'_> {
     /// resolve against the including file's directory). The first
     /// match wins. Included files share the current variable scope.
     fn follow_include(&mut self, arg: &str) -> Result<(), CMakeError> {
+        if self.depth >= MAX_INCLUDE_DEPTH {
+            return Err(CMakeError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "include depth limit exceeded",
+            )));
+        }
         let expanded = self.model.expand(arg);
         let candidate = self.dir.join(&expanded);
         if candidate.is_file() {
@@ -567,6 +588,7 @@ impl Processor<'_> {
                     visited: &mut *self.visited,
                     parent_writes: self.parent_writes.as_deref_mut(),
                     follow_files: self.follow_files,
+                    depth: self.depth + 1,
                 };
                 sub.process_commands(&cmds)?;
             }
@@ -594,6 +616,7 @@ impl Processor<'_> {
                             visited: &mut *self.visited,
                             parent_writes: self.parent_writes.as_deref_mut(),
                             follow_files: self.follow_files,
+                            depth: self.depth + 1,
                         };
                         sub.process_commands(&cmds)?;
                     }
@@ -617,7 +640,13 @@ impl Processor<'_> {
         }
         let saved_vars = self.model.variables.clone();
         let mut pw: Vec<(String, String)> = Vec::new();
-        let result = process_file_scoped(&candidate, self.model, self.visited, Some(&mut pw));
+        let result = process_file_scoped(
+            &candidate,
+            self.model,
+            self.visited,
+            Some(&mut pw),
+            self.depth + 1,
+        );
         // Restore the parent scope, then apply PARENT_SCOPE writes
         // collected inside the child (and its own subdirectories).
         let _child_vars = std::mem::replace(&mut self.model.variables, saved_vars);
@@ -646,6 +675,7 @@ pub fn parse_cmake_str(path: PathBuf, text: &str) -> Result<CMakeModel, CMakeErr
         visited: &mut visited,
         parent_writes: None,
         follow_files: false,
+        depth: 0,
     };
     proc.process_commands(&cmds)?;
     Ok(model)
@@ -2008,6 +2038,7 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
             visited: &mut visited,
             parent_writes: None,
             follow_files: false,
+            depth: 0,
         }
         .process_commands(&cmds)
         .unwrap();
@@ -2024,6 +2055,7 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
             visited: &mut visited,
             parent_writes: None,
             follow_files: false,
+            depth: 0,
         }
         .process_commands(&cmds)
         .unwrap();
@@ -2165,5 +2197,27 @@ add_subdirectory(tests EXCLUDE_FROM_ALL)
         );
         assert!(m.target("a").is_some());
         assert!(m.target("b").is_none());
+    }
+
+    #[test]
+    fn include_chain_depth_is_bounded() {
+        // A chain of distinct `include()`s deeper than
+        // MAX_INCLUDE_DEPTH must error rather than recurse until the
+        // stack overflows (roadmap 4.4 input hardening).
+        let dir =
+            std::env::temp_dir().join(format!("strata-cmake-include-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = MAX_INCLUDE_DEPTH + 5;
+        for i in 0..n {
+            let text = if i + 1 < n {
+                format!("include(inc{}.cmake)\n", i + 1)
+            } else {
+                String::new()
+            };
+            std::fs::write(dir.join(format!("inc{i}.cmake")), text).unwrap();
+        }
+        let err = parse_cmake(&dir.join("inc0.cmake")).unwrap_err();
+        assert!(matches!(err, CMakeError::Io(_)), "{err:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

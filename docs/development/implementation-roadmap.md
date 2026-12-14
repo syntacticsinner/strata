@@ -509,6 +509,20 @@ interrupted or OOM-skipped runs continue where they stopped while
 - Improve plugin sandboxing
 - Add security tests
 
+**Status (2026-12-14):** First input-hardening slice landed — a scoped
+review of untrusted-input paths found plugin execution already bounded
+(capability check, trust-level gate, 10s timeout kill, response/stderr
+byte caps, schema validation in `core::plugin`) but build-file
+include-following recursed without a depth bound. `MAX_INCLUDE_DEPTH`
+(64) now caps Makefile `include` chains and CMake
+`include()`/`add_subdirectory()` chains (over-deep links error), and
+`MAX_EXTENDS_DEPTH` caps tsconfig `extends` chains (over-deep links are
+recorded with an `extends depth limit exceeded` note and skipped, like
+circular extends); Meson `subdir()` was already bounded. Regression
+tests cover deep chains in all three parsers. Remaining: `unwrap`/
+`unreachable!` audit on hostile-input paths, sandbox improvements,
+dedicated security test suite.
+
 ## Prioritization principles
 
 1. **Vertical slice first:** Don't build breadth before depth

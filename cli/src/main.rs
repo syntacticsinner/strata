@@ -464,6 +464,7 @@ fn print_symbol(sym: &Symbol) {
         SymbolKind::TypeAlias => "type",
         SymbolKind::Macro => "macro",
         SymbolKind::Variable => "var",
+        SymbolKind::Variant => "variant",
     };
     let sig = if sym.signature.is_empty() {
         String::new()

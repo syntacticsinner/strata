@@ -63,6 +63,12 @@ pub mod package_json;
 pub mod project;
 pub mod tsconfig;
 
+/// Maximum `include()`/`add_subdirectory()`/Makefile-`include`
+/// recursion depth (roadmap 4.4 input hardening): a chain of
+/// distinct files could otherwise recurse without bound and
+/// overflow the stack on hostile input.
+pub(crate) const MAX_INCLUDE_DEPTH: usize = 64;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -387,6 +393,11 @@ impl MakefileParser {
             if self.include_stack.contains(&canonical) {
                 // Recursive include — skip rather than loop forever.
                 continue;
+            }
+            if self.include_stack.len() >= MAX_INCLUDE_DEPTH {
+                return Err(ParseError::Unsupported(
+                    "include depth limit exceeded".to_string(),
+                ));
             }
             let text = fs::read_to_string(&path)?;
             let lines = join_continuations(&text);
@@ -1558,5 +1569,27 @@ mod tests {
         assert!(dep_graph.has_edge("transform", "build"));
         assert!(dep_graph.has_edge("build", "codegen"));
         assert!(dep_graph.has_edge("codegen", "app/src/gen.rs"));
+    }
+
+    #[test]
+    fn include_chain_depth_is_bounded() {
+        // A chain of distinct includes deeper than MAX_INCLUDE_DEPTH
+        // must error rather than recurse until the stack overflows
+        // (roadmap 4.4 input hardening).
+        let dir =
+            std::env::temp_dir().join(format!("strata-make-include-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = MAX_INCLUDE_DEPTH + 5;
+        for i in 0..n {
+            let text = if i + 1 < n {
+                format!("include inc{}.mk\n", i + 1)
+            } else {
+                String::new()
+            };
+            std::fs::write(dir.join(format!("inc{i}.mk")), text).unwrap();
+        }
+        let err = parse_makefile(&dir.join("inc0.mk")).unwrap_err();
+        assert!(matches!(err, ParseError::Unsupported(_)), "{err:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
