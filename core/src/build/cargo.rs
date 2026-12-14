@@ -41,10 +41,22 @@
 //! failures. Fields that *are* modeled but malformed produce an error.
 
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Maximum byte length of a `[workspace] members`/`exclude` glob
+/// pattern. Longer patterns are ignored: real globs are short, and the
+/// bound keeps hostile manifests from forcing superlinear matcher work
+/// (roadmap 4.4).
+const MAX_GLOB_PATTERN_LEN: usize = 1024;
+
+/// Maximum directory expansions `descend_members` performs per member
+/// pattern. `**` components enumerate the directory tree, so nested
+/// `**` patterns are exponential in tree size without a budget; legit
+/// workspaces stay far below this.
+const MAX_MEMBER_EXPANSIONS: usize = 50_000;
 
 /// A Cargo build target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -929,6 +941,10 @@ fn resolve_workspace_members(
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut unmatched = Vec::new();
     for pat in members {
+        if pat.len() > MAX_GLOB_PATTERN_LEN {
+            unmatched.push(pat.clone());
+            continue;
+        }
         let found = expand_member_pattern(base, pat, exclude);
         let packages: Vec<PathBuf> = found
             .into_iter()
@@ -959,7 +975,16 @@ fn expand_member_pattern(base: &Path, pattern: &str, exclude: &[String]) -> Vec<
         }
         return out;
     }
-    descend_members(base, Path::new(""), &comps, 0, exclude, &mut out);
+    let mut budget = MAX_MEMBER_EXPANSIONS;
+    descend_members(
+        base,
+        Path::new(""),
+        &comps,
+        0,
+        exclude,
+        &mut out,
+        &mut budget,
+    );
     out
 }
 
@@ -971,7 +996,12 @@ fn descend_members(
     idx: usize,
     exclude: &[String],
     out: &mut Vec<PathBuf>,
+    budget: &mut usize,
 ) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
     if !rel.as_os_str().is_empty() && is_excluded_rel(rel, exclude) {
         return;
     }
@@ -982,7 +1012,7 @@ fn descend_members(
     let comp = comps[idx];
     if comp == "**" {
         // `**` matches zero or more directories.
-        descend_members(dir, rel, comps, idx + 1, exclude, out);
+        descend_members(dir, rel, comps, idx + 1, exclude, out, budget);
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
                 let name = e.file_name();
@@ -995,6 +1025,7 @@ fn descend_members(
                         idx,
                         exclude,
                         out,
+                        budget,
                     );
                 }
             }
@@ -1018,6 +1049,7 @@ fn descend_members(
                         idx + 1,
                         exclude,
                         out,
+                        budget,
                     );
                 }
             }
@@ -1025,7 +1057,15 @@ fn descend_members(
     } else {
         let child = dir.join(comp);
         if child.is_dir() {
-            descend_members(&child, &rel.join(comp), comps, idx + 1, exclude, out);
+            descend_members(
+                &child,
+                &rel.join(comp),
+                comps,
+                idx + 1,
+                exclude,
+                out,
+                budget,
+            );
         }
     }
 }
@@ -1035,7 +1075,7 @@ fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     exclude.iter().any(|pat| {
         let pat = pat.trim_end_matches('/');
-        glob_path_match(pat, &rel_str)
+        pat.len() <= MAX_GLOB_PATTERN_LEN && glob_path_match(pat, &rel_str)
     })
 }
 
@@ -1048,13 +1088,33 @@ pub(crate) fn glob_path_match(pat: &str, path: &str) -> bool {
 }
 
 fn path_components_match(p: &[&str], s: &[&str]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
+    // Memoized recursion: `**` tries every split of the remaining path
+    // components, which is exponential without the (pi, si) cache —
+    // hostile `exclude`/`members` patterns could otherwise hang
+    // analysis (roadmap 4.4). `pi` strictly increases on every
+    // recursion, so the depth is bounded by the pattern's component
+    // count (itself capped by MAX_GLOB_PATTERN_LEN upstream).
+    fn go(
+        p: &[&str],
+        s: &[&str],
+        pi: usize,
+        si: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(&r) = memo.get(&(pi, si)) {
+            return r;
+        }
+        let r = if pi == p.len() {
+            si == s.len()
+        } else if p[pi] == "**" {
+            (si..=s.len()).any(|i| go(p, s, pi + 1, i, memo))
+        } else {
+            si < s.len() && glob_component_match(p[pi], s[si]) && go(p, s, pi + 1, si + 1, memo)
+        };
+        memo.insert((pi, si), r);
+        r
     }
-    if p[0] == "**" {
-        return (0..=s.len()).any(|i| path_components_match(&p[1..], &s[i..]));
-    }
-    !s.is_empty() && glob_component_match(p[0], s[0]) && path_components_match(&p[1..], &s[1..])
+    go(p, s, 0, 0, &mut HashMap::new())
 }
 
 /// Whether `comp` contains glob metacharacters.
@@ -1072,26 +1132,71 @@ fn glob_component_match(pat: &str, name: &str) -> bool {
 }
 
 fn comp_match(p: &[char], n: &[char]) -> bool {
-    if p.is_empty() {
-        return n.is_empty();
-    }
-    match p[0] {
-        '*' => {
-            let mut i = 0;
-            while i < p.len() && p[i] == '*' {
-                i += 1;
+    // Iterative wildcard match with backtracking on the last `*`:
+    // `*` (any sequence), `?` (one char), `[...]` classes, literals.
+    // The recursive formulation was exponential on patterns like
+    // `*a*a*a*…` — hostile `members`/`exclude` globs could hang
+    // analysis (roadmap 4.4). This runs in O(p·n) with no recursion.
+    let mut pi = 0usize;
+    let mut ni = 0usize;
+    // Position after the most recent `*` run, and how many name chars
+    // it has consumed so far (`usize::MAX` = no star seen).
+    let mut star_p = usize::MAX;
+    let mut star_n = 0usize;
+    while ni < n.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    while pi < p.len() && p[pi] == '*' {
+                        pi += 1;
+                    }
+                    star_p = pi;
+                    star_n = ni;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    ni += 1;
+                    continue;
+                }
+                '[' => {
+                    let sub = &p[pi + 1..];
+                    match parse_char_class(sub) {
+                        Some((class, rest)) if class_contains(&class, n[ni]) => {
+                            pi = pi + 1 + (sub.len() - rest.len());
+                            ni += 1;
+                            continue;
+                        }
+                        Some(_) => {}
+                        // Unterminated `[`: literal match, as before.
+                        None if n[ni] == '[' => {
+                            pi += 1;
+                            ni += 1;
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+                c if n[ni] == c => {
+                    pi += 1;
+                    ni += 1;
+                    continue;
+                }
+                _ => {}
             }
-            (0..=n.len()).any(|k| comp_match(&p[i..], &n[k..]))
         }
-        '?' => !n.is_empty() && comp_match(&p[1..], &n[1..]),
-        '[' => match parse_char_class(&p[1..]) {
-            Some((matched, rest)) => {
-                !n.is_empty() && class_contains(&matched, n[0]) && comp_match(rest, &n[1..])
-            }
-            None => !n.is_empty() && n[0] == '[' && comp_match(&p[1..], &n[1..]),
-        },
-        c => !n.is_empty() && n[0] == c && comp_match(&p[1..], &n[1..]),
+        // Mismatch or pattern exhausted: retry with the last `*`
+        // consuming one more character.
+        if star_p != usize::MAX {
+            star_n += 1;
+            ni = star_n;
+            pi = star_p;
+        } else {
+            return false;
+        }
     }
+    // Whatever remains of the pattern must be all stars.
+    p[pi.min(p.len())..].iter().all(|&c| c == '*')
 }
 
 /// Parse a `[...]` char class starting after the `[`. Returns the class
@@ -2169,6 +2274,68 @@ exclude = ["crates/lib"]
         assert!(!glob_path_match("crates/*", "crates/nested/app"));
         assert!(glob_path_match("crates/**", "crates/nested/app"));
         assert!(glob_path_match("**/Cargo.toml", "a/b/Cargo.toml"));
+    }
+
+    #[test]
+    fn hostile_glob_patterns_terminate() {
+        // `*a` repeated is exponential for a naive recursive matcher;
+        // the iterative matcher must answer quickly (roadmap 4.4).
+        let pat = "*a".repeat(400);
+        let name = "a".repeat(400);
+        assert!(glob_component_match(&pat, &name));
+        assert!(!glob_component_match(&format!("{pat}b"), &name));
+
+        // Repeated `**` components are exponential for a naive
+        // recursive path matcher; the memoized version must answer.
+        let pat = format!("{}/x", "**/".repeat(30));
+        let path = format!("{}/x", "a/".repeat(30));
+        assert!(glob_path_match(&pat, &path));
+        assert!(!glob_path_match(&pat, &format!("{path}y")));
+    }
+
+    #[test]
+    fn overlong_member_pattern_is_unmatched() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-longpat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = [\"{}\"]\n",
+                "a".repeat(MAX_GLOB_PATTERN_LEN + 1)
+            ),
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert!(model.workspace_member_dirs.is_empty());
+        assert_eq!(model.workspace_unmatched_members.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn repeated_double_star_members_resolve() {
+        let dir = std::env::temp_dir().join(format!("strata-cargo-dstar-{}", std::process::id()));
+        for sub in ["a/b/c", "a/d", "x/y/z"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::write(
+                dir.join(sub).join("Cargo.toml"),
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"**/**/c\", \"a/*\"]\n",
+        )
+        .unwrap();
+        let model = parse_cargo_toml(&dir.join("Cargo.toml")).unwrap();
+        assert!(model
+            .workspace_member_dirs
+            .contains(&PathBuf::from("a/b/c")));
+        assert!(model.workspace_member_dirs.contains(&PathBuf::from("a/d")));
+        assert!(!model
+            .workspace_member_dirs
+            .contains(&PathBuf::from("x/y/z")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

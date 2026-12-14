@@ -569,6 +569,26 @@ pub enum Fact {
         hi: Option<i64>,
         provenance: Provenance,
     },
+    /// An error-path analysis result: a recorded CFG error edge
+    /// classified by where its destination can reach (X9 consumer —
+    /// `docs/decisions/error-flow-edges.md`).
+    ErrorPath {
+        /// Analysis that produced this fact (e.g., "error-path").
+        analysis: String,
+        /// Function containing the edge.
+        function: String,
+        /// Source block of the error edge.
+        from: usize,
+        /// Destination block reached on the error path.
+        to: usize,
+        /// Whether `to` can reach a sink — the error propagates out
+        /// of the function uncaught.
+        reaches_exit: bool,
+        /// Blocks reachable from `to` that no all-normal path from
+        /// the entry reaches.
+        error_only_blocks: usize,
+        provenance: Provenance,
+    },
     /// A taint-analysis result: a variable use that may depend on
     /// unmodeled definitions — call results, parameter bindings, and
     /// any other right-hand side the frontend could not summarize
@@ -850,6 +870,7 @@ impl Fact {
             | Fact::DeadBranch { provenance, .. }
             | Fact::ConstantPropagation { provenance, .. }
             | Fact::IntervalBound { provenance, .. }
+            | Fact::ErrorPath { provenance, .. }
             | Fact::TaintedUse { provenance, .. }
             | Fact::NullUse { provenance, .. }
             | Fact::UninitializedUse { provenance, .. }
@@ -1936,6 +1957,27 @@ impl FactStore {
                     "use": { "row": use_row, "col": use_col },
                     "lo": lo,
                     "hi": hi
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::ErrorPath {
+                analysis,
+                function,
+                from,
+                to,
+                reaches_exit,
+                error_only_blocks,
+                provenance,
+            } => (
+                "error_path",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "from": from,
+                    "to": to,
+                    "reaches_exit": reaches_exit,
+                    "error_only_blocks": error_only_blocks
                 })
                 .to_string(),
                 provenance,
@@ -4290,6 +4332,30 @@ impl FactStore {
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     lo: value["lo"].as_i64(),
                     hi: value["hi"].as_i64(),
+                    provenance,
+                })
+            }
+            "error_path" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse error_path fact: {}", e))?;
+                Ok(Fact::ErrorPath {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    from: value["from"].as_u64().ok_or("missing from")? as usize,
+                    to: value["to"].as_u64().ok_or("missing to")? as usize,
+                    reaches_exit: value["reaches_exit"]
+                        .as_bool()
+                        .ok_or("missing reaches_exit")?,
+                    error_only_blocks: value["error_only_blocks"]
+                        .as_u64()
+                        .ok_or("missing error_only_blocks")?
+                        as usize,
                     provenance,
                 })
             }

@@ -76,6 +76,7 @@ pub const ANALYSES: &[&str] = &[
     "effect-analysis",
     "uninitialized-uses",
     "induction-bounds",
+    "error-path",
 ];
 
 /// A source position: zero-based row and column.
@@ -3194,6 +3195,106 @@ pub fn induction_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
                 }
             }
         }
+    }
+    results
+}
+
+/// One error-path edge classified by reachability (capability X9
+/// consumer slice — `docs/decisions/error-flow-edges.md`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ErrorPath {
+    /// Function containing the edge.
+    pub function: String,
+    /// Source block of the error edge.
+    pub from: usize,
+    /// Destination block reached when the operation fails.
+    pub to: usize,
+    /// `to` can reach a block with no successors — the error
+    /// propagates out of the function (uncaught) rather than being
+    /// absorbed by a handler that continues normally.
+    pub reaches_exit: bool,
+    /// Blocks reachable from `to` that no all-normal path from the
+    /// function entry reaches (normal paths may not traverse any
+    /// recorded error edge). Nonzero means part of the error region
+    /// is reachable *only* via error flow — meaningful once precise
+    /// catch-handler producers land; Rust `?` producers typically
+    /// report 0 because the exit block is also normally reachable.
+    pub error_only_blocks: usize,
+}
+
+/// Classify each recorded [`ErrorEdge`] by where its destination can
+/// reach (X9 consumer slice).
+///
+/// For every error edge `from -> to` that is consistent with the CFG
+/// (`to` is a recorded successor of `from` — inconsistent
+/// annotations are skipped, which also guards against
+/// `error_edges`/`successors` drift), the analysis reports:
+///
+/// - `reaches_exit`: whether `to` can reach a sink block, i.e. the
+///   failure propagates out of the function.
+/// - `error_only_blocks`: the size of the region reachable from `to`
+///   that no path from the entry reaches while avoiding *all*
+///   recorded error edges — the error-only tail.
+///
+/// Only frontends that populate [`FunctionGraph::error_edges`] produce
+/// results (Rust `?` today); graphs without annotations return an
+/// empty vector.
+pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
+    if func.error_edges.is_empty() || func.blocks.is_empty() || func.entry >= func.blocks.len() {
+        return Vec::new();
+    }
+    let n = func.blocks.len();
+    let error_set: HashSet<(usize, usize)> =
+        func.error_edges.iter().map(|e| (e.from, e.to)).collect();
+
+    // Blocks reachable from the entry without traversing any error
+    // edge — the "all-normal" region used for the error-only count.
+    let mut normal = vec![false; n];
+    let mut stack = vec![func.entry];
+    normal[func.entry] = true;
+    while let Some(b) = stack.pop() {
+        for &s in &func.blocks[b].successors {
+            if s < n && !normal[s] && !error_set.contains(&(b, s)) {
+                normal[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    for edge in &func.error_edges {
+        if edge.from >= n || edge.to >= n || !func.blocks[edge.from].successors.contains(&edge.to) {
+            continue;
+        }
+        // Region reachable from the error destination over all edges.
+        let mut reach = vec![false; n];
+        let mut stack = vec![edge.to];
+        reach[edge.to] = true;
+        let mut reaches_exit = func.blocks[edge.to].successors.is_empty();
+        while let Some(b) = stack.pop() {
+            for &s in &func.blocks[b].successors {
+                if s >= n || reach[s] {
+                    continue;
+                }
+                reach[s] = true;
+                if func.blocks[s].successors.is_empty() {
+                    reaches_exit = true;
+                }
+                stack.push(s);
+            }
+        }
+        let error_only_blocks = reach
+            .iter()
+            .zip(&normal)
+            .filter(|(r, nm)| **r && !**nm)
+            .count();
+        results.push(ErrorPath {
+            function: func.name.clone(),
+            from: edge.from,
+            to: edge.to,
+            reaches_exit,
+            error_only_blocks,
+        });
     }
     results
 }
@@ -9969,5 +10070,99 @@ mod tests {
         let facts = induction_bounds(&func);
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].use_pos, pos(2));
+    }
+
+    // ----- error-path reachability (X9 consumer) -----
+
+    /// A `?`-shaped CFG: block 0 branches to a success continuation
+    /// (1) and the shared exit (2) on the error edge; block 1 flows
+    /// to exit normally.
+    fn error_graph() -> FunctionGraph {
+        FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![2],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            error_edges: vec![ErrorEdge { from: 0, to: 2 }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn error_path_reports_exit_reachability() {
+        let paths = error_path_analysis(&error_graph());
+        assert_eq!(paths.len(), 1);
+        assert_eq!((paths[0].from, paths[0].to), (0, 2));
+        assert!(paths[0].reaches_exit);
+        // The exit block is also reachable via the normal edge 1 -> 2,
+        // so nothing is error-only.
+        assert_eq!(paths[0].error_only_blocks, 0);
+    }
+
+    #[test]
+    fn error_path_error_only_region() {
+        // Variant where the error destination leads to a handler
+        // block (3) unreachable without taking an error edge, which
+        // then reaches exit.
+        let mut func = error_graph();
+        func.blocks[0].successors.push(3);
+        func.blocks.push(BasicBlock {
+            id: 3,
+            statements: vec![],
+            successors: vec![2],
+        });
+        func.error_edges.push(ErrorEdge { from: 0, to: 3 });
+        let paths = error_path_analysis(&func);
+        assert_eq!(paths.len(), 2);
+        let handler = paths.iter().find(|p| p.to == 3).unwrap();
+        assert!(handler.reaches_exit);
+        // Block 3 is reachable only via the error edge.
+        assert_eq!(handler.error_only_blocks, 1);
+    }
+
+    #[test]
+    fn error_path_skips_inconsistent_annotations() {
+        // `to` not a successor of `from` — annotation drift; skipped.
+        let mut func = error_graph();
+        func.error_edges[0].to = 1;
+        // 1 *is* a successor, so make it inconsistent instead:
+        func.error_edges.push(ErrorEdge { from: 2, to: 0 });
+        let paths = error_path_analysis(&func);
+        // Edge 0->1 is consistent (1 is a successor of 0); 2->0 is not
+        // (2 has no successors) and is skipped.
+        assert_eq!(paths.len(), 1);
+        assert_eq!((paths[0].from, paths[0].to), (0, 1));
+        // From 1 the only path reaches exit 2.
+        assert!(paths[0].reaches_exit);
+    }
+
+    #[test]
+    fn error_path_empty_without_annotations() {
+        let func = FunctionGraph {
+            name: "g".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![],
+                successors: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(error_path_analysis(&func).is_empty());
     }
 }
