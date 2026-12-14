@@ -65,6 +65,18 @@ const MAX_MEMBER_EXPANSIONS: usize = 50_000;
 /// the per-pattern budgets above still multiply by list length.
 const MAX_GLOB_PATTERNS: usize = 256;
 
+/// Maximum `exclude`-pattern match evaluations per manifest
+/// (AUDIT-BUILD-013). `is_excluded_rel` runs once per descended node
+/// and scans up to `MAX_GLOB_PATTERNS` entries, so node-count and
+/// pattern-count caps alone still allow ~12.8M matcher calls on a
+/// crafted manifest. This separate counter bounds total exclude work
+/// without charging it against the member-expansion budget (legit
+/// workspaces with modest exclude lists must not starve member
+/// resolution). On exhaustion remaining patterns are treated as
+/// non-matching — fail-open inclusion, since the `Cargo.toml` probe
+/// still filters non-packages.
+const MAX_EXCLUDE_EVALUATIONS: usize = 250_000;
+
 /// A Cargo build target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CargoTarget {
@@ -948,14 +960,16 @@ fn resolve_workspace_members(
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut unmatched = Vec::new();
     // One expansion budget shared across all member patterns — a
-    // manifest cannot multiply the bound with pattern count.
+    // manifest cannot multiply the bound with pattern count. The
+    // exclude-evaluation budget is likewise shared across patterns.
     let mut budget = MAX_MEMBER_EXPANSIONS;
+    let mut exclude_budget = MAX_EXCLUDE_EVALUATIONS;
     for (i, pat) in members.iter().enumerate() {
         if i >= MAX_GLOB_PATTERNS || pat.len() > MAX_GLOB_PATTERN_LEN || budget == 0 {
             unmatched.push(pat.clone());
             continue;
         }
-        let found = expand_member_pattern(base, pat, exclude, &mut budget);
+        let found = expand_member_pattern(base, pat, exclude, &mut budget, &mut exclude_budget);
         let packages: Vec<PathBuf> = found
             .into_iter()
             .filter(|rel| base.join(rel).join("Cargo.toml").is_file())
@@ -977,6 +991,7 @@ fn expand_member_pattern(
     pattern: &str,
     exclude: &[String],
     budget: &mut usize,
+    exclude_budget: &mut usize,
 ) -> Vec<PathBuf> {
     let comps: Vec<&str> = pattern
         .split('/')
@@ -985,12 +1000,21 @@ fn expand_member_pattern(
     let mut out = Vec::new();
     if comps.is_empty() {
         // "." or "" refers to the workspace root itself.
-        if !is_excluded_rel(Path::new(""), exclude) {
+        if !is_excluded_rel(Path::new(""), exclude, exclude_budget) {
             out.push(PathBuf::new());
         }
         return out;
     }
-    descend_members(base, Path::new(""), &comps, 0, exclude, &mut out, budget);
+    descend_members(
+        base,
+        Path::new(""),
+        &comps,
+        0,
+        exclude,
+        &mut out,
+        budget,
+        exclude_budget,
+    );
     out
 }
 
@@ -1003,12 +1027,13 @@ fn descend_members(
     exclude: &[String],
     out: &mut Vec<PathBuf>,
     budget: &mut usize,
+    exclude_budget: &mut usize,
 ) {
     if *budget == 0 {
         return;
     }
     *budget -= 1;
-    if !rel.as_os_str().is_empty() && is_excluded_rel(rel, exclude) {
+    if !rel.as_os_str().is_empty() && is_excluded_rel(rel, exclude, exclude_budget) {
         return;
     }
     if idx == comps.len() {
@@ -1018,7 +1043,16 @@ fn descend_members(
     let comp = comps[idx];
     if comp == "**" {
         // `**` matches zero or more directories.
-        descend_members(dir, rel, comps, idx + 1, exclude, out, budget);
+        descend_members(
+            dir,
+            rel,
+            comps,
+            idx + 1,
+            exclude,
+            out,
+            budget,
+            exclude_budget,
+        );
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
                 let name = e.file_name();
@@ -1032,6 +1066,7 @@ fn descend_members(
                         exclude,
                         out,
                         budget,
+                        exclude_budget,
                     );
                 }
             }
@@ -1056,6 +1091,7 @@ fn descend_members(
                         exclude,
                         out,
                         budget,
+                        exclude_budget,
                     );
                 }
             }
@@ -1071,18 +1107,30 @@ fn descend_members(
                 exclude,
                 out,
                 budget,
+                exclude_budget,
             );
         }
     }
 }
 
 /// Whether a base-relative member path matches any `exclude` pattern.
-fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
+/// `budget` meters total pattern evaluations across the whole member
+/// resolution (AUDIT-BUILD-013); on exhaustion remaining patterns are
+/// treated as non-matching (fail-open — the `Cargo.toml` probe still
+/// filters non-packages).
+fn is_excluded_rel(rel: &Path, exclude: &[String], budget: &mut usize) -> bool {
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    exclude.iter().take(MAX_GLOB_PATTERNS).any(|pat| {
+    for pat in exclude.iter().take(MAX_GLOB_PATTERNS) {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
         let pat = pat.trim_end_matches('/');
-        pat.len() <= MAX_GLOB_PATTERN_LEN && glob_path_match(pat, &rel_str)
-    })
+        if pat.len() <= MAX_GLOB_PATTERN_LEN && glob_path_match(pat, &rel_str) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Match a `/`-separated glob pattern against a `/`-separated path.
@@ -2344,6 +2392,26 @@ exclude = ["crates/lib"]
             .workspace_unmatched_members
             .contains(&"tools".to_string()));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exclude_evaluations_are_metered() {
+        // AUDIT-BUILD-013: exclude scans share a budget across the
+        // whole member resolution; on exhaustion remaining patterns
+        // are treated as non-matching (fail-open).
+        let excludes = vec!["**/b".to_string()];
+        let mut budget = 0usize;
+        assert!(!is_excluded_rel(Path::new("a/b"), &excludes, &mut budget));
+
+        let mut budget = 1usize;
+        assert!(is_excluded_rel(Path::new("a/b"), &excludes, &mut budget));
+        assert_eq!(budget, 0);
+
+        // The first pattern consumes the only evaluation; a matching
+        // second pattern is never reached.
+        let excludes = vec!["nomatch".to_string(), "**/b".to_string()];
+        let mut budget = 1usize;
+        assert!(!is_excluded_rel(Path::new("a/b"), &excludes, &mut budget));
     }
 
     #[test]
