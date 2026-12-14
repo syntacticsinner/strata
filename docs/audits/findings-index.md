@@ -76,13 +76,15 @@ This index provides a centralized view of all audit findings, their status, and 
 | AUDIT-DF-008 | `FunctionGraph` gained `error_edges`/`inductions` (serde `default`) without a `CACHE_FORMAT_VERSION` bump — pre-change cached graphs deserialize with empty annotations; safe until an X9/X10 consumer reads them, then stale cache hits silently report "no annotations" | core/src/cache.rs, core/src/dataflow.rs | Observed gap | Low | Medium | Resolved | 2026-12-14: `CACHE_FORMAT_VERSION` bumped 3→4 in PR #344 when the first annotation consumers (`induction-bounds`, `error-path`) landed — pre-change caches invalidate rather than report empty annotations; found by PRs #338–#341 batch audit |
 | AUDIT-DF-009 | Rust `LoopInduction.inclusive` derived via `text.contains("..=")`/`contains("...")` over the whole range source — a `..=` nested in a bound expression (e.g. `for i in f(1..=5)..n`) mislabels the loop inclusive | frontends/src/rust/cfg.rs | Observed defect | Low | Low | Resolved | 2026-12-14: `inclusive` now derived from the operator token's `kind()`; regression `for_range_inclusive_ignores_nested_range_syntax`; found by PRs #338–#341 batch audit |
 | AUDIT-BUILD-012 | Cargo workspace glob bounds were per-pattern — `MAX_MEMBER_EXPANSIONS` allocated inside `expand_member_pattern` per `members` entry and `members`/`exclude` arrays had no count bound, so total hostile matcher work (fs `read_dir` expansions + per-node exclude scans) multiplied by attacker-controlled list length | core/src/build/cargo.rs | Observed gap | Medium | Certain on crafted manifest | Resolved | 2026-12-14: one expansion budget shared across all member patterns + `MAX_GLOB_PATTERNS` (256) caps evaluated `members`/`exclude` entries (over-cap members → `unmatched`, over-cap excludes ignored); regression `member_pattern_count_is_capped`; found by PRs #344–#345 batch audit |
+| AUDIT-BUILD-013 | `exclude`-pattern matching cost is count-capped (256) but not metered — `is_excluded_rel` runs up to 256 memoized `glob_path_match` calls at every descended node (≤50k), so a crafted manifest + deep tree can still cost minutes of matcher work | core/src/build/cargo.rs | Observed gap | Low | Low | Open | Found by PRs #346–#348 batch audit; follow-up: charge exclude evaluations to the shared budget or add `MAX_EXCLUDE_EVALUATIONS` |
+| AUDIT-FE-001 | Python enum-member extraction misses chained (`A = B = 1` emits only `A`) and unpacked (`A, B = 1, 2` emits none) assignments that are real enum members, and `Enum`-named user bases produce variant symbols for ordinary class attributes | frontends/src/python.rs | Observed gap | Low | Certain for the shapes; Low for false positives | Open | Found by PRs #346–#348 batch audit; revisit recall when the X12 state-lattice consumer lands |
 
-*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md), [2026-12-12-night-session-2-batch-audit.md](2026-12-12-night-session-2-batch-audit.md), [2026-12-12-night-session-3-batch-audit.md](2026-12-12-night-session-3-batch-audit.md), [2026-12-12-night-session-4-batch-audit.md](2026-12-12-night-session-4-batch-audit.md), [2026-12-12-d4-frontend-summaries-audit.md](2026-12-12-d4-frontend-summaries-audit.md), [2026-12-12-orchestration-slices-batch-audit.md](2026-12-12-orchestration-slices-batch-audit.md), [2026-12-12-d4-consumer-v3-batch-audit.md](2026-12-12-d4-consumer-v3-batch-audit.md), [2026-12-12-github-repo-hardening-audit.md](2026-12-12-github-repo-hardening-audit.md), [2026-12-12-null-keyset-effect-batch-audit.md](2026-12-12-null-keyset-effect-batch-audit.md), [2026-12-13-findings-lifecycle-batch-audit.md](2026-12-13-findings-lifecycle-batch-audit.md), [2026-12-13-digest-skip-batch-audit.md](2026-12-13-digest-skip-batch-audit.md), [2026-12-14-pr337-batch-audit.md](2026-12-14-pr337-batch-audit.md), [2026-12-14-pr338-341-batch-audit.md](2026-12-14-pr338-341-batch-audit.md), [2026-12-14-pr344-345-batch-audit.md](2026-12-14-pr344-345-batch-audit.md)*
+*Sources: [2026-12-06-scaling-architecture-review.md](2026-12-06-scaling-architecture-review.md), [2026-12-08-documentation-audit.md](2026-12-08-documentation-audit.md), [2026-12-09-self-analysis-audit.md](2026-12-09-self-analysis-audit.md), [2026-12-11-session-batch-audit.md](2026-12-11-session-batch-audit.md), [2026-12-11-build-model-batch-audit.md](2026-12-11-build-model-batch-audit.md), [2026-12-12-night-batch-audit.md](2026-12-12-night-batch-audit.md), [2026-12-12-night-session-2-batch-audit.md](2026-12-12-night-session-2-batch-audit.md), [2026-12-12-night-session-3-batch-audit.md](2026-12-12-night-session-3-batch-audit.md), [2026-12-12-night-session-4-batch-audit.md](2026-12-12-night-session-4-batch-audit.md), [2026-12-12-d4-frontend-summaries-audit.md](2026-12-12-d4-frontend-summaries-audit.md), [2026-12-12-orchestration-slices-batch-audit.md](2026-12-12-orchestration-slices-batch-audit.md), [2026-12-12-d4-consumer-v3-batch-audit.md](2026-12-12-d4-consumer-v3-batch-audit.md), [2026-12-12-github-repo-hardening-audit.md](2026-12-12-github-repo-hardening-audit.md), [2026-12-12-null-keyset-effect-batch-audit.md](2026-12-12-null-keyset-effect-batch-audit.md), [2026-12-13-findings-lifecycle-batch-audit.md](2026-12-13-findings-lifecycle-batch-audit.md), [2026-12-13-digest-skip-batch-audit.md](2026-12-13-digest-skip-batch-audit.md), [2026-12-14-pr337-batch-audit.md](2026-12-14-pr337-batch-audit.md), [2026-12-14-pr338-341-batch-audit.md](2026-12-14-pr338-341-batch-audit.md), [2026-12-14-pr344-345-batch-audit.md](2026-12-14-pr344-345-batch-audit.md), [2026-12-14-pr346-348-batch-audit.md](2026-12-14-pr346-348-batch-audit.md)*
 
 ## Summary statistics
 
-**Total findings:** 59 (the three illustrative rows in "Example entry" below are excluded)
-**Open:** 4
+**Total findings:** 61 (the three illustrative rows in "Example entry" below are excluded)
+**Open:** 6
 **In progress:** 2
 **Resolved:** 49
 **Wontfix:** 1
@@ -93,7 +95,7 @@ This index provides a centralized view of all audit findings, their status, and 
 - Observed defects: 13
 - Risks: 4
 - Gaps (incl. theoretical): 2
-- Observed gaps: 26
+- Observed gaps: 28
 - Improvement opportunities: 10
 - Observed inefficiencies: 1
 - Design questions: 0
@@ -104,7 +106,7 @@ This index provides a centralized view of all audit findings, their status, and 
 - Critical: 0
 - High: 4
 - Medium: 14
-- Low: 34 (includes latent and Low–Medium variants)
+- Low: 36 (includes latent and Low–Medium variants)
 - N/A: 3
 
 ## Adding findings
@@ -160,6 +162,9 @@ Findings should be prioritized by:
 | 2026-12-13-findings-lifecycle-batch-audit.md | Change-level audit of findings-lifecycle batch (comment facts/workarounds X18, findings --base forwarding X34, premise links X27, dossier X43) | Change-level audit | 2026-12-13 | 4 | Devin |
 | 2026-12-13-digest-skip-batch-audit.md | Change-level audit of digest-skip extension batch (entities per-file digests, concepts/callgraph whole-pass digests, unsupported-language cache-key skip) | Change-level audit | 2026-12-13 | 2 | Devin |
 | 2026-12-14-pr337-batch-audit.md | Change-level audit of PR #337 batch (corpus run resilience, maybe-null analysis X11, findings pagination) | Change-level audit | 2026-12-14 | 2 | Devin |
+| 2026-12-14-pr338-341-batch-audit.md | Change-level audit of PRs #338–#341 batch (pagination remainder, corpus --resume, X9/X10/X12 annotation slices, build-parser recursion bounds) | Change-level audit | 2026-12-14 | 4 | Devin |
+| 2026-12-14-pr344-345-batch-audit.md | Change-level audit of PRs #344–#345 batch (induction-bounds analysis, parser depth bounds, error-path analysis, Cargo glob hardening) | Change-level audit | 2026-12-14 | 1 | Devin |
+| 2026-12-14-pr346-348-batch-audit.md | Change-level audit of PRs #346–#348 batch (glob shared-budget fix, X12 C++/Java/Python variant extraction, security test suite) | Change-level audit | 2026-12-14 | 2 | Devin |
 
 ## Example entry
 
@@ -185,3 +190,4 @@ Three findings were recorded by the 2026-12-06 scaling/architecture review. F2 i
 2026-12-14
 
 Two findings were recorded by the 2026-12-14 PRs #344–#345 change-level audit (induction-bounds analysis, parser depth bounds, error-path analysis, Cargo glob hardening): per-pattern glob budgets multiplied by unbounded `members`/`exclude` list lengths (AUDIT-BUILD-012 — resolved same-day via a shared expansion budget + `MAX_GLOB_PATTERNS` count cap), and the prior audit's open AUDIT-DF-008 (annotation fields without a cache-version bump) was verified resolved by the `CACHE_FORMAT_VERSION` 3→4 bump that landed with the first annotation consumers.
+Two findings were recorded by the 2026-12-14 PRs #346–#348 change-level audit (glob shared-budget fix, X12 C++/Java/Python variant extraction, security test suite): `exclude`-pattern matching is count-capped but not metered against the expansion budget, leaving a bounded-but-large hostile-work residual (AUDIT-BUILD-013 — open), and Python enum-member extraction misses chained/unpacked assignments while `Enum`-named user bases can false-positive (AUDIT-FE-001 — open); the audit-history table was also backfilled with the missing PRs #338–#341 and #344–#345 rows.
