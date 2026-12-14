@@ -36,7 +36,7 @@ use crate::variant::Variant;
 
 /// Bumped when cached payload shapes or key derivation change in a
 /// way that would make old entries unsafe to reuse.
-const CACHE_FORMAT_VERSION: &str = "2";
+const CACHE_FORMAT_VERSION: &str = "3";
 
 /// Hit/miss counters for one artifact kind (`semantic`, `graphs`,
 /// `calls`, `variants`, …). Recorded by [`ContentCache::get_graphs`]

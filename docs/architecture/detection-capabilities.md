@@ -76,7 +76,8 @@ non-comparison guards do not refine; loop bounds are typically
 
 | Defect class | Analysis | Fact | Limits |
 |---|---|---|---|
-| Use of a variable definitely null on every reaching path | `null-analysis` | `null_use` | Must-analysis over `ConstValue::Null` literals (`None`/`null`/`undefined`/`nil`/`NULL`/`nullptr`/`null_literal` per language); `call_context` sink attribution like taint |
+| Use of a variable definitely null on every reaching path | `null-analysis` | `null_use` | Must-analysis over null-ish literals (`ConstValue::Null`/`Undefined` — `None`/`null`/`undefined`/`nil`/`NULL`/`nullptr`/`null_literal` per language); `call_context` sink attribution like taint |
+| Use of a variable that may be null on some reaching path | `maybe-null-analysis` | `null_use` (`analysis="maybe-null-analysis"`) | May-analysis over the same literal sources reporting the join cases `null-analysis` discards; disjoint from definite-null uses |
 
 Out of scope today: maybe-null uses, Rust `Option`/`None` payload
 reasoning, null-vs-undefined distinction, field/element nullness.
@@ -159,7 +160,8 @@ and [`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestrati
    `deep` profiles ([`../decisions/analysis-orchestration.md`](../decisions/analysis-orchestration.md) §1;
    `core::profiles` first slice landed).
 6. **Maybe-null / optional-value reasoning** and Rust `Option` —
-   extends `null-analysis` beyond the definitely-null slice.
+   the literal-source maybe-null slice landed as `maybe-null-analysis`
+   (X11 first slice); call/parameter/`Option`-return sources remain.
 7. **Scoped variable identity** (replaces name-based `VariableId`) —
    prerequisite precision fix for all of the above.
 

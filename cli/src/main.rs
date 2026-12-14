@@ -101,7 +101,7 @@ fn usage() -> ! {
     eprintln!("  import <facts.db> <file.json>");
     eprintln!("                           import facts exported by `strata export`");
     eprintln!("  corpus <manifest.toml> [--json] [--strict]");
-    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--json]");
+    eprintln!("  corpus run <manifest.toml> [--checkout-dir DIR] [--only NAME]... [--with-callgraph] [--with-dataflow] [--with-concepts] [--baselines DIR] [--results-dir DIR] [--max-rss-mb N] [--json]");
     eprintln!("                           validate/list a corpus manifest, or `run` it for baseline metrics (2H)");
     eprintln!("  corpus mutate <file-or-dir> [--out DIR] [--operators a,b,...] [--json]");
     eprintln!("                           generate planted-defect mutants + expect.toml for `strata eval` (X36)");
@@ -114,7 +114,9 @@ fn usage() -> ! {
         "        [--module M] [--ecosystem E] [--diag-kind K] [--source PREFIX] [--variant JSON] [--limit N] [--cursor ID] [--json]"
     );
     eprintln!("                           structured fact query over stored facts (2E); --cursor continues a --limit page");
-    eprintln!("  findings <facts.db> [--type T]... [--function F] [--json]");
+    eprintln!(
+        "  findings <facts.db> [--type T]... [--function F] [--limit N] [--cursor N] [--json]"
+    );
     eprintln!("  findings <facts.db> --record <baseline.json>   write current findings as a strata-findings-baseline/1 file");
     eprintln!("  findings <facts.db> --baseline <baseline.json>  diff findings vs baseline; nonzero exit on new findings (CI gate)");
     eprintln!("  findings <facts.db> --compare <facts.db>   diff findings vs a second live store; nonzero exit on new findings (X3)");
@@ -4024,6 +4026,14 @@ fn real_main() -> ExitCode {
                         Some(p) => opts.definitions.push(std::path::PathBuf::from(p)),
                         None => usage(),
                     },
+                    "--limit" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => opts.cursor = Some(n),
+                        None => usage(),
+                    },
                     "--json" => opts.json = true,
                     _ => usage(),
                 }
@@ -4683,6 +4693,8 @@ fn real_main() -> ExitCode {
             let mut with_callgraph = false;
             let mut with_dataflow = false;
             let mut with_concepts = false;
+            let mut results_dir: Option<PathBuf> = None;
+            let mut max_rss_mb: Option<u64> = None;
             let mut mutate_out: Option<PathBuf> = None;
             let mut mutate_operators: Option<Vec<String>> = None;
             let args_vec: Vec<String> = args.by_ref().collect();
@@ -4725,6 +4737,20 @@ fn real_main() -> ExitCode {
                         i += 1;
                         match args_vec.get(i) {
                             Some(d) => baselines_dir = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    "--results-dir" => {
+                        i += 1;
+                        match args_vec.get(i) {
+                            Some(d) => results_dir = Some(PathBuf::from(d)),
+                            None => usage(),
+                        }
+                    }
+                    "--max-rss-mb" => {
+                        i += 1;
+                        match args_vec.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                            Some(mb) => max_rss_mb = Some(mb),
                             None => usage(),
                         }
                     }
@@ -4773,8 +4799,19 @@ fn real_main() -> ExitCode {
                     with_dataflow,
                     with_concepts,
                     baselines_dir,
+                    results_dir,
+                    max_rss_mb,
                 };
-                let report = match corpus::run(path, &opts) {
+                // Text mode streams each entry's line as it finishes so
+                // long runs show progress (and partial results survive
+                // an interrupt); JSON mode stays a single envelope.
+                let report = match if json {
+                    corpus::run(path, &opts)
+                } else {
+                    corpus::run_with_progress(path, &opts, &mut |e| {
+                        println!("{}", corpus::format_entry_line(e));
+                    })
+                } {
                     Ok(r) => r,
                     Err(e) => {
                         return cli_error(
@@ -4790,6 +4827,11 @@ fn real_main() -> ExitCode {
                     .iter()
                     .filter(|e| e.status == "error")
                     .count();
+                let skipped = report
+                    .entries
+                    .iter()
+                    .filter(|e| e.status == "skipped")
+                    .count();
                 if json {
                     let env = ResultEnvelope::new(
                         "corpus run",
@@ -4802,95 +4844,33 @@ fn real_main() -> ExitCode {
                         serde_json::to_value(&report).unwrap_or_default(),
                     )
                     .snapshot(SnapshotInfo::for_path(&path.display().to_string(), None))
-                    .status(if errors > 0 {
+                    .status(if errors > 0 || skipped > 0 {
                         ResultStatus::Partial
                     } else {
                         ResultStatus::Ok
                     });
                     println!("{}", env.to_json_string_pretty());
                 } else {
+                    // Entry lines already streamed during the run.
                     println!(
                         "corpus run: {} entries, checkout dir {}",
                         report.entries.len(),
                         report.checkout_dir
                     );
-                    for e in &report.entries {
-                        match &e.metrics {
-                            Some(m) => {
-                                let langs = m
-                                    .files_by_language
-                                    .iter()
-                                    .map(|(k, v)| format!("{k}={v}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                let cg = m
-                                    .callgraph
-                                    .as_ref()
-                                    .map(|c| {
-                                        format!(" edges={}/{} resolved", c.resolved_edges, c.edges)
-                                    })
-                                    .unwrap_or_default();
-                                let df = m
-                                    .dataflow
-                                    .as_ref()
-                                    .map(|d| format!(" dfacts={}", d.facts_total))
-                                    .unwrap_or_default();
-                                let cc = m
-                                    .concepts
-                                    .as_ref()
-                                    .map(|c| {
-                                        format!(
-                                            " verdicts={}",
-                                            c.verdicts
-                                                .iter()
-                                                .map(|(k, v)| format!("{k}:{v}"))
-                                                .collect::<Vec<_>>()
-                                                .join(",")
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                let delta = e
-                                    .baseline_delta
-                                    .as_ref()
-                                    .map(corpus::format_baseline_delta)
-                                    .unwrap_or_default();
-                                println!(
-                                    "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}{}{}",
-                                    e.project,
-                                    e.status,
-                                    e.checkout,
-                                    m.files_total,
-                                    langs,
-                                    m.symbols,
-                                    m.call_sites,
-                                    m.parse_errors,
-                                    m.files_with_parse_errors,
-                                    m.runtime_ms,
-                                    cg,
-                                    df,
-                                    cc,
-                                    delta,
-                                );
-                            }
-                            None => {
-                                println!(
-                                    "  {:<18} {:<7} {:<5} error: {}",
-                                    e.project,
-                                    e.status,
-                                    e.checkout,
-                                    e.error.as_deref().unwrap_or("unknown")
-                                );
-                            }
-                        }
-                    }
                     if errors > 0 {
                         println!(
                             "{errors} entr{} failed",
                             if errors == 1 { "y" } else { "ies" }
                         );
                     }
+                    if skipped > 0 {
+                        println!(
+                            "{skipped} entr{} skipped",
+                            if skipped == 1 { "y" } else { "ies" }
+                        );
+                    }
                 }
-                return if errors > 0 {
+                return if errors > 0 || skipped > 0 {
                     ExitCode::FAILURE
                 } else {
                     ExitCode::SUCCESS

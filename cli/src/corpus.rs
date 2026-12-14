@@ -86,8 +86,18 @@ pub struct RunOptions {
     /// catalog and record the verdict distribution (2H/H3 concept
     /// classification metric). Slower still; opt-in.
     pub with_concepts: bool,
-    /// Directory receiving per-project baseline JSON files.
+    /// Directory receiving per-project baseline JSON files. Each
+    /// entry's baseline is written as soon as that entry finishes, so
+    /// an interrupted run keeps completed baselines.
     pub baselines_dir: Option<PathBuf>,
+    /// Directory receiving one `<project>.json` result file per entry,
+    /// written as each entry finishes (crash-safe progress; the final
+    /// report still aggregates all entries).
+    pub results_dir: Option<PathBuf>,
+    /// Abort the run when the process peak RSS (VmHWM) exceeds this
+    /// many MiB: remaining entries are reported `skipped` instead of
+    /// risking an out-of-memory kill. `None`/`0` disables the guard.
+    pub max_rss_mb: Option<u64>,
 }
 
 /// Serializable report for one corpus entry.
@@ -211,6 +221,24 @@ pub struct CorpusRunReport {
 /// metrics. Individual entry failures are reported in-band; the run
 /// only errors out when the manifest itself cannot be loaded.
 pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, String> {
+    run_inner(manifest_path, opts, None)
+}
+
+/// Like [`run`], but invokes `on_entry` after each entry completes
+/// (including `skipped` entries), so callers can stream progress.
+pub fn run_with_progress(
+    manifest_path: &Path,
+    opts: &RunOptions,
+    on_entry: &mut dyn FnMut(&EntryRun),
+) -> Result<CorpusRunReport, String> {
+    run_inner(manifest_path, opts, Some(on_entry))
+}
+
+fn run_inner(
+    manifest_path: &Path,
+    opts: &RunOptions,
+    mut on_entry: Option<&mut dyn FnMut(&EntryRun)>,
+) -> Result<CorpusRunReport, String> {
     let (manifest, problems) = load_manifest(manifest_path)?;
     for p in &problems {
         eprintln!("problem: {p}");
@@ -247,33 +275,71 @@ pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, S
         .unwrap_or_else(|| checkout_dir.join(".strata-cache"));
     let cache = ContentCache::open(&cache_dir).ok();
 
-    let mut entries = Vec::new();
-    for entry in manifest.enabled() {
-        if !opts.only.is_empty()
-            && !opts
-                .only
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&entry.project))
-        {
-            continue;
-        }
-        entries.push(run_entry(
-            entry,
-            &manifest_dir,
-            &checkout_dir,
-            opts,
-            cache.as_ref(),
-        ));
-    }
-
-    // Persist baselines and attach prior values for comparison.
     if let Some(dir) = &opts.baselines_dir {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create baselines dir {}: {e}", dir.display()))?;
-        for run in &mut entries {
-            if run.status != "ok" {
-                continue;
+    }
+    if let Some(dir) = &opts.results_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create results dir {}: {e}", dir.display()))?;
+    }
+
+    let enabled: Vec<&CorpusEntry> = manifest
+        .enabled()
+        .filter(|e| {
+            opts.only.is_empty() || opts.only.iter().any(|n| n.eq_ignore_ascii_case(&e.project))
+        })
+        .collect();
+
+    let rss_limit = opts.max_rss_mb.filter(|&mb| mb > 0);
+    let mut entries: Vec<EntryRun> = Vec::with_capacity(enabled.len());
+    for (i, entry) in enabled.iter().enumerate() {
+        // Memory guard (4.3 resource limits): the peak-RSS high-water
+        // mark never decreases, so once it crosses the limit every
+        // remaining entry would run under the same pressure — skip
+        // them with an explicit status instead of risking an OOM kill.
+        if let Some(limit_mb) = rss_limit {
+            if let Some(rss) = peak_memory_bytes() {
+                if rss > limit_mb * 1024 * 1024 {
+                    let reason = format!(
+                        "peak RSS {} MiB exceeds --max-rss-mb {}",
+                        rss / (1024 * 1024),
+                        limit_mb
+                    );
+                    for e in &enabled[i..] {
+                        let mut run = skipped_run(e, reason.clone());
+                        finish_entry(&mut run, opts);
+                        if let Some(cb) = on_entry.as_deref_mut() {
+                            cb(&run);
+                        }
+                        entries.push(run);
+                    }
+                    break;
+                }
             }
+        }
+        let mut run = run_entry(entry, &manifest_dir, &checkout_dir, opts, cache.as_ref());
+        finish_entry(&mut run, opts);
+        if let Some(cb) = on_entry.as_deref_mut() {
+            cb(&run);
+        }
+        entries.push(run);
+    }
+
+    Ok(CorpusRunReport {
+        manifest: manifest_path.display().to_string(),
+        checkout_dir: checkout_dir.display().to_string(),
+        entries,
+    })
+}
+
+/// Post-run bookkeeping for one finished entry: load the prior
+/// baseline, compute deltas, persist the new baseline file, and write
+/// the per-entry result file — all per entry so an interrupted run
+/// keeps completed work (roadmap 4.3 failure recovery).
+fn finish_entry(run: &mut EntryRun, opts: &RunOptions) {
+    if run.status == "ok" {
+        if let Some(dir) = &opts.baselines_dir {
             let path = dir.join(format!("{}.json", slug_for(&run.project)));
             run.previous_baseline = std::fs::read_to_string(&path)
                 .ok()
@@ -316,12 +382,38 @@ pub fn run(manifest_path: &Path, opts: &RunOptions) -> Result<CorpusRunReport, S
             }
         }
     }
+    if let Some(dir) = &opts.results_dir {
+        write_entry_result(dir, run);
+    }
+}
 
-    Ok(CorpusRunReport {
-        manifest: manifest_path.display().to_string(),
-        checkout_dir: checkout_dir.display().to_string(),
-        entries,
-    })
+/// Write `<results_dir>/<project-slug>.json` atomically (temp file +
+/// rename) so a crash mid-write never leaves a truncated result.
+fn write_entry_result(dir: &Path, run: &EntryRun) {
+    let path = dir.join(format!("{}.json", slug_for(&run.project)));
+    let tmp = dir.join(format!(".{}.json.tmp", slug_for(&run.project)));
+    if let Ok(json) = serde_json::to_string_pretty(run) {
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// An `EntryRun` for an entry that never ran because the run aborted
+/// early (e.g. the `--max-rss-mb` guard).
+fn skipped_run(entry: &CorpusEntry, reason: String) -> EntryRun {
+    EntryRun {
+        project: entry.project.clone(),
+        revision: entry.revision.clone(),
+        resolved_revision: None,
+        source: entry_source(entry),
+        checkout: String::new(),
+        status: "skipped".to_string(),
+        error: Some(reason),
+        metrics: None,
+        previous_baseline: None,
+        baseline_delta: None,
+    }
 }
 
 /// Render a [`BaselineDelta`] as a compact ` name=±N` suffix for the
@@ -351,6 +443,76 @@ pub fn format_baseline_delta(d: &BaselineDelta) -> String {
         String::new()
     } else {
         format!(" vs-base: {}", parts.join(" "))
+    }
+}
+
+/// Render one entry's text report line (metrics summary or error).
+/// Shared by the streamed progress callback and kept stable for
+/// `corpus run` text output.
+pub fn format_entry_line(e: &EntryRun) -> String {
+    match &e.metrics {
+        Some(m) => {
+            let langs = m
+                .files_by_language
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cg = m
+                .callgraph
+                .as_ref()
+                .map(|c| format!(" edges={}/{} resolved", c.resolved_edges, c.edges))
+                .unwrap_or_default();
+            let df = m
+                .dataflow
+                .as_ref()
+                .map(|d| format!(" dfacts={}", d.facts_total))
+                .unwrap_or_default();
+            let cc = m
+                .concepts
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        " verdicts={}",
+                        c.verdicts
+                            .iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                })
+                .unwrap_or_default();
+            let delta = e
+                .baseline_delta
+                .as_ref()
+                .map(format_baseline_delta)
+                .unwrap_or_default();
+            format!(
+                "  {:<18} {:<7} {:<5} files={} [{}] symbols={} calls={} parse_err={}/{} runtime={}ms{}{}{}{}",
+                e.project,
+                e.status,
+                e.checkout,
+                m.files_total,
+                langs,
+                m.symbols,
+                m.call_sites,
+                m.parse_errors,
+                m.files_with_parse_errors,
+                m.runtime_ms,
+                cg,
+                df,
+                cc,
+                delta,
+            )
+        }
+        None => format!(
+            "  {:<18} {:<7} {:<5} {}: {}",
+            e.project,
+            e.status,
+            e.checkout,
+            e.status,
+            e.error.as_deref().unwrap_or("unknown")
+        ),
     }
 }
 
@@ -1401,5 +1563,121 @@ mod tests {
         let report = run(&manifest_path, &RunOptions::default()).unwrap();
         std::fs::remove_file(&manifest_path).ok();
         assert_eq!(report.entries[0].status, "error");
+    }
+
+    #[test]
+    fn run_writes_per_entry_result_files() {
+        // Roadmap 4.3 failure recovery: `--results-dir` persists each
+        // entry's result as it finishes so an interrupted run keeps
+        // completed entries.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let tag = format!(
+            "strata-corpus-results-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let manifest_path = std::env::temp_dir().join(format!("{tag}.toml"));
+        let results_dir = std::env::temp_dir().join(&tag);
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"c-sample\"\npath = \"{}\"\nlanguages = [\"c\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                results_dir: Some(results_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+        let result_file = results_dir.join(format!("{}.json", slug_for("c-sample")));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&results_dir);
+
+        assert_eq!(report.entries[0].status, "ok");
+        assert_eq!(parsed["project"], "c-sample");
+        assert_eq!(parsed["status"], "ok");
+        assert!(parsed["metrics"].is_object());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn run_skips_remaining_entries_over_memory_limit() {
+        // Roadmap 4.3 resource limits: `--max-rss-mb` below the
+        // process's peak RSS skips every entry instead of running
+        // under memory pressure.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let manifest_path =
+            std::env::temp_dir().join(format!("strata-corpus-rss-{}.toml", std::process::id()));
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"c-sample\"\npath = \"{}\"\nlanguages = [\"c\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                max_rss_mb: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+
+        let e = &report.entries[0];
+        assert_eq!(e.status, "skipped");
+        assert!(e.metrics.is_none());
+        let err = e.error.as_deref().unwrap_or_default();
+        assert!(err.contains("--max-rss-mb"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn run_with_progress_reports_each_entry() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/c-sample")
+            .canonicalize()
+            .unwrap();
+        let manifest_path = std::env::temp_dir().join(format!(
+            "strata-corpus-progress-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"c-sample\"\npath = \"{}\"\nlanguages = [\"c\"]\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+
+        let mut seen = Vec::new();
+        let report = run_with_progress(&manifest_path, &RunOptions::default(), &mut |e| {
+            seen.push((e.project.clone(), e.status.clone()));
+        })
+        .unwrap();
+        std::fs::remove_file(&manifest_path).ok();
+
+        assert_eq!(seen, vec![("c-sample".to_string(), "ok".to_string())]);
+        assert_eq!(report.entries.len(), 1);
     }
 }

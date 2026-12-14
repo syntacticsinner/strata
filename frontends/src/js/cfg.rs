@@ -1739,8 +1739,11 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
         "true" => Some(DefValue::Const(ConstValue::Bool(true))),
         "false" => Some(DefValue::Const(ConstValue::Bool(false))),
         // `undefined` is a grammar keyword, not an identifier, so it
-        // lands here rather than in the `identifier` arm.
-        "null" | "undefined" => Some(DefValue::Const(ConstValue::Null)),
+        // lands here rather than in the `identifier` arm. It stays
+        // distinct from `null` (`ConstValue::Undefined`) while behaving
+        // identically in every analysis.
+        "null" => Some(DefValue::Const(ConstValue::Null)),
+        "undefined" => Some(DefValue::Const(ConstValue::Undefined)),
         "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
         "unary_expression" => unary_def_value(node, source),
         "binary_expression" => binary_def_value(node, source),
@@ -2473,11 +2476,12 @@ mod tests {
         assert_eq!(by_var["z"], &ConstValue::Int(6));
     }
 
-    /// `null` and `undefined` lower to `ConstValue::Null` so
-    /// `null-analysis` can prove definitely-null uses (roadmap 2D/D6
-    /// item 4). TypeScript shares this lowering.
+    /// `null` and `undefined` lower to distinct null-ish
+    /// `ConstValue`s so `null-analysis` can prove definitely-null uses
+    /// and summaries can tell the literals apart (roadmap 2D/D6 item
+    /// 4). TypeScript shares this lowering.
     #[test]
-    fn null_and_undefined_record_null_value() {
+    fn null_and_undefined_record_distinct_values() {
         let f = parse_str(
             "function f() {\n\
             \tconst x = null;\n\
@@ -2496,7 +2500,7 @@ mod tests {
                 .and_then(|d| d.value.clone())
         };
         assert_eq!(def_value("x"), Some(DefValue::Const(ConstValue::Null)));
-        assert_eq!(def_value("y"), Some(DefValue::Const(ConstValue::Null)));
+        assert_eq!(def_value("y"), Some(DefValue::Const(ConstValue::Undefined)));
     }
 
     /// Compound expressions in read positions (declaration RHS,

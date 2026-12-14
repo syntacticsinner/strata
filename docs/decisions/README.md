@@ -89,6 +89,7 @@ Each decision record should contain:
 | [`planted-bug-eval.md`](planted-bug-eval.md) | Accepted | 2026-12-13 | `strata eval <expect.toml>` scores planted-bug expectations through the real `dataflow::run` pipeline into per-file temp stores; `contains` substring matching over fact payloads; `--min-recall` CI gate; misses document coverage gaps (capability X36 first slice) |
 | [`inter-analyzer-agreement.md`](inter-analyzer-agreement.md) | Accepted | 2026-12-13 | `strata disagree <db>` positional `(file, row)` agreement between Strata-produced and ingested (`rustc`/`ruff`/`eslint`) `diagnostic` facts; per-side matched totals + only-lists; semantic matching deferred (capability X39 first slice) |
 | [`dead-code-lowering.md`](dead-code-lowering.md) | Accepted | 2026-12-13 | Dead fallthrough lowers into unreachable orphan blocks (all frontends) + `prune_unreachable_edges` strips fictitious out-edges; `unreachable_block` facts carry `variables`; `dead_stores`/`unused_variables` scope to reachable blocks — closes the post-`return` dead-code gap the planted-bug eval measured |
+| [`maybe-null-analysis.md`](maybe-null-analysis.md) | Accepted | 2026-12-14 | Maybe-null may-analysis over CFG null-ish literals reporting the join cases `null-analysis` discards (`null_use` facts under `analysis="maybe-null-analysis"`, disjoint by construction); `ConstValue::Undefined` distinguishes JS/TS `undefined` from `null` (capability X11 first slice) |
 
 ## Creating a decision record
 
