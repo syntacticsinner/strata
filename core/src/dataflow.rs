@@ -75,6 +75,7 @@ pub const ANALYSES: &[&str] = &[
     "interprocedural-summaries",
     "effect-analysis",
     "uninitialized-uses",
+    "induction-bounds",
 ];
 
 /// A source position: zero-based row and column.
@@ -501,6 +502,20 @@ pub struct ErrorEdge {
     pub to: usize,
 }
 
+/// CFG block ids delimiting a recorded loop's region (X10 consumer
+/// slice): `header` is the block whose exit environment evaluates the
+/// range bounds once, `body` is the pattern-binding block, `latch` is
+/// the back-edge block, and `exit` is the post-loop continuation.
+/// Consumers compute the loop body as blocks forward-reachable from
+/// `body` that can reach `latch`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopRegion {
+    pub header: usize,
+    pub body: usize,
+    pub latch: usize,
+    pub exit: usize,
+}
+
 /// Loop induction bounds recorded by a lowering (capability X10
 /// first slice): a canonical `for <var> in <start>..<end>`-style
 /// loop whose range iterable the frontend recognized syntactically.
@@ -522,6 +537,11 @@ pub struct LoopInduction {
     pub inclusive: bool,
     /// Source position of the loop for evidence links.
     pub pos: SourcePos,
+    /// CFG block ids delimiting the loop region, stamped by the
+    /// lowering once the loop's blocks exist. `None` on payloads
+    /// recorded before the consumer slice — analyses skip those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<LoopRegion>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2980,6 +3000,201 @@ pub fn interval_analysis(func: &FunctionGraph) -> Vec<IntervalFact> {
         }
     }
 
+    results
+}
+
+/// Tighter of two optional lower bounds (`None` = unbounded below).
+fn opt_lo_tighten(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// Tighter of two optional upper bounds (`None` = unbounded above).
+fn opt_hi_tighten(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// Blocks forming a recorded loop's body region: forward-reachable
+/// from `body` and able to reach `latch`. This excludes the header
+/// (bounds evaluate once, before the pattern binding) and the
+/// exit/post-loop continuation — the induction variable is scoped to
+/// the loop body. Out-of-range ids yield an empty region.
+fn loop_region(func: &FunctionGraph, region: &LoopRegion) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut fwd = vec![false; n];
+    let mut stack = vec![region.body];
+    while let Some(b) = stack.pop() {
+        if b >= n || fwd[b] {
+            continue;
+        }
+        fwd[b] = true;
+        stack.extend(func.blocks[b].successors.iter().copied());
+    }
+    let preds = predecessors(func);
+    let mut bwd = vec![false; n];
+    let mut stack = vec![region.latch];
+    while let Some(b) = stack.pop() {
+        if b >= n || bwd[b] {
+            continue;
+        }
+        bwd[b] = true;
+        stack.extend(preds[b].iter().copied());
+    }
+    (0..n).map(|i| fwd[i] && bwd[i]).collect()
+}
+
+/// The induction variable's interval implied by its recorded range
+/// bounds alone, evaluated under `env` (the header exit environment).
+/// `start` contributes its lower bound (`i >= start`); `end`
+/// contributes `end.hi` for inclusive ranges and `end.hi - 1` for
+/// exclusive ones (`i < end` over integers). `None` bounds and
+/// `Top` evaluations leave that side unbounded. Returns `None` when
+/// the bounds prove the loop body unreachable (empty range).
+fn induction_bound_interval(
+    ind: &LoopInduction,
+    env: &HashMap<String, IntervalLat>,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let lat = |e: &Option<Expr>| e.as_ref().map(|e| e.eval_interval(env));
+    let lo = match lat(&ind.start) {
+        Some(IntervalLat::Interval { lo, .. }) => lo,
+        _ => None,
+    };
+    let end_hi = match lat(&ind.end) {
+        Some(IntervalLat::Interval { hi, .. }) => hi,
+        _ => None,
+    };
+    // Point-interval bounds prove an empty range: `a..b` with
+    // a >= b (or a == b inclusive-off) never iterates.
+    let point = |l: &Option<Expr>| -> Option<i64> {
+        match lat(l) {
+            Some(IntervalLat::Interval {
+                lo: Some(l),
+                hi: Some(h),
+            }) if l == h => Some(l),
+            _ => None,
+        }
+    };
+    if let (Some(s), Some(e)) = (point(&ind.start), point(&ind.end)) {
+        if s > e || (s == e && !ind.inclusive) {
+            return None;
+        }
+    }
+    let hi = match (ind.inclusive, end_hi) {
+        (true, h) => h,
+        // `i < i64::MIN` is unsatisfiable — `checked_sub` fails and
+        // the whole induction is skipped as empty.
+        (false, Some(h)) => Some(h.checked_sub(1)?),
+        (false, None) => None,
+    };
+    Some((lo, hi))
+}
+
+/// Run induction-bound analysis over a function CFG (capability X10
+/// consumer slice).
+///
+/// For each [`LoopInduction`] annotation with recorded region ids,
+/// refines the induction variable's interval at each recorded use
+/// inside the loop body: the widened interval environment says
+/// `i ∈ [start, ∞)`, while the range bounds say `i ∈ [start, end)`
+/// (or `..=`). The reported interval is the intersection, and only
+/// uses where the intersection is strictly tighter than the
+/// environment are reported — reusing [`IntervalFact`] as the result
+/// shape. Inductions are skipped when the variable is redefined
+/// inside the region (shadowing kills the refinement conservatively)
+/// or when the bounds prove an empty range.
+pub fn induction_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
+    if func.inductions.is_empty() {
+        return Vec::new();
+    }
+    let IntervalEnvs {
+        ins,
+        outs,
+        reachable,
+        ..
+    } = interval_envs(func);
+
+    let mut results = Vec::new();
+    for ind in &func.inductions {
+        let Some(region) = ind.region else {
+            continue;
+        };
+        if region.header >= func.blocks.len()
+            || region.body >= func.blocks.len()
+            || region.latch >= func.blocks.len()
+            || region.exit >= func.blocks.len()
+        {
+            continue;
+        }
+        let in_region = loop_region(func, &region);
+        if !in_region.iter().any(|&r| r) {
+            continue;
+        }
+        // Exactly one definition of the variable may exist in the
+        // region — the `for` pattern binding itself. Any other def
+        // (shadowing `let`, nested loop re-binding the same name)
+        // makes the refinement unsound, so skip the induction.
+        let mut defs = 0usize;
+        for (i, &r) in in_region.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for stmt in &func.blocks[i].statements {
+                for def in &stmt.defs {
+                    if def.variable == ind.var {
+                        defs += 1;
+                    }
+                }
+            }
+        }
+        if defs != 1 {
+            continue;
+        }
+        let Some((blo, bhi)) = induction_bound_interval(ind, &outs[region.header]) else {
+            continue;
+        };
+        if blo.is_none() && bhi.is_none() {
+            continue;
+        }
+        for block in &func.blocks {
+            if !in_region[block.id] || !reachable[block.id] {
+                continue;
+            }
+            let mut env = ins[block.id].clone();
+            for stmt in &block.statements {
+                for u in &stmt.uses {
+                    if u.variable != ind.var {
+                        continue;
+                    }
+                    let (elo, ehi) = match env.get(&ind.var) {
+                        Some(IntervalLat::Interval { lo, hi }) => (*lo, *hi),
+                        _ => (None, None),
+                    };
+                    let rlo = opt_lo_tighten(elo, blo);
+                    let rhi = opt_hi_tighten(ehi, bhi);
+                    if (rlo, rhi) == (elo, ehi) {
+                        continue;
+                    }
+                    results.push(IntervalFact {
+                        function: func.name.clone(),
+                        variable: ind.var.clone(),
+                        use_pos: u.pos,
+                        lo: rlo,
+                        hi: rhi,
+                    });
+                }
+                for def in &stmt.defs {
+                    env.insert(def.variable.clone(), interval_transfer(def, &env));
+                }
+            }
+        }
+    }
     results
 }
 
@@ -9557,5 +9772,202 @@ mod tests {
         assert!(set.summaries[0].sites_truncated);
         // Direct effects are unaffected by site truncation.
         assert!(set.summaries[0].direct.contains(&EffectKind::Io));
+    }
+
+    // ----- induction bounds (X10 consumer) -----
+
+    /// A `for i in <start>..<end>`-shaped CFG mirroring the Rust
+    /// lowering: header -> body/latch cycle, exit continuation.
+    /// `body_extra` appends statements to the body block.
+    fn induction_graph(
+        start: Option<Expr>,
+        end: Option<Expr>,
+        inclusive: bool,
+        region: Option<LoopRegion>,
+        body_extra: Vec<Statement>,
+    ) -> FunctionGraph {
+        let mut body_stmts = vec![
+            stmt(vec![], vec![def(1, "i", 1)]),
+            stmt(vec![use_("i", 2)], vec![]),
+        ];
+        body_stmts.extend(body_extra);
+        FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1],
+                },
+                // Header: iterator uses, edges to body and exit.
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![2, 4],
+                },
+                // Body: pattern def, uses, break edge to exit.
+                BasicBlock {
+                    id: 2,
+                    statements: body_stmts,
+                    successors: vec![3, 4],
+                },
+                // Latch: back edge to body, exit on exhaustion.
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![2, 4],
+                },
+                // Exit: post-loop continuation.
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("i", 5)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            inductions: vec![LoopInduction {
+                var: "i".to_string(),
+                start,
+                end,
+                inclusive,
+                pos: pos(0),
+                region,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn int_expr(i: i64) -> Expr {
+        Expr::Const(ConstValue::Int(i))
+    }
+
+    #[test]
+    fn induction_bounds_refines_exclusive_range() {
+        let func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        let facts = induction_bounds(&func);
+        // Only the in-body use is reported — the exit-block use of
+        // `i` is outside the loop region.
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].lo, Some(0));
+        assert_eq!(facts[0].hi, Some(9));
+        assert_eq!(facts[0].use_pos, pos(2));
+    }
+
+    #[test]
+    fn induction_bounds_inclusive_end() {
+        let func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            true,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        let facts = induction_bounds(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].hi, Some(10));
+    }
+
+    #[test]
+    fn induction_bounds_symbolic_end_stays_unbounded_above() {
+        // `for i in 0..n` with `n` unknown: lower bound refines,
+        // upper stays open.
+        let func = induction_graph(
+            Some(int_expr(0)),
+            Some(Expr::Var("n".to_string())),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        let facts = induction_bounds(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].lo, Some(0));
+        assert_eq!(facts[0].hi, None);
+    }
+
+    #[test]
+    fn induction_bounds_skips_redefined_variable() {
+        // A shadowing `let i` inside the body adds a second def —
+        // the refinement is skipped conservatively.
+        let func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![stmt(vec![], vec![def(2, "i", 3)])],
+        );
+        assert!(induction_bounds(&func).is_empty());
+    }
+
+    #[test]
+    fn induction_bounds_skips_empty_range() {
+        let func = induction_graph(
+            Some(int_expr(10)),
+            Some(int_expr(0)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        assert!(induction_bounds(&func).is_empty());
+    }
+
+    #[test]
+    fn induction_bounds_requires_region() {
+        let func = induction_graph(Some(int_expr(0)), Some(int_expr(10)), false, None, vec![]);
+        assert!(induction_bounds(&func).is_empty());
+    }
+
+    #[test]
+    fn induction_bounds_ignores_out_of_region_uses() {
+        // Uses of `i` in the header (before the pattern def) are not
+        // refined — the header is outside the body region.
+        let mut func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.blocks[1]
+            .statements
+            .push(stmt(vec![use_("i", 6)], vec![]));
+        let facts = induction_bounds(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].use_pos, pos(2));
     }
 }

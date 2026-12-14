@@ -322,6 +322,7 @@ After the vertical slice works for one project:
 - Self-analysis noise reduction (AUDIT-SELF-004/005): `unused_variables`/`dead_stores` skip `_`-prefixed/`self` bindings, Rust `pattern` lowering treats uppercase identifiers as enum-variant/constant patterns rather than bindings, and `unreachable_blocks` reports only non-empty unreachable blocks (empty structural joins after diverging loops are suppressed).
 - Rust closure/async capture recording (AUDIT-SELF-002, resolved across all eight lowerings): `rust::cfg::collect_uses` emits a deferred context's free variables as uses of the enclosing function, so `unused_variables`/`dead_stores` no longer flag captures; Python (`lambda`/`def`), JS/TS (function/arrow), C (GNU nested `function_definition`, C-gated), C++ (`lambda_expression` incl. init-captures), and Java (`lambda_expression`) do the same.
 - Rust path-head use recording (AUDIT-SELF-003, Rust slice): `is_variable_use` counts `a` in `a::b`, so `use` bindings and module/type heads (`HashMap::new`, `calls::store`) are not reported unused; trait-method (`.read_to_end()` via `Read`) and type-position (`Box<dyn SerializeMap>`) uses remain open.
+- Capability X9/X10 slices (2026-12-14): `FunctionGraph::error_edges` records Rust `?` failure edges ([`decisions/error-flow-edges.md`](../decisions/error-flow-edges.md)); `FunctionGraph::inductions` records Rust `for i in a..b` bounds, now with `LoopRegion` block ids, consumed by the nineteenth analysis `induction-bounds` (`strata dataflow --analysis induction-bounds`) which refines induction-variable intervals at in-body uses and persists `interval_bound` facts under `analysis="induction-bounds"` ([`decisions/loop-induction-bounds.md`](../decisions/loop-induction-bounds.md), [`decisions/induction-bounds-analysis.md`](../decisions/induction-bounds-analysis.md)).
 - Remaining: the documented per-language CFG subsets, finer dead-store granularity, richer abstract interpretation (interval analysis covers integer ranges with widening at cycle blocks only (acyclic joins take the exact fixpoint — late-numbered predecessors no longer widen to infinity) and per-edge guard strengthening for `var <cmp> const`/`&&`/`||`/`!` (hull-joined disjunctions) — sign/bitvector domains, narrowing iterations, `!=` refinement, and path-sensitive joins remain), context sensitivity, and additional languages.
 
 ### 2.3 Improved storage
@@ -509,7 +510,7 @@ interrupted or OOM-skipped runs continue where they stopped while
 - Improve plugin sandboxing
 - Add security tests
 
-**Status (2026-12-14):** First input-hardening slice landed — a scoped
+**Status (2026-12-14):** First input-hardening slices landed — a scoped
 review of untrusted-input paths found plugin execution already bounded
 (capability check, trust-level gate, 10s timeout kill, response/stderr
 byte caps, schema validation in `core::plugin`) but build-file
@@ -518,10 +519,19 @@ include-following recursed without a depth bound. `MAX_INCLUDE_DEPTH`
 `include()`/`add_subdirectory()` chains (over-deep links error), and
 `MAX_EXTENDS_DEPTH` caps tsconfig `extends` chains (over-deep links are
 recorded with an `extends depth limit exceeded` note and skipped, like
-circular extends); Meson `subdir()` was already bounded. Regression
-tests cover deep chains in all three parsers. Remaining: `unwrap`/
-`unreachable!` audit on hostile-input paths, sandbox improvements,
-dedicated security test suite.
+circular extends); Meson `subdir()` was already bounded
+(`MAX_SUBDIR_DEPTH`). Same-day continuation: the Meson expression
+grammar's recursive descent gained `MAX_EXPR_DEPTH` (64 — each level
+costs ~10 parser frames, so the bound stays safe on small thread
+stacks; covers parentheses, arrays, dicts, indexes, call args, ternary
+branches, and unary chains — `eval`/`record_nested_calls` inherit the
+bound), and `parse_xml` gained `MAX_XML_DEPTH` (256) so hostile POMs
+cannot build drop-recursion-deep trees; serde-based parsers
+(tsconfig/package.json/cargo/compile_commands/tsconfig) inherit
+serde_json/toml recursion limits. Regression tests cover deep chains
+and deep expression/XML nesting in all touched parsers. Remaining:
+`unwrap`/`unreachable!` audit on hostile-input paths, sandbox
+improvements, dedicated security test suite.
 
 ## Prioritization principles
 

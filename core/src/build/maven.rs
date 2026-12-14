@@ -228,6 +228,11 @@ impl XmlNode {
 /// Parse XML text into a single root [`XmlNode`]. Tolerates comments,
 /// CDATA, processing instructions, doctypes, and namespace prefixes
 /// (stripped to local names). Text from mixed content is concatenated.
+/// Maximum XML element nesting accepted (roadmap 4.4 input hardening):
+/// hostile `pom.xml` files with pathologically deep nesting must error
+/// rather than build a tree deep enough to overflow the stack on drop.
+const MAX_XML_DEPTH: usize = 256;
+
 fn parse_xml(text: &str) -> Result<XmlNode, String> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
@@ -238,6 +243,9 @@ fn parse_xml(text: &str) -> Result<XmlNode, String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err("XML nesting depth limit exceeded".to_string());
+                }
                 let name = local_name(e.name().as_ref()).to_string();
                 stack.push(XmlNode {
                     name,
@@ -804,5 +812,21 @@ mod tests {
     #[test]
     fn rejects_malformed_xml() {
         assert!(parse_xml("<project><unclosed>").is_err());
+    }
+
+    // ----- hostile-input hardening (roadmap 4.4) -----
+
+    #[test]
+    fn deep_xml_nesting_is_bounded() {
+        let depth = MAX_XML_DEPTH + 8;
+        let mut src = String::new();
+        for _ in 0..depth {
+            src.push_str("<a>");
+        }
+        src.push('x');
+        for _ in 0..depth {
+            src.push_str("</a>");
+        }
+        assert!(parse_xml(&src).is_err());
     }
 }

@@ -1,0 +1,115 @@
+# Induction-bound analysis
+
+- **Status:** Proposed
+- **Date:** 2026-12-14
+
+## Context and forces
+
+Capability X10 (`docs/planning/capability-extensions.md`) calls for
+loop induction-variable → trip-count inference. The annotation slice
+([`loop-induction-bounds.md`](loop-induction-bounds.md)) records
+canonical `for i in a..b` bounds on `FunctionGraph::inductions`, and
+its revisit conditions anticipated exactly this consumer: "bounds may
+need step size or CFG block ids". Interval analysis
+([`interval-analysis.md`](interval-analysis.md)) already widens loop
+variables to `[init, ∞)` — the induction bounds are the information
+needed to tighten that at uses inside the body.
+
+Two integration shapes were possible: refine the interval fixpoint
+itself, or ship a separate analysis consuming the annotations. The
+decision record deferred the widening/narrowing interaction as "its
+own design and tests"; a separate analysis keeps that risk out of the
+shipped `interval-analysis` while still producing machine-readable
+bounds.
+
+## Decision
+
+Add a nineteenth data-flow analysis, `induction-bounds`
+(`core::dataflow::induction_bounds`, `strata dataflow --analysis
+induction-bounds`), that reports refined per-use intervals for
+recorded induction variables.
+
+- **`LoopInduction::region`** (`Option<LoopRegion>` — `header`/`body`/
+  `latch`/`exit` block ids) is stamped by the lowering once the loop's
+  blocks exist; the Rust `gen_for` lowering is the first producer.
+  `None` on older payloads — the analysis skips those. Serde-defaulted,
+  and `CACHE_FORMAT_VERSION` bumped to 4 so stale cached graphs are
+  never reused.
+- **Region membership** is computed, not stored: blocks
+  forward-reachable from `body` that can reach `latch`. This excludes
+  the header (bounds evaluate once, before the pattern binding) and
+  the exit/post-loop continuation — matching the induction variable's
+  scope — without enumerating body blocks at lowering time (nested
+  control flow creates blocks dynamically).
+- **Bound evaluation** reuses `Expr::eval_interval` under the header
+  block's exit interval environment (`interval_envs`), so symbolic
+  bounds (`0..n`) refine the bounded side only. `start` contributes
+  its interval lower bound; `end` contributes `hi` for inclusive
+  ranges and `hi - 1` for exclusive ones (integer step of 1).
+- **Per-use refinement** intersects the bound interval with the
+  widened interval environment at each recorded use inside the region
+  and reports only strictly-tighter results as `IntervalFact`s —
+  persisted as `interval_bound` facts under
+  `analysis="induction-bounds"` (same fact family as
+  `interval-analysis`, distinguished by the `analysis` field, matching
+  the `null-analysis`/`maybe-null-analysis` precedent).
+- **Conservative skips:** inductions with no region ids, out-of-range
+  ids, an empty proven range (`a..b` with `a >= b` on point bounds),
+  or any second definition of the variable inside the region
+  (shadowing `let`, nested-loop re-binding) produce no facts.
+
+## Alternatives considered
+
+- **Integrate into `interval_analysis`'s fixpoint** (per-edge guard
+  strengthening at the latch): Pros — single analysis, tighter envs
+  everywhere including post-loop. Cons — the widening/narrowing
+  interaction the annotation decision deferred; risks destabilizing
+  a shipped analysis for a first consumer.
+- **Facts-only at lowering time:** rejected with the annotation
+  design — loses per-function locality and re-derives what the
+  lowering knows.
+- **Report interval facts even when not tighter:** rejected — would
+  duplicate `interval-analysis` output; the analysis exists to add
+  information.
+
+## Consequences and trade-offs
+
+- **Positive:** machine-identifiable refined bounds for Rust range
+  loops; zero blast radius on existing analyses (additive field +
+  new analysis); `for i in 0..10` now yields `i ∈ [0, 9]` at body
+  uses instead of `[0, ∞)`.
+- **Negative:** region recomputation per analysis run is O(blocks +
+  edges) per induction — fine at current CFG sizes; `interval_envs`
+  is recomputed (same cost class as `interval-analysis` itself).
+- **Trade-off:** point-interval results are reported (unlike
+  `interval-analysis`, which defers them to constant propagation) —
+  induction variables are never constant-propagated, so a point like
+  `for i in 5..6` → `i ∈ [5,5]` is new information, not duplication.
+- **Known gaps:** `while`-style induction unmodeled (annotation
+  gap); step sizes other than 1 unmodeled; bounds evaluated at the
+  header exit env ignore per-iteration refinement (sound over-
+  approximation).
+
+## Evidence
+
+- `core/src/dataflow.rs` — `LoopRegion`, `LoopInduction::region`,
+  `loop_region`, `induction_bound_interval`, `induction_bounds`,
+  `ANALYSES` entry; tests `induction_bounds_*`
+- `frontends/src/rust/cfg.rs` — `gen_for` stamps region ids;
+  `for_range_records_induction_bounds` asserts valid region ids
+- `cli/src/dataflow.rs` — `induction-bounds` arm emitting
+  `interval_bound` facts
+- `core/src/passes.rs` — `dataflow.induction-bounds` registry entry
+- `docs/decisions/loop-induction-bounds.md` — annotation this
+  consumes
+
+## Assumptions and revisit conditions
+
+- Assumes step-1 integer ranges are the only induction shape worth
+  refining; revisit when a second frontend produces inductions
+  (per-language bound kinds may be needed) or when trip-count (not
+  just per-use bounds) becomes the goal — that likely wants the
+  fixpoint-integrated shape rejected above.
+- Revisit when: `while`-style induction recognition lands; a consumer
+  needs post-loop exit values (`i == end`-ish), which this analysis
+  deliberately does not report.

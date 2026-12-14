@@ -92,6 +92,7 @@ Each decision record should contain:
 | [`maybe-null-analysis.md`](maybe-null-analysis.md) | Accepted | 2026-12-14 | Maybe-null may-analysis over CFG null-ish literals reporting the join cases `null-analysis` discards (`null_use` facts under `analysis="maybe-null-analysis"`, disjoint by construction); `ConstValue::Undefined` distinguishes JS/TS `undefined` from `null` (capability X11 first slice) |
 | [`error-flow-edges.md`](error-flow-edges.md) | Proposed | 2026-12-14 | `FunctionGraph::error_edges` parallel annotation (mirroring `BranchGuard`) records CFG edges taken on the error path; first producer is Rust `?` → shared exit block; per-language error-model survey scopes remaining lowerings (capability X9 first slice) |
 | [`loop-induction-bounds.md`](loop-induction-bounds.md) | Proposed | 2026-12-14 | `FunctionGraph::inductions` parallel annotation records canonical `for i in a..b` range-loop bounds (`Expr` summaries, inclusive flag); Rust lowering is the first producer; interval/trip-count consumer deferred (capability X10 first slice) |
+| [`induction-bounds-analysis.md`](induction-bounds-analysis.md) | Proposed | 2026-12-14 | `induction-bounds` analysis refines induction-variable intervals at in-body uses via `LoopInduction::region` block ids + `interval_envs`; reports `interval_bound` facts under `analysis="induction-bounds"` (capability X10 consumer slice) |
 
 ## Creating a decision record
 

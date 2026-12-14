@@ -185,6 +185,10 @@ pub static PASSES: &[AnalysisPass] = &[
     dataflow_pass("dataflow.unreachable-blocks", &["unreachable_block"]),
     dataflow_pass("dataflow.branch-pruning", &["dead_branch"]),
     dataflow_pass("dataflow.interval-analysis", &["interval_bound"]),
+    // Induction bounds refine interval facts for `for i in a..b`
+    // induction variables — same fact family, distinguished by the
+    // `analysis` field.
+    dataflow_pass("dataflow.induction-bounds", &["interval_bound"]),
     dataflow_pass("dataflow.taint-analysis", &["tainted_use"]),
     dataflow_pass("dataflow.null-analysis", &["null_use"]),
     dataflow_pass("dataflow.maybe-null-analysis", &["null_use"]),
