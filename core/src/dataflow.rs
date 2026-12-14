@@ -487,6 +487,20 @@ pub struct BranchGuard {
     pub guard: Expr,
 }
 
+/// A CFG edge taken on the error/exception path (capability X9 first
+/// slice): traversing `from -> to` corresponds to the operation
+/// failing — Rust `?` early return, C++ `throw`→`catch`, Python
+/// `raise`→`except`, Java exception edges, etc. Parallel to
+/// [`BranchGuard`]: successor lists stay untyped so existing analyses
+/// are unaffected; consumers opt in via `FunctionGraph::error_edges`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ErrorEdge {
+    /// Source block of the error-path edge.
+    pub from: usize,
+    /// Destination block reached when the operation fails.
+    pub to: usize,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -538,6 +552,12 @@ pub struct FunctionGraph {
     /// `#[serde(default)]` keeps pre-guard payloads deserializable.
     #[serde(default)]
     pub branches: Vec<BranchGuard>,
+    /// Edges taken on the error/exception path (X9 first slice).
+    /// Empty for frontends that do not model error flow yet;
+    /// `#[serde(default)]` keeps pre-error-edge payloads
+    /// deserializable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_edges: Vec<ErrorEdge>,
 }
 
 impl FunctionGraph {

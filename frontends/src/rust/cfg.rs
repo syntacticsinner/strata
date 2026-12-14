@@ -86,8 +86,8 @@ use std::rc::Rc;
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
-    Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -279,6 +279,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         blocks: b.blocks,
         params,
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -364,6 +365,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         params,
         deferred: true,
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -396,6 +398,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         blocks: b.blocks,
         deferred: true,
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -453,6 +456,9 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// Edges taken on the `?` error path (capability X9 first slice):
+    /// `from -> to` where `to` is the shared early-return exit block.
+    error_edges: Vec<ErrorEdge>,
     /// A definition awaiting its value while a control-flow value
     /// expression lowers (`let x = if ..`, `x = match ..`): each
     /// leaf that produces the value emits `x = <leaf summary>` in its
@@ -476,6 +482,7 @@ impl<'a> CfgBuilder<'a> {
             exit_block: None,
             pending_calls: Vec::new(),
             branches: Vec::new(),
+            error_edges: Vec::new(),
             pending_result: None,
         }
     }
@@ -564,6 +571,7 @@ impl<'a> CfgBuilder<'a> {
         let cont = self.new_block();
         self.edge(c, exit);
         self.edge(c, cont);
+        self.error_edges.push(ErrorEdge { from: c, to: exit });
         self.current = Some(cont);
         cont
     }
@@ -4258,6 +4266,33 @@ fn f() {
             .statements
             .iter()
             .any(|s| s.uses.iter().any(|u| u.variable == "x")));
+    }
+
+    #[test]
+    fn try_operator_records_error_edge() {
+        let src = "fn f() -> Option<i32> {\n    let x = foo()?;\n    bar(x)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+
+        let pre = block_with_use(&g, "foo");
+        let exits = dead_end_succs(&g, pre);
+        assert_eq!(exits.len(), 1);
+        assert_eq!(
+            g.error_edges,
+            vec![ErrorEdge {
+                from: pre.id,
+                to: exits[0]
+            }],
+            "the `?` failure edge must be recorded as an error edge"
+        );
+    }
+
+    #[test]
+    fn no_try_means_no_error_edges() {
+        let src = "fn f() -> i32 {\n    let x = foo();\n    bar(x)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(g.error_edges.is_empty());
     }
 
     #[test]

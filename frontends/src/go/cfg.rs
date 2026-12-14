@@ -184,6 +184,9 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         qualifier,
         receiver_param: func.kind() == "method_declaration",
         branches: b.branches,
+        // Go error handling is value-based (`if err != nil`), not
+        // exceptional edges — X9 slice records nothing here.
+        error_edges: Vec::new(),
         function_id: None,
         deferred: func.kind() == "func_literal",
     }
