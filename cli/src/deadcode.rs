@@ -22,6 +22,7 @@ use strata_core::fact_store::{Fact, FactStore};
 use strata_core::result::ResultEnvelope;
 
 use crate::cli_error;
+use crate::page::Page;
 
 /// Parsed `strata dead-code` options.
 #[derive(Debug, Default)]
@@ -29,6 +30,12 @@ pub struct DeadCodeOptions {
     /// Persist findings as `diagnostic` facts (replace prior
     /// `strata-dead-code` output for this store).
     pub store: bool,
+    /// Maximum findings returned by the list output (`--limit`);
+    /// offset-paginated like `strata findings`. `--store` always
+    /// persists the full finding set.
+    pub limit: Option<usize>,
+    /// Offset into the sorted finding list (`--cursor`, default 0).
+    pub cursor: Option<usize>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -109,22 +116,41 @@ pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCo
         }
     }
 
-    let request = serde_json::json!({"db": db_path, "store": opts.store});
+    // Offset pagination over the entity-sorted finding list
+    // (`--limit`/`--cursor`); `--store` above already persisted the
+    // full set.
+    let (page, shown) = Page::slice(&findings, opts.limit, opts.cursor);
+    let paginated = Page::requested(opts.limit, opts.cursor);
+    let request = serde_json::json!({
+        "db": db_path,
+        "store": opts.store,
+        "limit": opts.limit,
+        "cursor": opts.cursor,
+    });
     let results = serde_json::json!({
         "unreachable": findings.len(),
+        "returned": page.returned,
         "stored": stored,
+        "findings": shown,
     });
     if opts.json {
-        let env = ResultEnvelope::new("dead-code", request, results);
+        let mut env = ResultEnvelope::new("dead-code", request, results);
+        if paginated {
+            env = env.page(page.info(opts.limit));
+        }
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(
             out,
-            "{} possibly-unreachable function(s) in {db_path}:",
-            findings.len()
+            "{} possibly-unreachable function(s) in {db_path}{}:",
+            findings.len(),
+            page.range_suffix(paginated)
         );
-        for f in &findings {
+        for f in shown {
             let _ = writeln!(out, "  {}", format_finding(f));
+        }
+        if let Some(line) = page.more_line("finding(s)") {
+            let _ = writeln!(out, "{line}");
         }
         if stored > 0 {
             let _ = writeln!(out, "{stored} diagnostic fact(s) stored");
@@ -191,7 +217,7 @@ mod tests {
             &db_s,
             &DeadCodeOptions {
                 store: true,
-                json: false,
+                ..Default::default()
             },
             &mut out,
         );
@@ -220,6 +246,64 @@ mod tests {
             }
             other => panic!("expected diagnostic, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_paginates_with_limit_and_cursor() {
+        let (dir, store) = temp_store("page");
+        store.insert(&symbol("function:src/main.rs::main")).unwrap();
+        for name in ["a", "b", "c"] {
+            store
+                .insert(&symbol(&format!("function:src/lib.rs::{name}")))
+                .unwrap();
+        }
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        // Page 1: limit 2 of 3 entity-sorted findings.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &DeadCodeOptions {
+                limit: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["unreachable"], 3);
+        assert_eq!(doc["results"]["returned"], 2);
+        assert_eq!(doc["page"]["truncated"], true);
+        assert_eq!(doc["page"]["cursor"], "2");
+        let names: Vec<&str> = doc["results"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["diagnostic"]["message"].as_str().unwrap())
+            .collect();
+        assert!(names[0].contains("::a`"), "{names:?}");
+        assert!(names[1].contains("::b`"), "{names:?}");
+
+        // Page 2: cursor 2 returns the remainder.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &DeadCodeOptions {
+                limit: Some(2),
+                cursor: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["returned"], 1);
+        assert_eq!(doc["page"]["truncated"], false);
+        assert!(doc["page"]["cursor"].is_null());
         let _ = fs::remove_dir_all(&dir);
     }
 

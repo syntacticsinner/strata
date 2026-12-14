@@ -725,7 +725,7 @@ Missing:
 - persistent/streaming protocol
 - remaining payload catalog entries (`strata-diagnostics/1`,
   `strata-build-model/1`, deferred `strata-change-plan/1`)
-- cursor pagination beyond `strata facts` (keyset cursors landed there and, 2026-12-12, for `strata search`/`reach`/`reach --build` — `sk:`/`rk:` tokens; legacy integer offsets still accepted; `strata findings` list gained offset `--limit`/`--cursor` pagination 2026-12-14)
+- cursor pagination beyond `strata facts` (keyset cursors landed there and, 2026-12-12, for `strata search`/`reach`/`reach --build` — `sk:`/`rk:` tokens; legacy integer offsets still accepted; offset `--limit`/`--cursor` pagination landed for `strata findings` 2026-12-14 and for `strata dead-code`/`clusters`/`workarounds`/`overrides` 2026-12-14 via the shared `cli::page::Page` helper — display-only, `dead-code --store` still persists the full set; remaining unpaginated list surfaces are small/aggregate outputs: `versions`, `deps`, `symbols`, `entities` summaries, `disagree` unmatched lists, `overrides`-adjacent `explain`/`explain-debt`/`dossier` detail sections)
 - per-command payload normalization inside `strata-result/1` `results`
 - watch/incremental mode
 
@@ -949,4 +949,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-12
+2026-12-14

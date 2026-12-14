@@ -18,6 +18,7 @@ use strata_core::result::ResultEnvelope;
 use strata_core::workarounds::{scan, MarkerKind, Workaround, KIND_LABELS};
 
 use crate::cli_error;
+use crate::page::Page;
 
 /// Parsed `strata workarounds` options.
 #[derive(Debug, Default)]
@@ -30,6 +31,12 @@ pub struct WorkaroundsOptions {
     /// Restrict hits to comments attributed to entities whose
     /// qualified name contains this substring (case-insensitive).
     pub entity: Option<String>,
+    /// Maximum hits returned (`--limit`); offset-paginated like
+    /// `strata findings` — pagination applies to the flat hit list
+    /// before kind grouping.
+    pub limit: Option<usize>,
+    /// Offset into the hit list (`--cursor`, default 0).
+    pub cursor: Option<usize>,
 }
 
 /// First line of comment text, trimmed and truncated for display.
@@ -81,20 +88,39 @@ pub fn run(db_path: &str, opts: &WorkaroundsOptions, out: &mut dyn Write) -> Exi
         });
     }
 
+    // Offset pagination over the `id`-ordered hit list; text mode
+    // groups the page's hits by kind.
+    let (page, shown) = Page::slice(&hits, opts.limit, opts.cursor);
+    let paginated = Page::requested(opts.limit, opts.cursor);
     let request = serde_json::json!({
         "db": db_path,
         "kind": opts.kind.map(MarkerKind::label),
         "entity": opts.entity,
+        "limit": opts.limit,
+        "cursor": opts.cursor,
     });
     if opts.json {
-        let env = ResultEnvelope::new(
+        let mut env = ResultEnvelope::new(
             "workarounds",
             request,
-            serde_json::json!({ "hits": hits, "kinds": KIND_LABELS }),
+            serde_json::json!({
+                "count": hits.len(),
+                "returned": page.returned,
+                "hits": shown,
+                "kinds": KIND_LABELS,
+            }),
         );
+        if paginated {
+            env = env.page(page.info(opts.limit));
+        }
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
-        let _ = writeln!(out, "{} workaround marker(s) in {db_path}:", hits.len());
+        let _ = writeln!(
+            out,
+            "{} workaround marker(s) in {db_path}{}:",
+            hits.len(),
+            page.range_suffix(paginated)
+        );
         for kind in [
             MarkerKind::Todo,
             MarkerKind::Fixme,
@@ -102,7 +128,7 @@ pub fn run(db_path: &str, opts: &WorkaroundsOptions, out: &mut dyn Write) -> Exi
             MarkerKind::Xxx,
             MarkerKind::Suppression,
         ] {
-            let group: Vec<&Workaround> = hits.iter().filter(|h| h.kind == kind).collect();
+            let group: Vec<&Workaround> = shown.iter().filter(|h| h.kind == kind).collect();
             if group.is_empty() {
                 continue;
             }
@@ -119,6 +145,9 @@ pub fn run(db_path: &str, opts: &WorkaroundsOptions, out: &mut dyn Write) -> Exi
                     snippet(&h.text)
                 );
             }
+        }
+        if let Some(line) = page.more_line("marker(s)") {
+            let _ = writeln!(out, "{line}");
         }
     }
     ExitCode::SUCCESS
@@ -205,6 +234,54 @@ mod tests {
         assert!(text.contains("1 workaround marker(s)"), "{text}");
         assert!(text.contains("[f]"), "{text}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_paginates_with_limit_and_cursor() {
+        let (dir, store) = temp_store("page");
+        for (i, text) in ["# TODO: one", "# TODO: two", "# TODO: three"]
+            .iter()
+            .enumerate()
+        {
+            insert_comment(&store, "a.py", i, text, Some("f"));
+        }
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &WorkaroundsOptions {
+                limit: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["count"], 3);
+        assert_eq!(doc["results"]["returned"], 2);
+        assert_eq!(doc["page"]["truncated"], true);
+        assert_eq!(doc["page"]["cursor"], "2");
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &WorkaroundsOptions {
+                limit: Some(2),
+                cursor: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["returned"], 1);
+        assert_eq!(doc["page"]["truncated"], false);
+        assert!(doc["page"]["cursor"].is_null());
         let _ = fs::remove_dir_all(&dir);
     }
 

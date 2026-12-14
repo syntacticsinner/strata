@@ -19,10 +19,16 @@ use strata_core::findings::{finding_clusters, ClusterCause, FINDING_FACT_TYPES};
 use strata_core::result::ResultEnvelope;
 
 use crate::cli_error;
+use crate::page::Page;
 
 /// Parsed `strata clusters` options.
 #[derive(Debug, Default)]
 pub struct ClustersOptions {
+    /// Maximum clusters returned (`--limit`); offset-paginated like
+    /// `strata findings`.
+    pub limit: Option<usize>,
+    /// Offset into the sorted cluster list (`--cursor`, default 0).
+    pub cursor: Option<usize>,
     /// Emit the `strata-result/1` envelope instead of text.
     pub json: bool,
 }
@@ -74,21 +80,36 @@ pub fn run(db_path: &str, opts: &ClustersOptions, out: &mut dyn Write) -> ExitCo
         }
     }
     let clusters = finding_clusters(facts.iter().map(|(f, t)| (f, *t)));
-    let request = serde_json::json!({"db": db_path});
+    // Offset pagination over the sorted cluster list.
+    let (page, shown) = Page::slice(&clusters, opts.limit, opts.cursor);
+    let paginated = Page::requested(opts.limit, opts.cursor);
+    let request = serde_json::json!({
+        "db": db_path,
+        "limit": opts.limit,
+        "cursor": opts.cursor,
+    });
     if opts.json {
-        let env = ResultEnvelope::new(
+        let mut env = ResultEnvelope::new(
             "clusters",
             request,
-            serde_json::json!({"clusters": clusters}),
+            serde_json::json!({
+                "count": clusters.len(),
+                "returned": page.returned,
+                "clusters": shown,
+            }),
         );
+        if paginated {
+            env = env.page(page.info(opts.limit));
+        }
         let _ = writeln!(out, "{}", env.to_json_string_pretty());
     } else {
         let _ = writeln!(
             out,
-            "{} root-cause cluster(s) in {db_path}:",
-            clusters.len()
+            "{} root-cause cluster(s) in {db_path}{}:",
+            clusters.len(),
+            page.range_suffix(paginated)
         );
-        for c in &clusters {
+        for c in shown {
             for cause in &c.causes {
                 let _ = writeln!(out, "  cause: {}", cause_label(cause));
             }
@@ -100,6 +121,9 @@ pub fn run(db_path: &str, opts: &ClustersOptions, out: &mut dyn Write) -> ExitCo
                 }
                 let _ = writeln!(out, "{line}");
             }
+        }
+        if let Some(line) = page.more_line("cluster(s)") {
+            let _ = writeln!(out, "{line}");
         }
     }
     ExitCode::SUCCESS
@@ -211,6 +235,51 @@ mod tests {
         assert!(x_cluster.contains("dead_store"), "{x_cluster}");
         assert!(x_cluster.contains("null_use"), "{x_cluster}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_paginates_with_limit_and_cursor() {
+        let (dir, store) = temp_store("page");
+        // Three clusters: distinct taint sources in f, g, h.
+        for (i, f) in ["f", "g", "h"].iter().enumerate() {
+            store.insert(&tainted(f, "v", i, i + 1)).unwrap();
+        }
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ClustersOptions {
+                limit: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["count"], 3);
+        assert_eq!(doc["results"]["returned"], 2);
+        assert_eq!(doc["page"]["truncated"], true);
+        assert_eq!(doc["page"]["cursor"], "2");
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ClustersOptions {
+                limit: Some(2),
+                cursor: Some(2),
+                json: true,
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["returned"], 1);
+        assert_eq!(doc["page"]["truncated"], false);
+        assert!(doc["page"]["cursor"].is_null());
         let _ = fs::remove_dir_all(&dir);
     }
 
