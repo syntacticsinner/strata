@@ -27,6 +27,7 @@
 //!   exported-name -> local-name map for cross-module resolution.
 //!   `module.exports`/`exports.x` CommonJS forms are not modeled.
 
+use std::cell::OnceCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,16 @@ pub struct JsFile {
     path: PathBuf,
     source: String,
     tree: Tree,
+    // Derived views are memoized: project call-graph resolution calls
+    // these accessors repeatedly per file (every import binding,
+    // export lookup, and `this.`/class-method check), and each
+    // uncached call re-walks the whole tree (roadmap 4.2).
+    symbols_cache: OnceCell<Vec<Symbol>>,
+    imports_cache: OnceCell<Vec<Import>>,
+    local_imports_cache: OnceCell<Vec<Import>>,
+    requires_cache: OnceCell<Vec<JsRequire>>,
+    exports_cache: OnceCell<Vec<JsExport>>,
+    call_sites_cache: OnceCell<Vec<FunctionCalls>>,
 }
 
 /// One export binding: `exported` is the name importers see,
@@ -94,7 +105,17 @@ impl JsFile {
             .set_language(&language)
             .expect("javascript grammar must load");
         let tree = parser.parse(&source, None).expect("parse must succeed");
-        JsFile { path, source, tree }
+        JsFile {
+            path,
+            source,
+            tree,
+            symbols_cache: OnceCell::new(),
+            imports_cache: OnceCell::new(),
+            local_imports_cache: OnceCell::new(),
+            requires_cache: OnceCell::new(),
+            exports_cache: OnceCell::new(),
+            call_sites_cache: OnceCell::new(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -123,17 +144,21 @@ impl JsFile {
     /// `Class` for methods, `Class::method` for nested functions —
     /// `::`-joined, matching [`FunctionCalls::container`].
     pub fn symbols(&self) -> Vec<Symbol> {
-        let mut out = Vec::new();
-        let mut scopes = Vec::new();
-        collect_symbols(
-            self.tree.root_node(),
-            &self.source,
-            &mut scopes,
-            &mut out,
-            &symbol_for_node,
-            &js_scope_name,
-        );
-        out
+        self.symbols_cache
+            .get_or_init(|| {
+                let mut out = Vec::new();
+                let mut scopes = Vec::new();
+                collect_symbols(
+                    self.tree.root_node(),
+                    &self.source,
+                    &mut scopes,
+                    &mut out,
+                    &symbol_for_node,
+                    &js_scope_name,
+                );
+                out
+            })
+            .clone()
     }
 
     /// All comments in the file, in source order (Tier 1).
@@ -160,14 +185,18 @@ impl JsFile {
     /// in source order (Tier 2), lowered to the canonical [`Import`]
     /// form. `require()` calls and dynamic `import()` are not covered.
     pub fn imports(&self) -> Vec<Import> {
-        self.collect_imports(true)
+        self.imports_cache
+            .get_or_init(|| self.collect_imports(true))
+            .clone()
     }
 
     /// Only `import` statements — excludes `export ... from` re-export
     /// declarations, which produce no local bindings. Used by the
     /// project layer for module-binding resolution.
     pub fn local_imports(&self) -> Vec<Import> {
-        self.collect_imports(false)
+        self.local_imports_cache
+            .get_or_init(|| self.collect_imports(false))
+            .clone()
     }
 
     fn collect_imports(&self, include_reexports: bool) -> Vec<Import> {
@@ -197,18 +226,22 @@ impl JsFile {
     /// `const f = require('x').f`, and `...rest` destructures.
     /// `let m; m = require('x')` assignments are not modeled.
     pub fn requires(&self) -> Vec<JsRequire> {
-        let mut out = Vec::new();
-        let mut stack = vec![self.tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "variable_declarator" {
-                collect_require(&node, &self.source, &mut out);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                stack.push(child);
-            }
-        }
-        out
+        self.requires_cache
+            .get_or_init(|| {
+                let mut out = Vec::new();
+                let mut stack = vec![self.tree.root_node()];
+                while let Some(node) = stack.pop() {
+                    if node.kind() == "variable_declarator" {
+                        collect_require(&node, &self.source, &mut out);
+                    }
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        stack.push(child);
+                    }
+                }
+                out
+            })
+            .clone()
     }
 
     /// Export bindings of this module: `exported` name -> `local` name.
@@ -218,14 +251,18 @@ impl JsFile {
     /// contributes nothing — its re-exported names are unknown
     /// statically. `module.exports`/`exports.x` are not modeled.
     pub fn exports(&self) -> Vec<JsExport> {
-        let mut out = Vec::new();
-        for stmt in self.program_children() {
-            if stmt.kind() != "export_statement" {
-                continue;
-            }
-            collect_exports(&stmt, &self.source, &mut out);
-        }
-        out
+        self.exports_cache
+            .get_or_init(|| {
+                let mut out = Vec::new();
+                for stmt in self.program_children() {
+                    if stmt.kind() != "export_statement" {
+                        continue;
+                    }
+                    collect_exports(&stmt, &self.source, &mut out);
+                }
+                out
+            })
+            .clone()
     }
 
     /// Direct children of the `program` root.
@@ -273,19 +310,23 @@ impl JsFile {
     /// Calls inside nested function-likes are attributed to those
     /// functions, not the enclosing one.
     pub fn call_sites(&self) -> Vec<FunctionCalls> {
-        let mut out = Vec::new();
-        let mut scopes = Vec::new();
-        collect_functions(
-            self.tree.root_node(),
-            &self.source,
-            &mut scopes,
-            &mut out,
-            &is_function_like,
-            &js_class_scope,
-            &js_callee_for,
-            &js_new_callee_for,
-        );
-        out
+        self.call_sites_cache
+            .get_or_init(|| {
+                let mut out = Vec::new();
+                let mut scopes = Vec::new();
+                collect_functions(
+                    self.tree.root_node(),
+                    &self.source,
+                    &mut scopes,
+                    &mut out,
+                    &is_function_like,
+                    &js_class_scope,
+                    &js_callee_for,
+                    &js_new_callee_for,
+                );
+                out
+            })
+            .clone()
     }
 }
 

@@ -1,7 +1,7 @@
 {
   "project": "axios",
   "revision": "ab06109b40e129e43096f9c75aaa21bc74ef9fc8",
-  "recorded_at": "2026-12-11T13:56:24.041482254Z",
+  "recorded_at": "2026-12-14T05:51:40.333820726Z",
   "metrics": {
     "root": ".",
     "files_total": 132,
@@ -36,34 +36,64 @@
         "available-expressions": 1597,
         "available-variables": 1597,
         "branch-pruning": 1,
-        "constant-propagation": 41,
-        "dead-stores": 98,
-        "interval-analysis": 29,
+        "constant-propagation": 42,
+        "dead-stores": 89,
+        "interval-analysis": 30,
         "liveness": 1597,
         "reaching-definitions": 5051,
         "unreachable-blocks": 30,
-        "unused-variables": 45,
-        "use-def-chains": 1463
+        "unused-variables": 37,
+        "use-def-chains": 1563
       },
-      "facts_total": 13146
+      "facts_total": 13231
+    },
+    "concepts": {
+      "profiles": 936,
+      "classifications": 828,
+      "verdicts": {
+        "candidate": 65,
+        "match": 8,
+        "rejected": 755
+      }
+    },
+    "cache_hits": 0,
+    "cache_misses": 86,
+    "cache_kinds": {
+      "calls": {
+        "hits": 0,
+        "misses": 4
+      },
+      "graphs": {
+        "hits": 0,
+        "misses": 132
+      },
+      "semantic": {
+        "hits": 86,
+        "misses": 173
+      }
     },
     "stages_ms": {
-      "callgraph": 35914,
-      "dataflow": 2214,
-      "entities": 674,
-      "scan": 43
+      "callgraph": 565,
+      "concepts": 900,
+      "dataflow": 398,
+      "entities": 68,
+      "scan": 11
     },
-    "runtime_ms": 38848,
-    "memory_bytes": 49688576
+    "runtime_ms": 1944,
+    "memory_bytes": 76095488
   },
   "baseline": {
     "files": 132,
     "symbols": 1752,
     "call_edges": 5651,
     "resolved_call_edges": 412,
-    "facts": 13146,
-    "runtime_ms": 38848,
-    "memory_bytes": 49688576,
-    "recorded_at": "2026-12-11T13:56:24.041482254Z"
+    "facts": 13231,
+    "runtime_ms": 1944,
+    "memory_bytes": 76095488,
+    "cache_hits": 0,
+    "cache_misses": 86,
+    "concept_profiles": 936,
+    "concept_classifications": 828,
+    "recorded_at": "2026-12-14T05:51:40.333820726Z"
   }
 }

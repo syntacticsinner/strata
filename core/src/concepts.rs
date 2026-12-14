@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::fact_store::{Certainty, Provenance};
@@ -157,6 +158,11 @@ struct LoweredProfile {
     doc: String,
     source: String,
     language: String,
+    calls: Vec<String>,
+    called_by: Vec<String>,
+    stages: Vec<String>,
+    depends_on: Vec<String>,
+    required_by: Vec<String>,
 }
 
 impl LoweredProfile {
@@ -166,6 +172,19 @@ impl LoweredProfile {
             doc: profile.doc.to_lowercase(),
             source: profile.source.to_lowercase(),
             language: profile.language.clone().unwrap_or_default().to_lowercase(),
+            calls: profile.calls.iter().map(|c| c.to_lowercase()).collect(),
+            called_by: profile.called_by.iter().map(|c| c.to_lowercase()).collect(),
+            stages: profile.stages.iter().map(|s| s.to_lowercase()).collect(),
+            depends_on: profile
+                .depends_on
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect(),
+            required_by: profile
+                .required_by
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect(),
         }
     }
 
@@ -305,33 +324,25 @@ impl Predicate {
                 "build stage is required by other stages".to_string(),
             ),
             Predicate::StageDependsOn(pat) => {
-                let hit = profile
-                    .depends_on
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.depends_on.iter().any(|t| t.contains(&needle));
                 (hit, format!("build stage depends on \"{pat}\""))
             }
             Predicate::StageRequiredBy(pat) => {
-                let hit = profile
-                    .required_by
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.required_by.iter().any(|t| t.contains(&needle));
                 (hit, format!("build stage is required by \"{pat}\""))
             }
             Predicate::Generated => (profile.generated, "entity is generated".to_string()),
             Predicate::EntryPoint => (profile.entry_point, "entity is an entry point".to_string()),
             Predicate::Calls(pat) => {
-                let hit = profile
-                    .calls
-                    .iter()
-                    .any(|c| c.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.calls.iter().any(|c| c.contains(&needle));
                 (hit, format!("calls \"{pat}\""))
             }
             Predicate::CalledBy(pat) => {
-                let hit = profile
-                    .called_by
-                    .iter()
-                    .any(|c| c.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.called_by.iter().any(|c| c.contains(&needle));
                 (hit, format!("called by \"{pat}\""))
             }
             Predicate::Any(subs) => {
@@ -377,10 +388,8 @@ impl Predicate {
                 (!m, format!("not ({d})"))
             }
             Predicate::StageNameContains(pat) => {
-                let hit = profile
-                    .stages
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&pat.to_lowercase()));
+                let needle = pat.to_lowercase();
+                let hit = lowered.stages.iter().any(|s| s.contains(&needle));
                 (hit, format!("build stage name contains \"{pat}\""))
             }
             Predicate::VariantContains(pat) => {
@@ -656,26 +665,49 @@ fn evaluate_lowered(
 /// skipped. Each classification's `alternatives` lists the other concepts
 /// that also produced a non-rejected verdict for the same entity.
 pub fn classify(defs: &[ConceptDefinition], profiles: &[EntityProfile]) -> Vec<Classification> {
-    let mut out = Vec::new();
-    for profile in profiles {
-        let lowered = LoweredProfile::from_profile(profile);
-        for def in defs {
-            if let Some(c) = evaluate_lowered(def, profile, &lowered) {
-                out.push(c);
-            }
-        }
-    }
+    // Profile×definition evaluation is embarrassingly parallel; the
+    // indexed `flat_map_iter` collect preserves profile/definition
+    // order so classifications stay deterministic (roadmap 4.1
+    // rayon contract).
+    let mut out: Vec<Classification> = profiles
+        .par_iter()
+        .flat_map_iter(|profile| {
+            let lowered = LoweredProfile::from_profile(profile);
+            defs.iter()
+                .filter_map(|def| evaluate_lowered(def, profile, &lowered))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     // Alternatives: other non-rejected concepts for the same entity.
+    // Group row indices by entity once so each classification scans
+    // only its own entity's rows — the previous all-pairs scan was
+    // quadratic in the classification count and dominated `corpus
+    // run` concepts timing on large repos.
+    let mut rows_by_entity: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, c) in out.iter().enumerate() {
+        rows_by_entity
+            .entry(c.entity.id.clone())
+            .or_default()
+            .push(i);
+    }
     for i in 0..out.len() {
-        let entity_id = out[i].entity.id.clone();
-        let concept = out[i].concept.clone();
-        let alts: Vec<String> = out
-            .iter()
-            .filter(|o| {
-                o.entity.id == entity_id && o.concept != concept && o.verdict != Verdict::Rejected
-            })
-            .map(|o| o.concept.clone())
-            .collect();
+        let alts: Vec<String> = {
+            let entity_id = out[i].entity.id.as_str();
+            let concept = out[i].concept.as_str();
+            rows_by_entity
+                .get(entity_id)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|&&j| {
+                            let o = &out[j];
+                            o.concept != concept && o.verdict != Verdict::Rejected
+                        })
+                        .map(|&j| out[j].concept.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         out[i].alternatives = alts;
     }
     apply_relations(defs, &mut out);

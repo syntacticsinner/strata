@@ -462,6 +462,7 @@ dependencies = [
  "ignore",
  "jiff",
  "quick-xml",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",

@@ -78,6 +78,7 @@ expected_capabilities = ["entities", "callgraph.ts", "dataflow.*", "deps"]
 known_limitations = [
     "subset pilot: src/vs only, not the full monorepo",
     "type-aware resolution unmodeled",
+    "callgraph/concepts exceed ~8 GiB host memory (project loaders retain every file's tree+source); baseline covers entities+dataflow only",
 ]
 
 [[entries]]

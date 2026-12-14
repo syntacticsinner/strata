@@ -471,6 +471,48 @@ fn entity_fn_name(entity: &str) -> String {
     entity.rsplit("::").next().unwrap_or(entity).to_string()
 }
 
+/// Reduce per-directory call-graph seeds to the topmost directories.
+/// The recursive project loaders (Python/Java/JS/TS) scan a seed
+/// directory's whole subtree, so a seed nested inside another seed's
+/// directory re-parses files the ancestor project already covers —
+/// on deep trees (e.g. `src/vs` in vscode, ~1.3k seeded dirs) the
+/// overlapping projects dominated `corpus run` concepts time
+/// (roadmap 4.2). File coverage is preserved: every dropped seed's
+/// files still sit inside a surviving ancestor seed's subtree.
+/// Non-recursive loaders (C/C++ link clusters, Go import closure)
+/// must not use this — their projects do not cover nested dirs.
+fn top_level_seed_files(entries: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<&PathBuf> = entries.keys().collect();
+    dirs.sort_by_key(|d| d.components().count());
+    let mut kept: Vec<PathBuf> = Vec::new();
+    'dirs: for dir in dirs {
+        for ancestor in &kept {
+            if dir.starts_with(ancestor) {
+                continue 'dirs;
+            }
+        }
+        kept.push(dir.clone());
+    }
+    kept.into_iter()
+        .filter_map(|dir| entries.get(&dir).cloned())
+        .collect()
+}
+
+/// Load concepts-style project call graphs for `seeds` in parallel,
+/// preserving seed order. Callers merge the results serially in seed
+/// order so evidence maps stay deterministic (roadmap 4.1 rayon
+/// contract); per-directory project loads dominated `corpus run` on
+/// large C/C++/JS trees when they ran one seed at a time.
+fn load_concept_call_graphs(
+    cache: Option<&strata_core::cache::ContentCache>,
+    seeds: &[PathBuf],
+) -> Vec<io::Result<crate::calls::ConceptCallGraph>> {
+    seeds
+        .par_iter()
+        .map(|seed| crate::calls::cached_concept_call_graph(cache, seed))
+        .collect()
+}
+
 /// Build call-graph evidence for every Rust crate root in the repo
 /// (`lib.rs`/`main.rs` files), keyed by `(repo-relative path, function
 /// name)`. Files not reachable from a crate root get no evidence.
@@ -482,33 +524,32 @@ fn rust_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    for file in &ctx.repo.files {
-        if file.language != Language::Rust {
-            continue;
-        }
-        let is_root = file
-            .absolute_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "lib.rs" || n == "main.rs");
-        if !is_root {
-            continue;
-        }
-        let Ok(cached) =
-            crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &file.absolute_path)
-        else {
-            continue;
-        };
+    let seeds: Vec<PathBuf> = ctx
+        .repo
+        .files
+        .iter()
+        .filter(|file| file.language == Language::Rust)
+        .filter(|file| {
+            file.absolute_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "lib.rs" || n == "main.rs")
+        })
+        .map(|file| file.absolute_path.clone())
+        .collect();
+    for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
+        let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
 }
 
-/// Build call-graph evidence for Python files. Each directory containing
-/// `.py` files seeds one `PythonProject` (its files' `sys.path[0]`
-/// approximation), so sibling modules and packages resolve; nested
-/// directories get their own project in addition to any ancestor
-/// project that also reaches them.
+/// Build call-graph evidence for Python files. Each top-level
+/// directory containing `.py` files seeds one `PythonProject` (its
+/// files' `sys.path[0]` approximation), so sibling modules and
+/// packages resolve; directories nested inside a seeded directory
+/// are covered by the ancestor project (see
+/// [`top_level_seed_files`]).
 fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvidence> {
     let mut out: BTreeMap<(String, String), CallEvidence> = BTreeMap::new();
     let Ok(repo_root) = ctx.repo.root.canonicalize() else {
@@ -517,26 +558,21 @@ fn python_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), Call
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    // dir -> first member file in scan order (the previous per-dir
+    // `.find` over `ctx.repo.files` picked the same entry).
+    let mut entries: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for file in &ctx.repo.files {
         if file.language == Language::Python {
             if let Some(parent) = file.absolute_path.parent() {
-                dirs.insert(parent.to_path_buf());
+                entries
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| file.absolute_path.clone());
             }
         }
     }
-    for dir in dirs {
-        let entry = ctx
-            .repo
-            .files
-            .iter()
-            .filter(|f| f.language == Language::Python)
-            .map(|f| f.absolute_path.clone())
-            .find(|p| p.parent() == Some(dir.as_path()));
-        let Some(entry) = entry else { continue };
-        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
-            continue;
-        };
+    let seeds = top_level_seed_files(&entries);
+    for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
+        let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
@@ -554,26 +590,19 @@ fn go_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvid
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut entries: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for file in &ctx.repo.files {
         if file.language == Language::Go {
             if let Some(parent) = file.absolute_path.parent() {
-                dirs.insert(parent.to_path_buf());
+                entries
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| file.absolute_path.clone());
             }
         }
     }
-    for dir in dirs {
-        let entry = ctx
-            .repo
-            .files
-            .iter()
-            .filter(|f| f.language == Language::Go)
-            .map(|f| f.absolute_path.clone())
-            .find(|p| p.parent() == Some(dir.as_path()));
-        let Some(entry) = entry else { continue };
-        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
-            continue;
-        };
+    let seeds: Vec<PathBuf> = entries.into_values().collect();
+    for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
+        let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
@@ -592,39 +621,36 @@ fn c_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvide
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    // dir -> member files in scan order.
+    let mut members_by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for file in &ctx.repo.files {
         if file.language == Language::C {
             if let Some(parent) = file.absolute_path.parent() {
-                dirs.insert(parent.to_path_buf());
+                members_by_dir
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(file.absolute_path.clone());
             }
         }
     }
-    for dir in dirs {
-        let members: Vec<&scan::FileEntry> = ctx
-            .repo
-            .files
-            .iter()
-            .filter(|f| {
-                f.language == Language::C && f.absolute_path.parent() == Some(dir.as_path())
-            })
-            .collect();
-        // Prefer a .c entry (link cluster); a directory of only headers
-        // still yields a project for the header's own definitions.
-        let entry = members
-            .iter()
-            .find(|f| {
-                f.absolute_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == "c")
-            })
-            .or_else(|| members.first())
-            .map(|f| f.absolute_path.clone());
-        let Some(entry) = entry else { continue };
-        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
-            continue;
-        };
+    // Prefer a .c entry (link cluster); a directory of only headers
+    // still yields a project for the header's own definitions.
+    let seeds: Vec<PathBuf> = members_by_dir
+        .into_values()
+        .filter_map(|members| {
+            members
+                .iter()
+                .find(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e == "c")
+                })
+                .or_else(|| members.first())
+                .cloned()
+        })
+        .collect();
+    for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
+        let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
@@ -644,40 +670,37 @@ fn cpp_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEvi
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    // dir -> member files in scan order.
+    let mut members_by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for file in &ctx.repo.files {
         if file.language == Language::Cpp {
             if let Some(parent) = file.absolute_path.parent() {
-                dirs.insert(parent.to_path_buf());
+                members_by_dir
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(file.absolute_path.clone());
             }
         }
     }
-    for dir in dirs {
-        let members: Vec<&scan::FileEntry> = ctx
-            .repo
-            .files
-            .iter()
-            .filter(|f| {
-                f.language == Language::Cpp && f.absolute_path.parent() == Some(dir.as_path())
-            })
-            .collect();
-        // Prefer a source entry (link cluster); a directory of only
-        // headers still yields a project for the header's own
-        // definitions.
-        let entry = members
-            .iter()
-            .find(|f| {
-                f.absolute_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e, "cpp" | "cc" | "cxx"))
-            })
-            .or_else(|| members.first())
-            .map(|f| f.absolute_path.clone());
-        let Some(entry) = entry else { continue };
-        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
-            continue;
-        };
+    // Prefer a source entry (link cluster); a directory of only
+    // headers still yields a project for the header's own
+    // definitions.
+    let seeds: Vec<PathBuf> = members_by_dir
+        .into_values()
+        .filter_map(|members| {
+            members
+                .iter()
+                .find(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| matches!(e, "cpp" | "cc" | "cxx"))
+                })
+                .or_else(|| members.first())
+                .cloned()
+        })
+        .collect();
+    for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
+        let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
@@ -695,30 +718,27 @@ fn java_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut entries: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for file in &ctx.repo.files {
         if file.language == Language::Java {
             if let Some(parent) = file.absolute_path.parent() {
-                dirs.insert(parent.to_path_buf());
+                entries
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| file.absolute_path.clone());
             }
         }
     }
+    let (dirs, seeds): (Vec<PathBuf>, Vec<PathBuf>) = entries.into_iter().unzip();
+    let graphs = load_concept_call_graphs(ctx.cache.as_ref(), &seeds);
+    // Source-root dedup stays serial in dir order: directories covered
+    // by an already-seen `JavaProject::src_root` contribute no new
+    // evidence (their project resolves to the same root).
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for dir in dirs {
+    for (dir, cached) in dirs.into_iter().zip(graphs) {
         if seen_roots.iter().any(|r| dir.starts_with(r)) {
             continue;
         }
-        let entry = ctx
-            .repo
-            .files
-            .iter()
-            .filter(|f| f.language == Language::Java)
-            .map(|f| f.absolute_path.clone())
-            .find(|p| p.parent() == Some(dir.as_path()));
-        let Some(entry) = entry else { continue };
-        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
-            continue;
-        };
+        let Ok(cached) = cached else { continue };
         if let Some(root) = cached.java_src_root {
             seen_roots.insert(root);
         }
@@ -728,10 +748,10 @@ fn java_call_evidence(ctx: &ProjectContext) -> BTreeMap<(String, String), CallEv
 }
 
 /// Build call-graph evidence for JavaScript/TypeScript files. Each
-/// directory containing files of `language` seeds one
-/// `ModuleProject` from a member file; nested directories get their
-/// own project in addition to any ancestor project that also reaches
-/// them.
+/// top-level directory containing files of `language` seeds one
+/// `ModuleProject` from a member file; directories nested inside a
+/// seeded directory are covered by the ancestor project (see
+/// [`top_level_seed_files`]).
 fn js_family_call_evidence(
     ctx: &ProjectContext,
     language: Language,
@@ -743,26 +763,19 @@ fn js_family_call_evidence(
     let rel_of = |file: &Path| repo_rel_path(&repo_root, file);
     let fn_name = |entity: &str| entity_fn_name(entity);
 
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut entries: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for file in &ctx.repo.files {
         if file.language == language {
             if let Some(parent) = file.absolute_path.parent() {
-                dirs.insert(parent.to_path_buf());
+                entries
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| file.absolute_path.clone());
             }
         }
     }
-    for dir in dirs {
-        let entry = ctx
-            .repo
-            .files
-            .iter()
-            .filter(|f| f.language == language)
-            .map(|f| f.absolute_path.clone())
-            .find(|p| p.parent() == Some(dir.as_path()));
-        let Some(entry) = entry else { continue };
-        let Ok(cached) = crate::calls::cached_concept_call_graph(ctx.cache.as_ref(), &entry) else {
-            continue;
-        };
+    let seeds = top_level_seed_files(&entries);
+    for cached in load_concept_call_graphs(ctx.cache.as_ref(), &seeds) {
+        let Ok(cached) = cached else { continue };
         collect_call_evidence(&cached.graph, &rel_of, &fn_name, &mut out);
     }
     out
@@ -819,6 +832,19 @@ pub fn build_profiles(ctx: &ProjectContext, dataflow: &DataflowEvidence) -> Vec<
     build_profiles_and_variants(ctx, dataflow).0
 }
 
+/// Env-gated stage timer for corpus/concepts profiling
+/// (`STRATA_CORPUS_TRACE=1`); mirrors the corpus stage tracing so
+/// sub-stage costs inside profile building are visible.
+fn trace_time<T>(stage: &str, f: impl FnOnce() -> T) -> T {
+    let enabled = std::env::var_os("STRATA_CORPUS_TRACE").is_some();
+    let start = enabled.then(std::time::Instant::now);
+    let out = f();
+    if let Some(start) = start {
+        eprintln!("[concepts] {stage}: {:?}", start.elapsed());
+    }
+    out
+}
+
 /// [`build_profiles`] plus the per-entity [`Variant`] map it already
 /// computes for profile tagging — [`classify_repository`] reuses it
 /// for `concept_classification` fact variants instead of recomputing
@@ -827,27 +853,52 @@ pub fn build_profiles_and_variants(
     ctx: &ProjectContext,
     dataflow: &DataflowEvidence,
 ) -> (Vec<EntityProfile>, BTreeMap<String, Variant>) {
-    let mut call_evidence = rust_call_evidence(ctx);
-    merge_call_evidence(&mut call_evidence, python_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, go_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, c_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, cpp_call_evidence(ctx));
-    merge_call_evidence(&mut call_evidence, java_call_evidence(ctx));
+    let mut call_evidence = trace_time("call-evidence/rust", || rust_call_evidence(ctx));
     merge_call_evidence(
         &mut call_evidence,
-        js_family_call_evidence(ctx, Language::JavaScript),
+        trace_time("call-evidence/python", || python_call_evidence(ctx)),
     );
     merge_call_evidence(
         &mut call_evidence,
-        js_family_call_evidence(ctx, Language::TypeScript),
+        trace_time("call-evidence/go", || go_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/c", || c_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/cpp", || cpp_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/java", || java_call_evidence(ctx)),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/js", || {
+            js_family_call_evidence(ctx, Language::JavaScript)
+        }),
+    );
+    merge_call_evidence(
+        &mut call_evidence,
+        trace_time("call-evidence/ts", || {
+            js_family_call_evidence(ctx, Language::TypeScript)
+        }),
     );
     // File-level aggregation: a file "calls"/"is called by" whatever its
     // member functions do.
     let mut file_calls: BTreeMap<String, CallEvidence> = BTreeMap::new();
+    let agg_start = std::env::var_os("STRATA_CORPUS_TRACE")
+        .is_some()
+        .then(std::time::Instant::now);
     for ((rel, _), ev) in &call_evidence {
         let agg = file_calls.entry(rel.clone()).or_default();
         agg.calls.extend(ev.calls.iter().cloned());
         agg.called_by.extend(ev.called_by.iter().cloned());
+    }
+    if let Some(start) = agg_start {
+        eprintln!("[concepts] file-calls-agg: {:?}", start.elapsed());
     }
     // File-level data-flow aggregation is already computed by
     // `load_dataflow_evidence` (`files` sums every function's counts).
@@ -856,20 +907,21 @@ pub fn build_profiles_and_variants(
     // lowering, stage evidence) runs in parallel; indexed collect +
     // flatten preserves file/symbol order so classifications and fact
     // row order stay deterministic (roadmap 4.1 rayon contract).
-    let mut profiles: Vec<EntityProfile> = ctx
-        .repo
-        .files
-        .par_iter()
-        .map(|file| compute_file_profiles(file, ctx, dataflow, &call_evidence, &file_calls))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut profiles: Vec<EntityProfile> = trace_time("file-profiles", || {
+        ctx.repo
+            .files
+            .par_iter()
+            .map(|file| compute_file_profiles(file, ctx, dataflow, &call_evidence, &file_calls))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect()
+    });
     // Attach per-entity variant constraints (planning 2F/F2 variant
     // applicability): `entity_variants` records only non-agnostic
     // variants keyed by the same canonical entity ids profiles use;
     // absent keys stay `None` (agnostic or no variant evidence).
-    let variants = entity_variants(ctx);
+    let variants = trace_time("entity-variants", || entity_variants(ctx));
     for p in &mut profiles {
         p.variant = variants.get(&p.entity.id).cloned();
     }

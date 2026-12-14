@@ -465,10 +465,31 @@ incremental reruns — is in
 - Measure performance across corpus
 - Identify and fix scalability issues
 
+**Status (2026-12-14):** Full-corpus baselines refreshed for all nine
+manifest entries (`corpus/baselines/*.json`) with `--with-callgraph
+--with-dataflow --with-concepts` on the release binary. Scalability
+fixes landed along the way: data-flow const-env fixpoint is now a
+worklist (was O(n²) sweeps — hung on redis `cluster.c`), concept
+`classify` evaluates profiles in parallel with pre-lowered evidence,
+and JS/TS/Python call-evidence project seeds are deduplicated to
+top-level directories (was one recursive project per directory —
+~1.3k overlapping loads on vscode). JS/TS file accessors
+(symbols/imports/exports/requires/call_sites) and `resolve_exported`
+are memoized; each previously re-walked the tree per call. The
+vscode entry exceeds ~8 GiB host memory in the callgraph/concepts
+project loaders, so its baseline covers entities+dataflow only (see
+manifest `known_limitations`); a streaming or bounded project-load
+design is the follow-up for full coverage.
+
 ### 4.3 Reliability improvements
 - Improve error handling
 - Add better failure recovery
 - Implement resource limits
+
+**Status (2026-12-13):** First reliability slices landed — `strata corpus run`
+now reports scan and `--with-concepts` definition/context failures as
+per-entry errors instead of `ok` entries with empty or partial metrics, and
+call-graph metrics carry `first_seed_error` when a project-loader seed fails.
 
 ### 4.4 Security hardening
 - Audit input handling
@@ -504,6 +525,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 ## Last updated
 
 2026-12-13
+
+2026-12-13 (roadmap 4.3 first reliability slices — corpus run failure propagation: `collect_metrics` now returns `Result`, so repository-scan failures mark the entry `error` with the IO detail instead of producing an `ok` entry containing only `scan_warnings=1`; `--with-concepts` context/definition load failures (`strata.toml [concepts] paths`, duplicate/missing concept files) likewise fail the entry rather than silently omitting `metrics.concepts`; call-graph metrics now retain `first_seed_error` for failed project-loader seeds; regression coverage exercises an unreadable scan root, a missing concept-definition path, and a missing call-graph seed)
 
 2026-12-13 (roadmap 4.1 eleventh lossless performance batch — B8 digest-skip extension to the remaining `analyze` passes: `entities` gained per-file input digests (`entities` scope — content, compile-command provenance, config provenance, semantic-model cache inputs; unsupported-language files excluded from digest inputs since they produce no entity facts, landing the recorded unsupported-language cache-key skip for this pass); `concepts` gained a whole-pass digest (`concepts` scope — scanned file set+contents, definition files, dataflow evidence, constants provenance, compile_commands ancestors; the fact store and its SQLite `-wal`/`-shm`/`-journal` sidecars excluded as pass outputs); `callgraph` gained a whole-pass digest (`callgraph.analyze` scope keyed by canonical root — scanned file fingerprints plus loader-scope files the scan misses, seeds, C/C++ compile-command fingerprints, variant, config provenance) with `store_call_edges` invalidating the row on every store-backed rewrite; semantic-model cache keys skip reading files in languages without a semantic model; new `entities_skipped`/`concepts_skipped`/`callgraph_skipped` summary fields; verified lossless — warm ripgrep `analyze --with-dataflow --with-callgraph` 18.1s → 0.93s (all passes skipped), a `build.rs` content change invalidated exactly the affected passes, integration tests cover rerun skip + invalidation for all three passes; remaining: B6 re-scoped — every analyze pass now has digest-skip coverage)
 

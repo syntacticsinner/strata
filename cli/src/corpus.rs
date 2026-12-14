@@ -172,6 +172,9 @@ pub struct CallgraphMetrics {
     pub edges: u64,
     pub resolved_edges: u64,
     pub unresolved_edges: u64,
+    /// First project-loader error encountered, when any seed failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_seed_error: Option<String>,
 }
 
 /// Data-flow coverage metrics (with `--with-dataflow`).
@@ -450,7 +453,13 @@ fn run_entry(
         }
     }
 
-    let metrics = collect_metrics(entry, &root, opts, cache);
+    let metrics = match collect_metrics(entry, &root, opts, cache) {
+        Ok(m) => m,
+        Err(e) => {
+            run.error = Some(e);
+            return run;
+        }
+    };
     run.status = "ok".to_string();
     run.metrics = Some(metrics);
     run
@@ -517,6 +526,19 @@ fn git_head(dir: &Path) -> Option<String> {
     git(&["rev-parse", "HEAD"], Some(dir)).ok()
 }
 
+/// Per-file semantic-extraction counts — the parallel half of the
+/// `entities` stage in [`collect_metrics`].
+#[derive(Default)]
+struct SemanticFileMetrics {
+    parsed: bool,
+    cache_hit: bool,
+    symbols: u64,
+    imports: u64,
+    call_sites: u64,
+    parse_errors: u64,
+    had_parse_errors: bool,
+}
+
 /// Collect scan/semantic/call-graph/data-flow metrics for one entry
 /// root. Stage timings are recorded per phase.
 fn collect_metrics(
@@ -524,7 +546,7 @@ fn collect_metrics(
     root: &Path,
     opts: &RunOptions,
     cache: Option<&ContentCache>,
-) -> EntryMetrics {
+) -> Result<EntryMetrics, String> {
     let total_start = Instant::now();
     // Snapshot cache counters up front; the delta at the end is this
     // entry's per-kind hit/miss profile (the cache is shared across
@@ -536,27 +558,17 @@ fn collect_metrics(
     };
 
     // --- scan ---
+    let trace = std::env::var_os("STRATA_CORPUS_TRACE").is_some();
     let t = Instant::now();
     let excludes = entry.excludes_matcher(root);
     let scan_opts = ScanOptions {
         excludes: Some(&excludes),
         ..Default::default()
     };
-    let repo = match scan::scan_repository_opts(root, &scan_opts) {
-        Ok(r) => r,
-        Err(e) => {
-            metrics
-                .stages_ms
-                .insert("scan".into(), t.elapsed().as_millis() as u64);
-            metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
-            metrics.memory_bytes = peak_memory_bytes();
-            // Surface the failure through a zero-file report plus the
-            // error channel is not available here; record as warning.
-            metrics.scan_warnings = 1;
-            let _ = e;
-            return metrics;
-        }
-    };
+    let repo = scan::scan_repository_opts(root, &scan_opts).map_err(|e| e.to_string())?;
+    if trace {
+        eprintln!("[corpus] scan: {:?}", t.elapsed());
+    }
     metrics
         .stages_ms
         .insert("scan".into(), t.elapsed().as_millis() as u64);
@@ -574,25 +586,49 @@ fn collect_metrics(
 
     // --- semantic extraction (entities pass, no fact store) ---
     let t = Instant::now();
-    for f in &repo.files {
-        let Some((sf, diags, hit)) =
-            semantic_file_and_diagnostics_cached_hit(&f.absolute_path, f.language, cache)
-        else {
+    // Per-file lowering runs in parallel; counters merge serially in
+    // scan order so metrics stay deterministic (roadmap 4.1 rayon
+    // contract).
+    let per_file: Vec<SemanticFileMetrics> = repo
+        .files
+        .par_iter()
+        .map(|f| {
+            let Some((sf, diags, hit)) =
+                semantic_file_and_diagnostics_cached_hit(&f.absolute_path, f.language, cache)
+            else {
+                return SemanticFileMetrics::default();
+            };
+            SemanticFileMetrics {
+                parsed: true,
+                cache_hit: hit,
+                symbols: sf.symbols.len() as u64,
+                imports: sf.imports.len() as u64,
+                call_sites: sf.calls.iter().map(|c| c.calls.len()).sum::<usize>() as u64,
+                parse_errors: diags.len() as u64,
+                had_parse_errors: !diags.is_empty(),
+            }
+        })
+        .collect();
+    if trace {
+        eprintln!("[corpus] entities: {:?}", t.elapsed());
+    }
+    for m in per_file {
+        if !m.parsed {
             continue;
-        };
+        }
         if cache.is_some() {
-            if hit {
+            if m.cache_hit {
                 metrics.cache_hits += 1;
             } else {
                 metrics.cache_misses += 1;
             }
         }
         metrics.files_parsed += 1;
-        metrics.symbols += sf.symbols.len() as u64;
-        metrics.imports += sf.imports.len() as u64;
-        metrics.call_sites += sf.calls.iter().map(|c| c.calls.len()).sum::<usize>() as u64;
-        metrics.parse_errors += diags.len() as u64;
-        if !diags.is_empty() {
+        metrics.symbols += m.symbols;
+        metrics.imports += m.imports;
+        metrics.call_sites += m.call_sites;
+        metrics.parse_errors += m.parse_errors;
+        if m.had_parse_errors {
             metrics.files_with_parse_errors += 1;
         }
     }
@@ -604,6 +640,9 @@ fn collect_metrics(
     if opts.with_callgraph {
         let t = Instant::now();
         metrics.callgraph = Some(collect_callgraph(&repo.files, cache));
+        if trace {
+            eprintln!("[corpus] callgraph: {:?}", t.elapsed());
+        }
         metrics
             .stages_ms
             .insert("callgraph".into(), t.elapsed().as_millis() as u64);
@@ -613,6 +652,9 @@ fn collect_metrics(
     if opts.with_dataflow {
         let t = Instant::now();
         metrics.dataflow = Some(collect_dataflow(&repo.files, cache));
+        if trace {
+            eprintln!("[corpus] dataflow: {:?}", t.elapsed());
+        }
         metrics
             .stages_ms
             .insert("dataflow".into(), t.elapsed().as_millis() as u64);
@@ -621,7 +663,10 @@ fn collect_metrics(
     // --- concept classification distribution (opt-in) ---
     if opts.with_concepts {
         let t = Instant::now();
-        metrics.concepts = collect_concepts(root, cache);
+        metrics.concepts = Some(collect_concepts(root, cache)?);
+        if trace {
+            eprintln!("[corpus] concepts: {:?}", t.elapsed());
+        }
         metrics
             .stages_ms
             .insert("concepts".into(), t.elapsed().as_millis() as u64);
@@ -642,7 +687,7 @@ fn collect_metrics(
     }
     metrics.runtime_ms = total_start.elapsed().as_millis() as u64;
     metrics.memory_bytes = peak_memory_bytes();
-    metrics
+    Ok(metrics)
 }
 
 /// Union call graphs from a bounded set of per-language entry seeds.
@@ -659,31 +704,47 @@ fn collect_callgraph(files: &[scan::FileEntry], cache: Option<&ContentCache>) ->
     // Build each seed's project graph in parallel (ordered collect);
     // merging stays serial in seed order so metrics are deterministic
     // (roadmap 4.1 rayon contract).
-    let graphs: Vec<Option<strata_frontends::callgraph::CallGraph>> = callgraph_seeds(files)
-        .par_iter()
-        .map(|seed| {
-            match cache {
-                Some(c) => crate::calls::cached_call_graph(c, seed),
-                None => crate::calls::build_call_graph(seed),
-            }
-            .ok()
-        })
-        .collect();
+    let graphs: Vec<Result<strata_frontends::callgraph::CallGraph, String>> =
+        callgraph_seeds(files)
+            .par_iter()
+            .map(|seed| {
+                let trace = std::env::var_os("STRATA_CORPUS_TRACE").is_some();
+                let start = trace.then(std::time::Instant::now);
+                let result = match cache {
+                    Some(c) => crate::calls::cached_call_graph(c, seed),
+                    None => crate::calls::build_call_graph(seed),
+                }
+                .map_err(|e| e.to_string());
+                if let Some(start) = start {
+                    eprintln!("[callgraph] seed {}: {:?}", seed.display(), start.elapsed());
+                }
+                result
+            })
+            .collect();
     out.seeds = graphs.len() as u64;
-    for g in graphs.into_iter().flatten() {
-        out.seeds_ok += 1;
-        functions.extend(g.functions);
-        for e in g.edges {
-            edges.insert(
-                (
-                    e.caller_file.display().to_string(),
-                    e.caller.clone(),
-                    e.row,
-                    e.col,
-                    e.callee_text.clone(),
-                ),
-                e.callee.is_some(),
-            );
+    for graph in graphs {
+        match graph {
+            Ok(g) => {
+                out.seeds_ok += 1;
+                functions.extend(g.functions);
+                for e in g.edges {
+                    edges.insert(
+                        (
+                            e.caller_file.display().to_string(),
+                            e.caller.clone(),
+                            e.row,
+                            e.col,
+                            e.callee_text.clone(),
+                        ),
+                        e.callee.is_some(),
+                    );
+                }
+            }
+            Err(e) => {
+                if out.first_seed_error.is_none() {
+                    out.first_seed_error = Some(e);
+                }
+            }
         }
     }
     out.edges = edges.len() as u64;
@@ -935,8 +996,9 @@ fn collect_file_dataflow(f: &scan::FileEntry, cache: Option<&ContentCache>) -> D
 /// are not applied to this pass — the metric covers the
 /// config-scoped project, which may include files the scan metrics
 /// excluded.
-fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<ConceptMetrics> {
-    let mut ctx = crate::concepts::load_context(root).ok()?;
+fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Result<ConceptMetrics, String> {
+    let mut ctx = crate::concepts::load_context(root)
+        .map_err(|e| format!("load concept context {}: {e}", root.display()))?;
     if let Some(c) = cache {
         ctx.set_cache(c.clone());
     }
@@ -945,10 +1007,17 @@ fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<Concept
     let paths: Vec<PathBuf> = cfg
         .map(|c| c.concept_definition_paths())
         .unwrap_or_default();
-    let defs = crate::concepts::load_definitions_filtered(&paths, disabled).ok()?;
+    let defs = crate::concepts::load_definitions_filtered(&paths, disabled)
+        .map_err(|e| format!("load concept definitions: {e}"))?;
     let profiles =
         crate::concepts::build_profiles(&ctx, &crate::concepts::DataflowEvidence::default());
+    let classify_start = std::env::var_os("STRATA_CORPUS_TRACE")
+        .is_some()
+        .then(std::time::Instant::now);
     let classifications = strata_core::concepts::classify(&defs, &profiles);
+    if let Some(start) = classify_start {
+        eprintln!("[concepts] classify: {:?}", start.elapsed());
+    }
     let mut out = ConceptMetrics {
         profiles: profiles.len() as u64,
         classifications: classifications.len() as u64,
@@ -959,7 +1028,7 @@ fn collect_concepts(root: &Path, cache: Option<&ContentCache>) -> Option<Concept
             .entry(c.verdict.as_str().to_string())
             .or_insert(0) += 1;
     }
-    Some(out)
+    Ok(out)
 }
 
 /// CFG graphs for one file through the `graphs` cache artifact when
@@ -1147,10 +1216,10 @@ mod tests {
             ..Default::default()
         };
 
-        let first = collect_metrics(&entry, &fixture, &opts, Some(&cache));
+        let first = collect_metrics(&entry, &fixture, &opts, Some(&cache)).unwrap();
         assert_eq!(first.cache_hits, 0);
         assert_eq!(first.cache_misses, first.files_parsed);
-        let second = collect_metrics(&entry, &fixture, &opts, Some(&cache));
+        let second = collect_metrics(&entry, &fixture, &opts, Some(&cache)).unwrap();
         assert_eq!(second.cache_hits, second.files_parsed);
         assert_eq!(second.cache_misses, 0);
 
@@ -1159,6 +1228,31 @@ mod tests {
         assert!(concepts.classifications > 0);
         assert!(!concepts.verdicts.is_empty());
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn collect_callgraph_reports_first_seed_error() {
+        let missing = PathBuf::from("/definitely/missing-corpus-seed.py");
+        let files = vec![scan::FileEntry {
+            path: "missing.py".to_string(),
+            absolute_path: missing,
+            language: Language::Python,
+            size_bytes: 0,
+            generated: false,
+        }];
+
+        let metrics = collect_callgraph(&files, None);
+        assert_eq!(metrics.seeds, 1);
+        assert_eq!(metrics.seeds_ok, 0);
+        let value = serde_json::to_value(&metrics).unwrap();
+        let error = value
+            .get("first_seed_error")
+            .and_then(serde_json::Value::as_str)
+            .expect("callgraph metrics should carry the first seed error");
+        assert!(
+            error.contains("missing-corpus-seed.py") || error.contains("No such file"),
+            "unexpected seed error: {error}"
+        );
     }
 
     #[test]
@@ -1208,6 +1302,89 @@ mod tests {
         assert_eq!(delta.files, Some(0));
         assert_eq!(delta.symbols, Some(0));
         assert!(delta.runtime_ms.is_some());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_marks_unreadable_scan_root_as_entry_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tag = format!(
+            "strata-corpus-unreadable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        let root = dir.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"unreadable\"\npath = \"{}\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        // Execute-only directory: metadata/stat succeeds, read_dir fails.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let report = run(&manifest_path, &RunOptions::default()).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let e = &report.entries[0];
+        assert_eq!(e.status, "error");
+        assert!(e.error.is_some(), "expected scan error details");
+        assert!(e.metrics.is_none());
+    }
+
+    #[test]
+    fn run_marks_concept_definition_failures_as_entry_errors() {
+        let tag = format!(
+            "strata-corpus-badconcepts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        let root = dir.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("strata.toml"),
+            "[concepts]\npaths = [\"missing-defs\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.py"), "print('x')\n").unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "version = 1\n\n[[entries]]\nproject = \"bad-concepts\"\npath = \"{}\"\nlanguages = [\"python\"]\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let report = run(
+            &manifest_path,
+            &RunOptions {
+                with_concepts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let e = &report.entries[0];
+        assert_eq!(e.status, "error");
+        assert!(e.error.is_some(), "expected concept load error details");
+        assert!(e.metrics.is_none());
     }
 
     #[test]
