@@ -64,7 +64,7 @@ Cadence rule in `docs/development/agent-cadence.md` (3–5 roadmap items per sco
 - **Likelihood:** Medium — any manifest entry without a `revision` pin, or any local `path` entry edited between runs.
 - **Confidence:** High — directly observed in code; doc comment partially acknowledges it.
 - **Recommended next action:** Document the floating-revision caveat alongside the `path` caveat (or include `resolved_revision` in the reuse check for `git` checkouts, accepting that it requires a fetch/checkout to evaluate).
-- **Status:** Open
+- **Status:** Resolved same-day — inherent limitation documented in `RunOptions::resume` + `corpus-manifest.md` (resolved HEAD unknowable without checkout; pin revisions for reproducible resumes)
 
 ### AUDIT-CORPUS-002 — resume fingerprint ignores strata version / analysis set
 
@@ -76,7 +76,7 @@ Cadence rule in `docs/development/agent-cadence.md` (3–5 roadmap items per sco
 - **Likelihood:** Medium — any `--resume` spanning a strata upgrade.
 - **Confidence:** High — directly observed; no version component in the hash.
 - **Recommended next action:** Fold `CACHE_FORMAT_VERSION` (or the crate version) into `options_fingerprint` so format/analysis changes invalidate stored results.
-- **Status:** Open
+- **Status:** Resolved same-day — `CACHE_FORMAT_VERSION` folded into `options_fingerprint`
 
 ## Summary
 
