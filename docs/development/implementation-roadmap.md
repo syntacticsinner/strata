@@ -539,8 +539,15 @@ workspace glob matcher, which was exponential on crafted
 `MAX_MEMBER_EXPANSIONS` (50k) budgets `descend_members`, and
 `MAX_GLOB_PATTERN_LEN` (1024) bounds pattern size. Regression tests
 cover deep chains and deep expression/XML nesting in all touched
-parsers plus hostile glob patterns. Remaining: sandbox improvements,
-dedicated security test suite.
+parsers plus hostile glob patterns. Same-day continuation: the
+dedicated security test suite landed as
+`core/tests/security_inputs.rs` — ten timeout-guarded cases exercising
+the public path-based parser entry points end-to-end (Meson expression
+depth, Maven XML depth, Makefile/CMake include chains, tsconfig
+extends chains, Cargo glob bounds, serde recursion limits on
+compile_commands/package.json/CMakePresets, and Gradle's iterative
+brace scanner), covering parsers that previously had no hostile-input
+tests. Remaining: sandbox improvements.
 
 ## Prioritization principles
 
