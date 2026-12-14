@@ -35,8 +35,10 @@ use crate::dataflow::FunctionGraph;
 use crate::variant::Variant;
 
 /// Bumped when cached payload shapes or key derivation change in a
-/// way that would make old entries unsafe to reuse.
-const CACHE_FORMAT_VERSION: &str = "3";
+/// way that would make old entries unsafe to reuse. Also folded into
+/// `corpus run`'s options fingerprint so `--resume` does not reuse
+/// results produced under a different analysis/format generation.
+pub const CACHE_FORMAT_VERSION: &str = "3";
 
 /// Hit/miss counters for one artifact kind (`semantic`, `graphs`,
 /// `calls`, `variants`, …). Recorded by [`ContentCache::get_graphs`]

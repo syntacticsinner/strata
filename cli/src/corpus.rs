@@ -105,7 +105,11 @@ pub struct RunOptions {
     /// `error`/`skipped` entries and changed pins/options rerun.
     /// `path` entries carry no revision pin — their freshness is
     /// manifest+options only (delete the results dir to force a
-    /// rerun after local edits).
+    /// rerun after local edits). `repo` entries without a `revision`
+    /// pin float on the remote default branch: `revision` stays
+    /// `None` across upstream moves, so `--resume` cannot detect
+    /// drift for them either — pin a revision for reproducible
+    /// resumes, or delete the results dir to force a rerun.
     pub resume: bool,
 }
 
@@ -253,10 +257,18 @@ pub fn run_with_progress(
 /// FNV-1a fingerprint of the run options that affect entry metrics —
 /// recorded on every `EntryRun` so `--resume` can tell whether a
 /// stored result was produced under the same analysis flags.
+/// `CACHE_FORMAT_VERSION` is folded in so results written by a
+/// different analysis/format generation (e.g. a strata upgrade that
+/// adds an analysis or changes semantics) are never reused.
 fn options_fingerprint(opts: &RunOptions) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for flag in [opts.with_callgraph, opts.with_dataflow, opts.with_concepts] {
-        for b in flag.to_string().bytes() {
+    for part in [
+        strata_core::cache::CACHE_FORMAT_VERSION.to_string(),
+        opts.with_callgraph.to_string(),
+        opts.with_dataflow.to_string(),
+        opts.with_concepts.to_string(),
+    ] {
+        for b in part.bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x100000001b3);
         }

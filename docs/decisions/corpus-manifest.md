@@ -89,11 +89,13 @@ without failing the load):
   skips remaining entries once peak RSS exceeds the limit, text
   output streams each entry's line as it completes, and `--resume`
   (requires `--results-dir`) reuses a stored `ok` result only when
-  its manifest revision and run-options fingerprint
-  (`with_callgraph`/`with_dataflow`/`with_concepts`) still match —
-  `error`/`skipped` entries and changed pins/options rerun; `path`
-  entries carry no revision pin, so their freshness is
-  manifest+options only.
+  its manifest revision and run-options fingerprint (analysis flags
+  plus `CACHE_FORMAT_VERSION`, so cross-upgrade results are never
+  reused) still match — `error`/`skipped` entries and changed
+  pins/options rerun; `path` entries carry no revision pin and
+  `repo` entries without a `revision` pin float on the remote
+  default branch, so for both their freshness is manifest+options
+  only (delete the results dir to force a rerun).
 
 ### 2. Pilot corpus (first slice: 6 projects, one per language family)
 
