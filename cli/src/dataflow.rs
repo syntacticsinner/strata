@@ -16,9 +16,9 @@ use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
     constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
-    induction_bounds, interprocedural_summaries, interval_analysis, liveness, maybe_null_analysis,
-    null_analysis, reaching_definitions, taint_analysis, uninitialized_uses, unreachable_blocks,
-    unused_variables, use_def_chains,
+    error_path_analysis, induction_bounds, interprocedural_summaries, interval_analysis, liveness,
+    maybe_null_analysis, null_analysis, reaching_definitions, taint_analysis, uninitialized_uses,
+    unreachable_blocks, unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
@@ -1860,6 +1860,66 @@ fn run_analysis_inner(
         }
         if !json {
             let _ = writeln!(out, "{} induction-bounded uses", total);
+        }
+    } else if analysis == "error-path" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in graphs {
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
+            let paths = error_path_analysis(graph);
+            if paths.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": paths,
+                }));
+                json_total += paths.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for p in &paths {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  error edge {} -> {}: {}{}",
+                        p.from,
+                        p.to,
+                        if p.reaches_exit {
+                            "reaches exit"
+                        } else {
+                            "does not reach exit"
+                        },
+                        if p.error_only_blocks > 0 {
+                            format!(" ({} error-only blocks)", p.error_only_blocks)
+                        } else {
+                            String::new()
+                        },
+                    );
+                }
+                if dest.active() {
+                    let fact = Fact::ErrorPath {
+                        analysis: analysis.to_string(),
+                        function: p.function.clone(),
+                        from: p.from,
+                        to: p.to,
+                        reaches_exit: p.reaches_exit,
+                        error_only_blocks: p.error_only_blocks,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        dest.insert(fact, fact_variant.clone());
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} error-path edges", total);
         }
     } else if analysis == "taint-analysis" {
         let mut total = 0usize;
