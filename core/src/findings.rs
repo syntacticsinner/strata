@@ -41,6 +41,7 @@ pub const FINDING_FACT_TYPES: &[&str] = &[
     "tainted_use",
     "null_use",
     "none_use",
+    "err_use",
     "uninitialized_use",
 ];
 
@@ -119,6 +120,9 @@ pub fn finding_key(fact: &Fact, fact_type: &str) -> Option<FindingKey> {
             function, variable, ..
         }
         | Fact::NoneUse {
+            function, variable, ..
+        }
+        | Fact::ErrUse {
             function, variable, ..
         } => key(function, variable.clone(), ""),
         Fact::UninitializedUse {
@@ -293,7 +297,7 @@ fn union(parent: &mut [usize], a: usize, b: usize) {
 ///   definition; findings sharing any source merge transitively
 ///   (union-find), so a finding with several sources joins all of
 ///   their clusters into one.
-/// - `dead_store`/`unused_variable`/`null_use`/`none_use`/`uninitialized_use` —
+/// - `dead_store`/`unused_variable`/`null_use`/`none_use`/`err_use`/`uninitialized_use` —
 ///   one `Variable` cause `(function, variable)`, so the same
 ///   variable reported by several analyses clusters together.
 /// - `unreachable_block`/`dead_branch` — one `Function` cause; CFG
@@ -347,6 +351,9 @@ pub fn finding_clusters<'a>(
                 function, variable, ..
             }
             | Fact::NoneUse {
+                function, variable, ..
+            }
+            | Fact::ErrUse {
                 function, variable, ..
             }
             | Fact::UninitializedUse {

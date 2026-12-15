@@ -195,6 +195,8 @@ pub static PASSES: &[AnalysisPass] = &[
     dataflow_pass("dataflow.maybe-null-analysis", &["null_use"]),
     dataflow_pass("dataflow.option-none-analysis", &["none_use"]),
     dataflow_pass("dataflow.maybe-option-none-analysis", &["none_use"]),
+    dataflow_pass("dataflow.result-err-analysis", &["err_use"]),
+    dataflow_pass("dataflow.maybe-result-err-analysis", &["err_use"]),
     // Interprocedural summaries join call-site evidence across a
     // file's function set, so they are file-scoped rather than
     // per-function like the `dataflow_pass` entries above.

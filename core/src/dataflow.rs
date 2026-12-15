@@ -74,6 +74,8 @@ pub const ANALYSES: &[&str] = &[
     "maybe-null-analysis",
     "option-none-analysis",
     "maybe-option-none-analysis",
+    "result-err-analysis",
+    "maybe-result-err-analysis",
     "interprocedural-summaries",
     "effect-analysis",
     "uninitialized-uses",
@@ -4028,32 +4030,65 @@ pub struct NoneUse {
     pub call_context: Vec<String>,
 }
 
+/// A variable use whose value may be `Result::Err`, reported by the
+/// result-state analyses. Mirrors [`NoneUse`]: same fields, same sink
+/// convention (`call_context` attributes uses feeding recorded call
+/// arguments/receivers, so `.unwrap()`/`?`-adjacent sinks surface for
+/// free).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ErrUse {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// Callees of calls evaluated by the same statement whose
+    /// argument or receiver expressions read this variable.
+    #[serde(default)]
+    pub call_context: Vec<String>,
+}
+
 /// Whether a recorded variant value is `Option::None` — the enum path
 /// is stored as spelled, so the last `::` segment must be `Option`.
 fn is_option_none(v: &VariantValue) -> bool {
     v.variant == "None" && v.enum_.rsplit("::").next() == Some("Option")
 }
 
-/// Whether a definition binds `Option::None` in the current variant
-/// environment: `Variant` constructors match directly, `Var` copies
-/// inherit the source variable's membership, `Expr::Variant` leaves
-/// match at the top level, and every other shape (including
-/// `Option::Some`, other enums, unmodeled RHS) does not.
-fn none_transfer_def(def: &Definition, env: &BTreeSet<String>) -> bool {
+/// Whether a recorded variant value is `Result::Err` — same spelled
+/// path convention as [`is_option_none`].
+fn is_result_err(v: &VariantValue) -> bool {
+    v.variant == "Err" && v.enum_.rsplit("::").next() == Some("Result")
+}
+
+/// Whether a definition binds the predicate-selected variant in the
+/// current variant environment: `Variant` constructors match directly,
+/// `Var` copies inherit the source variable's membership,
+/// `Expr::Variant` leaves match at the top level, and every other
+/// shape (other variants, unmodeled RHS) does not.
+fn variant_transfer_def(
+    def: &Definition,
+    env: &BTreeSet<String>,
+    is_target: &dyn Fn(&VariantValue) -> bool,
+) -> bool {
     match &def.value {
-        Some(DefValue::Variant(v)) => is_option_none(v),
+        Some(DefValue::Variant(v)) => is_target(v),
         Some(DefValue::Var(v)) => env.contains(v),
-        Some(DefValue::Expr(e)) => matches!(e, Expr::Variant(v) if is_option_none(v)),
+        Some(DefValue::Expr(e)) => matches!(e, Expr::Variant(v) if is_target(v)),
         _ => false,
     }
 }
 
 /// Fold one statement's definitions into the variant `env`: insert
-/// variables bound to `Option::None`, remove the rest.
-fn none_apply_defs(env: &mut BTreeSet<String>, stmt: &Statement) {
+/// variables bound to the predicate-selected variant, remove the rest.
+fn variant_apply_defs(
+    env: &mut BTreeSet<String>,
+    stmt: &Statement,
+    is_target: &dyn Fn(&VariantValue) -> bool,
+) {
     for def in &stmt.defs {
-        let is_none = none_transfer_def(def, env);
-        if is_none {
+        let is_target_def = variant_transfer_def(def, env, is_target);
+        if is_target_def {
             env.insert(def.variable.clone());
         } else {
             env.remove(&def.variable);
@@ -4061,13 +4096,17 @@ fn none_apply_defs(env: &mut BTreeSet<String>, stmt: &Statement) {
     }
 }
 
-/// Variant-state environments for the option-none analyses.
+/// Variant-state environments for the variant analyses.
 /// `must` selects the lattice: must-analysis intersects predecessor
 /// outputs (universe boundary, shrinking sets) while may-analysis
 /// unions them (empty boundary, growing sets). The per-definition
 /// transfer is identical for both — the same predicate that proves
-/// `None` in the must-lattice seeds the may-lattice.
-fn none_envs(func: &FunctionGraph, must: bool) -> NullFlow {
+/// the variant in the must-lattice seeds the may-lattice.
+fn variant_envs(
+    func: &FunctionGraph,
+    must: bool,
+    is_target: &dyn Fn(&VariantValue) -> bool,
+) -> NullFlow {
     // Universe: every variable mentioned anywhere (the must-boundary;
     // unused by the may-lattice).
     let mut universe = BTreeSet::new();
@@ -4118,7 +4157,7 @@ fn none_envs(func: &FunctionGraph, must: bool) -> NullFlow {
             };
             let mut new_out = new_in.clone();
             for stmt in &block.statements {
-                none_apply_defs(&mut new_out, stmt);
+                variant_apply_defs(&mut new_out, stmt, is_target);
             }
             if new_in != ins[block.id] || new_out != outs[block.id] {
                 ins[block.id] = new_in;
@@ -4131,17 +4170,20 @@ fn none_envs(func: &FunctionGraph, must: bool) -> NullFlow {
     NullFlow { ins, reachable }
 }
 
-/// Result pass shared by both option-none analyses: walk each
+/// Result pass shared by the variant-state analyses: walk each
 /// reachable block's statements with the running env, report uses
-/// whose variable satisfies `report`, then apply defs. `must_ins`
-/// is `Some` for the may-analysis (excludes definitely-`None` uses)
-/// and `None` for the must-analysis.
-fn none_report_pass(
+/// whose variable satisfies `is_target`, then apply defs. `must_ins`
+/// is `Some` for the may-analysis (excludes definitely-target uses)
+/// and `None` for the must-analysis. `make_use` builds the per-use
+/// result record so each analysis keeps its own fact type.
+fn variant_report_pass<T>(
     func: &FunctionGraph,
     may_ins: &[BTreeSet<String>],
     reachable: &[bool],
     must_ins: Option<&[BTreeSet<String>]>,
-) -> Vec<NoneUse> {
+    is_target: &dyn Fn(&VariantValue) -> bool,
+    make_use: impl Fn(String, String, SourcePos, Vec<String>) -> T,
+) -> Vec<T> {
     let mut results = Vec::new();
     for block in &func.blocks {
         if !reachable[block.id] {
@@ -4178,12 +4220,12 @@ fn none_report_pass(
             let mut report = |variable: &str, pos: SourcePos| {
                 let excluded = must_env.as_ref().is_some_and(|m| m.contains(variable));
                 if seen.insert((variable.to_string(), pos)) && env.contains(variable) && !excluded {
-                    results.push(NoneUse {
-                        function: func.name.clone(),
-                        variable: variable.to_string(),
-                        use_pos: pos,
-                        call_context: context_of(variable),
-                    });
+                    results.push(make_use(
+                        func.name.clone(),
+                        variable.to_string(),
+                        pos,
+                        context_of(variable),
+                    ));
                 }
             };
             for u in &stmt.uses {
@@ -4196,9 +4238,9 @@ fn none_report_pass(
                     report(v, eu.pos);
                 }
             }
-            none_apply_defs(&mut env, stmt);
+            variant_apply_defs(&mut env, stmt, is_target);
             if let Some(m) = &mut must_env {
-                none_apply_defs(m, stmt);
+                variant_apply_defs(m, stmt, is_target);
             }
         }
     }
@@ -4217,8 +4259,20 @@ fn none_report_pass(
 /// summaries are X12 remainder work). Unreachable blocks are not
 /// reported.
 pub fn option_none_analysis(func: &FunctionGraph) -> Vec<NoneUse> {
-    let NullFlow { ins, reachable } = none_envs(func, true);
-    none_report_pass(func, &ins, &reachable, None)
+    let NullFlow { ins, reachable } = variant_envs(func, true, &is_option_none);
+    variant_report_pass(
+        func,
+        &ins,
+        &reachable,
+        None,
+        &is_option_none,
+        |function, variable, use_pos, call_context| NoneUse {
+            function,
+            variable,
+            use_pos,
+            call_context,
+        },
+    )
 }
 
 /// Run the maybe-`None` analysis over a function CFG — the join
@@ -4231,9 +4285,75 @@ pub fn maybe_option_none_analysis(func: &FunctionGraph) -> Vec<NoneUse> {
     let NullFlow {
         ins: may_ins,
         reachable,
-    } = none_envs(func, false);
-    let NullFlow { ins: must_ins, .. } = none_envs(func, true);
-    none_report_pass(func, &may_ins, &reachable, Some(&must_ins))
+    } = variant_envs(func, false, &is_option_none);
+    let NullFlow { ins: must_ins, .. } = variant_envs(func, true, &is_option_none);
+    variant_report_pass(
+        func,
+        &may_ins,
+        &reachable,
+        Some(&must_ins),
+        &is_option_none,
+        |function, variable, use_pos, call_context| NoneUse {
+            function,
+            variable,
+            use_pos,
+            call_context,
+        },
+    )
+}
+
+/// Run the definitely-`Err` analysis over a function CFG (capability
+/// X12 `Result` slice — mirrors [`option_none_analysis`]).
+///
+/// Reports uses whose variable is bound to `Result::Err` on *every*
+/// path reaching it — `Err(_)`/`Result::Err(_)` constructors recorded
+/// by the Rust lowering as [`DefValue::Variant`]. `Var` copies
+/// inherit; `Result::Ok`, other variant constructors, and unmodeled
+/// right-hand sides kill the state, so call results that may return
+/// `Err` are not yet sources (interprocedural summaries are X12
+/// remainder work). Unreachable blocks are not reported.
+pub fn result_err_analysis(func: &FunctionGraph) -> Vec<ErrUse> {
+    let NullFlow { ins, reachable } = variant_envs(func, true, &is_result_err);
+    variant_report_pass(
+        func,
+        &ins,
+        &reachable,
+        None,
+        &is_result_err,
+        |function, variable, use_pos, call_context| ErrUse {
+            function,
+            variable,
+            use_pos,
+            call_context,
+        },
+    )
+}
+
+/// Run the maybe-`Err` analysis over a function CFG — the join cases
+/// [`result_err_analysis`] discards (`Err` bound on only some paths).
+/// Uses already reported as definitely-`Err` are excluded, so the two
+/// analyses partition the finding space. Same sinks, dedup, and
+/// call-context attribution as [`result_err_analysis`]; unreachable
+/// blocks are not reported.
+pub fn maybe_result_err_analysis(func: &FunctionGraph) -> Vec<ErrUse> {
+    let NullFlow {
+        ins: may_ins,
+        reachable,
+    } = variant_envs(func, false, &is_result_err);
+    let NullFlow { ins: must_ins, .. } = variant_envs(func, true, &is_result_err);
+    variant_report_pass(
+        func,
+        &may_ins,
+        &reachable,
+        Some(&must_ins),
+        &is_result_err,
+        |function, variable, use_pos, call_context| ErrUse {
+            function,
+            variable,
+            use_pos,
+            call_context,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -9461,6 +9581,30 @@ mod tests {
         )
     }
 
+    fn err_def(id: usize, var: &str, row: usize) -> Definition {
+        def_val(
+            id,
+            var,
+            row,
+            Some(DefValue::Variant(VariantValue {
+                enum_: "Result".to_string(),
+                variant: "Err".to_string(),
+            })),
+        )
+    }
+
+    fn ok_def(id: usize, var: &str, row: usize) -> Definition {
+        def_val(
+            id,
+            var,
+            row,
+            Some(DefValue::Variant(VariantValue {
+                enum_: "Result".to_string(),
+                variant: "Ok".to_string(),
+            })),
+        )
+    }
+
     /// `x = None; use x` — the variant binding is reported by the
     /// must-analysis.
     #[test]
@@ -9673,6 +9817,177 @@ mod tests {
             ..Default::default()
         };
         let uses = option_none_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].call_context, vec!["unwrap".to_string()]);
+    }
+
+    // ---- result-err analysis (capability X12 Result slice) ----
+
+    /// `x = Err(_); use x` — the must-analysis reports it.
+    #[test]
+    fn result_err_reports_definitely_err_use() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![err_def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = result_err_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+        assert_eq!(uses[0].use_pos.row, 1);
+        assert!(uses[0].call_context.is_empty());
+        assert!(maybe_result_err_analysis(&func).is_empty());
+    }
+
+    /// `x = Err(_); y = x; use y` — a `Var` copy inherits err-ness.
+    #[test]
+    fn result_err_var_copy_propagates() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![err_def(1, "x", 0)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "y", 1, Some(DefValue::Var("x".into())))],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = result_err_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "y");
+    }
+
+    /// `x = Err(_); x = Ok(_); use x` — `Ok` kills err-ness;
+    /// unmodeled RHS (calls/params) kills it too.
+    #[test]
+    fn result_err_killed_by_ok_and_unmodeled() {
+        let build = |second: Definition| FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![err_def(1, "x", 0)]),
+                    stmt(vec![], vec![second]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(result_err_analysis(&build(ok_def(2, "x", 1))).is_empty());
+        assert!(result_err_analysis(&build(def_val(2, "x", 1, None))).is_empty());
+        assert!(maybe_result_err_analysis(&build(ok_def(2, "x", 1))).is_empty());
+    }
+
+    /// Non-`Result` variant constructors (`Option::None`) do not seed
+    /// or preserve err-ness.
+    #[test]
+    fn result_err_ignores_other_enums() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![none_def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(result_err_analysis(&func).is_empty());
+        assert!(maybe_result_err_analysis(&func).is_empty());
+    }
+
+    /// `if (c) { x = Err(_) } else { x = Ok(_) }; use x` — the must
+    /// join discards the finding; the may-analysis reports it, and
+    /// the two result sets stay disjoint.
+    #[test]
+    fn result_err_maybe_reports_join_case() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![err_def(1, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![ok_def(2, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(result_err_analysis(&func).is_empty());
+        let maybe = maybe_result_err_analysis(&func);
+        assert_eq!(maybe.len(), 1);
+        assert_eq!(maybe[0].variable, "x");
+    }
+
+    /// An `Err` use feeding a recorded call's receiver carries the
+    /// callee as `call_context` (the `.unwrap()` sink shape).
+    #[test]
+    fn result_err_attributes_call_sinks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![err_def(1, "x", 0)]),
+                    Statement {
+                        uses: vec![use_("x", 1)],
+                        calls: vec![CallRecord {
+                            callee: "unwrap".to_string(),
+                            method: true,
+                            receiver: Some(Expr::Var("x".into())),
+                            args: vec![],
+                            pos: pos(1),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = result_err_analysis(&func);
         assert_eq!(uses.len(), 1);
         assert_eq!(uses[0].call_context, vec!["unwrap".to_string()]);
     }
