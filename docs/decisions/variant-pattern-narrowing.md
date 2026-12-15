@@ -81,8 +81,20 @@ it.
      the two-variant complement (`variant_complement`:
      `Some`↔`None`, `Ok`↔`Err`) on the dedicated else entry.
      `let_chain` conditions record nothing on the else — any member
-     may have failed. `match` catch-all arms and other negative
-     positions stay unmodeled (arm-order reasoning deferred).
+     may have failed. `match` catch-all arms got the same treatment
+     in the 2026-12-15 follow-on below; other negative positions
+     stay unmodeled.
+
+  Follow-on (2026-12-15): `match` catch-all / binding arms
+  (`_`, `x`, `mut`/`ref`/`&` wrappers — `catch_all_pattern`)
+  record the complement refinement when the *preceding* arms
+  exclude exactly one variant: an unguarded payload-total pin
+  (`variant_pattern_total`) excludes its variant; guarded pins,
+  refutable payloads (`Some(5)`), or-patterns, and unresolved
+  paths/consts (`pattern_may_match_variant`) disqualify; an
+  earlier catch-all makes the arm unreachable and records
+  nothing. Arms after the catch-all don't participate (match
+  arms are ordered).
 
 ## Consequences
 
@@ -96,9 +108,11 @@ it.
   merges lose the knowledge (correct — the join can't prove it).
 - Effort: **M** — one annotation struct + env application + three
   lowering sites + pattern/scrutinee recognizers + tests.
-- Explicitly out of scope (X12 remainder): `match` catch-all /
-  fallthrough-arm negative refinements (needs arm-order exclusion
-  reasoning), payload bindings (`Some(v)`'s `v` contents),
+- `match x { Some(v) => .., _ => x.unwrap() }`-style catch-all
+  complement uses now produce `none_use`/`err_use` facts too.
+- Explicitly out of scope (X12 remainder): fallthrough arms that
+  are not catch-alls (e.g. `Some(_) | None` unions), payload
+  bindings (`Some(v)`'s `v` contents),
   or-pattern unions, non-identifier scrutinees (place
   expressions), other languages' pattern systems, and
   interprocedural sources.
