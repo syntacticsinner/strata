@@ -2,7 +2,7 @@
 
 - **Status:** Accepted — implemented 2026-12-14; producer coverage
   extended 2026-12-15 (Python/Java/JS+TS/C+C++ catch-handler edges,
-  Rust diverging-macro exits)
+  Rust diverging-macro exits, Rust panic-method may-edges)
 - **Date:** 2026-12-14
 
 ## Context and forces
@@ -64,8 +64,13 @@ pub struct ErrorEdge { pub from: usize, pub to: usize }
   `unimplemented!`/`unreachable!` → exit block, path killed),
   Python try-body→handler, Java try-body→catch and
   try-body→finally(exception), JS/TS try-exit→catch, C/C++
-  try-region→catch-entry. Go records none (value-based errors —
-  idiom recognition needs a non-CFG mechanism).
+  try-region→catch-entry. Rust diverging macros (`panic!`/`todo!`/
+  `unimplemented!`/`unreachable!` → exit block, path killed) and
+  panic-method calls (`.unwrap()`/`.expect()`/`.unwrap_err()`/
+  `.expect_err()` → exit block, success path continues — may-panic
+  over-approximation, variant-state suppression deferred) are also
+  producers. Go records none (value-based errors — idiom
+  recognition needs a non-CFG mechanism).
 - No consumer lands in this slice; the field exists so a future
   error-path analysis (uncaught-error reachability, error-only
   taint, X12-adjacent `Result`/`Option` reasoning) has structured
@@ -106,11 +111,13 @@ pub struct ErrorEdge { pub from: usize, pub to: usize }
 
 - `core/src/dataflow.rs` — `ErrorEdge`, `FunctionGraph::error_edges`
 - `frontends/src/rust/cfg.rs` — `try_split` records `ErrorEdge`;
-  `diverging_macro_exit` records panic-family exits; regression
-  tests `try_operator_records_error_edge`,
+  `diverging_macro_exit` records panic-family exits;
+  `panic_method_edges` records `.unwrap()`/`.expect()` may-panic
+  edges; regression tests `try_operator_records_error_edge`,
   `no_try_means_no_error_edges`,
   `diverging_macros_record_error_edges`,
-  `conditional_panics_record_no_error_edges`
+  `conditional_panics_record_no_error_edges`,
+  `panic_methods_record_error_edges`
 - `frontends/src/{python,java,js,c}/cfg.rs` (+ `cpp`/`ts` via
   shared lowerings) — `edge_error` tags catch-handler edges;
   per-frontend `*_records_error_edges` tests
