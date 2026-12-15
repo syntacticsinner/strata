@@ -593,6 +593,25 @@ impl<'a> CfgBuilder<'a> {
         self.current = None;
     }
 
+    /// `.unwrap()`/`.expect()`/`.unwrap_err()`/`.expect_err()` calls
+    /// may panic on the "wrong" variant: edge the live path to the
+    /// shared exit block as error flow (X9) without killing it — the
+    /// success path continues normally. Spelling-based like variant
+    /// tracking: any receiver counts (these methods panic on
+    /// `Err`/`None`/poisoned locks etc. regardless of type); suppressing
+    /// edges the variant state proves safe is deferred to consumers.
+    fn panic_method_edges(&mut self, node: Node) {
+        let mut calls = Vec::new();
+        panic_method_calls(node, self.source, &mut calls);
+        if calls.is_empty() {
+            return;
+        }
+        let Some(c) = self.current else { return };
+        let exit = self.exit_block();
+        self.edge(c, exit);
+        self.error_edges.push(ErrorEdge { from: c, to: exit });
+    }
+
     /// The shared dead-end block `?` early returns edge to.
     fn exit_block(&mut self) -> usize {
         if let Some(b) = self.exit_block {
@@ -755,6 +774,7 @@ impl<'a> CfgBuilder<'a> {
                 let defs = self.result_defs(node);
                 self.emit_with_try(uses, expr_uses, defs, contains_try(node));
                 self.diverging_macro_exit(node);
+                self.panic_method_edges(node);
             }
         }
     }
@@ -914,6 +934,7 @@ impl<'a> CfgBuilder<'a> {
                 let expr_uses = self.expr_uses_of(expr);
                 let defs = self.result_defs(expr);
                 self.emit_with_try(uses, expr_uses, defs, contains_try(expr));
+                self.panic_method_edges(expr);
             }
         }
     }
@@ -1004,6 +1025,9 @@ impl<'a> CfgBuilder<'a> {
 
         let Some(alt) = node.child_by_field_name("alternative") else {
             self.emit_with_try(uses, expr_uses, defs, has_try);
+            if let Some(v) = value {
+                self.panic_method_edges(v);
+            }
             return;
         };
 
@@ -1012,6 +1036,9 @@ impl<'a> CfgBuilder<'a> {
         // so pattern defs land on a continuation block: the else branch
         // (a dead end) then sees pre-let state.
         self.emit_with_try(uses, expr_uses, vec![], has_try);
+        if let Some(v) = value {
+            self.panic_method_edges(v);
+        }
         let Some(c) = self.current else { return };
         self.let_else_tail(c, alt, defs, Vec::new(), narrow);
     }
@@ -1238,6 +1265,11 @@ impl<'a> CfgBuilder<'a> {
                 c
             }
         };
+        if value_cond.is_none() {
+            if let Some(n) = cond_node {
+                self.panic_method_edges(n);
+            }
+        }
         // Branch guards only exist on the flat-expression path;
         // control-flow conditions have no single guard expression.
         let guard = if value_cond.is_none() {
@@ -1382,6 +1414,11 @@ impl<'a> CfgBuilder<'a> {
                 cond_b
             }
         };
+        if value_cond.is_none() {
+            if let Some(n) = cond_node {
+                self.panic_method_edges(n);
+            }
+        }
         let guard = if value_cond.is_none() {
             cond_node.and_then(|n| self.guard_expr(n))
         } else {
@@ -1552,11 +1589,15 @@ impl<'a> CfgBuilder<'a> {
 
                 ..Default::default()
             });
-            if iter.is_some_and(contains_try) {
+            let s = if iter.is_some_and(contains_try) {
                 self.try_split()
             } else {
                 header
+            };
+            if let Some(it) = iter {
+                self.panic_method_edges(it);
             }
+            s
         };
 
         let body_b = self.new_block();
@@ -1647,11 +1688,15 @@ impl<'a> CfgBuilder<'a> {
             });
             // A `?` in the scrutinee early-returns: arm edges leave
             // the success continuation.
-            if scrut.is_some_and(contains_try) {
+            let s = if scrut.is_some_and(contains_try) {
                 self.try_split()
             } else {
                 c
+            };
+            if let Some(sc) = scrut {
+                self.panic_method_edges(sc);
             }
+            s
         };
 
         // X12 narrowing: a plain-identifier scrutinee lets arm
@@ -1815,6 +1860,7 @@ impl<'a> CfgBuilder<'a> {
             let uses = self.uses_of(node);
             let expr_uses = self.expr_uses_of(node);
             self.emit_with_try(uses, expr_uses, vec![], contains_try(node));
+            self.panic_method_edges(node);
         }
         self.current = None;
     }
@@ -3202,6 +3248,41 @@ impl<'a> MatchArm<'a> {
             catch_all: inner.is_some_and(|p| catch_all_pattern(p, source)),
             may_match: inner.is_some_and(|p| pattern_may_match_variant(p, source)),
         }
+    }
+}
+
+/// Method names that panic on the "wrong" variant — X9 may-panic
+/// producers recorded as `error_edges` by [`Builder::panic_method_edges`].
+const PANIC_METHODS: &[&str] = &["unwrap", "expect", "unwrap_err", "expect_err"];
+
+/// `call_expression` nodes under `node` invoking a [`PANIC_METHODS`]
+/// receiver method. Descends into every child except closures and
+/// async blocks (separate graphs); control-flow subexpressions are
+/// included — where they lower separately their own `gen_expr`
+/// visits record the precise block, and the extra edge from the
+/// enclosing block is a sound may-edge.
+fn panic_method_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<Node<'a>>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
+    if matches!(node.kind(), "closure_expression" | "async_block") {
+        return;
+    }
+    if node.kind() == "call_expression" {
+        if let Some(func) = node.child_by_field_name("function") {
+            if func.kind() == "field_expression" {
+                if let Some(field) = func.child_by_field_name("field") {
+                    if PANIC_METHODS.contains(&node_text(&field, source)) {
+                        out.push(node);
+                    }
+                }
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        panic_method_calls(child, source, out);
     }
 }
 
@@ -5279,6 +5360,44 @@ fn f() {
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
         assert!(g.error_edges.is_empty());
+    }
+
+    /// `.unwrap()`/`.expect()`/`.unwrap_err()`/`.expect_err()` may
+    /// panic: each records an error edge to the shared exit block
+    /// while the success path continues (X9 may-panic producers).
+    /// Closures are separate graphs and record nothing here.
+    #[test]
+    fn panic_methods_record_error_edges() {
+        let src = "fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {\n    let a = x.unwrap();\n    let b = r.expect(\"e\");\n    let c = x.unwrap_err();\n    let d = r.expect_err(\"e\");\n    if a > 0 {\n        b\n    } else {\n        c + d\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        // Four panic-method sites but one block-granular edge record
+        // per emitting block: the lets share a continuation chain so
+        // edges may come from several blocks — assert >= 1 and all
+        // targets are the dead-end exit.
+        assert!(!g.error_edges.is_empty(), "edges: {:?}", g.error_edges);
+        for e in &g.error_edges {
+            assert!(
+                g.blocks[e.to].successors.is_empty(),
+                "panic-method edge must target a dead-end block"
+            );
+        }
+        // Non-panic methods and closures record nothing extra.
+        let src2 = "fn f() {\n    let g = || x.unwrap();\n    h();\n}";
+        let f2 = RustFile::parse_str(PathBuf::from("t2.rs"), src2.to_string());
+        let graphs2 = function_graphs(&f2);
+        let outer = graph_for(&graphs2, "f");
+        // `f` itself contains no direct unwrap call — only the
+        // closure does, in its own graph.
+        assert!(
+            outer.error_edges.is_empty(),
+            "edges: {:?}",
+            outer.error_edges
+        );
+        let clo = graphs2.iter().find(|g| g.name.contains("closure"));
+        if let Some(g) = clo {
+            assert_eq!(g.error_edges.len(), 1, "edges: {:?}", g.error_edges);
+        }
     }
 
     #[test]
