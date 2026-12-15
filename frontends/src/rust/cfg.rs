@@ -1658,55 +1658,60 @@ impl<'a> CfgBuilder<'a> {
         // patterns pin its variant inside each arm's entry block.
         let scrut_var = scrut.and_then(|s| scrutinee_var(s, self.source));
 
-        let join = self.new_block();
-        if let Some(body) = node.child_by_field_name("body") {
-            let mut cursor = body.walk();
-            for arm in body.named_children(&mut cursor) {
-                if arm.kind() != "match_arm" {
-                    continue;
-                }
-                let arm_b = self.new_block();
-                self.edge(src, arm_b);
+        // Precompute per-arm pattern info for X12 narrowing.
+        let arms: Vec<MatchArm> = node
+            .child_by_field_name("body")
+            .map(|body| {
+                body.named_children(&mut body.walk())
+                    .filter(|a| a.kind() == "match_arm")
+                    .map(|arm| MatchArm::new(arm, self.source))
+                    .collect()
+            })
+            .unwrap_or_default();
 
-                self.current = Some(arm_b);
-                if let Some(pat) = arm.child_by_field_name("pattern") {
-                    // `match_pattern` wraps the `_pattern` plus an
-                    // optional `if` guard in its `condition` field;
-                    // only the pattern child binds names.
-                    let guard = pat.child_by_field_name("condition");
-                    let mut cur = pat.walk();
-                    let pat_node = pat
-                        .named_children(&mut cur)
-                        .find(|c| Some(c.id()) != guard.map(|g| g.id()));
-                    if let Some(p) = pat_node {
-                        if let Some(var) = &scrut_var {
-                            if let Some(variant) = pattern_variant(p, self.source) {
-                                self.refine_variant(arm_b, var, variant);
-                            }
-                        }
-                        let defs = self.pattern_defs(p);
-                        let uses = self.pattern_uses_of(p);
-                        if !defs.is_empty() || !uses.is_empty() {
-                            self.emit(Statement {
-                                uses,
-                                defs,
-                                ..Default::default()
-                            });
+        let join = self.new_block();
+        for (i, arm_info) in arms.iter().enumerate() {
+            let arm = arm_info.node;
+            let arm_b = self.new_block();
+            self.edge(src, arm_b);
+
+            self.current = Some(arm_b);
+            if let Some(p) = arm_info.pat {
+                if let Some(var) = &scrut_var {
+                    if let Some(variant) = &arm_info.pinned {
+                        self.refine_variant(arm_b, var, variant.clone());
+                    } else if arm_info.catch_all {
+                        // X12 negative narrowing: a catch-all arm is
+                        // reached only when every preceding arm
+                        // failed. When exactly one variant is excluded
+                        // by a preceding unguarded payload-total pin,
+                        // the scrutinee must be the complement.
+                        if let Some(variant) = match_catch_all_refinement(&arms[..i]) {
+                            self.refine_variant(arm_b, var, variant);
                         }
                     }
-                    if let Some(guard) = guard {
-                        self.gen_guard(guard);
-                    }
                 }
-                if let Some(val) = arm.child_by_field_name("value") {
-                    self.pending_result = result.clone();
-                    self.gen_expr(val);
-                    self.pending_result = None;
+                let defs = self.pattern_defs(p);
+                let uses = self.pattern_uses_of(p);
+                if !defs.is_empty() || !uses.is_empty() {
+                    self.emit(Statement {
+                        uses,
+                        defs,
+                        ..Default::default()
+                    });
                 }
-                let arm_exit = self.current.take();
-                if let Some(x) = arm_exit {
-                    self.edge(x, join);
-                }
+            }
+            if let Some(guard) = arm_info.guard {
+                self.gen_guard(guard);
+            }
+            if let Some(val) = arm.child_by_field_name("value") {
+                self.pending_result = result.clone();
+                self.gen_expr(val);
+                self.pending_result = None;
+            }
+            let arm_exit = self.current.take();
+            if let Some(x) = arm_exit {
+                self.edge(x, join);
             }
         }
         self.pending_result = None;
@@ -3160,6 +3165,131 @@ fn variant_pattern_total(mut pat: Node, source: &str) -> bool {
     }
 }
 
+/// Per-`match_arm` lowering info for X12 variant narrowing: the arm
+/// node, its inner `_pattern` (the `match_pattern`'s `condition`
+/// field holds an optional `if` guard instead), the variant the
+/// pattern pins, and classification flags used by catch-all
+/// negative refinement.
+struct MatchArm<'a> {
+    node: Node<'a>,
+    pat: Option<Node<'a>>,
+    guard: Option<Node<'a>>,
+    pinned: Option<VariantValue>,
+    guarded: bool,
+    total: bool,
+    catch_all: bool,
+    may_match: bool,
+}
+
+impl<'a> MatchArm<'a> {
+    fn new(arm: Node<'a>, source: &str) -> Self {
+        let pat = arm.child_by_field_name("pattern");
+        let guard = pat.and_then(|p| p.child_by_field_name("condition"));
+        // `children`, not `named_children`: the `_` wildcard is an
+        // anonymous node. The pattern precedes the `if` token, so the
+        // first child that isn't the guard condition is the pattern.
+        let inner = pat.and_then(|p| {
+            p.children(&mut p.walk())
+                .find(|c| Some(c.id()) != guard.map(|g| g.id()))
+        });
+        Self {
+            node: arm,
+            pat: inner,
+            guard,
+            pinned: inner.and_then(|p| pattern_variant(p, source)),
+            guarded: guard.is_some(),
+            total: inner.is_some_and(|p| variant_pattern_total(p, source)),
+            catch_all: inner.is_some_and(|p| catch_all_pattern(p, source)),
+            may_match: inner.is_some_and(|p| pattern_may_match_variant(p, source)),
+        }
+    }
+}
+
+/// `true` when `pattern` matches every value regardless of type —
+/// `_`, a lowercase identifier binding, or `mut`/`ref`/`&` wrappers
+/// thereof. `None` and other uppercase consts are not catch-alls.
+fn catch_all_pattern(mut pat: Node, source: &str) -> bool {
+    loop {
+        match pat.kind() {
+            "_" => return true,
+            "identifier" => {
+                return !node_text(&pat, source)
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase);
+            }
+            "mut_pattern" | "ref_pattern" | "reference_pattern" => {
+                pat = match pat
+                    .named_children(&mut pat.walk())
+                    .find(|c| c.kind() != "mutable_specifier")
+                {
+                    Some(inner) => inner,
+                    None => return false,
+                };
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Conservative "could this pattern match an `Option`/`Result`
+/// variant value" check for catch-all negative refinement: or-patterns
+/// and unresolved paths/consts may; literals, tuples, slices, struct
+/// and untracked tuple-struct patterns, and ranges cannot (they match
+/// other types). Unknown kinds disqualify.
+fn pattern_may_match_variant(pat: Node, source: &str) -> bool {
+    match pat.kind() {
+        "or_pattern" | "scoped_identifier" | "scoped_type_identifier" => true,
+        "identifier" => node_text(&pat, source)
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase),
+        k if k.contains("literal")
+            || matches!(
+                k,
+                "true"
+                    | "false"
+                    | "tuple_pattern"
+                    | "slice_pattern"
+                    | "struct_pattern"
+                    | "tuple_struct_pattern"
+                    | "range_pattern"
+            ) =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Variant a catch-all `match` arm pins its scrutinee to (X12 negative
+/// narrowing): the arm is reached only when every *preceding* arm
+/// failed, so when exactly one variant is excluded by a preceding
+/// unguarded payload-total pin, the scrutinee must be the
+/// two-variant complement. Bails when an earlier arm is itself a
+/// catch-all (this arm unreachable), when any unpinned preceding arm
+/// could match a tracked variant value (or-patterns, unresolved
+/// paths), or when zero/multiple variants are excluded.
+fn match_catch_all_refinement(preceding: &[MatchArm]) -> Option<VariantValue> {
+    let mut excluded: Vec<VariantValue> = Vec::new();
+    for arm in preceding {
+        if arm.catch_all {
+            return None;
+        }
+        if let Some(v) = &arm.pinned {
+            if !arm.guarded && arm.total && !excluded.contains(v) {
+                excluded.push(v.clone());
+            }
+        } else if arm.may_match {
+            return None;
+        }
+    }
+    if excluded.len() != 1 {
+        return None;
+    }
+    variant_complement(&excluded[0])
+}
+
 /// `(variable, complement variant)` an `if let` condition pins on its
 /// `else` branch (X12 negative narrowing): the condition must be a
 /// lone `let_condition` (a `let_chain`'s else is ambiguous — any
@@ -4283,6 +4413,62 @@ fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {
                 ("x".to_string(), "Option".to_string(), "None".to_string()),
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
+            ]
+        );
+    }
+
+    /// A catch-all `match` arm pins the complement variant when the
+    /// preceding arms exclude exactly one variant (X12 negative
+    /// narrowing); guarded, refutable-payload, fully-covered, and
+    /// earlier-catch-all cases record nothing.
+    #[test]
+    fn match_catch_all_records_complement_refinements() {
+        let src = r#"
+fn f(x: Option<i32>, y: Option<i32>, z: Result<i32, i32>) -> i32 {
+    match x {
+        Some(v) => v,
+        _ => 0,
+    }
+    match y {
+        Some(v) if v > 0 => v,
+        _ => 0,
+    }
+    match z {
+        Ok(v) => v,
+        Err(e) => e,
+        _ => 0,
+    }
+    match x {
+        _ => 0,
+        Some(v) => v,
+    }
+    0
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let mut got: Vec<(String, String, String)> = g
+            .variant_refinements
+            .iter()
+            .map(|r| {
+                (
+                    r.variable.clone(),
+                    r.variant.enum_.clone(),
+                    r.variant.variant.clone(),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("x".to_string(), "Option".to_string(), "None".to_string()),
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
+                ("y".to_string(), "Option".to_string(), "Some".to_string()),
+                ("z".to_string(), "Result".to_string(), "Err".to_string()),
+                ("z".to_string(), "Result".to_string(), "Ok".to_string()),
             ]
         );
     }
