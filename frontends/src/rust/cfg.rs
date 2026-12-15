@@ -2730,8 +2730,10 @@ fn is_bare_call(node: Node) -> bool {
 /// Summarize an assignment/`let` right-hand side for constant
 /// propagation: literals become [`DefValue::Const`], bare identifiers
 /// become [`DefValue::Var`] copies, parenthesized expressions unwrap,
-/// unary `-`/`+` on integer literals negates; everything else
-/// (calls, arithmetic, floats, paths like `Foo::BAR`) is `None`.
+/// unary `-`/`+` on integer literals negates, and enum variant
+/// constructors (`None`, `Some(_)`, `Ok(_)`, `Err(_)`, qualified
+/// spellings) become [`DefValue::Variant`]; everything else (other
+/// calls, arithmetic, floats, paths like `Foo::BAR`) is `None`.
 fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
     let _depth = DepthGuard::enter();
     if !_depth.is_active() {
@@ -2786,7 +2788,7 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
             }
         }
         "scoped_identifier" => option_none_path(node, source),
-        "call_expression" => option_some_call(node, source),
+        "call_expression" => variant_call(node, source),
         _ => None,
     }
 }
@@ -2794,8 +2796,14 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
 /// `DefValue::Variant` for the `Option::None` variant under the
 /// canonical `Option` enum path.
 fn option_variant(variant: &str) -> DefValue {
+    variant_def("Option", variant)
+}
+
+/// `DefValue::Variant` recording the spelled enum path and variant
+/// name (capability X12 — the analysis layer normalizes paths).
+fn variant_def(enum_: &str, variant: &str) -> DefValue {
     DefValue::Variant(VariantValue {
-        enum_: "Option".to_string(),
+        enum_: enum_.to_string(),
         variant: variant.to_string(),
     })
 }
@@ -2827,32 +2835,60 @@ fn option_none_path(node: Node, source: &str) -> Option<DefValue> {
     None
 }
 
-/// `x = Some(_)` / `x = Option::Some(_)` (and `std::`/`core::` paths)
-/// → `DefValue::Variant` for `Option::Some`. The payload is not
-/// modeled in this slice. Non-`Option` `Some` spellings and
-/// non-matching callees return `None` (unmodeled, as before).
-fn option_some_call(node: Node, source: &str) -> Option<DefValue> {
+/// Bare prelude variant constructors: `Some` → `Option::Some`,
+/// `Ok`/`Err` → `Result::Ok`/`Result::Err`. Returns the canonical
+/// enum path and variant name for a bare-identifier callee.
+fn bare_variant(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "Some" => Some(("Option", "Some")),
+        "Ok" => Some(("Result", "Ok")),
+        "Err" => Some(("Result", "Err")),
+        _ => None,
+    }
+}
+
+/// Qualified variant constructors: the last path segment selects the
+/// variant and a matching enum segment must appear in the prefix —
+/// `Some` requires `Option`, `Ok`/`Err` require `Result` (so
+/// `std::result::Result::Ok` qualifies but `foo::Ok` does not). The
+/// enum path is recorded as spelled minus the variant segment.
+fn qualified_variant<'a>(last: &str, prefix: &[String]) -> Option<(String, &'a str)> {
+    let (required, variant) = match last {
+        "Some" => ("Option", "Some"),
+        "Ok" => ("Result", "Ok"),
+        "Err" => ("Result", "Err"),
+        _ => return None,
+    };
+    if prefix.iter().any(|s| s == required) {
+        Some((prefix.join("::"), variant))
+    } else {
+        None
+    }
+}
+
+/// `x = Some(_)` / `x = Ok(_)` / `x = Err(_)` and qualified spellings
+/// (`Option::Some(_)`, `Result::Ok(_)`, `std::result::Result::Err(_)`)
+/// → `DefValue::Variant`. The payload is not modeled in this slice.
+/// Non-`Option`/`Result` variant spellings and non-matching callees
+/// return `None` (unmodeled, as before). Spelling-based match: a
+/// user-defined `Ok`/`Err` function or shadowed prelude name is a
+/// documented false-positive source (see
+/// `docs/decisions/option-state-analysis.md`).
+fn variant_call(node: Node, source: &str) -> Option<DefValue> {
     let func = node.child_by_field_name("function")?;
-    let (is_some, enum_path) = match func.kind() {
-        "identifier" => (node_text(&func, source) == "Some", "Option".to_string()),
+    let (enum_path, variant) = match func.kind() {
+        "identifier" => {
+            let (enum_, variant) = bare_variant(node_text(&func, source))?;
+            (enum_.to_string(), variant)
+        }
         "scoped_identifier" => {
             let segs = path_segments(func, source);
             let (last, prefix) = segs.split_last()?;
-            if last == "Some" && prefix.iter().any(|s| s == "Option") {
-                (true, prefix.join("::"))
-            } else {
-                (false, String::new())
-            }
+            qualified_variant(last, prefix)?
         }
-        _ => (false, String::new()),
+        _ => return None,
     };
-    if !is_some {
-        return None;
-    }
-    Some(DefValue::Variant(VariantValue {
-        enum_: enum_path,
-        variant: "Some".to_string(),
-    }))
+    Some(variant_def(&enum_path, variant))
 }
 
 /// `-x`/`!x`/`+x` summaries: negation of an integer literal stays a
@@ -3838,21 +3874,61 @@ fn f() -> i32 {
         assert_eq!(def_of("e"), None);
     }
 
-    /// Non-`Option` `Some` spellings and other paths are not variant
-    /// bindings.
+    /// `Ok(_)`/`Err(_)`/`Result::*` right-hand sides record
+    /// `DefValue::Variant` for the `Result` enum so the result-state
+    /// analyses can track them (capability X12 remainder).
+    #[test]
+    fn result_variant_ctors_record_def_values() {
+        let src = r#"
+fn f() -> i32 {
+    let a = Ok(1);
+    let b = Err("e");
+    let c = Result::Ok(2);
+    let d = std::result::Result::Err("x");
+    let e = foo::Ok(3);
+    0
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let def_of = |name: &str| -> Option<DefValue> {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == name)
+                .and_then(|d| d.value.clone())
+        };
+        let variant = |enum_: &str, variant: &str| {
+            Some(DefValue::Variant(VariantValue {
+                enum_: enum_.to_string(),
+                variant: variant.to_string(),
+            }))
+        };
+        assert_eq!(def_of("a"), variant("Result", "Ok"));
+        assert_eq!(def_of("b"), variant("Result", "Err"));
+        assert_eq!(def_of("c"), variant("Result", "Ok"));
+        assert_eq!(def_of("d"), variant("std::result::Result", "Err"));
+        // `foo::Ok` lacks a `Result` path segment — stays unmodeled.
+        assert_eq!(def_of("e"), None);
+    }
+
+    /// Non-`Option`/`Result` variant spellings and other paths are
+    /// not variant bindings.
     #[test]
     fn non_option_paths_stay_unmodeled() {
         let src = r#"
 fn f() -> i32 {
     let a = my_mod::None;
     let b = foo::Some(1);
-    let c = Result::Ok(1);
+    let c = foo::Ok(1);
+    let d = Bar::Err(1);
     0
 }
 "#;
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
-        for name in ["a", "b", "c"] {
+        for name in ["a", "b", "c", "d"] {
             let v = g
                 .blocks
                 .iter()
