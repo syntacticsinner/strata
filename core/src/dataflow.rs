@@ -573,6 +573,25 @@ pub struct LoopInduction {
     pub region: Option<LoopRegion>,
 }
 
+/// A variant-state refinement recorded by a lowering at the entry of
+/// a dedicated arm/body block (capability X12 `match`/`if let`
+/// narrowing slice): every path into `block` passed a pattern test
+/// that pins `variable` to `variant`. Parallel to
+/// [`BranchGuard`]/[`ErrorEdge`]: consumers apply it as an entry
+/// definition — target-variant bindings join the environment, other
+/// variant bindings remove the variable. Only sound on blocks the
+/// lowering dedicates to a single arm/body entry; `#[serde(default)]`
+/// keeps older payloads deserializable.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VariantRefinement {
+    /// Block whose entry environment gains the refinement.
+    pub block: usize,
+    /// Scrutinee variable the pattern matched.
+    pub variable: String,
+    /// Variant the pattern pins the scrutinee to.
+    pub variant: VariantValue,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -636,6 +655,13 @@ pub struct FunctionGraph {
     /// deserializable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inductions: Vec<LoopInduction>,
+    /// Variant-state refinements pinned by `match`/`if let`/`while
+    /// let` patterns at dedicated arm/body block entries (X12
+    /// narrowing slice). Empty for graphs whose frontend does not
+    /// annotate patterns yet; `#[serde(default)]` keeps older
+    /// payloads deserializable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_refinements: Vec<VariantRefinement>,
 }
 
 impl FunctionGraph {
@@ -4096,12 +4122,30 @@ fn variant_apply_defs(
     }
 }
 
+/// Apply one [`VariantRefinement`] to `env` like an entry
+/// definition: a refinement pinning the target variant inserts the
+/// variable; any other variant removes it (the variable is provably
+/// *not* the target on every path into the refined block).
+fn variant_apply_refinement(
+    env: &mut BTreeSet<String>,
+    r: &VariantRefinement,
+    is_target: &dyn Fn(&VariantValue) -> bool,
+) {
+    if is_target(&r.variant) {
+        env.insert(r.variable.clone());
+    } else {
+        env.remove(&r.variable);
+    }
+}
+
 /// Variant-state environments for the variant analyses.
 /// `must` selects the lattice: must-analysis intersects predecessor
 /// outputs (universe boundary, shrinking sets) while may-analysis
 /// unions them (empty boundary, growing sets). The per-definition
 /// transfer is identical for both — the same predicate that proves
 /// the variant in the must-lattice seeds the may-lattice.
+/// [`FunctionGraph::variant_refinements`] apply at refined block
+/// entries after the join, before statement transfer.
 fn variant_envs(
     func: &FunctionGraph,
     must: bool,
@@ -4125,6 +4169,12 @@ fn variant_envs(
 
     let (preds, reachable) = null_cfg_shape(func);
 
+    // Pattern refinements grouped by entry block (X12 narrowing).
+    let mut refinements: HashMap<usize, Vec<&VariantRefinement>> = HashMap::new();
+    for r in &func.variant_refinements {
+        refinements.entry(r.block).or_default().push(r);
+    }
+
     // Must starts from the top (universe): intersection can only
     // shrink sets. May starts from the bottom (empty): union can only
     // grow them. `boundary` is also the in-value for unreachable
@@ -4137,7 +4187,7 @@ fn variant_envs(
     while changed {
         changed = false;
         for block in &func.blocks {
-            let new_in = if block.id == func.entry {
+            let mut new_in = if block.id == func.entry {
                 BTreeSet::new()
             } else if preds[block.id].is_empty() {
                 boundary.clone()
@@ -4155,6 +4205,11 @@ fn variant_envs(
                 }
                 u
             };
+            if let Some(rs) = refinements.get(&block.id) {
+                for r in rs {
+                    variant_apply_refinement(&mut new_in, r, is_target);
+                }
+            }
             let mut new_out = new_in.clone();
             for stmt in &block.statements {
                 variant_apply_defs(&mut new_out, stmt, is_target);
@@ -9990,6 +10045,130 @@ mod tests {
         let uses = result_err_analysis(&func);
         assert_eq!(uses.len(), 1);
         assert_eq!(uses[0].call_context, vec!["unwrap".to_string()]);
+    }
+
+    // ---- variant refinements (X12 `match`/`if let` narrowing) ----
+
+    /// A `VariantRefinement` pinning `x` to `Option::None` at a block
+    /// entry makes uses inside it definitely-`None` even though no
+    /// definition binds `x` — the pattern match is the source.
+    #[test]
+    fn variant_refinement_pins_target_variant() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            variant_refinements: vec![VariantRefinement {
+                block: 1,
+                variable: "x".to_string(),
+                variant: VariantValue {
+                    enum_: "Option".to_string(),
+                    variant: "None".to_string(),
+                },
+            }],
+            ..Default::default()
+        };
+        let uses = option_none_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+        assert!(maybe_option_none_analysis(&func).is_empty());
+    }
+
+    /// A refinement pinning a *different* variant removes the
+    /// variable from the environment: `x = None` upstream, then a
+    /// `Some` arm refinement — the use inside is not reported.
+    #[test]
+    fn variant_refinement_other_variant_removes() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![none_def(1, "x", 0)])],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            variant_refinements: vec![VariantRefinement {
+                block: 2,
+                variable: "x".to_string(),
+                variant: VariantValue {
+                    enum_: "Option".to_string(),
+                    variant: "Some".to_string(),
+                },
+            }],
+            ..Default::default()
+        };
+        let uses = option_none_analysis(&func);
+        // Block 1 still reports (x is None there); block 2's `Some`
+        // refinement suppresses its use.
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].use_pos.row, 1);
+    }
+
+    /// Refinements are per-block: a sibling arm without one keeps the
+    /// join environment (here: no variant knowledge → no reports).
+    #[test]
+    fn variant_refinement_scoped_to_its_block() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![use_("x", 1)], vec![])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            variant_refinements: vec![VariantRefinement {
+                block: 1,
+                variable: "x".to_string(),
+                variant: VariantValue {
+                    enum_: "Option".to_string(),
+                    variant: "None".to_string(),
+                },
+            }],
+            ..Default::default()
+        };
+        let uses = option_none_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].use_pos.row, 1);
     }
 
     // ---- interprocedural constant summaries (2D/D4) ----

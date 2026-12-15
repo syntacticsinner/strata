@@ -190,6 +190,9 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         // Go range loops are value iterations, not recognized
         // induction bounds — X10 slice records nothing here.
         inductions: Vec::new(),
+        // Go has no refutable let-patterns — X12 narrowing slice
+        // records nothing here.
+        variant_refinements: Vec::new(),
         function_id: None,
         deferred: func.kind() == "func_literal",
     }
