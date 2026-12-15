@@ -94,6 +94,8 @@ Each decision record should contain:
 | [`loop-induction-bounds.md`](loop-induction-bounds.md) | Proposed | 2026-12-14 | `FunctionGraph::inductions` parallel annotation records canonical `for i in a..b` range-loop bounds (`Expr` summaries, inclusive flag); Rust lowering is the first producer; interval/trip-count consumer deferred (capability X10 first slice) |
 | [`induction-bounds-analysis.md`](induction-bounds-analysis.md) | Proposed | 2026-12-14 | `induction-bounds` analysis refines induction-variable intervals at in-body uses via `LoopInduction::region` block ids + `interval_envs`; reports `interval_bound` facts under `analysis="induction-bounds"` (capability X10 consumer slice) |
 | [`error-path-analysis.md`](error-path-analysis.md) | Proposed | 2026-12-14 | `error-path` analysis classifies each `FunctionGraph::error_edges` entry by reachability (`reaches_exit`, `error_only_blocks`), skipping annotations inconsistent with `successors`; persists `error_path` facts under `analysis="error-path"` (capability X9 consumer slice) |
+| [`plugin-env-and-rlimits.md`](plugin-env-and-rlimits.md) | Accepted | 2026-12-15 | Scrubbed plugin environment (base vars + manifest `env` passthrough + `STRATA_PLUGIN` markers) and POSIX rlimits (CPU/NOFILE/CORE) for trusted-local plugin execution (roadmap 4.4) |
+| [`option-state-analysis.md`](option-state-analysis.md) | Proposed | 2026-12-15 | `DefValue::Variant`/`Expr::Variant` representation + Rust `None`/`Some(_)` lowering; `option-none-analysis` must + `maybe-option-none-analysis` may analyses over CFG variant state reporting `none_use` facts (capability X12 first slice) |
 
 ## Creating a decision record
 
@@ -136,4 +138,4 @@ Decision records are based on the technical blueprint and subsequent implementat
 
 ## Last updated
 
-2026-12-14
+2026-12-15

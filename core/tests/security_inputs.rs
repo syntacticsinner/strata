@@ -13,6 +13,11 @@
 //!
 //! Every case runs on a thread with a timeout: a missing bound fails
 //! the test instead of hanging CI.
+//!
+//! Later slices added `strata.toml`/`plugin.toml` toml-recursion
+//! coverage and the `core::ingest` JSONL/array parsers — the latter
+//! document that serde_json skips unknown fields *iteratively*, so
+//! deep nesting in unrecognized keys is linear work, not recursion.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -21,6 +26,7 @@ use std::time::Duration;
 use strata_core::build::{
     cargo, cmake, cmake_presets, compile_commands, gradle, maven, meson, package_json, tsconfig,
 };
+use strata_core::{config, ingest, plugin};
 
 /// Generous bound — guarded inputs finish in milliseconds; this only
 /// catches a missing guard, not a slow machine.
@@ -268,4 +274,112 @@ fn gradle_deeply_nested_blocks_terminate() {
     run("gradle deep nesting", move || {
         let _ = gradle::parse_gradle(&path);
     });
+}
+
+#[test]
+fn strata_toml_deep_nesting_is_bounded() {
+    // `strata.toml` parses through toml's recursion guard; deeply
+    // nested inline tables must error rather than recurse.
+    let dir = TempDir::new("strata-toml");
+    let mut value = String::from("1");
+    for _ in 0..500 {
+        value = format!("{{a = {value}}}");
+    }
+    let path = dir.write("strata.toml", &format!("x = {value}\n"));
+    let result = run("strata.toml deep nesting", move || {
+        config::ProjectConfig::load(&path)
+    });
+    assert!(result.is_err(), "expected toml depth error, got ok");
+}
+
+#[test]
+fn plugin_manifest_deep_nesting_is_bounded() {
+    // A hostile `plugin.toml` with deeply nested command schemas must
+    // hit the same toml recursion guard.
+    let dir = TempDir::new("plugin-manifest");
+    let mut schema = String::from(r#"{type = "string"}"#);
+    for _ in 0..500 {
+        schema = format!(r#"{{type = "object", properties = {{a = {schema}}}}}"#);
+    }
+    let text = format!(
+        "name = \"p\"\nversion = \"1\"\ncommand = [\"true\"]\n\n[commands.ping]\ninput = {schema}\n"
+    );
+    let path = dir.write(plugin::MANIFEST_FILE, &text);
+    let result = run("plugin manifest deep nesting", move || {
+        plugin::parse_manifest(&path)
+    });
+    assert!(result.is_err(), "expected toml depth error, got ok");
+}
+
+#[test]
+fn ingest_ruff_deep_nesting_is_bounded() {
+    // ruff output is a JSON array parsed into flat structs; unknown
+    // fields are skipped by serde_json's *iterative* `ignore_value`,
+    // so deeply nested junk is linear work, not recursion — the parse
+    // must succeed with the entry's real fields intact.
+    let dir = TempDir::new("ingest-ruff");
+    let mut src = String::from(
+        r#"[{"code":"F401","filename":"a.py","location":{"row":1,"column":1},"message":"m","x":"#,
+    );
+    for _ in 0..200 {
+        src.push('[');
+    }
+    for _ in 0..200 {
+        src.push(']');
+    }
+    src.push_str("}]");
+    let path = dir.write("ruff.json", &src);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let result = run("ingest ruff deep nesting", move || {
+        ingest::parse_ruff_json(&text)
+    });
+    let (diags, skipped) = result.expect("iterative unknown-field skip should succeed");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(skipped, 0);
+}
+
+#[test]
+fn ingest_eslint_deep_nesting_is_bounded() {
+    // Same iterative-skip posture as ruff: deep nesting inside an
+    // unknown field must not recurse.
+    let dir = TempDir::new("ingest-eslint");
+    let mut src = String::from(r#"[{"filePath":"a.js","x":["#);
+    for _ in 0..200 {
+        src.push('[');
+    }
+    for _ in 0..200 {
+        src.push(']');
+    }
+    src.push_str(r#"],"messages":[]}]"#);
+    let path = dir.write("eslint.json", &src);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let result = run("ingest eslint deep nesting", move || {
+        ingest::parse_eslint_json(&text)
+    });
+    let (diags, skipped) = result.expect("iterative unknown-field skip should succeed");
+    assert!(diags.is_empty());
+    assert_eq!(skipped, 0);
+}
+
+#[test]
+fn ingest_rustc_deep_nesting_is_bounded() {
+    // rustc JSONL: a line whose unknown field nests deeply is skipped
+    // iteratively; the spanless message counts as skipped, not fatal.
+    let dir = TempDir::new("ingest-rustc");
+    let mut line = String::from(r#"{"message":"m","level":"warning","spans":[],"x":["#);
+    for _ in 0..200 {
+        line.push('[');
+    }
+    for _ in 0..200 {
+        line.push(']');
+    }
+    line.push_str("]}\n");
+    let path = dir.write("rustc.jsonl", &line);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let result = run("ingest rustc deep nesting", move || {
+        ingest::parse_rustc_json(&text)
+    });
+    let (diags, skipped) = result.expect("iterative unknown-field skip should succeed");
+    assert!(diags.is_empty());
+    assert_eq!(skipped, 1);
 }
