@@ -81,7 +81,14 @@ impl PythonFile {
     pub fn symbols(&self) -> Vec<Symbol> {
         let mut out = Vec::new();
         let mut scopes = Vec::new();
-        collect_py_symbols(self.tree.root_node(), &self.source, &mut scopes, &mut out);
+        let enum_bases = EnumBases::from_imports(&self.imports());
+        collect_py_symbols(
+            self.tree.root_node(),
+            &self.source,
+            &mut scopes,
+            &mut out,
+            &enum_bases,
+        );
         out
     }
 
@@ -539,7 +546,13 @@ fn first_identifier<'a>(node: &Node, source: &'a str) -> Option<&'a str> {
 /// scope qualifiers. `class_definition` and `function_definition` nodes
 /// push their name before descending, mirroring the scope rules of
 /// [`collect_py_functions`].
-fn collect_py_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+fn collect_py_symbols(
+    node: Node,
+    source: &str,
+    scopes: &mut Vec<String>,
+    out: &mut Vec<Symbol>,
+    enum_bases: &EnumBases,
+) {
     let _depth = DepthGuard::enter();
     if !_depth.is_active() {
         return;
@@ -565,44 +578,108 @@ fn collect_py_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &
     // X12: `Enum` subclasses emit one `variant` symbol per member
     // assignment; `scopes` already carries the class name, so member
     // containers match the qualified-name convention.
-    if node.kind() == "class_definition" && is_enum_class(&node, source) {
+    if node.kind() == "class_definition" && is_enum_class(&node, source, enum_bases) {
         collect_enum_variants(&node, source, scopes, out);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_py_symbols(child, source, scopes, out);
+        collect_py_symbols(child, source, scopes, out, enum_bases);
     }
     if scope.is_some() {
         scopes.pop();
     }
 }
 
-/// `enum` base names recognized for variant extraction (X12). Dotted
-/// bases match on their final segment, so `enum.Enum`, `enum.IntEnum`,
-/// and user aliases like `my enums.Flag` all qualify.
+/// `enum` base names recognized for variant extraction (X12). A base
+/// only qualifies with import evidence (see [`EnumBases`]) so a
+/// user-defined `Enum` class or an unrelated `enums.Flag` module does
+/// not produce variant symbols.
 const ENUM_BASES: &[&str] = &["Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"];
 
-/// Whether `class_definition` inherits directly from a recognized
-/// `enum` base. Subclasses of user-defined enums are not resolved —
-/// extraction is syntactic only.
-fn is_enum_class(node: &Node, source: &str) -> bool {
+/// Import-derived evidence that a name refers to the `enum` module's
+/// bases. Extraction stays syntactic: `from enum import Enum [as E]`
+/// makes `E` a bare base, `import enum [as e]` makes `e.Enum` a dotted
+/// base, and `from enum import *` admits every [`ENUM_BASES`] name.
+#[derive(Default)]
+struct EnumBases {
+    /// Bound names for `import enum [as x]` (`enum` or the alias).
+    modules: std::collections::HashSet<String>,
+    /// Bare names bound by `from enum import N [as M]` where `N` is a
+    /// recognized enum base.
+    names: std::collections::HashSet<String>,
+    /// `from enum import *` was seen.
+    wildcard: bool,
+}
+
+impl EnumBases {
+    fn from_imports(imports: &[Import]) -> Self {
+        let mut out = EnumBases::default();
+        for import in imports {
+            if import.module != "enum" || import.level != 0 {
+                continue;
+            }
+            if import.names.is_empty() {
+                // `import enum [as x]` — bound name is the alias or `enum`.
+                out.modules
+                    .insert(import.alias.clone().unwrap_or_else(|| "enum".to_string()));
+            } else {
+                // `from enum import ...`
+                out.wildcard |= import.wildcard;
+                for name in &import.names {
+                    if ENUM_BASES.contains(&name.name.as_str()) {
+                        out.names
+                            .insert(name.alias.clone().unwrap_or_else(|| name.name.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a base expression's dotted text names an `enum` base:
+    /// bare `X` needs `from enum import X` (or a wildcard import);
+    /// dotted `m.X` needs `m` bound by `import enum [as m]` and `X` a
+    /// recognized base name.
+    fn admits(&self, dotted: &str) -> bool {
+        let mut segs = dotted.split('.');
+        let Some(last) = segs.next_back() else {
+            return false;
+        };
+        if !ENUM_BASES.contains(&last) {
+            return false;
+        }
+        match segs.next_back() {
+            // Bare base name.
+            None => self.names.contains(last) || (self.wildcard && ENUM_BASES.contains(&last)),
+            // Dotted base: the segment before the base name must be an
+            // `enum` module binding, and nothing may follow the base.
+            Some(penultimate) if segs.next().is_none() => self.modules.contains(penultimate),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `class_definition` inherits from a recognized `enum` base
+/// with import evidence. Subclasses of user-defined enums are not
+/// resolved — extraction is syntactic only.
+fn is_enum_class(node: &Node, source: &str, enum_bases: &EnumBases) -> bool {
     let Some(bases) = node.child_by_field_name("superclasses") else {
         return false;
     };
-    bases.named_children(&mut bases.walk()).any(|base| {
-        dotted_text(&base, source)
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| ENUM_BASES.contains(&last))
-    })
+    bases
+        .named_children(&mut bases.walk())
+        .any(|base| enum_bases.admits(&dotted_text(&base, source)))
 }
 
-/// Emits `variant` symbols for simple `NAME = value` assignments in an
-/// enum class body. Underscore-prefixed names follow enum convention
-/// (sunder/dunder/private names are not members) and are skipped;
-/// non-identifier targets (tuple unpacking, annotated assignments)
-/// produce no symbol. `detail` uses the Rust variant payload
-/// vocabulary — Python members carry a backing value, never a payload.
+/// Emits `variant` symbols for member assignments in an enum class
+/// body. Every name bound by a simple assignment counts — including
+/// chained targets (`A = B = 1` binds both) and unpacked pattern
+/// targets (`A, B = 1, 2`) — matching CPython's enum member collection.
+/// Underscore-prefixed names follow enum convention (sunder/dunder/
+/// private names are not members) and are skipped; non-identifier
+/// targets (`self.x`, `a[0]`) produce no symbol. `detail` uses the
+/// Rust variant payload vocabulary — Python members carry a backing
+/// value, never a payload.
 fn collect_enum_variants(class: &Node, source: &str, scopes: &[String], out: &mut Vec<Symbol>) {
     let _depth = DepthGuard::enter();
     if !_depth.is_active() {
@@ -615,34 +692,66 @@ fn collect_enum_variants(class: &Node, source: &str, scopes: &[String], out: &mu
         if stmt.kind() != "expression_statement" {
             continue;
         }
-        let Some(assign) = stmt
-            .named_children(&mut stmt.walk())
-            .find(|c| c.kind() == "assignment")
-        else {
-            continue;
-        };
-        let Some(left) = assign.child_by_field_name("left") else {
-            continue;
-        };
-        if left.kind() != "identifier" {
-            continue;
+        let mut cursor = stmt.walk();
+        for child in stmt.named_children(&mut cursor) {
+            if child.kind() == "assignment" {
+                collect_variant_assign(&child, source, scopes, out);
+            }
         }
-        let name = node_text(&left, source);
-        if name.is_empty() || name.starts_with('_') {
-            continue;
+    }
+}
+
+/// Emits variant symbols for one `assignment` node's targets, then
+/// recurses into a chained `right` assignment (`A = B = 1`).
+fn collect_variant_assign(assign: &Node, source: &str, scopes: &[String], out: &mut Vec<Symbol>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
+    if let Some(left) = assign.child_by_field_name("left") {
+        collect_target_names(&left, source, scopes, out);
+    }
+    if let Some(right) = assign.child_by_field_name("right") {
+        if right.kind() == "assignment" {
+            collect_variant_assign(&right, source, scopes, out);
         }
-        out.push(Symbol {
-            name: name.to_string(),
-            kind: SymbolKind::Variant,
-            range: range_of(&assign),
-            detail: "unit".to_string(),
-            container: if scopes.is_empty() {
-                None
-            } else {
-                Some(scopes.join("::"))
-            },
-            signature: String::new(),
-        });
+    }
+}
+
+/// Emits a `variant` symbol for each identifier bound by an assignment
+/// target. Pattern containers (`pattern_list`, `tuple_pattern`,
+/// `list_pattern`) recurse; `attribute`/`subscript` targets are not
+/// simple member names and are skipped.
+fn collect_target_names(target: &Node, source: &str, scopes: &[String], out: &mut Vec<Symbol>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
+    match target.kind() {
+        "identifier" => {
+            let name = node_text(target, source);
+            if name.is_empty() || name.starts_with('_') {
+                return;
+            }
+            out.push(Symbol {
+                name: name.to_string(),
+                kind: SymbolKind::Variant,
+                range: range_of(target),
+                detail: "unit".to_string(),
+                container: if scopes.is_empty() {
+                    None
+                } else {
+                    Some(scopes.join("::"))
+                },
+                signature: String::new(),
+            });
+        }
+        "pattern_list" | "tuple_pattern" | "list_pattern" => {
+            for child in target.named_children(&mut target.walk()) {
+                collect_target_names(&child, source, scopes, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -808,13 +917,16 @@ mod tests {
     #[test]
     fn enum_class_members_are_variant_symbols() {
         // X12: `Enum` subclasses emit `variant` symbols for member
-        // assignments; underscore-prefixed and unpacked names are not
-        // members.
+        // assignments — including chained (`A = B = 1`) and unpacked
+        // (`C, D = 2, 3`) targets, matching CPython member collection;
+        // underscore-prefixed names are not members.
         let src = "from enum import Enum, IntEnum, auto\nimport enum\n\n\
                    class Color(Enum):\n    RED = 1\n    GREEN = auto()\n    _private = 3\n    __dunder__ = 4\n\n\
                    class Level(IntEnum):\n    LOW = 1\n\n\
                    class Other(enum.Flag):\n    A = enum.auto()\n\n\
-                   class NotEnum:\n    X = 1\n";
+                   class Chained(Enum):\n    X = Y = 1\n\n\
+                   class Unpacked(Enum):\n    P, Q = 1, 2\n\n\
+                   class NotEnum:\n    Z = 1\n";
         let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
         let symbols = f.symbols();
         let variant = |name: &str, container: &str| {
@@ -832,11 +944,15 @@ mod tests {
             ("GREEN", "Color"),
             ("LOW", "Level"),
             ("A", "Other"),
+            ("X", "Chained"),
+            ("Y", "Chained"),
+            ("P", "Unpacked"),
+            ("Q", "Unpacked"),
         ] {
             let v = variant(name, container);
             assert_eq!(v.detail, "unit", "{name}");
         }
-        for skipped in ["_private", "__dunder__", "X"] {
+        for skipped in ["_private", "__dunder__", "Z"] {
             assert!(
                 !symbols
                     .iter()
@@ -845,11 +961,29 @@ mod tests {
             );
         }
         // The enum classes themselves remain `class` symbols.
-        for cls in ["Color", "Level", "Other"] {
+        for cls in ["Color", "Level", "Other", "Chained", "Unpacked"] {
             assert!(symbols
                 .iter()
                 .any(|s| s.kind == SymbolKind::Class && s.name == cls));
         }
+    }
+
+    #[test]
+    fn enum_variants_require_import_evidence() {
+        // AUDIT-FE-001: an `Enum`-named user base or an unrelated
+        // `enums.Flag` module must not produce variant symbols — only
+        // bases backed by `enum` imports qualify.
+        let src = "class Enum:\n    pass\n\n\
+                   class Fake(Enum):\n    A = 1\n\n\
+                   import enums\n\n\
+                   class Other(enums.Flag):\n    B = 2\n\n\
+                   class Bare(IntEnum):\n    C = 3\n";
+        let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
+        let symbols = f.symbols();
+        assert!(
+            !symbols.iter().any(|s| s.kind == SymbolKind::Variant),
+            "no variant symbols without enum import evidence: {symbols:?}"
+        );
     }
 
     /// Projection of an [`Import`] for assertions, ignoring `range`.
