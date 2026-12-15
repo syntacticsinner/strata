@@ -348,7 +348,7 @@ This status document is based on direct inspection of the Cargo workspace, CLI, 
 
 ## Last updated
 
-2026-12-14
+2026-12-15
 
 2026-12-12 (2G/G1 remainder — keyset cursor pagination for `strata search`/`reach`/`reach --build`: `SearchCursor`/`ReachCursor` positions over the deterministic `rank, id`/`depth, entity` orderings emitted as `sk:`/`rk:` `page.cursor` tokens; `--cursor` accepts tokens or legacy integer offsets)
 
@@ -468,3 +468,7 @@ This status document is based on direct inspection of the Cargo workspace, CLI, 
 2026-12-14 (roadmap 4.4 security-test suite — `core/tests/security_inputs.rs`: ten timeout-guarded hostile-input cases against the public path-based build-parser APIs (each runs on a thread with a 30s bound so a missing guard fails rather than hangs CI); covers Meson `MAX_EXPR_DEPTH`, Maven `MAX_XML_DEPTH`, Makefile/CMake `MAX_INCLUDE_DEPTH` chains, tsconfig `MAX_EXTENDS_DEPTH`, Cargo `MAX_GLOB_PATTERN_LEN`, serde_json recursion limits via compile_commands/package.json/CMakePresets deep nesting, and Gradle's iterative brace scanner — the last four surfaces had no prior hostile-input coverage; remaining 4.4 work: plugin sandbox improvements)
 
 2026-12-14 (PRs #346–#348 batch-audit follow-up — AUDIT-BUILD-013 resolved same-day: `MAX_EXCLUDE_EVALUATIONS` (250k) shared budget now meters total `exclude`-pattern match evaluations across Cargo workspace member resolution (`resolve_workspace_members` → `expand_member_pattern` → `descend_members` → `is_excluded_rel`), separate from the 50k member-expansion budget so legit exclude lists cannot starve member resolution; exhaustion fails open (remaining patterns non-matching, `Cargo.toml` probe still filters); regression `exclude_evaluations_are_metered`; audit `docs/audits/2026-12-14-pr346-348-batch-audit.md`)
+
+2026-12-15 (AUDIT-FE-001 resolved — Python enum-member recall: chained (`A = B = 1`) and unpacked (`A, B = 1, 2`, incl. tuple/list patterns) assignment targets now emit `variant` symbols matching CPython member collection, and enum bases require import evidence via `EnumBases` (`from enum import N [as M]`, `import enum [as m]`, wildcard) so user-defined `Enum` classes and unrelated `enums.Flag` modules no longer false-positive; regressions `enum_class_members_are_variant_symbols` + `enum_variants_require_import_evidence`; findings-index summary statistics recounted against the table — three findings had been added without stat updates)
+
+2026-12-15 (roadmap 4.4 plugin sandboxing first slice — `trusted-local` plugin children spawn with a scrubbed environment: `env_clear()` plus fixed base vars (`PATH`/`HOME`/locale/tmp + Windows `SYSTEMROOT`/`WINDIR`), manifest `env = [...]` passthrough names (validated), and host-set `STRATA_PLUGIN`/`STRATA_PLUGIN_NAME` markers; on Unix `pre_exec` applies `RLIMIT_CPU` (timeout + 5s grace), `RLIMIT_NOFILE` (4096), `RLIMIT_CORE` (0) — ambient secrets no longer reach plugins and runaway CPU/FD use hits kernel limits; `libc` added as `cfg(unix)` dep; decision [`decisions/plugin-env-and-rlimits.md`](decisions/plugin-env-and-rlimits.md); still not confinement — `sandbox-required` plugins remain refused pending a real sandbox)

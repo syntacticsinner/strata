@@ -13,7 +13,11 @@
 //! v1 guarantees process isolation (a plugin crash cannot take down
 //! the host), a caller-supplied timeout, bounded stderr capture, and
 //! protocol-version checking. It is *not* a security sandbox: plugins
-//! are trusted local executables and inherit the user's environment.
+//! are trusted local executables. The environment is scrubbed to a
+//! small base set plus manifest-declared passthrough names, and on
+//! Unix children run under `RLIMIT_CPU`/`RLIMIT_NOFILE`/`RLIMIT_CORE`
+//! bounds (decision: `docs/decisions/plugin-env-and-rlimits.md`) —
+//! ambient-authority reduction and runaway limits, not confinement.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -37,6 +41,75 @@ const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
 /// Poll interval while waiting for a plugin to exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// `RLIMIT_NOFILE` applied to plugin children on Unix.
+#[cfg(unix)]
+const PLUGIN_MAX_OPEN_FILES: libc::rlim_t = 4096;
+/// `RLIMIT_CORE` applied to plugin children on Unix (no core dumps).
+#[cfg(unix)]
+const PLUGIN_MAX_CORE_BYTES: libc::rlim_t = 0;
+
+/// Environment variables always passed to plugin children, in addition
+/// to manifest `env` passthrough names and the `STRATA_PLUGIN*`
+/// markers. Everything else is scrubbed (decision:
+/// `docs/decisions/plugin-env-and-rlimits.md`).
+const BASE_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    // Windows needs these for process/system DLL resolution.
+    "SYSTEMROOT",
+    "WINDIR",
+];
+
+/// Build the scrubbed child environment: [`BASE_ENV_VARS`] values
+/// present in the host environment, plus each manifest `env` name.
+fn plugin_env(manifest: &PluginManifest) -> Vec<(String, std::ffi::OsString)> {
+    let mut env = Vec::new();
+    for var in BASE_ENV_VARS
+        .iter()
+        .copied()
+        .chain(manifest.env.iter().map(String::as_str))
+    {
+        if let Some(value) = std::env::var_os(var) {
+            env.push((var.to_string(), value));
+        }
+    }
+    env
+}
+
+/// Apply POSIX resource limits inside the child before exec
+/// (Unix only). `RLIMIT_CPU` gets the invocation timeout plus a small
+/// grace so the host's kill remains the primary bound; address-space,
+/// process-count, and file-size limits are deliberately unset — see
+/// `docs/decisions/plugin-env-and-rlimits.md`.
+#[cfg(unix)]
+fn apply_plugin_rlimits(timeout: Duration) -> std::io::Result<()> {
+    let cpu = (timeout.as_secs() + 5).max(1) as libc::rlim_t;
+    for (resource, limit) in [
+        (libc::RLIMIT_CPU, cpu),
+        (libc::RLIMIT_NOFILE, PLUGIN_MAX_OPEN_FILES),
+        (libc::RLIMIT_CORE, PLUGIN_MAX_CORE_BYTES),
+    ] {
+        let rlim = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        // SAFETY: setrlimit only writes kernel per-process limits; the
+        // rlimit struct is fully initialized and `resource` is a valid
+        // RLIMIT_* constant.
+        if unsafe { libc::setrlimit(resource, &rlim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 /// A parsed `plugin.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +144,14 @@ pub struct PluginManifest {
     /// host provides no sandbox yet.
     #[serde(default)]
     pub trust: PluginTrust,
+    /// Additional host environment variable *names* passed through to
+    /// the plugin (roadmap 4.4; decision:
+    /// `docs/decisions/plugin-env-and-rlimits.md`). The child
+    /// environment is otherwise scrubbed to [`BASE_ENV_VARS`] plus the
+    /// `STRATA_PLUGIN`/`STRATA_PLUGIN_NAME` markers, so a plugin that
+    /// needs e.g. `VIRTUAL_ENV` declares it here.
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 /// Per-command specification in `plugin.toml` (`[commands.<name>]`).
@@ -289,6 +370,13 @@ fn validate_manifest(m: &PluginManifest) -> Result<(), PluginError> {
             }
         }
     }
+    for var in &m.env {
+        if var.is_empty() || var.contains('=') || var.contains('\0') {
+            return Err(PluginError::Manifest(format!(
+                "invalid `env` entry '{var}': expected an environment variable name"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -486,13 +574,30 @@ pub fn run_plugin(
             .map_err(|e| PluginError::Protocol(format!("input violates command schema: {e}")))?;
     }
 
-    let mut child = Command::new(&manifest.command[0])
-        .args(&manifest.command[1..])
+    let mut cmd = Command::new(&manifest.command[0]);
+    cmd.args(&manifest.command[1..])
         .current_dir(plugin_dir)
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    for (key, value) in plugin_env(manifest) {
+        cmd.env(key, value);
+    }
+    // Host-set markers last so a manifest `env` passthrough cannot
+    // spoof them.
+    cmd.env("STRATA_PLUGIN", "1")
+        .env("STRATA_PLUGIN_NAME", &manifest.name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure only calls async-signal-safe setrlimit
+        // wrappers before exec; it captures `timeout` by value.
+        unsafe {
+            cmd.pre_exec(move || apply_plugin_rlimits(timeout));
+        }
+    }
+    let mut child = cmd.spawn()?;
 
     let request_json = serde_json::to_string(req)
         .map_err(|e| PluginError::Protocol(format!("failed to encode request: {e}")))?;
@@ -597,6 +702,7 @@ mod tests {
             capabilities: vec!["ping".to_string()],
             commands: BTreeMap::new(),
             trust: PluginTrust::TrustedLocal,
+            env: Vec::new(),
         }
     }
 
@@ -686,6 +792,71 @@ mod tests {
             run_plugin(&m, &dir, &req, Duration::from_millis(100)),
             Err(PluginError::Timeout)
         ));
+    }
+
+    #[test]
+    fn manifest_parses_env_passthrough() {
+        let dir = temp_dir("manifest_parses_env_passthrough");
+        let path = dir.join(MANIFEST_FILE);
+        std::fs::write(
+            &path,
+            "name = \"p\"\nversion = \"1\"\ncommand = [\"true\"]\nenv = [\"VIRTUAL_ENV\", \"MY_FLAG\"]\n",
+        )
+        .unwrap();
+        let m = parse_manifest(&path).unwrap();
+        assert_eq!(
+            m.env,
+            vec!["VIRTUAL_ENV".to_string(), "MY_FLAG".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_env_entry() {
+        let dir = temp_dir("rejects_invalid_env_entry");
+        let path = dir.join(MANIFEST_FILE);
+        std::fs::write(
+            &path,
+            "name = \"p\"\nversion = \"1\"\ncommand = [\"true\"]\nenv = [\"BAD=VALUE\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_manifest(&path),
+            Err(PluginError::Manifest(_))
+        ));
+    }
+
+    /// The child environment is scrubbed to the base set plus
+    /// manifest-declared names; `STRATA_PLUGIN*` markers are always
+    /// set (roadmap 4.4; plugin-env-and-rlimits decision).
+    #[test]
+    fn run_plugin_scrubs_environment() {
+        let dir = temp_dir("run_plugin_scrubs_environment");
+        let script = dir.join("envcheck.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat > /dev/null\n\
+             if [ \"${STRATA_UNDECLARED_SECRET:-unset}\" = \"unset\" ] \\\n                && [ \"$STRATA_PLUGIN\" = \"1\" ] \\\n                && [ \"$STRATA_PLUGIN_NAME\" = \"test\" ] \\\n                && [ \"${STRATA_TEST_PASSTHROUGH:-}\" = \"hello\" ]; then\n\
+               printf '%s\\n' '{\"protocol\":1,\"ok\":true,\"output\":{\"clean\":true}}'\n\
+             else\n\
+               printf '%s\\n' '{\"protocol\":1,\"ok\":false,\"error\":\"env check failed\"}'\n\
+             fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("STRATA_UNDECLARED_SECRET", "should-not-leak");
+        std::env::set_var("STRATA_TEST_PASSTHROUGH", "hello");
+        let mut m = manifest(&["sh", "envcheck.sh"]);
+        m.env = vec!["STRATA_TEST_PASSTHROUGH".to_string()];
+        let input = serde_json::json!({});
+        let req = request("ping", &input);
+        let out = run_plugin(&m, &dir, &req, Duration::from_secs(5)).unwrap();
+        assert_eq!(out["clean"], serde_json::json!(true));
+        std::env::remove_var("STRATA_UNDECLARED_SECRET");
+        std::env::remove_var("STRATA_TEST_PASSTHROUGH");
     }
 
     #[test]

@@ -373,7 +373,8 @@ After the vertical slice works for one project:
 - `plugin::discover_plugins` finds manifest dirs for `strata plugin list <dir>`; `strata plugin run <dir> <command> [--input file.json] [--timeout secs]` invokes a plugin and prints the decoded output.
 - Per-command specs (`[commands.<name>]` with `description` and `input`/`output` schemas in a documented JSON-Schema subset — `type`/`required`/`properties`/`items`/`enum`) are validated host-side before spawn and on the response; `strata plugin list` prints them.
 - Example plugin at `plugins/echo/` (Python; `ping`/`echo` commands) demonstrates language-agnostic plugins and declares schemas for both commands.
-- Remaining: stronger sandboxing (v1 is process isolation + timeout for trusted local plugins, not a security boundary), persistent/streaming protocol (v2), and richer integrations with concepts/analyses.
+- Plugin environment scrubbing + POSIX rlimits (2026-12-15, roadmap 4.4; [`decisions/plugin-env-and-rlimits.md`](../decisions/plugin-env-and-rlimits.md)): plugin children spawn with `env_clear()` plus a fixed base set (`PATH`/`HOME`/locale/tmp vars + Windows `SYSTEMROOT`/`WINDIR`), manifest-declared `env = [...]` passthrough names, and host-set `STRATA_PLUGIN`/`STRATA_PLUGIN_NAME` markers; on Unix, `pre_exec` applies `RLIMIT_CPU` (timeout + 5s), `RLIMIT_NOFILE` (4096), and `RLIMIT_CORE` (0) — ambient-authority reduction and runaway limits, still not confinement.
+- Remaining: stronger sandboxing (v1 is process isolation + timeout + scrubbed env/rlimits for trusted local plugins, not a security boundary), persistent/streaming protocol (v2), and richer integrations with concepts/analyses.
 - Serialized strata entities now exist: `semantic_model`/`concepts`/`scan::Language`/`fact_store::Provenance` types derive serde, `strata concepts --export` emits the `strata-entities/1` document (entity profiles + classifications), and `plugins/classify-report` demonstrates consumption via `summarize`/`navigate` commands.
 
 ### 2.6 CLI and tooling
@@ -547,7 +548,14 @@ depth, Maven XML depth, Makefile/CMake include chains, tsconfig
 extends chains, Cargo glob bounds, serde recursion limits on
 compile_commands/package.json/CMakePresets, and Gradle's iterative
 brace scanner), covering parsers that previously had no hostile-input
-tests. Remaining: sandbox improvements.
+tests. Same-day continuation: plugin sandboxing first slice —
+`trusted-local` plugin children now run with a scrubbed environment
+(fixed base vars + manifest `env` passthrough + `STRATA_PLUGIN*`
+markers) and Unix `RLIMIT_CPU`/`RLIMIT_NOFILE`/`RLIMIT_CORE` bounds
+per [`decisions/plugin-env-and-rlimits.md`](../decisions/plugin-env-and-rlimits.md);
+ambient secrets no longer leak to plugins and runaway CPU/FD use hits
+kernel limits. Remaining: real sandboxing for `sandbox-required`
+plugins (WASM per the sandboxing research note).
 
 ## Prioritization principles
 
@@ -576,6 +584,8 @@ tests. Remaining: sandbox improvements.
 This roadmap is based on the technical blueprint's recommendation for a vertical slice and is updated as increments land; Phase 1 is complete and Phase 2 is underway.
 
 ## Last updated
+
+2026-12-15 (roadmap 4.4 plugin sandboxing first slice — scrubbed plugin environment + Unix rlimits per `decisions/plugin-env-and-rlimits.md`; roadmap 2.5 status updated)
 
 2026-12-14
 

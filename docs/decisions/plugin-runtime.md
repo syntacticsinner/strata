@@ -100,8 +100,14 @@ Rules:
 - Timeout: the host kills the child after a caller-supplied deadline
   (default 10s, `--timeout` override).
 - stderr is captured (bounded) and included in error reports.
-- The host never passes credentials or environment beyond the inherited
-  environment; plugins see whatever the user ran `strata` with.
+- The child environment is scrubbed to a small base set plus
+  manifest-declared `env` passthrough names, with `STRATA_PLUGIN` /
+  `STRATA_PLUGIN_NAME` markers set by the host; on Unix, children run
+  under `RLIMIT_CPU`/`RLIMIT_NOFILE`/`RLIMIT_CORE` bounds (added
+  2026-12-15 — see
+  [`plugin-env-and-rlimits.md`](plugin-env-and-rlimits.md)). This
+  narrows ambient authority and runaway resource use; it is still not
+  confinement against a malicious plugin.
 
 ### CLI surface
 
@@ -186,4 +192,4 @@ drill-down).
 
 ## Last updated
 
-2026-12-08 (request context + trust levels; strata-entities/1 payload format + classify-report example)
+2026-12-15 (env scrubbing + POSIX rlimits per plugin-env-and-rlimits; earlier: request context + trust levels; strata-entities/1 payload format + classify-report example)
