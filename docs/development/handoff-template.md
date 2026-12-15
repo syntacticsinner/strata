@@ -178,6 +178,30 @@ A good handoff enables the next person to continue efficiently without rereading
 **Branch:**
 [Branch name, if applicable]
 
+## Kickoff session working-document mode
+
+Inside a `kickoff` session (see
+[`agent-session-types.md`](agent-session-types.md)), the handoff file is not
+written once at the end — it is a **working document** created in the first
+round and updated at every task/round boundary:
+
+- Keep "Resume State" (current position, todo/done, exact next action)
+  current after each task; it is the primary resume artifact after context
+  compression.
+- Update "What You Changed", "Commits", and "What Remains" incrementally —
+  don't batch them into a final pass.
+- Commit handoff updates at round boundaries alongside the round's work.
+- At session stop, fill the remaining sections (verification, uncertainty,
+  risks, deferrals) and confirm the file is complete — it becomes the final
+  handoff without being rewritten from scratch.
+
+For kickoff sessions, "Resume State" should additionally record:
+
+- **Rounds completed / target:** e.g., "5 of 5–10 (effort: medium)"
+- **Current round's tasks:** the 2–4 tasks selected for the in-progress or
+  next round, with per-task status
+- **Next round's candidate tasks:** what the following round should select
+
 ## Example handoff
 
 ### Task Summary
@@ -358,4 +382,4 @@ This document is based on collaboration best practices. It is a handoff template
 
 ## Last updated
 
-2026-12-12
+2026-12-15

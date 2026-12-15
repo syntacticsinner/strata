@@ -42,7 +42,7 @@ all of them. Type-specific cadence notes:
 | External unknown encountered (API, protocol, prior art, ecosystem fact) | Research note in `docs/research/` per research protocol — or deferral if answer isn't needed yet | `research` |
 | Every 3–5 completed roadmap items within a phase | Scoped audit per `docs/audits/` | `audit` |
 | Phase or milestone boundary | Report in `docs/reports/` (not just a handoff) | `report` |
-| Session end / stop condition | Handoff per handoff template | `handoff` |
+| Session end / stop condition | Handoff per handoff template — for kickoff sessions this file is maintained as a working document throughout and finalized at stop | `handoff` |
 | Every ~5 agent sessions | Retro on the agent environment itself | `retro` |
 
 "Completed roadmap item" means an item whose **Status** annotation in
@@ -69,23 +69,32 @@ If a doc update is deferred, record it like any other deferral.
 ## Session effort levels
 
 Autonomous sessions declare an effort level (see the `kickoff` skill). Effort
-describes the **size of each round's batch, never duration** — agents cannot
-estimate time reliably. Sessions run as repeated rounds: select a batch, complete
-it, select the next — a completed batch is never a stop condition. Each round's
-batch is a minimum, not a ceiling; a session that stops while actionable scoped
-work remains (other than via a documented blocker or forced runtime
-termination after durable state is saved) has failed. Context compression
-between tasks or rounds is allowed when resume state is durable and
-in-progress tasks are checkpointed; it is not a stop condition and must not be
-used to size or limit rounds.
+describes the **size of each task, never duration** — agents cannot estimate
+time reliably. Sessions run as repeated rounds: each round selects **2–4
+tasks** of the effort's size, completes each fully, then closes at a coherent
+boundary — a completed round is never a stop condition, and the session
+targets **5–10 rounds** depending on effort. Each task is a minimum, not a
+ceiling; a session that stops while actionable scoped work remains (other
+than via a documented blocker or forced runtime termination after durable
+state is saved) has failed. **Remaining context budget is never a stop
+signal** — compression/reset between tasks or rounds is allowed when resume
+state is durable and in-progress tasks are checkpointed; it is not a stop
+condition and must not be used to size or limit rounds.
 
-| Level | Batch size per round |
-|---|---|
-| `small` | One increment within a roadmap item per round; verify; local commit; then select the next item |
-| `medium` | One complete roadmap item per round **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the round boundary |
-| `large` | A phase chunk per round — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs per round; milestone report at end |
-| `night` | A large multi-item batch per round — several roadmap items plus next-phase starts where dependencies allow; cadence checkpoints enforced every 3–5 completed items; full handoff + report at session end |
-| `auto` | Agent selects batch size by value/risk judgment each round and records the selection rationale in the handoff |
+Kickoff sessions also maintain their handoff file as a living working
+document (updated at each task/round boundary) and append per-task timing
+lines to the gitignored `.devin/local/task-timings.md` — see
+[`agent-session-types.md`](agent-session-types.md) shared rules. Effort sizes
+planned tasks only: a small fix that blocks the current work is done
+immediately out-of-band regardless of effort level.
+
+| Level | Task size | Rounds per session |
+|---|---|---|
+| `small` | One increment within a roadmap item per task; verify; local commit | 8–10 |
+| `medium` | One complete roadmap item per task; verify per increment | 7–9 |
+| `large` | A coherent multi-item chunk per task — several related roadmap items, a whole sub-phase, or a subsystem cut across items | 6–8 |
+| `night` | A large multi-item batch per task — several roadmap items plus next-phase starts where dependencies allow; cadence checkpoints enforced every 3–5 completed items; full handoff + report at session end | 5–7 |
+| `auto` | Agent sizes each task by value/risk judgment and records the sizing rationale in the handoff | 5–10, agent-chosen |
 
 Larger effort levels make cadence triggers *more* binding, not less: a `night`
 session that completes 10 roadmap items without a single audit or decision
@@ -105,4 +114,4 @@ record has failed the cadence even if the code is good.
 
 ## Last updated
 
-2026-12-12
+2026-12-15
