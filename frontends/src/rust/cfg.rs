@@ -909,6 +909,10 @@ impl<'a> CfgBuilder<'a> {
         if let Some(ty) = node.child_by_field_name("type") {
             pat_uses.extend(self.uses_of(ty));
         }
+        // X12 narrowing: `let PAT = var else ..` pins the scrutinee's
+        // variant on the post-let continuation — the else diverges,
+        // so every path into it passed the pattern test.
+        let narrow = let_else_narrowing(pattern, value, self.source);
         // `let x = <literal|ident>` (incl. `mut`/`ref` wrappers):
         // record the summarized RHS for constant propagation.
         if defs.len() == 1 {
@@ -959,7 +963,7 @@ impl<'a> CfgBuilder<'a> {
                 }
                 return;
             };
-            self.let_else_tail(c, alt, defs, pat_uses);
+            self.let_else_tail(c, alt, defs, pat_uses, narrow.clone());
             return;
         }
 
@@ -979,21 +983,28 @@ impl<'a> CfgBuilder<'a> {
         // (a dead end) then sees pre-let state.
         self.emit_with_try(uses, expr_uses, vec![], has_try);
         let Some(c) = self.current else { return };
-        self.let_else_tail(c, alt, defs, Vec::new());
+        self.let_else_tail(c, alt, defs, Vec::new(), narrow);
     }
 
     /// Shared tail of `gen_let` for `let ... else`: `c` is the
     /// post-value block the else branch and the definition
-    /// continuation both leave from.
+    /// continuation both leave from. `narrow` pins a scrutinee
+    /// variable to its matched variant on the continuation entry
+    /// (X12 narrowing — the else diverges, so every path into `cont`
+    /// passed the pattern test).
     fn let_else_tail(
         &mut self,
         c: usize,
         alt: Node,
         defs: Vec<Definition>,
         uses: Vec<VariableUse>,
+        narrow: Option<(String, VariantValue)>,
     ) {
         let cont = self.new_block();
         self.edge(c, cont);
+        if let Some((var, variant)) = narrow {
+            self.refine_variant(cont, &var, variant);
+        }
         self.current = Some(cont);
         if !defs.is_empty() || !uses.is_empty() {
             self.emit(Statement {
@@ -1215,6 +1226,16 @@ impl<'a> CfgBuilder<'a> {
         if let Some(cond) = cond_node {
             for (var, variant) in condition_refinements(cond, self.source) {
                 self.refine_variant(then_b, &var, variant);
+            }
+            // X12 narrowing (negative): `if let PAT = var .. else ..`
+            // pins the complement variant on the else entry — sound
+            // only for a lone `let_condition` with a payload-total
+            // pattern on a two-variant enum (`Some(x)` fails ⟹ `None`;
+            // `Some(5)` failing says nothing about `None` vs `Some(4)`).
+            if let Some(e) = else_b {
+                if let Some((var, variant)) = let_negative_refinement(cond, self.source) {
+                    self.refine_variant(e, &var, variant);
+                }
             }
         }
         match guard {
@@ -3028,6 +3049,99 @@ fn condition_refinements(cond: Node, source: &str) -> Vec<(String, VariantValue)
     }
 }
 
+/// The two-variant complement of a tracked [`VariantValue`] —
+/// `Some`↔`None` under an `Option` path, `Ok`↔`Err` under `Result`.
+/// Other enums have no single complement and return `None`.
+fn variant_complement(v: &VariantValue) -> Option<VariantValue> {
+    let last = v.enum_.rsplit("::").next()?;
+    let variant = match (last, v.variant.as_str()) {
+        ("Option", "Some") => "None",
+        ("Option", "None") => "Some",
+        ("Result", "Ok") => "Err",
+        ("Result", "Err") => "Ok",
+        _ => return None,
+    };
+    Some(VariantValue {
+        enum_: v.enum_.clone(),
+        variant: variant.to_string(),
+    })
+}
+
+/// `true` when `pattern` matches every payload of the variant it
+/// pins — only irrefutable sub-patterns allowed: `_`, lowercase
+/// bindings, `mut`/`ref`/`&` wrappers, tuples of the same, and `..`.
+/// Refutable sub-patterns (literals, paths, nested variant/struct/
+/// or/range/slice patterns, uppercase const names) mean the pattern's
+/// failure is compatible with other payloads of the same variant, so
+/// negative-branch complement reasoning would be unsound.
+fn variant_pattern_total(mut pat: Node, source: &str) -> bool {
+    loop {
+        match pat.kind() {
+            "_" | "remaining_field_pattern" => return true,
+            "identifier" => {
+                return !node_text(&pat, source)
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase);
+            }
+            "mut_pattern" | "ref_pattern" | "reference_pattern" => {
+                pat = match pat
+                    .named_children(&mut pat.walk())
+                    .find(|c| c.kind() != "mutable_specifier")
+                {
+                    Some(inner) => inner,
+                    None => return false,
+                };
+            }
+            "tuple_pattern" => {
+                return pat
+                    .named_children(&mut pat.walk())
+                    .all(|c| variant_pattern_total(c, source));
+            }
+            "tuple_struct_pattern" => {
+                // First named child is the constructor; the rest are
+                // payload sub-patterns.
+                return pat
+                    .named_children(&mut pat.walk())
+                    .skip(1)
+                    .all(|c| variant_pattern_total(c, source));
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// `(variable, complement variant)` an `if let` condition pins on its
+/// `else` branch (X12 negative narrowing): the condition must be a
+/// lone `let_condition` (a `let_chain`'s else is ambiguous — any
+/// member may have failed), the pattern payload-total, and the enum
+/// two-variant (`Option`/`Result`).
+fn let_negative_refinement(cond: Node, source: &str) -> Option<(String, VariantValue)> {
+    if cond.kind() != "let_condition" {
+        return None;
+    }
+    let pat = cond.child_by_field_name("pattern")?;
+    let (var, variant) = let_refinement(cond, source)?;
+    if !variant_pattern_total(pat, source) {
+        return None;
+    }
+    let complement = variant_complement(&variant)?;
+    Some((var, complement))
+}
+
+/// `(scrutinee variable, matched variant)` a `let ... else`
+/// declaration pins on its continuation (X12 narrowing): `PAT` must
+/// be a tracked variant pattern and the value a plain identifier.
+fn let_else_narrowing(
+    pattern: Option<Node>,
+    value: Option<Node>,
+    source: &str,
+) -> Option<(String, VariantValue)> {
+    let var = scrutinee_var(value?, source)?;
+    let variant = pattern_variant(pattern?, source)?;
+    Some((var, variant))
+}
+
 /// `-x`/`!x`/`+x` summaries: negation of an integer literal stays a
 /// [`DefValue::Const`] fast path; general operands become
 /// [`DefValue::Expr`] unary/binary trees evaluated during constant
@@ -4118,6 +4232,67 @@ fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {
             vec![
                 ("r".to_string(), "Result".to_string(), "Ok".to_string()),
                 ("x".to_string(), "Option".to_string(), "None".to_string()),
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
+            ]
+        );
+    }
+
+    /// `if let .. else` pins the complement variant on the else
+    /// entry and `let .. else` pins the matched variant on the
+    /// continuation — both only for payload-total patterns on
+    /// two-variant enums (X12 negative/let-else narrowing).
+    #[test]
+    fn else_branch_and_let_else_record_refinements() {
+        let src = r#"
+fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {
+    if let Some(v) = x {
+        let _ = v;
+    } else {
+        let _ = x;
+    }
+    if let Some(5) = x {
+    } else {
+    }
+    if let Some(v) = x && let Ok(n) = r {
+        let _ = v;
+        let _ = n;
+    } else {
+    }
+    let Ok(n) = r else { return 0 };
+    let _ = n;
+    0
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let mut got: Vec<(String, String, String)> = g
+            .variant_refinements
+            .iter()
+            .map(|r| {
+                (
+                    r.variable.clone(),
+                    r.variant.enum_.clone(),
+                    r.variant.variant.clone(),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                // `let Ok(n) = r else` — the continuation pins `Ok`;
+                // the `let_chain` then-branch pins `Ok` too.
+                ("r".to_string(), "Result".to_string(), "Ok".to_string()),
+                ("r".to_string(), "Result".to_string(), "Ok".to_string()),
+                // `if let Some = x .. else` — then pins `Some`, the
+                // dedicated else entry pins the `None` complement.
+                ("x".to_string(), "Option".to_string(), "None".to_string()),
+                // `Some` then-pins: the `if let .. else`, the
+                // payload-refutable `Some(5)` (else records nothing),
+                // and the `let_chain` then-branch.
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
             ]
