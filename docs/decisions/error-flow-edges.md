@@ -68,7 +68,9 @@ pub struct ErrorEdge { pub from: usize, pub to: usize }
   `unimplemented!`/`unreachable!` → exit block, path killed) and
   panic-method calls (`.unwrap()`/`.expect()`/`.unwrap_err()`/
   `.expect_err()` → exit block, success path continues — may-panic
-  over-approximation, variant-state suppression deferred) are also
+  over-approximation, variant-state suppression deferred) and
+  `assert!`/`assert_eq!`/`assert_ne!`/`debug_assert!`-family macros
+  (conditional panic → exit block, path continues) are also
   producers. Go records none (value-based errors — idiom
   recognition needs a non-CFG mechanism).
 - No consumer lands in this slice; the field exists so a future
@@ -113,10 +115,11 @@ pub struct ErrorEdge { pub from: usize, pub to: usize }
 - `frontends/src/rust/cfg.rs` — `try_split` records `ErrorEdge`;
   `diverging_macro_exit` records panic-family exits;
   `panic_method_edges` records `.unwrap()`/`.expect()` may-panic
-  edges; regression tests `try_operator_records_error_edge`,
+  edges; `panic_macro_edge` records `assert!`-family conditional
+  panics; regression tests `try_operator_records_error_edge`,
   `no_try_means_no_error_edges`,
   `diverging_macros_record_error_edges`,
-  `conditional_panics_record_no_error_edges`,
+  `conditional_panics_record_error_edges_but_continue`,
   `panic_methods_record_error_edges`
 - `frontends/src/{python,java,js,c}/cfg.rs` (+ `cpp`/`ts` via
   shared lowerings) — `edge_error` tags catch-handler edges;
