@@ -578,6 +578,21 @@ impl<'a> CfgBuilder<'a> {
         });
     }
 
+    /// `panic!`/`todo!`/`unimplemented!`/`unreachable!` never return:
+    /// edge the live path to the shared exit block as error flow (X9)
+    /// and kill it. No-op on a dead path or for other nodes.
+    fn diverging_macro_exit(&mut self, node: Node) {
+        if !diverging_macro(node, self.source) {
+            return;
+        }
+        if let Some(c) = self.current {
+            let exit = self.exit_block();
+            self.edge(c, exit);
+            self.error_edges.push(ErrorEdge { from: c, to: exit });
+        }
+        self.current = None;
+    }
+
     /// The shared dead-end block `?` early returns edge to.
     fn exit_block(&mut self) -> usize {
         if let Some(b) = self.exit_block {
@@ -739,6 +754,7 @@ impl<'a> CfgBuilder<'a> {
                 let expr_uses = self.expr_uses_of(node);
                 let defs = self.result_defs(node);
                 self.emit_with_try(uses, expr_uses, defs, contains_try(node));
+                self.diverging_macro_exit(node);
             }
         }
     }
@@ -868,14 +884,28 @@ impl<'a> CfgBuilder<'a> {
                 // Uses come from the argument token tree only; the macro
                 // name itself is not a variable use. The invocation still
                 // yields a value, so a pending result binding (`let x =
-                // if .. { m!() } else { .. }`, match arms) binds here.
+                // if .. { m!() } else { .. }`, match arms) binds here —
+                // except unconditionally-diverging macros, which never
+                // produce a value.
                 let tt = expr
                     .children(&mut expr.walk())
                     .find(|c| c.kind() == "token_tree");
                 let uses = tt.map(|t| self.uses_of(t)).unwrap_or_default();
                 let expr_uses = tt.map(|t| self.expr_uses_of(t)).unwrap_or_default();
-                let defs = self.result_defs(expr);
+                let diverging = diverging_macro(expr, self.source);
+                let defs = if diverging {
+                    Vec::new()
+                } else {
+                    self.result_defs(expr)
+                };
                 self.emit_with_try(uses, expr_uses, defs, contains_try(expr));
+                // `panic!`/`todo!`/`unimplemented!`/`unreachable!`
+                // never return: edge to the shared exit block as error
+                // flow (X9) and kill the path (post-macro code lowers
+                // into unreachable orphan blocks, like post-`return`).
+                if diverging {
+                    self.diverging_macro_exit(expr);
+                }
             }
             "block" => self.gen_seq(expr),
             k if is_item_or_comment(k) => {}
@@ -2468,6 +2498,25 @@ fn in_format_macro(node: &Node, source: &str) -> bool {
         cur = n.parent();
     }
     false
+}
+
+/// `true` when `node` is a `macro_invocation` of an
+/// unconditionally-diverging macro — `panic!`, `todo!`,
+/// `unimplemented!`, `unreachable!` — matched on the macro name's
+/// last `::` segment (same spelling-based policy as variant
+/// lowering; a user macro named `panic` is a documented false
+/// positive that kills a live path). `assert!`-family macros panic
+/// only conditionally and return `false`.
+fn diverging_macro(node: Node, source: &str) -> bool {
+    if node.kind() != "macro_invocation" {
+        return false;
+    }
+    let Some(mac) = node.child_by_field_name("macro") else {
+        return false;
+    };
+    let text = node_text(&mac, source);
+    let name = text.rsplit("::").next().unwrap_or(text);
+    matches!(name, "panic" | "todo" | "unimplemented" | "unreachable")
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -5007,6 +5056,40 @@ fn f() {
     #[test]
     fn no_try_means_no_error_edges() {
         let src = "fn f() -> i32 {\n    let x = foo();\n    bar(x)\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(g.error_edges.is_empty());
+    }
+
+    /// `panic!`/`todo!`/`unimplemented!`/`unreachable!` never return:
+    /// the live path edges to the shared dead-end exit block as an
+    /// error edge and the path dies (X9 producers).
+    #[test]
+    fn diverging_macros_record_error_edges() {
+        let src = "fn f() {\n    g();\n    panic!(\"x\");\n    h();\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.error_edges.len(), 1, "edges: {:?}", g.error_edges);
+        let to = g.error_edges[0].to;
+        assert!(
+            g.blocks[to].successors.is_empty(),
+            "the panic edge must target a dead-end block"
+        );
+        // `h()` still lowers (into an unreachable orphan block) so
+        // post-terminator dead code stays visible.
+        assert!(g
+            .blocks
+            .iter()
+            .flat_map(|b| b.statements.iter())
+            .flat_map(|s| s.uses.iter())
+            .any(|u| u.variable == "h"));
+    }
+
+    /// `assert!`-family macros panic only conditionally — they are
+    /// not diverging exits and record no error edges.
+    #[test]
+    fn conditional_panics_record_no_error_edges() {
+        let src = "fn f(x: bool) {\n    assert!(x);\n    g();\n}";
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
         assert!(g.error_edges.is_empty());

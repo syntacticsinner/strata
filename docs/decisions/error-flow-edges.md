@@ -1,6 +1,8 @@
 # Error/exception-flow CFG edge annotations
 
-- **Status:** Proposed
+- **Status:** Accepted — implemented 2026-12-14; producer coverage
+  extended 2026-12-15 (Python/Java/JS+TS/C+C++ catch-handler edges,
+  Rust diverging-macro exits)
 - **Date:** 2026-12-14
 
 ## Context and forces
@@ -51,10 +53,19 @@ pub struct ErrorEdge { pub from: usize, pub to: usize }
 - Each frontend populates the field incrementally; an edge is
   recorded only where the lowering *knows* the destination is the
   failure path (Rust `?` → shared exit block is the first
-  producer). Approximate catch-handler reachability (Java/JS/Python
-  "every try block reaches every handler") is **not** recorded as
-  error edges in this slice — those edges are already over-approximate
-  and tagging them would mislabel normal-looking flow.
+  producer). ~~Approximate catch-handler reachability (Java/JS/
+  Python "every try block reaches every handler") is **not**
+  recorded as error edges in this slice~~ — **amended 2026-12-15:**
+  catch-handler entries only execute via exception, so every edge
+  into a handler entry *is* error flow even under the
+  any-statement-may-throw approximation; the edges were tagged as
+  they already existed (no `successors` change). Producer coverage
+  now: Rust `?`→exit and diverging macros (`panic!`/`todo!`/
+  `unimplemented!`/`unreachable!` → exit block, path killed),
+  Python try-body→handler, Java try-body→catch and
+  try-body→finally(exception), JS/TS try-exit→catch, C/C++
+  try-region→catch-entry. Go records none (value-based errors —
+  idiom recognition needs a non-CFG mechanism).
 - No consumer lands in this slice; the field exists so a future
   error-path analysis (uncaught-error reachability, error-only
   taint, X12-adjacent `Result`/`Option` reasoning) has structured
@@ -85,16 +96,24 @@ pub struct ErrorEdge { pub from: usize, pub to: usize }
   lowering records an edge it didn't emit (or vice versa) —
   mitigated by recording at the same site that emits the edge
   (`try_split`); no validator yet.
-- **Trade-off:** approximate catch edges (Java/JS/Python/C/C++)
+- **Trade-off:** ~~approximate catch edges (Java/JS/Python/C/C++)
   stay untagged until a consumer defines what "error edge" means
-  under over-approximation.
+  under over-approximation~~ — resolved 2026-12-15: handler-entry
+  edges are unambiguously error flow; over-approximation lives in
+  *which* try blocks may throw, not in the edge kind.
 
 ## Evidence
 
 - `core/src/dataflow.rs` — `ErrorEdge`, `FunctionGraph::error_edges`
 - `frontends/src/rust/cfg.rs` — `try_split` records `ErrorEdge`;
-  regression tests `try_operator_records_error_edge`,
-  `no_try_means_no_error_edges`
+  `diverging_macro_exit` records panic-family exits; regression
+  tests `try_operator_records_error_edge`,
+  `no_try_means_no_error_edges`,
+  `diverging_macros_record_error_edges`,
+  `conditional_panics_record_no_error_edges`
+- `frontends/src/{python,java,js,c}/cfg.rs` (+ `cpp`/`ts` via
+  shared lowerings) — `edge_error` tags catch-handler edges;
+  per-frontend `*_records_error_edges` tests
 - `docs/planning/capability-extensions.md` — X9 row
 
 ## Assumptions and revisit conditions

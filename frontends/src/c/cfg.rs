@@ -87,8 +87,8 @@ use std::rc::Rc;
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
-    Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -254,6 +254,7 @@ pub(crate) fn build_lambda_graph(source: &str, lambda: Node) -> FunctionGraph {
         blocks: b.blocks,
         deferred: true,
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -379,6 +380,7 @@ pub(crate) fn build_function_inner(
         params,
         qualifier,
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -413,6 +415,10 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// Exception-flow edges (capability X9): try-region → catch-entry
+    /// edges recorded by [`Self::gen_try`] (C++ only — C has no
+    /// exceptions).
+    error_edges: Vec<ErrorEdge>,
     /// A definition awaiting its value while a structured value
     /// expression lowers (`x = c ? 1 : 2`, `int x = a && b`): each
     /// leaf that produces the value emits `x = <leaf summary>` in its
@@ -447,6 +453,7 @@ impl<'a> CfgBuilder<'a> {
             pending_gotos: Vec::new(),
             goto_targets: HashSet::new(),
             branches: Vec::new(),
+            error_edges: Vec::new(),
             pending_result: None,
             nested_captures: false,
             pending_calls: Vec::new(),
@@ -488,6 +495,14 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// Record an edge taken on the exception path (capability X9):
+    /// the successor edge plus an [`ErrorEdge`] annotation consumed
+    /// by `error-path` analysis.
+    fn edge_error(&mut self, from: usize, to: usize) {
+        self.edge(from, to);
+        self.error_edges.push(ErrorEdge { from, to });
     }
 
     /// If `gen_cond` will lower `node` to a single-block decision
@@ -1682,7 +1697,10 @@ impl<'a> CfgBuilder<'a> {
         }
         for b in entry_block.into_iter().chain(region_start..region_end) {
             for &e in &entries {
-                self.edge(b, e);
+                // Any statement may throw and catch types are
+                // unmatched — every region → catch-entry edge is
+                // error flow (X9).
+                self.edge_error(b, e);
             }
         }
 

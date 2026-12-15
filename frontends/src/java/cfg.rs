@@ -73,8 +73,8 @@ use std::collections::HashSet;
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
-    Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -85,7 +85,7 @@ use crate::depth::DepthGuard;
 /// Assumptions under which CFGs (and therefore data-flow results) are
 /// produced. Attach these to fact-store provenance.
 pub const JAVA_CFG_ASSUMPTIONS: &[&str] = &[
-    "try/catch/finally is approximated: every try-body block can reach each catch handler; finally runs on normal and catch-completion paths; return/break/continue/throw inside try exit directly without running finally; exceptions inside catch/finally are not modeled",
+    "try/catch/finally is approximated: every try-body block can reach each catch handler (recorded as error_edges for error-path analysis); finally runs on normal and catch-completion paths; return/break/continue/throw inside try exit directly without running finally; exceptions inside catch/finally are not modeled",
     "switch pattern matching is approximated: label expressions and guards contribute uses but pattern variables are not bound; classic case groups fall through unless they end in an exiting statement, arrow rules never fall through; yield exits to the innermost switch join",
     "type expressions are not modeled as uses",
     "field and array-element writes record receiver/index uses but no definition; variable identity is by name only",
@@ -220,6 +220,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         qualifier,
         deferred: func.kind() == "lambda_expression",
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -269,6 +270,9 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// Exception-flow edges (capability X9): try-body → catch/finally
+    /// edges recorded by [`Self::gen_try`].
+    error_edges: Vec<ErrorEdge>,
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
@@ -287,6 +291,7 @@ impl<'a> CfgBuilder<'a> {
             pending_label: None,
             switch_stack: Vec::new(),
             branches: Vec::new(),
+            error_edges: Vec::new(),
             pending_calls: Vec::new(),
         }
     }
@@ -326,6 +331,14 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// Record an edge taken on the exception path (capability X9):
+    /// the successor edge plus an [`ErrorEdge`] annotation consumed
+    /// by `error-path` analysis.
+    fn edge_error(&mut self, from: usize, to: usize) {
+        self.edge(from, to);
+        self.error_edges.push(ErrorEdge { from, to });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->
@@ -1071,9 +1084,9 @@ impl<'a> CfgBuilder<'a> {
             let fin_b = self.new_block();
             // Exceptions on any try-body path reach `finally` (which
             // then continues — catch bodies' own exceptions are not
-            // modeled).
+            // modeled). These are error-flow edges (X9).
             for &tb in &try_blocks {
-                self.edge(tb, fin_b);
+                self.edge_error(tb, fin_b);
             }
             if catch_clauses.is_empty() {
                 // try-finally: exceptions propagate through finally
@@ -1082,7 +1095,7 @@ impl<'a> CfgBuilder<'a> {
             for clause in &catch_clauses {
                 let cb = self.new_block();
                 for &tb in &try_blocks {
-                    self.edge(tb, cb);
+                    self.edge_error(tb, cb);
                 }
                 self.current = Some(cb);
                 self.gen_catch(*clause);
@@ -1110,7 +1123,7 @@ impl<'a> CfgBuilder<'a> {
         for clause in &catch_clauses {
             let cb = self.new_block();
             for &tb in &try_blocks {
-                self.edge(tb, cb);
+                self.edge_error(tb, cb);
             }
             self.current = Some(cb);
             self.gen_catch(*clause);
@@ -2453,5 +2466,29 @@ mod tests {
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "m");
         assert_eq!(g.function_id.as_deref(), Some("function:T.java::T::m"));
+    }
+
+    /// `try`/`catch` handler edges are recorded as `error_edges`
+    /// (capability X9 producers).
+    #[test]
+    fn try_catch_records_error_edges() {
+        let f = parse_str(
+            "class T {\n    void m() {\n        try {\n            g();\n        } catch (Exception e) {\n            h();\n        }\n    }\n}",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "m");
+        assert!(!g.error_edges.is_empty());
+        // The catch parameter binds a definition at the handler
+        // entry — every error edge targets that block.
+        let handler = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.defs.iter().any(|d| d.variable == "e"))
+            })
+            .expect("handler block");
+        assert!(g.error_edges.iter().all(|e| e.to == handler.id));
     }
 }

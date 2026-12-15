@@ -50,7 +50,7 @@ pub const CPP_CFG_ASSUMPTIONS: &[&str] = &[
     "preprocessor conditionals inside bodies are descended into unconditionally",
     "assignments nested inside expressions bind definitions; ordering within one expression is flattened except top-level comma operands and short-circuit operands",
     "variable identity is by name only",
-    "try/catch approximates exception edges: every try-body block reaches each catch entry (any statement may throw; catch types are unmatched), catch parameters bind definitions, and throw kills the fallthrough path; uncaught propagation to the caller is not modeled",
+    "try/catch approximates exception edges: every try-body block reaches each catch entry (any statement may throw; catch types are unmatched — recorded as error_edges for error-path analysis), catch parameters bind definitions, and throw kills the fallthrough path; uncaught propagation to the caller is not modeled",
     "for-range loops evaluate the iterable once, bind the loop variable once per iteration, and treat the has-next condition as unknown (both edges taken)",
     "structured bindings (auto [a, b] = ...) bind every pattern identifier",
     "lambda bodies lower to separate <lambda@LINE:COL> graphs; free variables and capture-specifier reads are uses of the enclosing function; parameter default arguments are unmodeled",
@@ -513,5 +513,28 @@ int main() { W w(1); return w.compute(0.5) + id<int>(2); }
             graph_for(&graphs, "m").function_id.as_deref(),
             Some("function:t.cpp::W::m")
         );
+    }
+
+    /// C++ `try`/`catch` region → handler edges are recorded as
+    /// `error_edges` (capability X9 producers; shared `c::cfg`
+    /// lowering).
+    #[test]
+    fn try_catch_records_error_edges() {
+        let f = parse_str(
+            "int f() {\n    try {\n        g();\n    } catch (...) {\n        h();\n    }\n    return 0;\n}",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert!(!g.error_edges.is_empty());
+        let handler = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.uses.iter().any(|u| u.variable == "h"))
+            })
+            .expect("handler block");
+        assert!(g.error_edges.iter().all(|e| e.to == handler.id));
     }
 }

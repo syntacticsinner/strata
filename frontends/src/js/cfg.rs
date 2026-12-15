@@ -67,8 +67,8 @@ use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
-    Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -81,7 +81,7 @@ use crate::depth::DepthGuard;
 pub const JS_CFG_ASSUMPTIONS: &[&str] = &[
     "nested function-likes are analyzed as separate graphs; their free variables are recorded as capture uses of the enclosing function, and closures' value flow back to the enclosing scope is not modeled",
     "class field initializers contribute value uses (bindings are not modeled) and static blocks are not modeled; extends heritage is a use",
-    "try/catch is approximated: the catch body is reachable from the try body's exit, not every throwing statement",
+    "try/catch is approximated: the catch body is reachable from the try body's exit, not every throwing statement (the edge is recorded as an error_edge for error-path analysis)",
     "switch case values are evaluated in the head block; every case body is reachable and clauses fall through in source order",
     "logical operators and ternaries are not short-circuit modeled except identifier-target ternary bindings (x = c ? a : b), which lower to branches with per-arm DefValues; all other operand uses are straight-line",
     "await/yield suspension points and generator semantics are not modeled",
@@ -207,6 +207,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         qualifier,
         deferred,
         branches: b.branches,
+        error_edges: b.error_edges,
         ..Default::default()
     }
 }
@@ -251,6 +252,9 @@ struct CfgBuilder<'a> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// Exception-flow edges (capability X9): try-exit → catch edges
+    /// recorded by [`Self::gen_try`].
+    error_edges: Vec<ErrorEdge>,
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
@@ -268,6 +272,7 @@ impl<'a> CfgBuilder<'a> {
             label_targets: HashMap::new(),
             pending_label: None,
             branches: Vec::new(),
+            error_edges: Vec::new(),
             pending_calls: Vec::new(),
         }
     }
@@ -307,6 +312,14 @@ impl<'a> CfgBuilder<'a> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// Record an edge taken on the exception path (capability X9):
+    /// the successor edge plus an [`ErrorEdge`] annotation consumed
+    /// by `error-path` analysis.
+    fn edge_error(&mut self, from: usize, to: usize) {
+        self.edge(from, to);
+        self.error_edges.push(ErrorEdge { from, to });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->
@@ -1318,9 +1331,11 @@ impl<'a> CfgBuilder<'a> {
         }
 
         // Approximation: exceptions are modeled at block granularity —
-        // the catch body is reachable from the try body's exit.
+        // the catch body is reachable from the try body's exit. That
+        // edge only fires on the exception path, so it is recorded as
+        // an error edge (X9).
         if let (Some(te), Some(cb)) = (try_exit, catch_b) {
-            self.edge(te, cb);
+            self.edge_error(te, cb);
             self.edge(te, after_try);
         } else if let Some(te) = try_exit {
             self.edge(te, after_try);
@@ -2813,5 +2828,27 @@ mod tests {
         let graphs = function_graphs(&f);
         let g = graph_for(&graphs, "f");
         assert_eq!(g.function_id.as_deref(), Some("function:t.js::f"));
+    }
+
+    /// `try`/`catch` records its exception edge as an `error_edge`
+    /// (capability X9 producers; covers TS via the shared lowering).
+    #[test]
+    fn try_catch_records_error_edges() {
+        let f = parse_str(
+            "function f() {\n    try {\n        g();\n    } catch (e) {\n        h();\n    }\n}",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.error_edges.len(), 1);
+        let handler = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.uses.iter().any(|u| u.variable == "h"))
+            })
+            .expect("handler block");
+        assert_eq!(g.error_edges[0].to, handler.id);
     }
 }
