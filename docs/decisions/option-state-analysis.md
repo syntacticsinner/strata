@@ -1,6 +1,8 @@
 # Decision: Option-Variant State Analysis (Capability X12 First Slice)
 
-**Status:** Proposed
+**Status:** Accepted — implemented 2026-12-15 (`DefValue::Variant`/
+`Expr::Variant`, Rust lowering, both analyses, `none_use` facts,
+`SEMANTIC_SCHEMA_VERSION` 5 / `CACHE_FORMAT_VERSION` 5)
 **Date:** 2026-12-15
 
 ## Context and forces

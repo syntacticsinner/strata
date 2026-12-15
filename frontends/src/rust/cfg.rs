@@ -87,7 +87,7 @@ use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
     ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
-    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse, VariantValue,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -2772,9 +2772,87 @@ fn rhs_value(node: Node, source: &str) -> Option<DefValue> {
                 text[start + 1..end].to_string(),
             )))
         }
-        "identifier" => Some(DefValue::Var(node_text(&node, source).to_string())),
+        "identifier" => {
+            let text = node_text(&node, source);
+            // `None` is the `Option::None` variant, not a variable
+            // copy — record it as variant state (capability X12).
+            // Spelling-based match: a user-defined `None` const is a
+            // documented false-positive source (see
+            // `docs/decisions/option-state-analysis.md`).
+            if text == "None" {
+                Some(option_variant("None"))
+            } else {
+                Some(DefValue::Var(text.to_string()))
+            }
+        }
+        "scoped_identifier" => option_none_path(node, source),
+        "call_expression" => option_some_call(node, source),
         _ => None,
     }
+}
+
+/// `DefValue::Variant` for the `Option::None` variant under the
+/// canonical `Option` enum path.
+fn option_variant(variant: &str) -> DefValue {
+    DefValue::Variant(VariantValue {
+        enum_: "Option".to_string(),
+        variant: variant.to_string(),
+    })
+}
+
+/// Path segments of a `::`-separated node's text (`a::b::C` →
+/// `["a", "b", "C"]`).
+fn path_segments(node: Node, source: &str) -> Vec<String> {
+    node_text(&node, source)
+        .split("::")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// `x = Option::None` / `x = std::option::Option::None` /
+/// `x = core::option::Option::None` → `DefValue::Variant`. Any path
+/// whose last segment is `None` and which contains an `Option`
+/// segment qualifies; the enum path is recorded as spelled minus the
+/// variant segment.
+fn option_none_path(node: Node, source: &str) -> Option<DefValue> {
+    let segs = path_segments(node, source);
+    let (last, prefix) = segs.split_last()?;
+    if last == "None" && prefix.iter().any(|s| s == "Option") {
+        return Some(DefValue::Variant(VariantValue {
+            enum_: prefix.join("::"),
+            variant: "None".to_string(),
+        }));
+    }
+    None
+}
+
+/// `x = Some(_)` / `x = Option::Some(_)` (and `std::`/`core::` paths)
+/// → `DefValue::Variant` for `Option::Some`. The payload is not
+/// modeled in this slice. Non-`Option` `Some` spellings and
+/// non-matching callees return `None` (unmodeled, as before).
+fn option_some_call(node: Node, source: &str) -> Option<DefValue> {
+    let func = node.child_by_field_name("function")?;
+    let (is_some, enum_path) = match func.kind() {
+        "identifier" => (node_text(&func, source) == "Some", "Option".to_string()),
+        "scoped_identifier" => {
+            let segs = path_segments(func, source);
+            let (last, prefix) = segs.split_last()?;
+            if last == "Some" && prefix.iter().any(|s| s == "Option") {
+                (true, prefix.join("::"))
+            } else {
+                (false, String::new())
+            }
+        }
+        _ => (false, String::new()),
+    };
+    if !is_some {
+        return None;
+    }
+    Some(DefValue::Variant(VariantValue {
+        enum_: enum_path,
+        variant: "Some".to_string(),
+    }))
 }
 
 /// `-x`/`!x`/`+x` summaries: negation of an integer literal stays a
@@ -2879,6 +2957,7 @@ fn def_to_expr(d: DefValue) -> Expr {
     match d {
         DefValue::Const(c) => Expr::Const(c),
         DefValue::Var(v) => Expr::Var(v),
+        DefValue::Variant(v) => Expr::Variant(v),
         DefValue::Expr(e) => e,
     }
 }
@@ -3718,6 +3797,74 @@ fn f() -> i32 {
             !dead.iter().any(|d| d.variable == "x"),
             "unexpected dead stores: {dead:?}"
         );
+    }
+
+    /// `None`/`Some(_)`/`Option::*` right-hand sides record
+    /// `DefValue::Variant` so the option-state analyses can track
+    /// them (capability X12).
+    #[test]
+    fn option_variant_ctors_record_def_values() {
+        let src = r#"
+fn f() -> i32 {
+    let a = None;
+    let b = Some(1);
+    let c = Option::None;
+    let d = std::option::Option::Some(2);
+    let e = compute();
+    0
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        let def_of = |name: &str| -> Option<DefValue> {
+            g.blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == name)
+                .and_then(|d| d.value.clone())
+        };
+        let variant = |enum_: &str, variant: &str| {
+            Some(DefValue::Variant(VariantValue {
+                enum_: enum_.to_string(),
+                variant: variant.to_string(),
+            }))
+        };
+        assert_eq!(def_of("a"), variant("Option", "None"));
+        assert_eq!(def_of("b"), variant("Option", "Some"));
+        assert_eq!(def_of("c"), variant("Option", "None"));
+        assert_eq!(def_of("d"), variant("std::option::Option", "Some"));
+        // Ordinary calls stay unmodeled.
+        assert_eq!(def_of("e"), None);
+    }
+
+    /// Non-`Option` `Some` spellings and other paths are not variant
+    /// bindings.
+    #[test]
+    fn non_option_paths_stay_unmodeled() {
+        let src = r#"
+fn f() -> i32 {
+    let a = my_mod::None;
+    let b = foo::Some(1);
+    let c = Result::Ok(1);
+    0
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        for name in ["a", "b", "c"] {
+            let v = g
+                .blocks
+                .iter()
+                .flat_map(|b| b.statements.iter())
+                .flat_map(|s| s.defs.iter())
+                .find(|d| d.variable == name)
+                .and_then(|d| d.value.clone());
+            assert!(
+                !matches!(v, Some(DefValue::Variant(_))),
+                "{name} unexpectedly recorded a variant: {v:?}"
+            );
+        }
     }
 
     /// Statements after `return` lower into unreachable orphan blocks

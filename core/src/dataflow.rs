@@ -72,6 +72,8 @@ pub const ANALYSES: &[&str] = &[
     "taint-analysis",
     "null-analysis",
     "maybe-null-analysis",
+    "option-none-analysis",
+    "maybe-option-none-analysis",
     "interprocedural-summaries",
     "effect-analysis",
     "uninitialized-uses",
@@ -138,6 +140,20 @@ impl std::fmt::Display for ConstValue {
     }
 }
 
+/// A variant constructor a definition may bind (`None`, `Some(_)`,
+/// `Option::None`, ...), recorded by frontends that can summarize
+/// enum variant constructors syntactically (capability X12 first
+/// slice — see `docs/decisions/option-state-analysis.md`). The enum
+/// path is kept as spelled; consumers normalize it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VariantValue {
+    /// Spelled enum path (`Option`, `std::option::Option`, ...).
+    #[serde(rename = "enum")]
+    pub enum_: String,
+    /// Variant name (`None`, `Some`, `Ok`, ...).
+    pub variant: String,
+}
+
 /// The summarized right-hand side of a definition, when the frontend
 /// could determine it syntactically.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -146,6 +162,10 @@ pub enum DefValue {
     Const(ConstValue),
     /// The definition copies another variable (`x = y`).
     Var(String),
+    /// The definition binds an enum variant constructor
+    /// (`x = None`, `x = Some(_)`). Treated as unmodeled by every
+    /// analysis except the variant-state analyses.
+    Variant(VariantValue),
     /// The definition assigns a simple expression over constants and
     /// variable references (arithmetic, comparisons, logical
     /// operators) that the frontend could summarize syntactically.
@@ -166,6 +186,10 @@ pub enum Expr {
     Const(ConstValue),
     /// Variable reference (evaluated against the environment).
     Var(String),
+    /// Enum variant constructor leaf (`None`, `Some(_)`). Never a
+    /// compile-time constant: [`Expr::eval`] returns `None` and every
+    /// consumer treats it as non-constant.
+    Variant(VariantValue),
     /// Unary operator application.
     Unary {
         /// The operator.
@@ -232,6 +256,7 @@ impl Expr {
     pub(crate) fn eval(&self, env: &HashMap<String, ConstLat>) -> Option<ConstValue> {
         match self {
             Expr::Const(c) => Some(c.clone()),
+            Expr::Variant(_) => None,
             Expr::Var(u) => match env.get(u) {
                 Some(ConstLat::Const(c)) => Some(c.clone()),
                 _ => None,
@@ -302,6 +327,7 @@ impl std::fmt::Display for Expr {
         match self {
             Expr::Const(c) => write!(f, "{c}"),
             Expr::Var(v) => write!(f, "{v}"),
+            Expr::Variant(v) => write!(f, "{}::{}", v.enum_, v.variant),
             Expr::Unary { op, expr } => {
                 let sym = match op {
                     UnOp::Neg => "-",
@@ -1594,7 +1620,7 @@ fn compound_expr(value: &Option<DefValue>) -> Option<Expr> {
 /// All variable names an expression reads.
 fn expr_vars<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
     match expr {
-        Expr::Const(_) => {}
+        Expr::Const(_) | Expr::Variant(_) => {}
         Expr::Var(v) => {
             out.insert(v.as_str());
         }
@@ -1792,6 +1818,8 @@ pub(crate) fn const_transfer(def: &Definition, env: &HashMap<String, ConstLat>) 
             Some(c) => ConstLat::Const(c),
             None => ConstLat::Overdefined,
         },
+        // Variant constructors are never compile-time constants.
+        Some(DefValue::Variant(_)) => ConstLat::Overdefined,
         // `env.get` returns `Option<&ConstLat>`; `Const` copies through,
         // `Overdefined` and absent (undefined on this path) do not.
         None => ConstLat::Overdefined,
@@ -2412,6 +2440,7 @@ impl Expr {
                 },
                 ConstValue::Str(_) | ConstValue::Null | ConstValue::Undefined => IntervalLat::Top,
             },
+            Expr::Variant(_) => IntervalLat::Top,
             Expr::Var(u) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
             Expr::Unary { op, expr } => {
                 let v = expr.eval_interval(env);
@@ -2815,6 +2844,7 @@ fn interval_transfer(def: &Definition, env: &HashMap<String, IntervalLat>) -> In
         },
         Some(DefValue::Var(u)) => env.get(u).cloned().unwrap_or(IntervalLat::Top),
         Some(DefValue::Expr(e)) => e.eval_interval(env),
+        Some(DefValue::Variant(_)) => IntervalLat::Top,
         None => IntervalLat::Top,
     }
 }
@@ -3381,6 +3411,10 @@ fn taint_def_sources(def: &Definition, env: &TaintEnv) -> BTreeSet<DefId> {
                 .copied()
                 .collect()
         }
+        // Variant constructors are modeled bindings like constants:
+        // payload arguments are not tracked, so the binding itself is
+        // not a taint source (payload taint is X12 remainder scope).
+        Some(DefValue::Variant(_)) => BTreeSet::new(),
     }
 }
 
@@ -3968,6 +4002,238 @@ pub fn maybe_null_analysis(func: &FunctionGraph) -> Vec<NullUse> {
     }
 
     results
+}
+
+// ---------------------------------------------------------------------
+// Option-variant state analysis (capability X12 first slice —
+// `docs/decisions/option-state-analysis.md`)
+// ---------------------------------------------------------------------
+
+/// A variable use whose value may be `Option::None`, reported by the
+/// option-state analyses. Mirrors [`NullUse`]: same fields, same sink
+/// convention (`call_context` attributes uses feeding recorded call
+/// arguments/receivers, so `.unwrap()`/`.expect()` sinks surface for
+/// free).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NoneUse {
+    /// Function containing the use.
+    pub function: String,
+    /// Variable being used.
+    pub variable: String,
+    /// Position of the use.
+    pub use_pos: SourcePos,
+    /// Callees of calls evaluated by the same statement whose
+    /// argument or receiver expressions read this variable.
+    #[serde(default)]
+    pub call_context: Vec<String>,
+}
+
+/// Whether a recorded variant value is `Option::None` — the enum path
+/// is stored as spelled, so the last `::` segment must be `Option`.
+fn is_option_none(v: &VariantValue) -> bool {
+    v.variant == "None" && v.enum_.rsplit("::").next() == Some("Option")
+}
+
+/// Whether a definition binds `Option::None` in the current variant
+/// environment: `Variant` constructors match directly, `Var` copies
+/// inherit the source variable's membership, `Expr::Variant` leaves
+/// match at the top level, and every other shape (including
+/// `Option::Some`, other enums, unmodeled RHS) does not.
+fn none_transfer_def(def: &Definition, env: &BTreeSet<String>) -> bool {
+    match &def.value {
+        Some(DefValue::Variant(v)) => is_option_none(v),
+        Some(DefValue::Var(v)) => env.contains(v),
+        Some(DefValue::Expr(e)) => matches!(e, Expr::Variant(v) if is_option_none(v)),
+        _ => false,
+    }
+}
+
+/// Fold one statement's definitions into the variant `env`: insert
+/// variables bound to `Option::None`, remove the rest.
+fn none_apply_defs(env: &mut BTreeSet<String>, stmt: &Statement) {
+    for def in &stmt.defs {
+        let is_none = none_transfer_def(def, env);
+        if is_none {
+            env.insert(def.variable.clone());
+        } else {
+            env.remove(&def.variable);
+        }
+    }
+}
+
+/// Variant-state environments for the option-none analyses.
+/// `must` selects the lattice: must-analysis intersects predecessor
+/// outputs (universe boundary, shrinking sets) while may-analysis
+/// unions them (empty boundary, growing sets). The per-definition
+/// transfer is identical for both — the same predicate that proves
+/// `None` in the must-lattice seeds the may-lattice.
+fn none_envs(func: &FunctionGraph, must: bool) -> NullFlow {
+    // Universe: every variable mentioned anywhere (the must-boundary;
+    // unused by the may-lattice).
+    let mut universe = BTreeSet::new();
+    if must {
+        for block in &func.blocks {
+            for stmt in &block.statements {
+                for u in &stmt.uses {
+                    universe.insert(u.variable.clone());
+                }
+                for d in &stmt.defs {
+                    universe.insert(d.variable.clone());
+                }
+            }
+        }
+    }
+
+    let (preds, reachable) = null_cfg_shape(func);
+
+    // Must starts from the top (universe): intersection can only
+    // shrink sets. May starts from the bottom (empty): union can only
+    // grow them. `boundary` is also the in-value for unreachable
+    // blocks with no predecessors.
+    let boundary = if must { universe } else { BTreeSet::new() };
+    let mut ins: Vec<BTreeSet<String>> = vec![boundary.clone(); func.blocks.len()];
+    let mut outs: Vec<BTreeSet<String>> = vec![boundary.clone(); func.blocks.len()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            let new_in = if block.id == func.entry {
+                BTreeSet::new()
+            } else if preds[block.id].is_empty() {
+                boundary.clone()
+            } else if must {
+                let mut it = preds[block.id].iter();
+                let mut inter = outs[*it.next().unwrap()].clone();
+                for &p in it {
+                    inter = inter.intersection(&outs[p]).cloned().collect();
+                }
+                inter
+            } else {
+                let mut u = BTreeSet::new();
+                for &p in &preds[block.id] {
+                    u.extend(outs[p].iter().cloned());
+                }
+                u
+            };
+            let mut new_out = new_in.clone();
+            for stmt in &block.statements {
+                none_apply_defs(&mut new_out, stmt);
+            }
+            if new_in != ins[block.id] || new_out != outs[block.id] {
+                ins[block.id] = new_in;
+                outs[block.id] = new_out;
+                changed = true;
+            }
+        }
+    }
+
+    NullFlow { ins, reachable }
+}
+
+/// Result pass shared by both option-none analyses: walk each
+/// reachable block's statements with the running env, report uses
+/// whose variable satisfies `report`, then apply defs. `must_ins`
+/// is `Some` for the may-analysis (excludes definitely-`None` uses)
+/// and `None` for the must-analysis.
+fn none_report_pass(
+    func: &FunctionGraph,
+    may_ins: &[BTreeSet<String>],
+    reachable: &[bool],
+    must_ins: Option<&[BTreeSet<String>]>,
+) -> Vec<NoneUse> {
+    let mut results = Vec::new();
+    for block in &func.blocks {
+        if !reachable[block.id] {
+            continue;
+        }
+        let mut env = may_ins[block.id].clone();
+        let mut must_env = must_ins.map(|m| m[block.id].clone());
+        for stmt in &block.statements {
+            let call_vars: Vec<(String, BTreeSet<&str>)> = stmt
+                .calls
+                .iter()
+                .map(|c| {
+                    let mut vars = BTreeSet::new();
+                    if let Some(r) = &c.receiver {
+                        expr_vars(r, &mut vars);
+                    }
+                    for arg in c.args.iter().flatten() {
+                        expr_vars(arg, &mut vars);
+                    }
+                    (c.callee.clone(), vars)
+                })
+                .collect();
+            let context_of = |variable: &str| -> Vec<String> {
+                let mut ctx: Vec<String> = call_vars
+                    .iter()
+                    .filter(|(_, vars)| vars.contains(variable))
+                    .map(|(callee, _)| callee.clone())
+                    .collect();
+                ctx.sort();
+                ctx.dedup();
+                ctx
+            };
+            let mut seen: BTreeSet<(String, SourcePos)> = BTreeSet::new();
+            let mut report = |variable: &str, pos: SourcePos| {
+                let excluded = must_env.as_ref().is_some_and(|m| m.contains(variable));
+                if seen.insert((variable.to_string(), pos)) && env.contains(variable) && !excluded {
+                    results.push(NoneUse {
+                        function: func.name.clone(),
+                        variable: variable.to_string(),
+                        use_pos: pos,
+                        call_context: context_of(variable),
+                    });
+                }
+            };
+            for u in &stmt.uses {
+                report(&u.variable, u.pos);
+            }
+            for eu in &stmt.expr_uses {
+                let mut vars = BTreeSet::new();
+                expr_vars(&eu.expr, &mut vars);
+                for v in vars {
+                    report(v, eu.pos);
+                }
+            }
+            none_apply_defs(&mut env, stmt);
+            if let Some(m) = &mut must_env {
+                none_apply_defs(m, stmt);
+            }
+        }
+    }
+    results
+}
+
+/// Run the definitely-`None` analysis over a function CFG
+/// (capability X12 first slice).
+///
+/// Reports uses whose variable is bound to `Option::None` on *every*
+/// path reaching it — `None`/`Option::None` literals recorded by the
+/// Rust lowering as [`DefValue::Variant`]. `Var` copies inherit;
+/// `Option::Some`, other variant constructors, and unmodeled
+/// right-hand sides (calls, parameters) kill the state, so call
+/// results that may return `None` are not yet sources (interprocedural
+/// summaries are X12 remainder work). Unreachable blocks are not
+/// reported.
+pub fn option_none_analysis(func: &FunctionGraph) -> Vec<NoneUse> {
+    let NullFlow { ins, reachable } = none_envs(func, true);
+    none_report_pass(func, &ins, &reachable, None)
+}
+
+/// Run the maybe-`None` analysis over a function CFG — the join
+/// cases [`option_none_analysis`] discards (`None` bound on only some
+/// paths). Uses already reported as definitely-`None` are excluded,
+/// so the two analyses partition the finding space. Same sinks,
+/// dedup, and call-context attribution as [`option_none_analysis`];
+/// unreachable blocks are not reported.
+pub fn maybe_option_none_analysis(func: &FunctionGraph) -> Vec<NoneUse> {
+    let NullFlow {
+        ins: may_ins,
+        reachable,
+    } = none_envs(func, false);
+    let NullFlow { ins: must_ins, .. } = none_envs(func, true);
+    none_report_pass(func, &may_ins, &reachable, Some(&must_ins))
 }
 
 // ---------------------------------------------------------------------
@@ -9167,6 +9433,248 @@ mod tests {
     fn null_is_falsy_for_guard_pruning() {
         assert!(guard_is_false(&ConstValue::Null));
         assert!(!guard_is_false(&ConstValue::Str("s".into())));
+    }
+
+    // ---- option-none analysis (capability X12 first slice) ----
+
+    fn none_def(id: usize, var: &str, row: usize) -> Definition {
+        def_val(
+            id,
+            var,
+            row,
+            Some(DefValue::Variant(VariantValue {
+                enum_: "Option".to_string(),
+                variant: "None".to_string(),
+            })),
+        )
+    }
+
+    fn some_def(id: usize, var: &str, row: usize) -> Definition {
+        def_val(
+            id,
+            var,
+            row,
+            Some(DefValue::Variant(VariantValue {
+                enum_: "Option".to_string(),
+                variant: "Some".to_string(),
+            })),
+        )
+    }
+
+    /// `x = None; use x` — the variant binding is reported by the
+    /// must-analysis.
+    #[test]
+    fn option_none_reports_definitely_none_use() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![none_def(1, "x", 0)]),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = option_none_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "x");
+        assert_eq!(uses[0].use_pos.row, 1);
+        assert!(uses[0].call_context.is_empty());
+    }
+
+    /// `x = None; y = x; use y` — a `Var` copy inherits none-ness.
+    #[test]
+    fn option_none_var_copy_propagates() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![none_def(1, "x", 0)]),
+                    stmt(
+                        vec![],
+                        vec![def_val(2, "y", 1, Some(DefValue::Var("x".into())))],
+                    ),
+                    stmt(vec![use_("y", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = option_none_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].variable, "y");
+    }
+
+    /// `x = None; x = Some(_); use x` — the `Some` binding kills
+    /// none-ness; unmodeled RHS (calls/params) kills it too.
+    #[test]
+    fn option_none_killed_by_some_and_unmodeled() {
+        let build = |second: Definition| FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![none_def(1, "x", 0)]),
+                    stmt(vec![], vec![second]),
+                    stmt(vec![use_("x", 2)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(option_none_analysis(&build(some_def(2, "x", 1))).is_empty());
+        assert!(option_none_analysis(&build(def_val(2, "x", 1, None))).is_empty());
+        assert!(maybe_option_none_analysis(&build(some_def(2, "x", 1))).is_empty());
+    }
+
+    /// Non-`Option` variant constructors (`Result::Err`) do not seed
+    /// or preserve none-ness.
+    #[test]
+    fn option_none_ignores_other_enums() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(
+                        vec![],
+                        vec![def_val(
+                            1,
+                            "x",
+                            0,
+                            Some(DefValue::Variant(VariantValue {
+                                enum_: "Result".to_string(),
+                                variant: "Err".to_string(),
+                            })),
+                        )],
+                    ),
+                    stmt(vec![use_("x", 1)], vec![]),
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(option_none_analysis(&func).is_empty());
+        assert!(maybe_option_none_analysis(&func).is_empty());
+    }
+
+    /// `if (c) { x = None } else { x = Some(_) }; use x` — the must
+    /// join discards the finding; the may-analysis reports it, and
+    /// the two result sets stay disjoint.
+    #[test]
+    fn option_none_maybe_reports_join_case() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![none_def(1, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![some_def(2, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert!(option_none_analysis(&func).is_empty());
+        let maybe = maybe_option_none_analysis(&func);
+        assert_eq!(maybe.len(), 1);
+        assert_eq!(maybe[0].variable, "x");
+    }
+
+    /// Both branches binding `None` makes the use definitely-`None`;
+    /// the may-analysis excludes it (disjoint partition).
+    #[test]
+    fn option_none_both_branches_none_is_definite() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![none_def(1, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(vec![], vec![none_def(2, "x", 0)])],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![stmt(vec![use_("x", 3)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![],
+            ..Default::default()
+        };
+        assert_eq!(option_none_analysis(&func).len(), 1);
+        assert!(maybe_option_none_analysis(&func).is_empty());
+    }
+
+    /// A `None` use feeding a recorded call's receiver carries the
+    /// callee as `call_context` (the `.unwrap()` sink shape).
+    #[test]
+    fn option_none_attributes_call_sinks() {
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                statements: vec![
+                    stmt(vec![], vec![none_def(1, "x", 0)]),
+                    Statement {
+                        uses: vec![use_("x", 1)],
+                        calls: vec![CallRecord {
+                            callee: "unwrap".to_string(),
+                            method: true,
+                            receiver: Some(Expr::Var("x".into())),
+                            args: vec![],
+                            pos: pos(1),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+            }],
+            branches: vec![],
+            ..Default::default()
+        };
+        let uses = option_none_analysis(&func);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].call_context, vec!["unwrap".to_string()]);
     }
 
     // ---- interprocedural constant summaries (2D/D4) ----

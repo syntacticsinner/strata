@@ -636,6 +636,27 @@ pub enum Fact {
         call_context: Vec<String>,
         provenance: Provenance,
     },
+    /// An option-none analysis result: a variable use whose value is
+    /// provably `Option::None` on every path reaching it (capability
+    /// X12 first slice — `dataflow::option_none_analysis` /
+    /// `maybe_option_none_analysis`).
+    NoneUse {
+        /// Analysis that produced this fact
+        /// (`option-none-analysis` / `maybe-option-none-analysis`).
+        analysis: String,
+        /// Function containing the use.
+        function: String,
+        /// Variable being used.
+        variable: String,
+        /// Position of the use (zero-based row/col).
+        use_row: usize,
+        use_col: usize,
+        /// Callees of calls whose arguments/receiver read the used
+        /// variable in the same statement (sink context; empty for
+        /// non-call uses).
+        call_context: Vec<String>,
+        provenance: Provenance,
+    },
     /// An uninitialized-use analysis result: a use of a
     /// function-local variable that is not definitely assigned at
     /// that program point (roadmap 2.2; see
@@ -873,6 +894,7 @@ impl Fact {
             | Fact::ErrorPath { provenance, .. }
             | Fact::TaintedUse { provenance, .. }
             | Fact::NullUse { provenance, .. }
+            | Fact::NoneUse { provenance, .. }
             | Fact::UninitializedUse { provenance, .. }
             | Fact::AvailableExpressions { provenance, .. }
             | Fact::FunctionSummary { provenance, .. }
@@ -2016,6 +2038,26 @@ impl FactStore {
                 provenance,
             } => (
                 "null_use",
+                serde_json::json!({
+                    "analysis": analysis,
+                    "function": function,
+                    "variable": variable,
+                    "use": { "row": use_row, "col": use_col },
+                    "call_context": call_context
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::NoneUse {
+                analysis,
+                function,
+                variable,
+                use_row,
+                use_col,
+                call_context,
+                provenance,
+            } => (
+                "none_use",
                 serde_json::json!({
                     "analysis": analysis,
                     "function": function,
@@ -4403,6 +4445,35 @@ impl FactStore {
                 let value: serde_json::Value = serde_json::from_str(data)
                     .map_err(|e| format!("failed to parse null_use fact: {}", e))?;
                 Ok(Fact::NullUse {
+                    analysis: value["analysis"]
+                        .as_str()
+                        .ok_or("missing analysis")?
+                        .to_string(),
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    use_row: value["use"]["row"].as_u64().ok_or("missing use row")? as usize,
+                    use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
+                    call_context: value["call_context"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    provenance,
+                })
+            }
+            "none_use" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse none_use fact: {}", e))?;
+                Ok(Fact::NoneUse {
                     analysis: value["analysis"]
                         .as_str()
                         .ok_or("missing analysis")?

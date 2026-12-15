@@ -78,9 +78,13 @@ non-comparison guards do not refine; loop bounds are typically
 |---|---|---|---|
 | Use of a variable definitely null on every reaching path | `null-analysis` | `null_use` | Must-analysis over null-ish literals (`ConstValue::Null`/`Undefined` — `None`/`null`/`undefined`/`nil`/`NULL`/`nullptr`/`null_literal` per language); `call_context` sink attribution like taint |
 | Use of a variable that may be null on some reaching path | `maybe-null-analysis` | `null_use` (`analysis="maybe-null-analysis"`) | May-analysis over the same literal sources reporting the join cases `null-analysis` discards; disjoint from definite-null uses |
+| Use of a variable definitely `Option::None` on every reaching path (Rust) | `option-none-analysis` | `none_use` | Must-analysis over `DefValue::Variant` `Option::None` bindings; `call_context` sink attribution surfaces `.unwrap()`/`.expect()` receivers |
+| Use of a variable that may be `Option::None` on some reaching path (Rust) | `maybe-option-none-analysis` | `none_use` (`analysis="maybe-option-none-analysis"`) | May-analysis reporting the join cases `option-none-analysis` discards; disjoint from definite-none uses |
 
-Out of scope today: maybe-null uses, Rust `Option`/`None` payload
-reasoning, null-vs-undefined distinction, field/element nullness.
+Out of scope today: Rust `Option`/`None` payload reasoning, `Result`
+and other enums, TS/JS union extraction, `match`/`if let` narrowing,
+interprocedural `Option`-return sources, null-vs-undefined
+distinction, field/element nullness.
 
 ## Implemented: initialization reasoning (first slice)
 

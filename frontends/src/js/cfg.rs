@@ -1814,6 +1814,7 @@ fn def_to_expr(d: DefValue) -> Expr {
     match d {
         DefValue::Const(c) => Expr::Const(c),
         DefValue::Var(v) => Expr::Var(v),
+        DefValue::Variant(v) => Expr::Variant(v),
         DefValue::Expr(e) => e,
     }
 }

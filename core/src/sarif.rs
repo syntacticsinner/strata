@@ -122,6 +122,28 @@ fn finding_message(fact: &Fact) -> Option<(String, String)> {
                 format!("in function {function}"),
             )
         }
+        Fact::NoneUse {
+            analysis,
+            function,
+            variable,
+            call_context,
+            ..
+        } => {
+            let sink = if call_context.is_empty() {
+                String::new()
+            } else {
+                format!(" (sink: {})", call_context.join(", "))
+            };
+            let state = if analysis == "maybe-option-none-analysis" {
+                "may be `None`"
+            } else {
+                "is provably `None`"
+            };
+            (
+                format!("variable '{variable}' {state} at use{sink}"),
+                format!("in function {function}"),
+            )
+        }
         Fact::UninitializedUse {
             function,
             variable,
@@ -194,6 +216,9 @@ fn parts_for(fact_type: &str, fact: &Fact) -> Option<ResultParts> {
         | Fact::NullUse {
             use_row, use_col, ..
         }
+        | Fact::NoneUse {
+            use_row, use_col, ..
+        }
         | Fact::UninitializedUse {
             use_row, use_col, ..
         } => (Some(*use_row), Some(*use_col), None, None),
@@ -216,6 +241,7 @@ fn parts_for(fact_type: &str, fact: &Fact) -> Option<ResultParts> {
         | Fact::DeadBranch { provenance, .. }
         | Fact::TaintedUse { provenance, .. }
         | Fact::NullUse { provenance, .. }
+        | Fact::NoneUse { provenance, .. }
         | Fact::UninitializedUse { provenance, .. } => provenance.source.clone(),
         _ => String::new(),
     };
