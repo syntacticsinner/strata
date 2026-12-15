@@ -593,6 +593,30 @@ impl<'a> CfgBuilder<'a> {
         self.current = None;
     }
 
+    /// Record a may-panic edge from the live block to the shared
+    /// exit block, deduplicated: several panic sites in one block
+    /// share a single `successors` entry and `ErrorEdge` record.
+    fn may_exit_edge(&mut self) {
+        let Some(c) = self.current else { return };
+        let exit = self.exit_block();
+        if self.blocks[c].successors.contains(&exit) {
+            return;
+        }
+        self.edge(c, exit);
+        self.error_edges.push(ErrorEdge { from: c, to: exit });
+    }
+
+    /// `assert!`/`assert_eq!`/`assert_ne!`/`debug_assert!`/
+    /// `debug_assert_eq!`/`debug_assert_ne!` panic when their
+    /// condition fails: edge the live path to the shared exit block
+    /// as error flow (X9) without killing it — the success path
+    /// continues. No-op for other nodes.
+    fn panic_macro_edge(&mut self, node: Node) {
+        if panic_macro(node, self.source) {
+            self.may_exit_edge();
+        }
+    }
+
     /// `.unwrap()`/`.expect()`/`.unwrap_err()`/`.expect_err()` calls
     /// may panic on the "wrong" variant: edge the live path to the
     /// shared exit block as error flow (X9) without killing it — the
@@ -603,13 +627,9 @@ impl<'a> CfgBuilder<'a> {
     fn panic_method_edges(&mut self, node: Node) {
         let mut calls = Vec::new();
         panic_method_calls(node, self.source, &mut calls);
-        if calls.is_empty() {
-            return;
+        if !calls.is_empty() {
+            self.may_exit_edge();
         }
-        let Some(c) = self.current else { return };
-        let exit = self.exit_block();
-        self.edge(c, exit);
-        self.error_edges.push(ErrorEdge { from: c, to: exit });
     }
 
     /// The shared dead-end block `?` early returns edge to.
@@ -774,6 +794,7 @@ impl<'a> CfgBuilder<'a> {
                 let defs = self.result_defs(node);
                 self.emit_with_try(uses, expr_uses, defs, contains_try(node));
                 self.diverging_macro_exit(node);
+                self.panic_macro_edge(node);
                 self.panic_method_edges(node);
             }
         }
@@ -926,6 +947,7 @@ impl<'a> CfgBuilder<'a> {
                 if diverging {
                     self.diverging_macro_exit(expr);
                 }
+                self.panic_macro_edge(expr);
             }
             "block" => self.gen_seq(expr),
             k if is_item_or_comment(k) => {}
@@ -2568,6 +2590,30 @@ fn diverging_macro(node: Node, source: &str) -> bool {
     let text = node_text(&mac, source);
     let name = text.rsplit("::").next().unwrap_or(text);
     matches!(name, "panic" | "todo" | "unimplemented" | "unreachable")
+}
+
+/// `assert!`/`assert_eq!`/`assert_ne!` and `debug_assert!`-family
+/// macros panic only when their condition fails — may-panic producers
+/// (X9) recorded as `error_edges` by [`Builder::panic_macro_edge`];
+/// unlike [`diverging_macro`] they do not kill the path.
+fn panic_macro(node: Node, source: &str) -> bool {
+    if node.kind() != "macro_invocation" {
+        return false;
+    }
+    let Some(mac) = node.child_by_field_name("macro") else {
+        return false;
+    };
+    let text = node_text(&mac, source);
+    let name = text.rsplit("::").next().unwrap_or(text);
+    matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+    )
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -5352,14 +5398,34 @@ fn f() {
             .any(|u| u.variable == "h"));
     }
 
-    /// `assert!`-family macros panic only conditionally — they are
-    /// not diverging exits and record no error edges.
+    /// `assert!`-family macros panic only conditionally: they record
+    /// may-panic error edges (X9) but do not kill the path — `g()`
+    /// after `assert!(x)` stays reachable, unlike `panic!`.
     #[test]
-    fn conditional_panics_record_no_error_edges() {
-        let src = "fn f(x: bool) {\n    assert!(x);\n    g();\n}";
+    fn conditional_panics_record_error_edges_but_continue() {
+        let src = "fn f(x: bool) {\n    assert!(x);\n    debug_assert_eq!(x, true);\n    g();\n}";
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
-        assert!(g.error_edges.is_empty());
+        assert!(!g.error_edges.is_empty(), "edges: {:?}", g.error_edges);
+        for e in &g.error_edges {
+            assert!(
+                g.blocks[e.to].successors.is_empty(),
+                "panic-macro edge must target a dead-end block"
+            );
+        }
+        // The success path continues: `g` is still reachable from
+        // the entry block.
+        let g_block = block_with_use(&g, "g");
+        let mut stack = vec![g.entry];
+        let mut seen = false;
+        while let Some(b) = stack.pop() {
+            if b == g_block.id {
+                seen = true;
+                break;
+            }
+            stack.extend(g.blocks[b].successors.iter().copied());
+        }
+        assert!(seen, "post-assert code must stay reachable");
     }
 
     /// `.unwrap()`/`.expect()`/`.unwrap_err()`/`.expect_err()` may
