@@ -2,7 +2,8 @@
 
 **Status:** Accepted — implemented 2026-12-15
 (`FunctionGraph::variant_refinements`, Rust `match`/`if let`/
-`while let` lowering, `variant_envs` entry application,
+`while let`/`let ... else` lowering incl. `if let` else-branch
+complements, `variant_envs` entry application,
 `CACHE_FORMAT_VERSION` 7)
 **Date:** 2026-12-15
 
@@ -69,24 +70,37 @@ it.
      refinement on the then-branch (all conjuncts must match).
    - `while let`: refinement on the body entry block (re-checked
      each iteration).
-   - The negative branch (`else`, non-matching arms) records
-     nothing — "not this variant" is not representable in the
-     positive-membership environment.
+   - `let PAT = var else { .. }`: the matched variant pins on the
+     post-let continuation entry — the else diverges, so every path
+     into it passed the pattern test (same-day follow-on slice).
+   - `if let PAT = var { .. } else { .. }` (negative narrowing,
+     same-day follow-on slice): a *lone* `let_condition` whose
+     pattern is payload-total (`variant_pattern_total` — only `_`,
+     lowercase bindings, `mut`/`ref`/`&` wrappers, tuples, `..`;
+     `Some(5)`/`Some(Ok(_))` are refutable and record nothing) pins
+     the two-variant complement (`variant_complement`:
+     `Some`↔`None`, `Ok`↔`Err`) on the dedicated else entry.
+     `let_chain` conditions record nothing on the else — any member
+     may have failed. `match` catch-all arms and other negative
+     positions stay unmodeled (arm-order reasoning deferred).
 
 ## Consequences
 
-- `match x { None => x.unwrap(), .. }` and `if let Err(e) = r { ..
-  r.unwrap() .. }`-style uses inside arms now produce `none_use`/
-  `err_use` facts through the existing analyses — no new analysis or
-  fact family.
+- `match x { None => x.unwrap(), .. }`, `if let Err(e) = r { ..
+  r.unwrap() .. }`-style uses inside arms, `let Some(v) = x else {
+  return }` continuations, and `if let Some(_) = x {} else { ..
+  x.unwrap() .. }` complement uses now produce `none_use`/`err_use`
+  facts through the existing analyses — no new analysis or fact
+  family.
 - Refinement precision is per-block-entry only: uses *after* the arm
   merges lose the knowledge (correct — the join can't prove it).
 - Effort: **M** — one annotation struct + env application + three
   lowering sites + pattern/scrutinee recognizers + tests.
-- Explicitly out of scope (X12 remainder): negative-branch
-  refinements, payload bindings (`Some(v)`'s `v` contents),
-  or-pattern unions, `let ... else`, non-identifier scrutinees
-  (place expressions), other languages' pattern systems, and
+- Explicitly out of scope (X12 remainder): `match` catch-all /
+  fallthrough-arm negative refinements (needs arm-order exclusion
+  reasoning), payload bindings (`Some(v)`'s `v` contents),
+  or-pattern unions, non-identifier scrutinees (place
+  expressions), other languages' pattern systems, and
   interprocedural sources.
 
 ## Alternatives considered

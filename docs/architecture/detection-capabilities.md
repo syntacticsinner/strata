@@ -87,10 +87,12 @@ Out of scope today: `Option`/`Result` payload reasoning, user
 enums and other variant types, TS/JS union extraction,
 interprocedural `Option`/`Result` return sources,
 null-vs-undefined distinction, field/element nullness. Rust
-`match`/`if let`/`while let` patterns narrow the scrutinee's
-variant inside arm/body blocks via `FunctionGraph::
-variant_refinements` (tracked `None`/`Some`/`Ok`/`Err`
-constructors on plain-identifier scrutinees only).
+`match`/`if let`/`while let`/`let ... else` patterns narrow the
+scrutinee's variant inside arm/body/continuation blocks via
+`FunctionGraph::variant_refinements` (tracked
+`None`/`Some`/`Ok`/`Err` constructors on plain-identifier
+scrutinees only), and payload-total `if let .. else` conditions
+pin the complement variant on the else entry.
 
 ## Implemented: initialization reasoning (first slice)
 
