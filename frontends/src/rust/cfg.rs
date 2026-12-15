@@ -87,7 +87,8 @@ use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
     ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
-    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse, VariantValue,
+    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    VariantRefinement, VariantValue,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -281,6 +282,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         inductions: b.inductions,
+        variant_refinements: b.variant_refinements,
         ..Default::default()
     }
 }
@@ -368,6 +370,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         inductions: b.inductions,
+        variant_refinements: b.variant_refinements,
         ..Default::default()
     }
 }
@@ -402,6 +405,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         inductions: b.inductions,
+        variant_refinements: b.variant_refinements,
         ..Default::default()
     }
 }
@@ -465,6 +469,10 @@ struct CfgBuilder<'a> {
     /// Canonical `for i in a..b` induction bounds recognized while
     /// lowering (capability X10 first slice).
     inductions: Vec<LoopInduction>,
+    /// Variant-state refinements pinned by `match`/`if let`/`while
+    /// let` patterns at dedicated arm/body block entries (capability
+    /// X12 narrowing slice).
+    variant_refinements: Vec<VariantRefinement>,
     /// A definition awaiting its value while a control-flow value
     /// expression lowers (`let x = if ..`, `x = match ..`): each
     /// leaf that produces the value emits `x = <leaf summary>` in its
@@ -490,6 +498,7 @@ impl<'a> CfgBuilder<'a> {
             branches: Vec::new(),
             error_edges: Vec::new(),
             inductions: Vec::new(),
+            variant_refinements: Vec::new(),
             pending_result: None,
         }
     }
@@ -555,6 +564,18 @@ impl<'a> CfgBuilder<'a> {
             return None;
         }
         rhs_value(cond, self.source).map(def_to_expr)
+    }
+
+    /// Record a [`VariantRefinement`] pinning `variable` to `variant`
+    /// at `block`'s entry (X12 narrowing): the block must be dedicated
+    /// to a single pattern-matched arm/body entry so every path into
+    /// it carries the refinement.
+    fn refine_variant(&mut self, block: usize, variable: &str, variant: VariantValue) {
+        self.variant_refinements.push(VariantRefinement {
+            block,
+            variable: variable.to_string(),
+            variant,
+        });
     }
 
     /// The shared dead-end block `?` early returns edge to.
@@ -1189,6 +1210,13 @@ impl<'a> CfgBuilder<'a> {
         let alt = node.child_by_field_name("alternative");
         let else_b = alt.map(|_| self.new_block());
         let false_target = else_b.unwrap_or(join);
+        // X12 narrowing: `if let`/`let_chain` conditions pin the
+        // scrutinee's variant inside the then-branch.
+        if let Some(cond) = cond_node {
+            for (var, variant) in condition_refinements(cond, self.source) {
+                self.refine_variant(then_b, &var, variant);
+            }
+        }
         match guard {
             Some(g) => {
                 self.edge_guarded(src, then_b, &g);
@@ -1311,6 +1339,13 @@ impl<'a> CfgBuilder<'a> {
 
         let body_b = self.new_block();
         let exit = self.new_block();
+        // X12 narrowing: `while let` conditions pin the scrutinee's
+        // variant inside the loop body (re-checked each iteration).
+        if let Some(cond) = cond_node {
+            for (var, variant) in condition_refinements(cond, self.source) {
+                self.refine_variant(body_b, &var, variant);
+            }
+        }
         match guard {
             Some(g) => {
                 self.edge_guarded(src, body_b, &g);
@@ -1568,6 +1603,10 @@ impl<'a> CfgBuilder<'a> {
             }
         };
 
+        // X12 narrowing: a plain-identifier scrutinee lets arm
+        // patterns pin its variant inside each arm's entry block.
+        let scrut_var = scrut.and_then(|s| scrutinee_var(s, self.source));
+
         let join = self.new_block();
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
@@ -1589,6 +1628,11 @@ impl<'a> CfgBuilder<'a> {
                         .named_children(&mut cur)
                         .find(|c| Some(c.id()) != guard.map(|g| g.id()));
                     if let Some(p) = pat_node {
+                        if let Some(var) = &scrut_var {
+                            if let Some(variant) = pattern_variant(p, self.source) {
+                                self.refine_variant(arm_b, var, variant);
+                            }
+                        }
                         let defs = self.pattern_defs(p);
                         let uses = self.pattern_uses_of(p);
                         if !defs.is_empty() || !uses.is_empty() {
@@ -2891,6 +2935,99 @@ fn variant_call(node: Node, source: &str) -> Option<DefValue> {
     Some(variant_def(&enum_path, variant))
 }
 
+/// `DefValue::Variant`-shaped value for a variant constructor node
+/// in pattern position: bare `Some`/`Ok`/`Err` identifiers and
+/// qualified `Option::`/`Result::` paths use the same spelling rules
+/// as [`variant_call`].
+fn ctor_variant(node: Node, source: &str) -> Option<VariantValue> {
+    let (enum_, variant) = match node.kind() {
+        "identifier" => {
+            let (e, v) = bare_variant(node_text(&node, source))?;
+            (e.to_string(), v.to_string())
+        }
+        "scoped_identifier" | "scoped_type_identifier" => {
+            let segs = path_segments(node, source);
+            let (last, prefix) = segs.split_last()?;
+            let (e, v) = qualified_variant(last, prefix)?;
+            (e, v.to_string())
+        }
+        _ => return None,
+    };
+    Some(VariantValue { enum_, variant })
+}
+
+/// Variant pinned by a unit-variant path pattern (`Option::None`,
+/// `std::option::Option::None`) — the path counterpart of
+/// [`option_none_path`]. Tuple variants always appear under
+/// `tuple_struct_pattern`, handled by [`ctor_variant`].
+fn unit_path_variant(node: Node, source: &str) -> Option<VariantValue> {
+    let segs = path_segments(node, source);
+    let (last, prefix) = segs.split_last()?;
+    if last == "None" && prefix.iter().any(|s| s == "Option") {
+        Some(VariantValue {
+            enum_: prefix.join("::"),
+            variant: "None".to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Variant a `match`/`if let`/`while let` pattern pins its scrutinee
+/// to (X12 narrowing), when the pattern is exactly one tracked
+/// constructor: bare `None`, tuple `Some(_)`/`Ok(_)`/`Err(_)`, or
+/// qualified `Option::`/`Result::` spellings. Or-patterns, references,
+/// struct patterns, wildcards, and bindings return `None`.
+fn pattern_variant(node: Node, source: &str) -> Option<VariantValue> {
+    match node.kind() {
+        "identifier" => (node_text(&node, source) == "None").then(|| VariantValue {
+            enum_: "Option".to_string(),
+            variant: "None".to_string(),
+        }),
+        "tuple_struct_pattern" => node
+            .named_children(&mut node.walk())
+            .next()
+            .and_then(|ctor| ctor_variant(ctor, source)),
+        "scoped_identifier" | "scoped_type_identifier" => unit_path_variant(node, source),
+        _ => None,
+    }
+}
+
+/// Variable a `match`/`if let` scrutinee names, when it is a plain
+/// identifier — refinements only apply to nameable bindings.
+fn scrutinee_var(node: Node, source: &str) -> Option<String> {
+    (node.kind() == "identifier").then(|| node_text(&node, source).to_string())
+}
+
+/// `(variable, variant)` pairs a `let_condition` pins on the positive
+/// branch: `let PAT = var` where `PAT` is a tracked variant
+/// constructor and `var` a plain identifier.
+fn let_refinement(cond: Node, source: &str) -> Option<(String, VariantValue)> {
+    if cond.kind() != "let_condition" {
+        return None;
+    }
+    let value = cond.child_by_field_name("value")?;
+    let pat = cond.child_by_field_name("pattern")?;
+    let var = scrutinee_var(value, source)?;
+    let variant = pattern_variant(pat, source)?;
+    Some((var, variant))
+}
+
+/// `(variable, variant)` refinements an `if`/`while` condition pins
+/// on its positive branch — one per `let_condition`, including each
+/// member of a `let_chain` (`if let A = x && let B = y` requires
+/// both matches).
+fn condition_refinements(cond: Node, source: &str) -> Vec<(String, VariantValue)> {
+    match cond.kind() {
+        "let_chain" => cond
+            .named_children(&mut cond.walk())
+            .filter(|c| c.kind() == "let_condition")
+            .filter_map(|c| let_refinement(c, source))
+            .collect(),
+        _ => let_refinement(cond, source).into_iter().collect(),
+    }
+}
+
 /// `-x`/`!x`/`+x` summaries: negation of an integer literal stays a
 /// [`DefValue::Const`] fast path; general operands become
 /// [`DefValue::Expr`] unary/binary trees evaluated during constant
@@ -3941,6 +4078,71 @@ fn f() -> i32 {
                 "{name} unexpectedly recorded a variant: {v:?}"
             );
         }
+    }
+
+    /// `if let`/`while let`/`match` patterns pin the scrutinee's
+    /// variant at arm/body block entries (capability X12 narrowing).
+    #[test]
+    fn variant_patterns_record_refinements() {
+        let src = r#"
+fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {
+    if let Some(v) = x {
+        let _ = v;
+    }
+    while let Ok(n) = r {
+        let _ = n;
+    }
+    match x {
+        None => 0,
+        Some(v) => v,
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        let mut got: Vec<(String, String, String)> = g
+            .variant_refinements
+            .iter()
+            .map(|r| {
+                (
+                    r.variable.clone(),
+                    r.variant.enum_.clone(),
+                    r.variant.variant.clone(),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("r".to_string(), "Result".to_string(), "Ok".to_string()),
+                ("x".to_string(), "Option".to_string(), "None".to_string()),
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
+                ("x".to_string(), "Option".to_string(), "Some".to_string()),
+            ]
+        );
+    }
+
+    /// Non-identifier scrutinees and non-tracked patterns record no
+    /// refinements.
+    #[test]
+    fn untracked_scrutinee_and_pattern_record_no_refinements() {
+        let src = r#"
+fn f(x: Option<i32>) -> i32 {
+    match compute() {
+        Some(v) => v,
+        None => 0,
+    }
+    if let Foo::Bar = x {}
+    let _ = x;
+    0
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert!(g.variant_refinements.is_empty());
     }
 
     /// Statements after `return` lower into unreachable orphan blocks

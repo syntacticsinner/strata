@@ -85,9 +85,12 @@ non-comparison guards do not refine; loop bounds are typically
 
 Out of scope today: `Option`/`Result` payload reasoning, user
 enums and other variant types, TS/JS union extraction,
-`match`/`if let` narrowing, interprocedural `Option`/`Result`
-return sources, null-vs-undefined distinction, field/element
-nullness.
+interprocedural `Option`/`Result` return sources,
+null-vs-undefined distinction, field/element nullness. Rust
+`match`/`if let`/`while let` patterns narrow the scrutinee's
+variant inside arm/body blocks via `FunctionGraph::
+variant_refinements` (tracked `None`/`Some`/`Ok`/`Err`
+constructors on plain-identifier scrutinees only).
 
 ## Implemented: initialization reasoning (first slice)
 

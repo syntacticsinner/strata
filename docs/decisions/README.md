@@ -97,6 +97,7 @@ Each decision record should contain:
 | [`plugin-env-and-rlimits.md`](plugin-env-and-rlimits.md) | Accepted | 2026-12-15 | Scrubbed plugin environment (base vars + manifest `env` passthrough + `STRATA_PLUGIN` markers) and POSIX rlimits (CPU/NOFILE/CORE) for trusted-local plugin execution (roadmap 4.4) |
 | [`option-state-analysis.md`](option-state-analysis.md) | Accepted | 2026-12-15 | `DefValue::Variant`/`Expr::Variant` representation + Rust `None`/`Some(_)` lowering; `option-none-analysis` must + `maybe-option-none-analysis` may analyses over CFG variant state reporting `none_use` facts (capability X12 first slice; implemented same day, schema v5) |
 | [`result-err-analysis.md`](result-err-analysis.md) | Accepted | 2026-12-15 | `Ok`/`Err`/`Result::*` lowering + `result-err-analysis`/`maybe-result-err-analysis` over the predicate-parameterized variant-state machinery reporting `err_use` facts (capability X12 `Result` slice; `CACHE_FORMAT_VERSION` 6) |
+| [`variant-pattern-narrowing.md`](variant-pattern-narrowing.md) | Accepted | 2026-12-15 | `FunctionGraph::variant_refinements` block-entry annotations + Rust `match`/`if let`/`while let` lowering pin scrutinee variants inside arm/body blocks, consumed by `variant_envs` (capability X12 narrowing slice; `CACHE_FORMAT_VERSION` 7) |
 
 ## Creating a decision record
 
