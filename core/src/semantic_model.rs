@@ -256,7 +256,7 @@ pub struct Reference {
 /// `schema_version == 0` (unspecified). Version 2 added `diagnostics`;
 /// version 3 added `Diagnostic::rule_id`; version 4 added
 /// `SymbolKind::Variant` (Rust enum-variant symbols, X12 prerequisite).
-pub const SEMANTIC_SCHEMA_VERSION: u32 = 4;
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 5;
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.

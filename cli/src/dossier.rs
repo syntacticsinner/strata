@@ -351,6 +351,13 @@ fn finding_line(fact_type: &str, fact: &Fact) -> String {
             use_col,
             ..
         }
+        | Fact::NoneUse {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        }
         | Fact::UninitializedUse {
             function,
             variable,

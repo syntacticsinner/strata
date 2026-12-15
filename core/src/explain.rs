@@ -288,6 +288,13 @@ pub fn fact_ref(fact: &Fact, fact_type: &str) -> String {
             use_col,
             ..
         } => positional(function, variable, *use_row, *use_col),
+        Fact::NoneUse {
+            function,
+            variable,
+            use_row,
+            use_col,
+            ..
+        } => positional(function, variable, *use_row, *use_col),
         Fact::UninitializedUse {
             function,
             variable,

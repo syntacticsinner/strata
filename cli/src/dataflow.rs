@@ -17,8 +17,9 @@ use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
     constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
     error_path_analysis, induction_bounds, interprocedural_summaries, interval_analysis, liveness,
-    maybe_null_analysis, null_analysis, reaching_definitions, taint_analysis, uninitialized_uses,
-    unreachable_blocks, unused_variables, use_def_chains,
+    maybe_null_analysis, maybe_option_none_analysis, null_analysis, option_none_analysis,
+    reaching_definitions, taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables,
+    use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
@@ -2082,6 +2083,91 @@ fn run_analysis_inner(
                     "maybe-null"
                 } else {
                     "definitely-null"
+                }
+            );
+        }
+    } else if analysis == "option-none-analysis" || analysis == "maybe-option-none-analysis" {
+        let maybe = analysis == "maybe-option-none-analysis";
+        let mut total = 0usize;
+        for (graph, graph_variant) in graphs {
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
+            let facts = if maybe {
+                maybe_option_none_analysis(graph)
+            } else {
+                option_none_analysis(graph)
+            };
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{} {}",
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                        if maybe {
+                            "may be `None`"
+                        } else {
+                            "is provably `None`"
+                        },
+                    );
+                    if !f.call_context.is_empty() {
+                        let _ = writeln!(out, "    call context: {}", f.call_context.join(", "));
+                    }
+                }
+                if dest.active() {
+                    // Same reaching-definition linkage as the
+                    // nullness analyses (X27 remainder).
+                    let fact = Fact::NoneUse {
+                        analysis: analysis.to_string(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        call_context: f.call_context.clone(),
+                        provenance: provenance_with_links(
+                            &provenance,
+                            vec![positional_ref(
+                                "reaching_definition",
+                                &f.function,
+                                &f.variable,
+                                f.use_pos.row,
+                                f.use_pos.col,
+                            )],
+                            false,
+                        ),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        dest.insert(fact, fact_variant.clone());
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(
+                out,
+                "{} {} uses",
+                total,
+                if maybe {
+                    "maybe-`None`"
+                } else {
+                    "definitely-`None`"
                 }
             );
         }
