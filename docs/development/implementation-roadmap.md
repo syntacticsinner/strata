@@ -548,7 +548,11 @@ depth, Maven XML depth, Makefile/CMake include chains, tsconfig
 extends chains, Cargo glob bounds, serde recursion limits on
 compile_commands/package.json/CMakePresets, and Gradle's iterative
 brace scanner), covering parsers that previously had no hostile-input
-tests. Same-day continuation: plugin sandboxing first slice —
+tests. `strata.toml`/`plugin.toml` toml-recursion coverage and the
+`core::ingest` rustc/ruff/eslint JSON parsers (which document that
+serde_json skips unknown fields iteratively — deep nesting there is
+linear work, not recursion). Same-day continuation: plugin
+sandboxing first slice —
 `trusted-local` plugin children now run with a scrubbed environment
 (fixed base vars + manifest `env` passthrough + `STRATA_PLUGIN*`
 markers) and Unix `RLIMIT_CPU`/`RLIMIT_NOFILE`/`RLIMIT_CORE` bounds
