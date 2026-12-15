@@ -77,8 +77,8 @@
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
-    Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
+    SourcePos, Statement, UnOp, VariableUse,
 };
 use tree_sitter::{Node, Tree};
 
@@ -89,7 +89,7 @@ use crate::depth::DepthGuard;
 /// produced. Attach these to fact-store provenance.
 pub const PYTHON_CFG_ASSUMPTIONS: &[&str] = &[
     "lambda bodies lower to separate <lambda@LINE:COL> graphs whose free variables count as uses of the enclosing function; nested def bodies lower to their own graphs (skipped within the enclosing function's CFG); def/class names bind definitions and decorator expressions, parameter defaults, and annotations contribute uses; class bodies contribute creation-time uses (body bindings become class attributes)",
-    "try/except is approximated at block granularity: handlers reachable from every try-body block; finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
+    "try/except is approximated at block granularity: handlers reachable from every try-body block (recorded as error_edges for error-path analysis); finally runs on normal completion and on modeled exits (return/raise run all enclosing finallys, break/continue run finallys inside their target loop)",
     "match success is not evaluated; all cases plus a no-match path remain reachable",
     "conditional expressions (a if c else b) lower to branches only as simple assignment RHS; nested conditionals, other value positions, and non-identifier/augmented targets stay flat",
     "comprehension loop targets are not definitions",
@@ -213,6 +213,7 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
         params,
         qualifier,
         branches: b.branches,
+        error_edges: b.error_edges,
 
         ..Default::default()
     }
@@ -279,6 +280,7 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         blocks: b.blocks,
         deferred: true,
         branches: b.branches,
+        error_edges: b.error_edges,
 
         ..Default::default()
     }
@@ -313,6 +315,9 @@ struct CfgBuilder<'a, 't> {
     /// Conditional edges annotated with their guard expressions
     /// (roadmap 2.2 branch guards), consumed by `branch-pruning`.
     branches: Vec<BranchGuard>,
+    /// Exception-flow edges (capability X9): try-body → handler
+    /// edges recorded by [`Self::gen_try`].
+    error_edges: Vec<ErrorEdge>,
     /// Call records collected by [`Self::uses_of`] since the last
     /// emitted statement; drained into `Statement::calls` by
     /// [`Self::emit`] (interprocedural summaries, roadmap 2D/D4).
@@ -330,6 +335,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             loop_stack: Vec::new(),
             finally_stack: Vec::new(),
             branches: Vec::new(),
+            error_edges: Vec::new(),
             pending_calls: Vec::new(),
         }
     }
@@ -369,6 +375,14 @@ impl<'a, 't> CfgBuilder<'a, 't> {
 
     fn edge(&mut self, from: usize, to: usize) {
         self.blocks[from].successors.push(to);
+    }
+
+    /// Record an edge taken on the exception path (capability X9):
+    /// the successor edge plus an [`ErrorEdge`] annotation consumed
+    /// by `error-path` analysis.
+    fn edge_error(&mut self, from: usize, to: usize) {
+        self.edge(from, to);
+        self.error_edges.push(ErrorEdge { from, to });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->
@@ -948,9 +962,12 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         } else {
             for h in &handlers {
                 let hb = self.new_block();
-                self.edge(body_b, hb); // exception may occur in try body
+                // Exception may occur anywhere in the try body, so
+                // every body block reaches the handler — all of
+                // these are error-flow edges (X9).
+                self.edge_error(body_b, hb);
                 for b in body_block_start..body_block_end {
-                    self.edge(b, hb);
+                    self.edge_error(b, hb);
                 }
                 self.current = Some(hb);
                 self.gen_handler(*h);
@@ -3235,5 +3252,27 @@ def f(x):
         // Deferred contexts (lambdas) have no call-graph entity.
         let lam = parse_str("g = lambda x: x\n");
         assert!(function_graphs(&lam)[0].function_id.is_none());
+    }
+
+    /// `try`/`except` handler edges are recorded as `error_edges`
+    /// (capability X9 producers).
+    #[test]
+    fn try_except_records_error_edges() {
+        let f = parse_str("def f():\n    try:\n        g()\n    except Exception:\n        h()\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert!(!g.error_edges.is_empty());
+        // Every error edge targets the handler entry — the block
+        // containing the `h` call.
+        let handler = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| s.uses.iter().any(|u| u.variable == "h"))
+            })
+            .expect("handler block");
+        assert!(g.error_edges.iter().all(|e| e.to == handler.id));
     }
 }

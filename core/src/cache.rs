@@ -38,7 +38,7 @@ use crate::variant::Variant;
 /// way that would make old entries unsafe to reuse. Also folded into
 /// `corpus run`'s options fingerprint so `--resume` does not reuse
 /// results produced under a different analysis/format generation.
-pub const CACHE_FORMAT_VERSION: &str = "7";
+pub const CACHE_FORMAT_VERSION: &str = "8";
 
 /// Hit/miss counters for one artifact kind (`semantic`, `graphs`,
 /// `calls`, `variants`, …). Recorded by [`ContentCache::get_graphs`]
