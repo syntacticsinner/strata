@@ -23,8 +23,14 @@ Produce an end-of-task handoff for the work just completed.
 Canonical docs:
 
 - `docs/development/handoff-template.md` — exact template and formatting
-  conventions (follow it; do not invent sections)
+  conventions (follow it; do not invent sections), including the
+  kickoff-session "working document" mode
 - `docs/reports/README.md` — naming: `handoff-YYYY-MM-DD-<slug>.md`
+
+Note: inside a `kickoff` session the handoff file is created early and
+maintained as a working document (updated at each task/round boundary), so
+this skill's job there is to **finalize** it — fill remaining sections and
+confirm resume state — rather than create it from scratch.
 
 Steps:
 

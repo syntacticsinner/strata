@@ -66,7 +66,7 @@ directory names under `.devin/skills/`.
 | `report` | Implemented | Produce a milestone/mission report in `docs/reports/` | `docs/reports/README.md` | For major missions only; routine work uses handoff |
 | `handoff` | Implemented | Produce the end-of-task handoff summary | `docs/development/handoff-template.md` | Saves `docs/reports/handoff-*.md`; commits only that file |
 | `pr` | Implemented | Create a PR via `gh` following repo conventions | `docs/decisions/branching-strategy.md`, `.github/PULL_REQUEST_TEMPLATE.md` | Does not merge; release-plz owns versions/tags |
-| `kickoff` | Implemented | Run an autonomous session at a chosen type (`work`/`research`/`plan`) and effort level — loops rounds of effort-sized batches until a stop condition | `docs/development/agent-session-types.md`, `agent-kickoff-prompt.md`, `agent-cadence.md` | Thin invoker — session-types doc stays canonical; added 2026-12-11; rounds model 2026-12-12 |
+| `kickoff` | Implemented | Run an autonomous session at a chosen type (`work`/`research`/`plan`) and effort level — loops rounds of 2–4 effort-sized tasks (5–10 rounds per session) until a stop condition | `docs/development/agent-session-types.md`, `agent-kickoff-prompt.md`, `agent-cadence.md` | Thin invoker — session-types doc stays canonical; added 2026-12-11; rounds model 2026-12-12; task-per-effort + living-handoff model 2026-12-15 |
 
 ### Phase 0.1–0.2 — build and CI workflows (implemented 2026-12-11)
 
@@ -117,6 +117,7 @@ added the following under `.devin/`:
 | `agents/researcher.md`, `agents/reviewer.md` | Custom subagent profiles: read-only codebase research and read-only code review (the `agent:` frontmatter field can bind skills to them) |
 | `../environment.yaml` | Devin snapshot-setup blueprint (Rust toolchain + clippy/rustfmt + `cargo fetch`); **not yet verified** via `devin cloud drs build` |
 | `evals/` | Trigger-eval CSVs per skill (`<skill>.csv`: query, should_trigger, split, notes) — 8 rows each covering explicit/implicit/negative cases; unexecuted, expand on observed misfires |
+| `local/` (gitignored) | Per-checkout scratch for agents — currently `task-timings.md`, an append-only log of per-task wall-clock durations by session type/effort used to calibrate kickoff task sizing; never committed |
 
 Deferred per the research note: nested per-crate `AGENTS.md` files, dogfooding
 `strata` facts as agent context, and MCP exposure of Strata query surfaces.
@@ -204,4 +205,4 @@ still plans, not descriptions of implemented functionality.
 
 ## Last updated
 
-2026-12-12
+2026-12-15

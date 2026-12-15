@@ -15,34 +15,40 @@ Session types (`work`/`research`/`plan`), the shared autonomy rules, and the
 per-type effort scopes are defined in
 [`agent-session-types.md`](agent-session-types.md); the `work` type binds the
 session to the cadence rules in [`agent-cadence.md`](agent-cadence.md). Every
-session runs as **repeated rounds** — select a batch sized by the effort level,
-complete it, then select the next batch. When started via
-`/kickoff work <effort>`, apply the matching per-round batch size below
+session runs as **repeated rounds** — each round selects **2–4 tasks** sized by
+the effort level, completes each task fully, then closes the round at a
+coherent boundary (verify, commit, PR). A session targets **5–10 rounds**
+(effort-dependent — see the table below). When started via
+`/kickoff work <effort>`, apply the matching per-task size below
 instead of the default `large`. For `research` or `plan` sessions, follow
 `agent-session-types.md` instead of this prompt.
 
 ## Session effort levels
 
-Effort describes **batch size per round, never duration** — agents cannot
-estimate time reliably, so levels are defined by how much work is selected each
-round, not how long it takes. Each round's batch is a **minimum, not a
-ceiling**: finish the batch fully, then keep going — a completed batch is never
-a reason to stop. Context compression between tasks or rounds is allowed and
-is not a stop condition; keep state durable so it cannot lose work. A session
-that stops while actionable work remains (other than via a documented blocker
-or forced runtime termination after durable state is saved) has failed.
+Effort describes **the size of each task, never duration** — agents cannot
+estimate time reliably, so levels are defined by how much work one task covers,
+not how long it takes. Each round selects 2–4 tasks of that size; each task is
+a **minimum, not a ceiling** — finish it fully, then keep going. A session
+targets 5–10 rounds depending on effort; completing a round's tasks is never a
+reason to stop. Context compression/reset between tasks or rounds is allowed
+and expected — never in the middle of a task — and is not a stop condition;
+keep state durable so it cannot lose work. **Never decide to stop because
+remaining context looks small** — compression is the mechanism for long
+sessions, not stopping. A session that stops while actionable work remains
+(other than via a documented blocker or forced runtime termination after
+durable state is saved) has failed.
 
-| Level | Batch size per round |
-|---|---|
-| `small` | One increment within a roadmap item per round; verify; local commit; then select the next item |
-| `medium` | One complete roadmap item per round **plus** its remaining increments and adjacent same-phase items; verify per increment; one PR at the round boundary |
-| `large` | A phase chunk per round — multiple roadmap items, a whole sub-phase, or a subsystem cut across items; batched PRs per round; milestone report at end |
-| `night` | A large multi-item batch per round — several roadmap items plus next-phase starts where dependencies allow; cadence checkpoints enforced every 3–5 completed items; full handoff + report at session end |
-| `auto` | Agent selects batch size by value/risk judgment each round; records the selection rationale in the handoff |
+| Level | Task size | Rounds per session |
+|---|---|---|
+| `small` | One increment within a roadmap item per task (verify; local commit) | 8–10 |
+| `medium` | One complete roadmap item per task (verify per increment) | 7–9 |
+| `large` | A coherent multi-item chunk per task — several related roadmap items, a whole sub-phase, or a subsystem cut across items | 6–8 |
+| `night` | A large multi-item batch per task — several roadmap items plus next-phase starts where dependencies allow; cadence checkpoints enforced every 3–5 completed items; full handoff + report at session end | 5–7 |
+| `auto` | Agent sizes each task by value/risk judgment; records the sizing rationale in the handoff | 5–10, agent-chosen |
 
-Default (no level given): behave as `large` — each round selects a phase
-chunk, and rounds continue until a stop condition, batching PRs at coherent
-boundaries.
+Default (no level given): behave as `large` — each task is a coherent
+multi-item chunk, rounds select 2–4 of them, and rounds continue until a stop
+condition, batching PRs at coherent boundaries.
 
 Regardless of level, [`agent-cadence.md`](agent-cadence.md) applies: audits,
 decisions, research notes, and reports are expected at their triggers, or an
@@ -52,25 +58,31 @@ obligations, not fewer.
 ## Context continuity
 
 Context budget is not a stop condition and must not be used to estimate how
-many rounds a session may run. Scope each task or increment so it can be
-verified and committed without crossing a compression boundary. At every
-boundary, leave durable state — commits, roadmap/status docs,
-handoffs/session notes, or other persistent files, including explicit
-todo/done/next-step lists — so context compression cannot lose work. If
-context is compressed between tasks or rounds, resume from those artifacts
-and continue the loop. Never let a single task span a compression boundary;
-finish it or checkpoint it at a verifiable boundary first. If the runtime
-itself cannot continue, write the handoff before stopping.
+many rounds a session may run — **never decide to stop because remaining
+context looks small**; compression between tasks or rounds is the mechanism,
+not stopping. Scope each task or increment so it can be verified and committed
+without crossing a compression boundary. At every task/round boundary, leave
+durable state — commits, roadmap/status docs, the session handoff file
+(maintained as a working document, updated at each boundary), or other
+persistent files, including explicit todo/done/next-step lists — so context
+compression cannot lose work. If context is compressed between tasks or
+rounds, resume from those artifacts and continue the loop. Never let a single
+task span a compression boundary; finish it or checkpoint it at a verifiable
+boundary first. If the runtime itself cannot continue, write the handoff
+before stopping.
 
 ---
 
 ```markdown
 You are continuing development of the Strata repository. Work autonomously in
-**rounds**: each round you select a batch of work sized by the session's
-effort level, complete it, then immediately select the next batch. Keep
-rounding until a stop condition below is hit — do not stop after a single
-round or a single batch. Kickoff means starting this loop, not finishing one
-pass through it.
+**rounds**: each round you select **2–4 tasks** sized by the session's effort
+level, complete each task fully, then close the round at a coherent boundary
+(verify, commit, PR) and immediately select the next round's tasks. A session
+targets **5–10 rounds** depending on effort — keep rounding until a stop
+condition below is hit; do not stop after a single round. Kickoff means
+starting this loop, not finishing one pass through it. Never decide to stop
+because remaining context looks small — context compression between tasks or
+rounds is the mechanism for long sessions, not stopping.
 
 ## Startup procedure
 
@@ -88,9 +100,16 @@ pass through it.
    genuinely needed, stop and record it as a blocker instead.
 3. Select work from the roadmap's Status annotations: Phase 1 is complete, so
    start with the earliest incomplete Phase 2 item. For "Started" items, continue
-   the unfinished increment rather than restarting the item. Select the round's
-   batch per the effort level, and when a round finishes immediately select the
-   next related roadmap item — don't return to the user between rounds.
+   the unfinished increment rather than restarting the item.
+4. Create the session handoff file early — `docs/reports/handoff-YYYY-MM-DD-
+   <slug>.md` per `docs/development/handoff-template.md` — and treat it as a
+   **working document**: update it at every task/round boundary with what
+   changed, what's done, and what's next, committing updates at round
+   boundaries. It must always be resumable by a fresh agent after compression.
+5. Check `.devin/local/task-timings.md` (gitignored, per-checkout) for recent
+   task durations at your effort level to calibrate task size; append one line
+   per completed task (date, effort, ~duration, short description). Never
+   commit anything under `.devin/local/`.
 
 ## Autonomy rules
 
@@ -123,6 +142,12 @@ pass through it.
   roadmap item or a phase milestone.
   Local commits per increment are fine and encouraged; a longer branch with
   many focused commits is normal here.
+- Blocking small fixes are exempt from the effort level: if a small fix is
+  required to continue the current work (build break, failing test blocking
+  verification, missing fixture, trivial bug in your path), do it
+  immediately as a minimal verified increment — commit it, note it in the
+  handoff, resume. Only for genuinely blocking fixes; if it turns out large,
+  make it its own properly-sized task.
 - Releases are fully automated by release-plz (`release-plz.toml`,
   `docs/decisions/release-process.md`): do NOT bump `version` fields in
   `Cargo.toml`s, create git tags, edit `CHANGELOG.md` release sections, or cut
@@ -141,7 +166,7 @@ half-finished work to save tokens:
 - Implement the smallest coherent increment that meets the item's acceptance
   criteria, with tests — but don't stop there if the item has more increments;
   finish the item. Don't gold-plate or add speculative features. A finished
-  round's batch is a checkpoint, not a stopping point — select the next batch.
+  round is a checkpoint, not a stopping point — select the next round's tasks.
 - Update documentation incrementally as you complete each piece of work
   (project-status, repository-map, affected architecture docs) rather than in
   one large pass at the end.
@@ -149,37 +174,48 @@ half-finished work to save tokens:
 ## Context continuity
 
 Context budget is not a stop condition and must not be used to estimate how
-many rounds this session may run. Scope each task or increment so it can be
-verified and committed without crossing a compression boundary. At every
-boundary, leave durable state — commits, roadmap/status docs,
-handoffs/session notes, or other persistent files, including explicit
-todo/done/next-step lists — so context compression cannot lose work. If
-context is compressed between tasks or rounds, resume from those artifacts
-and continue the loop. Never let a single task span a compression boundary;
-finish it or checkpoint it at a verifiable boundary first. If the runtime
-itself cannot continue, write the handoff before stopping.
+many rounds this session may run — **never decide to stop because remaining
+context looks small**; compression between tasks or rounds is the mechanism,
+not stopping. Scope each task or increment so it can be verified and committed
+without crossing a compression boundary. At every task/round boundary, leave
+durable state — commits, roadmap/status docs, the session handoff file
+(maintained as a working document, updated at each boundary), or other
+persistent files, including explicit todo/done/next-step lists — so context
+compression cannot lose work. If context is compressed between tasks or
+rounds, resume from those artifacts and continue the loop. Never let a single
+task span a compression boundary; finish it or checkpoint it at a verifiable
+boundary first. If the runtime itself cannot continue, write the handoff
+before stopping.
 
 ## Per-round loop
 
 Each round repeats this loop:
 
-1. **Select the batch** per the effort level — one increment, one roadmap
-   item (+ adjacent same-phase items), a phase chunk, or an agent-judged set
-   for `auto`. Briefly plan it (use the planning template mentally; don't
-   create planning docs for routine tasks).
-2. **Implement** the batch's increments.
-3. **Verify** each increment: write and run tests plus the CI verification
-   suite — `cargo build --workspace --all-targets`,
+1. **Select 2–4 tasks** for the round, each sized per the effort level —
+   e.g., for `medium`: 2–4 complete roadmap items; for `large`: 2–4 coherent
+   multi-item chunks; for `auto`, agent-judged tasks. Skim
+   `.devin/local/task-timings.md` first to calibrate what fits. Briefly plan
+   the round's task list (use the planning template mentally; don't create
+   planning docs for routine tasks).
+2. **Implement** each task in turn, completing it fully before starting the
+   next — never split a task across a context-compression boundary. If a
+   small blocking fix surfaces mid-task, handle it out-of-band per the
+   autonomy rules, then resume.
+3. **Verify** each task: write and run tests plus the CI verification suite —
+   `cargo build --workspace --all-targets`,
    `cargo test --workspace`,
    `cargo clippy --workspace --all-targets -- -D warnings`, and
    `cargo fmt --all -- --check` (see `CONTRIBUTING.md` and
    `docs/development/testing.md`).
-4. **Commit** each increment locally with a focused conventional commit
-   message; update affected docs before moving to the next item.
-5. **Close the round** at a coherent boundary — a completed roadmap item or
-   a phase milestone — by pushing the branch and opening ONE PR covering the
-   batch (prefer larger batches over frequent small ones). Merge it once
-   checks pass (or immediately if no CI exists).
+4. **Commit** each task locally with a focused conventional commit message;
+   update affected docs before moving to the next task. After each task,
+   append its timing line to `.devin/local/task-timings.md` and update the
+   session handoff file's resume state.
+5. **Close the round** at a coherent boundary — the round's tasks complete,
+   or a completed roadmap item / phase milestone — by pushing the branch and
+   opening ONE PR covering the round's work (prefer larger batches over
+   frequent small ones). Merge it once checks pass (or immediately if no CI
+   exists). Commit the updated handoff file with the round's work.
 6. **Start the next round** from updated `main` on a fresh branch. A finished
    round is not a stop condition — only the conditions below end the session.
 
@@ -188,7 +224,7 @@ Each round repeats this loop:
 Stop only when one of these is true:
 
 - Every actionable roadmap item through the current phase is complete or
-  explicitly deferred — no batches remain to select.
+  explicitly deferred — no tasks remain to select.
 - You are blocked by something only the user can provide (credentials, external
   accounts, paid services, approval for destructive actions) and no unblocked
   work remains.
@@ -196,11 +232,19 @@ Stop only when one of these is true:
   handoff so the next session resumes mid-stream.
 - Further work would be speculative scope creep beyond the documented plan.
 
-In every stop case: write a handoff per
-`docs/development/handoff-template.md`, save it in `docs/reports/` as
+Running out of the session's target round count (5–10) is **not** a stop
+condition while actionable scoped work remains — the range is a planning
+guide, not a quota. And remaining context budget is never a stop signal:
+checkpoint durable state and continue.
+
+In every stop case: finalize the handoff per
+`docs/development/handoff-template.md` — it has been maintained as a working
+document throughout the session, so confirm its resume state, artifacts,
+completed-vs-remaining work (including the next round's tasks to select), and
+deferrals are current — save/commit it in `docs/reports/` as
 `handoff-YYYY-MM-DD-<slug>.md` (or a full report in `docs/reports/` for major
-milestones), commit it, and give a concise summary of what was done and what
-remains — including the next batch to select, so the next kickoff resumes the
+milestones), and give a concise summary of what was done and what
+remains — including the next round to select, so the next kickoff resumes the
 loop without re-surveying.
 ```
 
@@ -214,8 +258,9 @@ loop without re-surveying.
   [`agent-cadence.md`](agent-cadence.md) — update those, not the skill, when
   policy changes (the `kickoff` skill only routes here). The `work` effort
   table above mirrors the `work` row in `agent-session-types.md` — keep them
-  in sync. Effort sizes the **batch selected per round**; the session loops
-  rounds until a stop condition, so tables must not read as session totals.
+  in sync. Effort sizes the **individual task**; each round selects 2–4 tasks
+  and the session loops rounds (target 5–10, effort-dependent) until a stop
+  condition, so tables must not read as session totals.
 
 ## Related documentation
 
@@ -233,4 +278,4 @@ Created 2026-12-06 from the project's documentation structure and agent-workflow
 
 ## Last updated
 
-2026-12-12
+2026-12-15

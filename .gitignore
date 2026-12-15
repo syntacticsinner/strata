@@ -42,3 +42,6 @@ __pycache__/
 # Devin CLI local overrides (personal, never committed)
 /.devin/config.local.json
 /.devin/mcp_config.local.json
+
+# Devin CLI per-checkout agent scratch (task timings, session notes)
+/.devin/local/
