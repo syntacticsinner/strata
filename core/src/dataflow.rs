@@ -662,6 +662,15 @@ pub struct FunctionGraph {
     /// payloads deserializable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variant_refinements: Vec<VariantRefinement>,
+    /// Blocks where an uncaught propagating exit terminates (X9
+    /// follow-on — `docs/decisions/uncaught-propagation-exits.md`):
+    /// uncaught `raise`/`throw` sites and dedicated propagation
+    /// exits (the Rust `?`/panic exit block). Normal returns,
+    /// `break`/`continue`, and function-end fallthrough are *not*
+    /// propagation exits; `#[serde(default)]` keeps older payloads
+    /// deserializable.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub propagation_exits: BTreeSet<usize>,
 }
 
 impl FunctionGraph {
@@ -3267,13 +3276,11 @@ pub struct ErrorPath {
     pub from: usize,
     /// Destination block reached when the operation fails.
     pub to: usize,
-    /// `to` is a sink, or a sink is reachable from `to` staying
-    /// inside the error-only region — the error propagates out of
-    /// the function (uncaught) rather than being absorbed by a
-    /// handler that continues normally. Approximation: a handler
-    /// ending in `return`/function end still reports true (the CFG
-    /// cannot distinguish a normal return from an uncaught
-    /// `raise`/`throw`).
+    /// `to` is a recorded propagation exit, or one is reachable from
+    /// `to` staying inside the error-only region — the error
+    /// propagates out of the function (uncaught) rather than being
+    /// absorbed by a handler that continues normally or exits via a
+    /// normal `return`.
     pub reaches_exit: bool,
     /// Blocks reachable from `to` that no all-normal path from the
     /// function entry reaches (normal paths may not traverse any
@@ -3292,10 +3299,11 @@ pub struct ErrorPath {
 /// annotations are skipped, which also guards against
 /// `error_edges`/`successors` drift), the analysis reports:
 ///
-/// - `reaches_exit`: whether `to` is a sink or can reach one staying
-///   inside the error-only region — i.e. the failure propagates out
-///   of the function rather than being absorbed by a handler that
-///   merges back into normal flow (AUDIT-DF-010 refinement).
+/// - `reaches_exit`: whether `to` is a recorded propagation exit or
+///   can reach one staying inside the error-only region — i.e. the
+///   failure propagates out of the function rather than being
+///   absorbed by a handler that merges back into normal flow or
+///   exits normally (AUDIT-DF-010 + uncaught-propagation-exits).
 /// - `error_only_blocks`: the size of the region reachable from `to`
 ///   that no path from the entry reaches while avoiding *all*
 ///   recorded error edges — the error-only tail.
@@ -3343,31 +3351,30 @@ pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
                 stack.push(s);
             }
         }
-        // `reaches_exit`: the destination itself is a sink (the
-        // propagation exits produced by `?`/panic/`unwrap` edges), or
-        // a sink is reachable from it staying inside the error-only
-        // region — a handled exception whose handler merges back into
-        // normally reachable flow does not propagate. Residual
-        // approximation: a handler ending in `return` or falling off
-        // the function still reports true — the CFG cannot distinguish
-        // a normal return from an uncaught `raise`/`throw` (both kill
-        // the path); propagation-exit markers are the queued X9
-        // follow-on (AUDIT-DF-010).
-        let mut reaches_exit = func.blocks[edge.to].successors.is_empty();
-        if !reaches_exit {
+        // `reaches_exit`: the destination is a recorded propagation
+        // exit, or one is reachable from it staying inside the
+        // error-only region — the error propagates out of the
+        // function rather than being absorbed by a handler that
+        // merges back into normal flow (AUDIT-DF-010) or exits via a
+        // normal `return` (uncaught-propagation-exits decision).
+        // Propagation exits that are also normally reachable (e.g. a
+        // `raise` inside a `try` body caught by a sibling `except`)
+        // cannot be counted: the search never enters normal blocks.
+        let mut reaches_exit = false;
+        {
             let mut seen = vec![false; n];
             let mut stack = vec![edge.to];
             seen[edge.to] = true;
-            'search: while let Some(b) = stack.pop() {
+            while let Some(b) = stack.pop() {
+                if func.propagation_exits.contains(&b) {
+                    reaches_exit = true;
+                    break;
+                }
                 for &s in &func.blocks[b].successors {
                     if s >= n || seen[s] || normal[s] {
                         continue;
                     }
                     seen[s] = true;
-                    if func.blocks[s].successors.is_empty() {
-                        reaches_exit = true;
-                        break 'search;
-                    }
                     stack.push(s);
                 }
             }
@@ -11132,6 +11139,7 @@ mod tests {
                 },
             ],
             error_edges: vec![ErrorEdge { from: 0, to: 2 }],
+            propagation_exits: BTreeSet::from([2]),
             ..Default::default()
         }
     }
@@ -11226,9 +11234,17 @@ mod tests {
         assert!(!paths[0].reaches_exit);
         assert_eq!(paths[0].error_only_blocks, 1);
 
-        // except { raise } — the handler itself diverges (sink), so
-        // the error propagates.
+        // except { return 0 } — the handler exits via a *normal*
+        // return (a sink that is not a propagation exit): still
+        // absorbed, reaches_exit stays false (the AUDIT-DF-010
+        // residual this annotation closes).
         func.blocks[2].successors.clear();
+        let paths = error_path_analysis(&func);
+        assert!(!paths[0].reaches_exit);
+
+        // except { raise } — the handler block is a recorded
+        // propagation exit: the error propagates.
+        func.propagation_exits = BTreeSet::from([2]);
         let paths = error_path_analysis(&func);
         assert!(paths[0].reaches_exit);
     }

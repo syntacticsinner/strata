@@ -82,7 +82,7 @@
 //! - Variable identity is by name only (see `core::dataflow`)
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use strata_core::dataflow::{
@@ -255,6 +255,7 @@ pub(crate) fn build_lambda_graph(source: &str, lambda: Node) -> FunctionGraph {
         deferred: true,
         branches: b.branches,
         error_edges: b.error_edges,
+        propagation_exits: b.propagation_exits,
         ..Default::default()
     }
 }
@@ -381,6 +382,7 @@ pub(crate) fn build_function_inner(
         qualifier,
         branches: b.branches,
         error_edges: b.error_edges,
+        propagation_exits: b.propagation_exits,
         ..Default::default()
     }
 }
@@ -419,6 +421,10 @@ struct CfgBuilder<'a> {
     /// edges recorded by [`Self::gen_try`] (C++ only — C has no
     /// exceptions).
     error_edges: Vec<ErrorEdge>,
+    /// Blocks where an uncaught `throw` kills the path (X9
+    /// propagation exits; C++ only — C has no `throw`) — see
+    /// `docs/decisions/uncaught-propagation-exits.md`.
+    propagation_exits: BTreeSet<usize>,
     /// A definition awaiting its value while a structured value
     /// expression lowers (`x = c ? 1 : 2`, `int x = a && b`): each
     /// leaf that produces the value emits `x = <leaf summary>` in its
@@ -454,6 +460,7 @@ impl<'a> CfgBuilder<'a> {
             goto_targets: HashSet::new(),
             branches: Vec::new(),
             error_edges: Vec::new(),
+            propagation_exits: BTreeSet::new(),
             pending_result: None,
             nested_captures: false,
             pending_calls: Vec::new(),
@@ -605,6 +612,9 @@ impl<'a> CfgBuilder<'a> {
             "throw_statement" => {
                 if let Some(arg) = first_named_child(node) {
                     self.gen_expression(arg);
+                }
+                if let Some(b) = self.current {
+                    self.propagation_exits.insert(b);
                 }
                 self.current = None;
             }

@@ -103,13 +103,12 @@ rather than analyzed.
   producers made the original test vacuous — handler destinations
   reach the function-end sink through *normal* successors, so
   `reaches_exit` reported true for fully-handled exceptions. The
-  sink search is now restricted to the error-only region (plus the
-  `to`-is-a-sink case covering propagation exits). Residual
-  approximation: a handler ending in `return` or falling off the
-  function still reports true — the CFG cannot distinguish a normal
-  return from an uncaught `raise`/`throw` (both kill the path).
-  Eliminating that needs propagation-exit markers in the frontend
-  lowerings — the queued X9 "uncaught-propagation exits" slice.
+  sink search was first restricted to the error-only region, then —
+  same day — replaced by propagation-exit membership per
+  [`uncaught-propagation-exits.md`](uncaught-propagation-exits.md):
+  `reaches_exit` now asks whether a recorded propagation exit
+  (`raise`/`throw`/`?`-exit block) is reachable inside the
+  error-only region, closing the `except: return` residual too.
 - Revisit when: a second frontend populates `error_edges` (catch
   approximations stay untagged per the annotation decision — precise
   edges needed first); error-only uses or error-only taint become

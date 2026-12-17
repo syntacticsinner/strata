@@ -193,6 +193,9 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         // Go has no refutable let-patterns — X12 narrowing slice
         // records nothing here.
         variant_refinements: Vec::new(),
+        // Go has no exceptional propagation exits — X9 records
+        // nothing here.
+        propagation_exits: Default::default(),
         function_id: None,
         deferred: func.kind() == "func_literal",
     }

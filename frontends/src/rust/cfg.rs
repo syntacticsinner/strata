@@ -283,6 +283,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         error_edges: b.error_edges,
         inductions: b.inductions,
         variant_refinements: b.variant_refinements,
+        propagation_exits: b.exit_block.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -371,6 +372,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         error_edges: b.error_edges,
         inductions: b.inductions,
         variant_refinements: b.variant_refinements,
+        propagation_exits: b.exit_block.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -406,6 +408,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         error_edges: b.error_edges,
         inductions: b.inductions,
         variant_refinements: b.variant_refinements,
+        propagation_exits: b.exit_block.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -5420,6 +5423,11 @@ fn f() {
                 to: exits[0]
             }],
             "the `?` failure edge must be recorded as an error edge"
+        );
+        // The shared `?`/panic exit block is a propagation exit (X9).
+        assert_eq!(
+            g.propagation_exits,
+            std::collections::BTreeSet::from([exits[0]])
         );
     }
 
