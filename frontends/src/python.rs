@@ -637,23 +637,25 @@ impl EnumBases {
     }
 
     /// Whether a base expression's dotted text names an `enum` base:
-    /// bare `X` needs `from enum import X` (or a wildcard import);
-    /// dotted `m.X` needs `m` bound by `import enum [as m]` and `X` a
+    /// bare `X` needs `from enum import X` (or a wildcard import) —
+    /// `names` stores the *bound* name, so `from enum import Enum as E`
+    /// admits `E` even though `E` is not in [`ENUM_BASES`]; dotted
+    /// `m.X` needs `m` bound by `import enum [as m]` and `X` a
     /// recognized base name.
     fn admits(&self, dotted: &str) -> bool {
         let mut segs = dotted.split('.');
         let Some(last) = segs.next_back() else {
             return false;
         };
-        if !ENUM_BASES.contains(&last) {
-            return false;
-        }
         match segs.next_back() {
             // Bare base name.
             None => self.names.contains(last) || (self.wildcard && ENUM_BASES.contains(&last)),
-            // Dotted base: the segment before the base name must be an
-            // `enum` module binding, and nothing may follow the base.
-            Some(penultimate) if segs.next().is_none() => self.modules.contains(penultimate),
+            // Dotted base: the final segment must be a recognized base
+            // name, the segment before it an `enum` module binding,
+            // and nothing may follow the base.
+            Some(penultimate) if segs.next().is_none() && ENUM_BASES.contains(&last) => {
+                self.modules.contains(penultimate)
+            }
             _ => false,
         }
     }
@@ -984,6 +986,29 @@ mod tests {
             !symbols.iter().any(|s| s.kind == SymbolKind::Variant),
             "no variant symbols without enum import evidence: {symbols:?}"
         );
+    }
+
+    #[test]
+    fn enum_variants_admit_import_aliases() {
+        // AUDIT-FE-002: `from enum import Enum as E` binds `E` — the
+        // alias must qualify as a base even though it is not in
+        // `ENUM_BASES`; dotted `import enum as en` spellings likewise.
+        let src = "from enum import Enum as E, IntEnum as IE\nimport enum as en\n\n\
+                   class Color(E):\n    RED = 1\n\n\
+                   class Level(IE):\n    LOW = 1\n\n\
+                   class Other(en.Flag):\n    A = 1\n";
+        let f = PythonFile::parse_str(PathBuf::from("t.py"), src.to_string());
+        let symbols = f.symbols();
+        for (name, container) in [("RED", "Color"), ("LOW", "Level"), ("A", "Other")] {
+            assert!(
+                symbols.iter().any(|s| {
+                    s.kind == SymbolKind::Variant
+                        && s.name == name
+                        && s.container.as_deref() == Some(container)
+                }),
+                "missing variant {name} in {container}: {symbols:?}"
+            );
+        }
     }
 
     /// Projection of an [`Import`] for assertions, ignoring `range`.
