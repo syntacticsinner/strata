@@ -3392,11 +3392,15 @@ fn pattern_may_match_variant(pat: Node, source: &str) -> bool {
 /// Variant a catch-all `match` arm pins its scrutinee to (X12 negative
 /// narrowing): the arm is reached only when every *preceding* arm
 /// failed, so when exactly one variant is excluded by a preceding
-/// unguarded payload-total pin, the scrutinee must be the
-/// two-variant complement. Bails when an earlier arm is itself a
-/// catch-all (this arm unreachable), when any unpinned preceding arm
-/// could match a tracked variant value (or-patterns, unresolved
-/// paths), or when zero/multiple variants are excluded.
+/// unguarded arm that covers its whole variant, the scrutinee must be
+/// the two-variant complement. An arm covers its whole variant when
+/// its pattern is payload-total (`variant_pattern_total`) or a unit
+/// variant (`None`, `Option::None` — no payload to be refutable);
+/// refutable payloads (`Some(5)`) exclude nothing. Bails when an
+/// earlier arm is itself a catch-all (this arm unreachable), when any
+/// unpinned preceding arm could match a tracked variant value
+/// (or-patterns, unresolved paths), or when zero/multiple variants
+/// are excluded.
 fn match_catch_all_refinement(preceding: &[MatchArm]) -> Option<VariantValue> {
     let mut excluded: Vec<VariantValue> = Vec::new();
     for arm in preceding {
@@ -3404,7 +3408,14 @@ fn match_catch_all_refinement(preceding: &[MatchArm]) -> Option<VariantValue> {
             return None;
         }
         if let Some(v) = &arm.pinned {
-            if !arm.guarded && arm.total && !excluded.contains(v) {
+            let covers_variant = arm.total
+                || arm.pat.is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "identifier" | "scoped_identifier" | "scoped_type_identifier"
+                    )
+                });
+            if !arm.guarded && covers_variant && !excluded.contains(v) {
                 excluded.push(v.clone());
             }
         } else if arm.may_match {
@@ -4596,6 +4607,52 @@ fn f(x: Option<i32>, y: Option<i32>, z: Result<i32, i32>) -> i32 {
                 ("y".to_string(), "Option".to_string(), "Some".to_string()),
                 ("z".to_string(), "Result".to_string(), "Err".to_string()),
                 ("z".to_string(), "Result".to_string(), "Ok".to_string()),
+            ]
+        );
+    }
+
+    /// AUDIT-FE-003: a preceding unit-variant arm (`None`) covers its
+    /// whole variant, so `Some` + `None` + catch-all excludes both —
+    /// the catch-all records nothing. With only `None` preceding, the
+    /// catch-all pins the `Some` complement.
+    #[test]
+    fn match_catch_all_counts_unit_variant_exclusions() {
+        let src = r#"
+fn f(x: Option<i32>) -> i32 {
+    match x {
+        Some(v) => v,
+        None => 0,
+        _ => x.unwrap(),
+    }
+}
+fn g(x: Option<i32>) -> i32 {
+    match x {
+        None => 0,
+        _ => x.unwrap(),
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let mut got: Vec<(String, String)> = graphs
+            .iter()
+            .flat_map(|g| {
+                g.variant_refinements
+                    .iter()
+                    .map(|r| (r.variable.clone(), r.variant.variant.clone()))
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                // f: `Some` arm pins Some, `None` arm pins None; the
+                // catch-all is unreachable for Option — no pin.
+                // g: `None` arm pins None; the catch-all pins Some.
+                ("x".to_string(), "None".to_string()),
+                ("x".to_string(), "None".to_string()),
+                ("x".to_string(), "Some".to_string()),
+                ("x".to_string(), "Some".to_string()),
             ]
         );
     }
