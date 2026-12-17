@@ -1,6 +1,8 @@
 # Error-path reachability analysis
 
-- **Status:** Proposed
+- **Status:** Accepted — implemented 2026-12-14; `reaches_exit`
+  semantics refined 2026-12-17 for catch-handler producers
+  (AUDIT-DF-010, see revisit conditions)
 - **Date:** 2026-12-14
 
 ## Context and forces
@@ -27,8 +29,10 @@ Add a twentieth data-flow analysis, `error-path`
 error-path`), classifying each recorded error edge.
 
 - **`ErrorPath`** reports, per edge: `from`/`to` block ids,
-  `reaches_exit` (the destination can reach a block with no
-  successors — the failure propagates out of the function), and
+  `reaches_exit` (the destination is a sink, or can reach one
+  staying inside the error-only region — the failure propagates
+  out of the function rather than being absorbed by a handler
+  that merges back into normal flow), and
   `error_only_blocks` (blocks reachable from `to` that no all-normal
   path from the entry reaches, where "all-normal" may not traverse
   *any* recorded error edge).
@@ -95,6 +99,17 @@ rather than analyzed.
   future producers; revisit when a producer records edges into
   handlers that *themselves* diverge (e.g. `catch` that rethrows) —
   may want edge kinds (`?`-propagation vs `throw`-to-catch).
+  **Revisited 2026-12-17 (AUDIT-DF-010):** the #359 catch-handler
+  producers made the original test vacuous — handler destinations
+  reach the function-end sink through *normal* successors, so
+  `reaches_exit` reported true for fully-handled exceptions. The
+  sink search is now restricted to the error-only region (plus the
+  `to`-is-a-sink case covering propagation exits). Residual
+  approximation: a handler ending in `return` or falling off the
+  function still reports true — the CFG cannot distinguish a normal
+  return from an uncaught `raise`/`throw` (both kill the path).
+  Eliminating that needs propagation-exit markers in the frontend
+  lowerings — the queued X9 "uncaught-propagation exits" slice.
 - Revisit when: a second frontend populates `error_edges` (catch
   approximations stay untagged per the annotation decision — precise
   edges needed first); error-only uses or error-only taint become

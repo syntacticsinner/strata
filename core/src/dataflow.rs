@@ -3267,9 +3267,13 @@ pub struct ErrorPath {
     pub from: usize,
     /// Destination block reached when the operation fails.
     pub to: usize,
-    /// `to` can reach a block with no successors — the error
-    /// propagates out of the function (uncaught) rather than being
-    /// absorbed by a handler that continues normally.
+    /// `to` is a sink, or a sink is reachable from `to` staying
+    /// inside the error-only region — the error propagates out of
+    /// the function (uncaught) rather than being absorbed by a
+    /// handler that continues normally. Approximation: a handler
+    /// ending in `return`/function end still reports true (the CFG
+    /// cannot distinguish a normal return from an uncaught
+    /// `raise`/`throw`).
     pub reaches_exit: bool,
     /// Blocks reachable from `to` that no all-normal path from the
     /// function entry reaches (normal paths may not traverse any
@@ -3288,8 +3292,10 @@ pub struct ErrorPath {
 /// annotations are skipped, which also guards against
 /// `error_edges`/`successors` drift), the analysis reports:
 ///
-/// - `reaches_exit`: whether `to` can reach a sink block, i.e. the
-///   failure propagates out of the function.
+/// - `reaches_exit`: whether `to` is a sink or can reach one staying
+///   inside the error-only region — i.e. the failure propagates out
+///   of the function rather than being absorbed by a handler that
+///   merges back into normal flow (AUDIT-DF-010 refinement).
 /// - `error_only_blocks`: the size of the region reachable from `to`
 ///   that no path from the entry reaches while avoiding *all*
 ///   recorded error edges — the error-only tail.
@@ -3328,17 +3334,42 @@ pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
         let mut reach = vec![false; n];
         let mut stack = vec![edge.to];
         reach[edge.to] = true;
-        let mut reaches_exit = func.blocks[edge.to].successors.is_empty();
         while let Some(b) = stack.pop() {
             for &s in &func.blocks[b].successors {
                 if s >= n || reach[s] {
                     continue;
                 }
                 reach[s] = true;
-                if func.blocks[s].successors.is_empty() {
-                    reaches_exit = true;
-                }
                 stack.push(s);
+            }
+        }
+        // `reaches_exit`: the destination itself is a sink (the
+        // propagation exits produced by `?`/panic/`unwrap` edges), or
+        // a sink is reachable from it staying inside the error-only
+        // region — a handled exception whose handler merges back into
+        // normally reachable flow does not propagate. Residual
+        // approximation: a handler ending in `return` or falling off
+        // the function still reports true — the CFG cannot distinguish
+        // a normal return from an uncaught `raise`/`throw` (both kill
+        // the path); propagation-exit markers are the queued X9
+        // follow-on (AUDIT-DF-010).
+        let mut reaches_exit = func.blocks[edge.to].successors.is_empty();
+        if !reaches_exit {
+            let mut seen = vec![false; n];
+            let mut stack = vec![edge.to];
+            seen[edge.to] = true;
+            'search: while let Some(b) = stack.pop() {
+                for &s in &func.blocks[b].successors {
+                    if s >= n || seen[s] || normal[s] {
+                        continue;
+                    }
+                    seen[s] = true;
+                    if func.blocks[s].successors.is_empty() {
+                        reaches_exit = true;
+                        break 'search;
+                    }
+                    stack.push(s);
+                }
             }
         }
         let error_only_blocks = reach
@@ -11132,7 +11163,10 @@ mod tests {
         let paths = error_path_analysis(&func);
         assert_eq!(paths.len(), 2);
         let handler = paths.iter().find(|p| p.to == 3).unwrap();
-        assert!(handler.reaches_exit);
+        // The handler merges into exit 2, which is also normally
+        // reachable via 1 -> 2 — the error is absorbed, so the edge
+        // does not reach exit (AUDIT-DF-010 semantics).
+        assert!(!handler.reaches_exit);
         // Block 3 is reachable only via the error edge.
         assert_eq!(handler.error_only_blocks, 1);
     }
@@ -11149,7 +11183,53 @@ mod tests {
         // (2 has no successors) and is skipped.
         assert_eq!(paths.len(), 1);
         assert_eq!((paths[0].from, paths[0].to), (0, 1));
-        // From 1 the only path reaches exit 2.
+        // From 1 the only path reaches exit 2 — but 2 is normally
+        // reachable via 0 -> 2, so the error flow merges into normal
+        // exit and does not propagate (AUDIT-DF-010 semantics).
+        assert!(!paths[0].reaches_exit);
+    }
+
+    #[test]
+    fn error_path_handler_absorbed_vs_propagating() {
+        // try { f() } except { g() } — the handler merges into the
+        // normal continuation: the error is absorbed.
+        let mut func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            error_edges: vec![ErrorEdge { from: 0, to: 2 }],
+            ..Default::default()
+        };
+        let paths = error_path_analysis(&func);
+        assert_eq!(paths.len(), 1);
+        assert!(!paths[0].reaches_exit);
+        assert_eq!(paths[0].error_only_blocks, 1);
+
+        // except { raise } — the handler itself diverges (sink), so
+        // the error propagates.
+        func.blocks[2].successors.clear();
+        let paths = error_path_analysis(&func);
         assert!(paths[0].reaches_exit);
     }
 
