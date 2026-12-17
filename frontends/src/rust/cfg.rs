@@ -87,7 +87,7 @@ use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
     ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
-    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    LoopInduction, LoopRegion, PanicCall, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
     VariantRefinement, VariantValue,
 };
 use strata_core::variant::Variant;
@@ -591,7 +591,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(c) = self.current {
             let exit = self.exit_block();
             self.edge(c, exit);
-            self.error_edges.push(ErrorEdge { from: c, to: exit });
+            self.error_edges.push(ErrorEdge {
+                from: c,
+                to: exit,
+                panic_calls: None,
+            });
         }
         self.current = None;
     }
@@ -599,14 +603,26 @@ impl<'a> CfgBuilder<'a> {
     /// Record a may-panic edge from the live block to the shared
     /// exit block, deduplicated: several panic sites in one block
     /// share a single `successors` entry and `ErrorEdge` record.
+    /// Assert-style producers cannot be variant-suppressed, so an
+    /// existing successor downgrades any panic-only record for the
+    /// edge — the group must stay reportable.
     fn may_exit_edge(&mut self) {
         let Some(c) = self.current else { return };
         let exit = self.exit_block();
         if self.blocks[c].successors.contains(&exit) {
+            for e in &mut self.error_edges {
+                if e.from == c && e.to == exit {
+                    e.panic_calls = None;
+                }
+            }
             return;
         }
         self.edge(c, exit);
-        self.error_edges.push(ErrorEdge { from: c, to: exit });
+        self.error_edges.push(ErrorEdge {
+            from: c,
+            to: exit,
+            panic_calls: None,
+        });
     }
 
     /// `assert!`/`assert_eq!`/`assert_ne!`/`debug_assert!`/
@@ -625,13 +641,41 @@ impl<'a> CfgBuilder<'a> {
     /// shared exit block as error flow (X9) without killing it — the
     /// success path continues normally. Spelling-based like variant
     /// tracking: any receiver counts (these methods panic on
-    /// `Err`/`None`/poisoned locks etc. regardless of type); suppressing
-    /// edges the variant state proves safe is deferred to consumers.
+    /// `Err`/`None`/poisoned locks etc. regardless of type). Each
+    /// call is recorded on the edge's `panic_calls` so consumers can
+    /// suppress the edge when variant state proves every call safe.
     fn panic_method_edges(&mut self, node: Node) {
         let mut calls = Vec::new();
         panic_method_calls(node, self.source, &mut calls);
-        if !calls.is_empty() {
-            self.may_exit_edge();
+        if calls.is_empty() {
+            return;
+        }
+        let Some(c) = self.current else { return };
+        let exit = self.exit_block();
+        if !self.blocks[c].successors.contains(&exit) {
+            self.edge(c, exit);
+        }
+        let panic_calls: Vec<PanicCall> = calls
+            .iter()
+            .map(|&call| panic_call_info(call, self.source))
+            .collect();
+        // Fold into an existing panic-only record for this edge when
+        // present — the hook runs per visited node so the same call
+        // sites can be collected more than once. A record shared with
+        // other producers (`panic_calls: None`) is left alone; the
+        // (from, to) group then stays unsuppressible.
+        if let Some(rec) = self
+            .error_edges
+            .iter_mut()
+            .find(|e| e.from == c && e.to == exit && e.panic_calls.is_some())
+        {
+            rec.panic_calls.as_mut().unwrap().extend(panic_calls);
+        } else {
+            self.error_edges.push(ErrorEdge {
+                from: c,
+                to: exit,
+                panic_calls: Some(panic_calls),
+            });
         }
     }
 
@@ -656,7 +700,11 @@ impl<'a> CfgBuilder<'a> {
         let cont = self.new_block();
         self.edge(c, exit);
         self.edge(c, cont);
-        self.error_edges.push(ErrorEdge { from: c, to: exit });
+        self.error_edges.push(ErrorEdge {
+            from: c,
+            to: exit,
+            panic_calls: None,
+        });
         self.current = Some(cont);
         cont
     }
@@ -3335,6 +3383,27 @@ fn panic_method_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<Node<'a>>)
     }
 }
 
+/// Summarize one panic-method `call_expression` for
+/// [`ErrorEdge::panic_calls`]: the method name plus the receiver
+/// variable when the receiver expression is a plain identifier.
+fn panic_call_info(call: Node, source: &str) -> PanicCall {
+    let mut method = String::new();
+    let mut receiver = None;
+    if let Some(func) = call.child_by_field_name("function") {
+        if func.kind() == "field_expression" {
+            if let Some(field) = func.child_by_field_name("field") {
+                method = node_text(&field, source).to_string();
+            }
+            if let Some(value) = func.child_by_field_name("value") {
+                if value.kind() == "identifier" {
+                    receiver = Some(node_text(&value, source).to_string());
+                }
+            }
+        }
+    }
+    PanicCall { method, receiver }
+}
+
 /// `true` when `pattern` matches every value regardless of type —
 /// `_`, a lowercase identifier binding, or `mut`/`ref`/`&` wrappers
 /// thereof. `None` and other uppercase consts are not catch-alls.
@@ -5420,7 +5489,8 @@ fn f() {
             g.error_edges,
             vec![ErrorEdge {
                 from: pre.id,
-                to: exits[0]
+                to: exits[0],
+                panic_calls: None
             }],
             "the `?` failure edge must be recorded as an error edge"
         );
@@ -5529,6 +5599,59 @@ fn f() {
         if let Some(g) = clo {
             assert_eq!(g.error_edges.len(), 1, "edges: {:?}", g.error_edges);
         }
+    }
+
+    /// Panic-method edges record their call sites on
+    /// [`ErrorEdge::panic_calls`], and `error_path_analysis`
+    /// suppresses an edge whose calls are all proven safe by variant
+    /// state (X9 suppression slice): `unwrap` inside a `Some`/`Ok`
+    /// arm is safe, inside a `None`/`Err` arm it is not.
+    #[test]
+    fn panic_edges_record_calls_and_suppress_safe() {
+        use strata_core::dataflow::{error_path_analysis, PanicCall};
+
+        let safe = "fn f(x: Option<i32>) -> i32 {\n    match x {\n        Some(_) => x.unwrap(),\n        None => 0,\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), safe.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(
+            g.error_edges.iter().all(|e| e.panic_calls.is_some()),
+            "edges: {:?}",
+            g.error_edges
+        );
+        let calls: Vec<&PanicCall> = g
+            .error_edges
+            .iter()
+            .flat_map(|e| e.panic_calls.iter().flatten())
+            .collect();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "unwrap" && c.receiver.as_deref() == Some("x")),
+            "calls: {:?}",
+            calls
+        );
+        assert!(
+            error_path_analysis(&g).is_empty(),
+            "proven-Some unwrap must be suppressed"
+        );
+
+        let unsafe_src = "fn f(x: Option<i32>) -> i32 {\n    match x {\n        None => x.unwrap(),\n        Some(_) => 0,\n    }\n}";
+        let f2 = RustFile::parse_str(PathBuf::from("t2.rs"), unsafe_src.to_string());
+        let g2 = function_graphs(&f2).remove(0);
+        assert_eq!(
+            error_path_analysis(&g2).len(),
+            1,
+            "unwrap on a proven-None receiver must still report"
+        );
+
+        // `unwrap_err` is safe on the *other* variant.
+        let err_safe = "fn f(x: Option<i32>) -> i32 {\n    match x {\n        None => x.unwrap_err(),\n        Some(_) => 0,\n    }\n}";
+        let f3 = RustFile::parse_str(PathBuf::from("t3.rs"), err_safe.to_string());
+        let g3 = function_graphs(&f3).remove(0);
+        assert!(
+            error_path_analysis(&g3).is_empty(),
+            "proven-None unwrap_err must be suppressed"
+        );
     }
 
     #[test]

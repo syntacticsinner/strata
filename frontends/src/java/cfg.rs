@@ -343,7 +343,11 @@ impl<'a> CfgBuilder<'a> {
     /// by `error-path` analysis.
     fn edge_error(&mut self, from: usize, to: usize) {
         self.edge(from, to);
-        self.error_edges.push(ErrorEdge { from, to });
+        self.error_edges.push(ErrorEdge {
+            from,
+            to,
+            panic_calls: None,
+        });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->

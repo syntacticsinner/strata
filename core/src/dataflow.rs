@@ -517,6 +517,20 @@ pub struct BranchGuard {
     pub guard: Expr,
 }
 
+/// One panic-method call site folded into an [`ErrorEdge`] (X9
+/// variant-state suppression slice).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PanicCall {
+    /// Method name as spelled (`unwrap`, `expect`, `unwrap_err`,
+    /// `expect_err`).
+    pub method: String,
+    /// Receiver variable when the receiver expression is a plain
+    /// identifier; `None` for receivers the frontend could not name
+    /// (`foo().unwrap()`, `self.x.unwrap()`, ...), which are never
+    /// suppression candidates.
+    pub receiver: Option<String>,
+}
+
 /// A CFG edge taken on the error/exception path (capability X9 first
 /// slice): traversing `from -> to` corresponds to the operation
 /// failing — Rust `?` early return, C++ `throw`→`catch`, Python
@@ -529,6 +543,15 @@ pub struct ErrorEdge {
     pub from: usize,
     /// Destination block reached when the operation fails.
     pub to: usize,
+    /// `Some` when every contribution to this edge is a recorded
+    /// [`PanicCall`] — i.e. the edge exists solely because of
+    /// panic-method calls and may be suppressed when variant state
+    /// proves every call safe. `None` for producers that cannot be
+    /// suppressed (`?` early returns, catch-handler edges,
+    /// assert/diverging macros), which also conservatively covers
+    /// blocks where panic calls mix with other producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panic_calls: Option<Vec<PanicCall>>,
 }
 
 /// CFG block ids delimiting a recorded loop's region (X10 consumer
@@ -3333,15 +3356,94 @@ pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
         }
     }
 
-    let mut results = Vec::new();
+    // Group consistent annotations by (from, to): producers may
+    // record several records for one CFG edge (per-call panic
+    // records), and suppressibility is a property of the whole
+    // group — a single non-panic contribution keeps the edge.
+    let mut groups: BTreeMap<(usize, usize), Vec<&ErrorEdge>> = BTreeMap::new();
     for edge in &func.error_edges {
-        if edge.from >= n || edge.to >= n || !func.blocks[edge.from].successors.contains(&edge.to) {
-            continue;
+        if edge.from < n && edge.to < n && func.blocks[edge.from].successors.contains(&edge.to) {
+            groups.entry((edge.from, edge.to)).or_default().push(edge);
+        }
+    }
+
+    // Must-variant environments for panic-edge suppression (X9):
+    // `unwrap`/`expect` are safe on `Option::Some`/`Result::Ok`,
+    // `unwrap_err`/`expect_err` on `Option::None`/`Result::Err`.
+    // Computed only when some edge group consists solely of recorded
+    // panic calls — graphs without them skip the fixpoints entirely.
+    let preds: [&dyn Fn(&VariantValue) -> bool; 4] = [
+        &is_option_some,
+        &is_result_ok,
+        &is_option_none,
+        &is_result_err,
+    ];
+    let needs_envs = groups.values().any(|records| {
+        records
+            .iter()
+            .all(|e| e.panic_calls.as_ref().is_some_and(|c| !c.is_empty()))
+    });
+    let envs: Vec<NullFlow> = if needs_envs {
+        preds.iter().map(|p| variant_envs(func, true, *p)).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut results = Vec::new();
+    for ((from, to), records) in groups {
+        // Suppress an edge only when *every* record is exclusively
+        // panic-method calls and every call is proven safe: the
+        // receiver must hold the call's safe variant on all paths
+        // into `from` and must not be redefined inside the block
+        // (the entry environment then still holds at the call).
+        let suppressible = records.iter().all(|e| {
+            e.panic_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+        });
+        if suppressible {
+            let mut all_safe = true;
+            'calls: for e in &records {
+                for call in e.panic_calls.as_ref().unwrap() {
+                    let Some(recv) = &call.receiver else {
+                        all_safe = false;
+                        break 'calls;
+                    };
+                    // A definition of the receiver inside the source
+                    // block invalidates the entry environment at the
+                    // call site — treat as unproven.
+                    if func.blocks[from]
+                        .statements
+                        .iter()
+                        .flat_map(|s| &s.defs)
+                        .any(|d| &d.variable == recv)
+                    {
+                        all_safe = false;
+                        break 'calls;
+                    }
+                    let safe = match call.method.as_str() {
+                        "unwrap" | "expect" => {
+                            envs[0].ins[from].contains(recv) || envs[1].ins[from].contains(recv)
+                        }
+                        "unwrap_err" | "expect_err" => {
+                            envs[2].ins[from].contains(recv) || envs[3].ins[from].contains(recv)
+                        }
+                        _ => false,
+                    };
+                    if !safe {
+                        all_safe = false;
+                        break 'calls;
+                    }
+                }
+            }
+            if all_safe {
+                continue;
+            }
         }
         // Region reachable from the error destination over all edges.
         let mut reach = vec![false; n];
-        let mut stack = vec![edge.to];
-        reach[edge.to] = true;
+        let mut stack = vec![to];
+        reach[to] = true;
         while let Some(b) = stack.pop() {
             for &s in &func.blocks[b].successors {
                 if s >= n || reach[s] {
@@ -3363,8 +3465,8 @@ pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
         let mut reaches_exit = false;
         {
             let mut seen = vec![false; n];
-            let mut stack = vec![edge.to];
-            seen[edge.to] = true;
+            let mut stack = vec![to];
+            seen[to] = true;
             while let Some(b) = stack.pop() {
                 if func.propagation_exits.contains(&b) {
                     reaches_exit = true;
@@ -3386,8 +3488,8 @@ pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
             .count();
         results.push(ErrorPath {
             function: func.name.clone(),
-            from: edge.from,
-            to: edge.to,
+            from,
+            to,
             reaches_exit,
             error_only_blocks,
         });
@@ -4123,6 +4225,18 @@ fn is_option_none(v: &VariantValue) -> bool {
 /// path convention as [`is_option_none`].
 fn is_result_err(v: &VariantValue) -> bool {
     v.variant == "Err" && v.enum_.rsplit("::").next() == Some("Result")
+}
+
+/// Whether a recorded variant value is `Option::Some` — the "safe"
+/// complement of [`is_option_none`] used by panic-edge suppression.
+fn is_option_some(v: &VariantValue) -> bool {
+    v.variant == "Some" && v.enum_.rsplit("::").next() == Some("Option")
+}
+
+/// Whether a recorded variant value is `Result::Ok` — the "safe"
+/// complement of [`is_result_err`].
+fn is_result_ok(v: &VariantValue) -> bool {
+    v.variant == "Ok" && v.enum_.rsplit("::").next() == Some("Result")
 }
 
 /// Whether a definition binds the predicate-selected variant in the
@@ -11138,7 +11252,11 @@ mod tests {
                     successors: vec![],
                 },
             ],
-            error_edges: vec![ErrorEdge { from: 0, to: 2 }],
+            error_edges: vec![ErrorEdge {
+                from: 0,
+                to: 2,
+                panic_calls: None,
+            }],
             propagation_exits: BTreeSet::from([2]),
             ..Default::default()
         }
@@ -11167,7 +11285,11 @@ mod tests {
             statements: vec![],
             successors: vec![2],
         });
-        func.error_edges.push(ErrorEdge { from: 0, to: 3 });
+        func.error_edges.push(ErrorEdge {
+            from: 0,
+            to: 3,
+            panic_calls: None,
+        });
         let paths = error_path_analysis(&func);
         assert_eq!(paths.len(), 2);
         let handler = paths.iter().find(|p| p.to == 3).unwrap();
@@ -11185,7 +11307,11 @@ mod tests {
         let mut func = error_graph();
         func.error_edges[0].to = 1;
         // 1 *is* a successor, so make it inconsistent instead:
-        func.error_edges.push(ErrorEdge { from: 2, to: 0 });
+        func.error_edges.push(ErrorEdge {
+            from: 2,
+            to: 0,
+            panic_calls: None,
+        });
         let paths = error_path_analysis(&func);
         // Edge 0->1 is consistent (1 is a successor of 0); 2->0 is not
         // (2 has no successors) and is skipped.
@@ -11226,7 +11352,11 @@ mod tests {
                     successors: vec![],
                 },
             ],
-            error_edges: vec![ErrorEdge { from: 0, to: 2 }],
+            error_edges: vec![ErrorEdge {
+                from: 0,
+                to: 2,
+                panic_calls: None,
+            }],
             ..Default::default()
         };
         let paths = error_path_analysis(&func);
