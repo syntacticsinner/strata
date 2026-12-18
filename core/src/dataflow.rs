@@ -3590,6 +3590,9 @@ pub fn induction_exit_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
         let Some(step) = induction_region_step(func, ind) else {
             continue;
         };
+        if step <= 0 {
+            continue;
+        }
         let Some((exit_lo, exit_hi)) = induction_exit_interval(ind, step, &outs[region.header])
         else {
             continue;
@@ -12274,6 +12277,16 @@ mod tests {
             lhs: Box::new(Expr::Var("i".to_string())),
             rhs: Box::new(int_expr(1)),
         }));
+        assert!(induction_exit_bounds(&func).is_empty());
+    }
+
+    #[test]
+    fn induction_exit_skips_nonpositive_step() {
+        // A producer-recorded non-positive step would corrupt the
+        // overshoot math — `trip_count_bounds` skips it, and the
+        // exit analysis must too.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.inductions[0].step = Some(-1);
         assert!(induction_exit_bounds(&func).is_empty());
     }
 
