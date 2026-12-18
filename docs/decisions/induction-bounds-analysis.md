@@ -89,9 +89,10 @@ recorded induction variables.
   (Rust `while` slice accepts any positive constant step); bounds
   evaluated at the header exit env ignore per-iteration refinement
   (sound over-approximation); Rust `while` requires the update to be
-  the region's single `var = var + k` definition exiting only to the
-  condition header with no later in-block use — `var += k`,
-  mid-body updates, and post-update uses stay unmodeled.
+  the region's single `var = var + k` / `var += k` definition
+  exiting only to the condition header with no later in-block use —
+  mid-body updates, post-update uses, and non-`+` step forms
+  (`-=`, `*=`, bitwise ops) stay unmodeled.
 
 ## Evidence
 
@@ -142,3 +143,16 @@ recorded induction variables.
   unsound. `start` is the last pre-header `var` definition when its
   value summarizes to an expression (`None` leaves the lower bound
   open, e.g. for parameters).
+- **Amended 2026-12-18 — compound assignments lowered:** tree-sitter
+  parses `x += e` (and `-=`, `*=`, `/=`, `%=`, bitwise/shift forms)
+  as `compound_assignment_expr`, which previously fell through to
+  the expression-statement arm and recorded **no definition** — a
+  lowering gap affecting every analysis, not just induction.
+  `gen_assign` now handles the kind: identifier targets record a
+  def whose `value` is the spelled-out `x <op> e` `Expr` for
+  arithmetic ops (`&=`/`|=`/`^=`/`<<=`/`>>=` keep `value: None` —
+  no `Expr` spelling), and `x += k` therefore satisfies the Rust
+  `while` induction update shape with no recognizer change.
+  Side benefit: compound defs now feed constant propagation
+  (`x = 5; x += 1` → `x ∈ [6,6]`-style precision where the
+  expression subset allows).
