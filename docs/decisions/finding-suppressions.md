@@ -112,3 +112,14 @@ Forces:
   `path` globs match the diagnostic's file relativized to the config
   root. `strata findings --sarif`/`--variant-diff` remain raw per the
   original decision.
+- **Amended 2026-12-18 — `strata dead-code` listing:** the
+  dead-code report partitions `[[suppress]]`-matched findings out
+  of its listing (`rule_id = "deadcode.unreachable-function"` +
+  `entity` substring on the diagnostic message, `kind`/`path`
+  compose as usual); suppressed counts appear in text and
+  `results.suppressed` in the `strata-result/1` payload. `--store`
+  persists the raw set — stored diagnostics stay
+  suppression-agnostic and `strata diagnostics` partitions at view
+  time. `strata dossier`/`strata bundle` remain raw: they are
+  per-entity evidence surfaces where hiding findings would defeat
+  the command's purpose (same posture as `--record`/`--sarif`).

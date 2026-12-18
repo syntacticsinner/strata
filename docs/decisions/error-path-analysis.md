@@ -114,3 +114,11 @@ rather than analyzed.
   edges needed first); error-only uses or error-only taint become
   the goal (this slice measures the region, does not report its
   contents).
+- **Amended 2026-12-18 — statement-level variant envs:** `PanicCall`
+  gained an optional `pos`; `error_path_analysis` folds the source
+  block's definitions that textually precede the call into the
+  entry variant environment (`env_contains_at`), so
+  `let x = Some(..); x.unwrap()` in one block suppresses while
+  `x = None` earlier in the block disproves. Calls without a
+  recorded position (older cache payloads) keep the conservative
+  any-definition rule. `CACHE_FORMAT_VERSION` bumped to `"11"`.

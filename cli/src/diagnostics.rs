@@ -60,7 +60,7 @@ pub fn collect(store: &FactStore, query: &FactQuery) -> SqliteResult<Diagnostics
 }
 
 /// The diagnostic kind as the stored `diag_kind` column renders it.
-fn kind_name(d: &Diagnostic) -> String {
+pub(crate) fn kind_name(d: &Diagnostic) -> String {
     serde_json::to_value(d.kind)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
