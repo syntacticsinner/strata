@@ -104,6 +104,9 @@ recorded induction variables.
   tests assert recorded bounds
 - `frontends/src/c/cfg.rs` — `gen_for` records C/C++ clause
   inductions; `for_clause_*` tests assert recorded/rejected shapes
+- `frontends/src/js/cfg.rs` — `gen_for` records JS/TS clause
+  inductions (shared with `ts::cfg`); `for_clause_*` tests assert
+  recorded/rejected shapes
 - `cli/src/dataflow.rs` — `induction-bounds` arm emitting
   `interval_bound` facts
 - `core/src/passes.rs` — `dataflow.induction-bounds` registry entry
@@ -171,4 +174,13 @@ recorded induction variables.
   when it binds `var` (`i = e` or a lone `T i = e` declaration);
   anything else leaves the lower bound open. `!=` conditions,
   variable-on-the-right comparisons, comma updates, non-constant
+  steps, and missing update clauses stay unmodeled.
+- **Amended 2026-12-18 — JS/TS `for`-clause producer:** the shared
+  `js::cfg` builder (JavaScript and TypeScript) records
+  `LoopInduction`s for three-clause `for` loops — `let`/`var i = e`
+  or bare `i = e` initializers, `<`/`<=` conditions with the
+  variable on the left, and `i++`/`++i`/`i += k`/`i = i + k` steps
+  with `k` a positive integer constant. Region ids match the C/C++
+  producer (header = condition block, latch = update block).
+  `for-in`/`for-of`, comma updates, `!=` conditions, non-constant
   steps, and missing update clauses stay unmodeled.
