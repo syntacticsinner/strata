@@ -917,8 +917,9 @@ impl<'a, 't> CfgBuilder<'a, 't> {
 
     /// Recognize `for var in range(...)` induction — Python's
     /// canonical counted loop. `range(stop)`, `range(start, stop)`,
-    /// and `range(start, stop, step)` with `step` a positive integer
-    /// constant record; every other iterable or arity stays
+    /// and `range(start, stop, step)` with `step` a nonzero integer
+    /// constant record (negative steps mark the induction
+    /// `descending`); every other iterable or arity stays
     /// unmodeled.
     fn for_induction(
         &self,
@@ -934,13 +935,13 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         }
         let var = node_text(&left, self.source).to_string();
         let right = node.child_by_field_name("right")?;
-        let (start, end) = range_bounds(right, self.source)?;
+        let (start, end, descending) = range_bounds(right, self.source)?;
         Some(LoopInduction {
             var,
             start,
             end,
             inclusive: false,
-            descending: false,
+            descending,
             pos: pos_of(&node),
             region: Some(LoopRegion {
                 header,
@@ -2201,13 +2202,15 @@ fn expr_summary(node: Node, source: &str) -> Option<Expr> {
     rhs_value(node, source).map(def_to_expr)
 }
 
-/// `(start, end)` bound summaries for a `range(...)` call iterable —
-/// `None` when `node` is not a bare `range` call with 1–3 positional
-/// arguments and a non-negative step. `range(stop)` yields start 0;
-/// a three-argument form requires its step to summarize to a
-/// positive integer constant (descending `range`s stay unmodeled).
-/// Splat arguments are rejected: `range(*xs)` arity is unknowable.
-fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>)> {
+/// `(start, end, descending)` bound summaries for a `range(...)`
+/// call iterable — `None` when `node` is not a bare `range` call
+/// with 1–3 positional arguments and a nonzero constant step.
+/// `range(stop)` yields start 0; a three-argument form requires its
+/// step to summarize to a nonzero integer constant — positive steps
+/// ascend (`i < stop`), negative steps descend (`i > stop`, recorded
+/// via `descending`). Splat arguments are rejected: `range(*xs)`
+/// arity is unknowable.
+fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>, bool)> {
     if node.kind() != "call" {
         return None;
     }
@@ -2234,13 +2237,15 @@ fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>)
         }
         _ => return None,
     };
+    let mut descending = false;
     if let [_, _, step] = args.as_slice() {
         match expr_summary(*step, source) {
             Some(Expr::Const(ConstValue::Int(k))) if k > 0 => {}
+            Some(Expr::Const(ConstValue::Int(k))) if k < 0 => descending = true,
             _ => return None,
         }
     }
-    Some((start, end))
+    Some((start, end, descending))
 }
 
 /// The bound name of one `parameters` child for
@@ -3451,10 +3456,33 @@ def f(x):
     }
 
     #[test]
+    fn for_range_descending_step_records_induction() {
+        // `range(n, 0, -1)` counts down toward the exclusive stop —
+        // `descending` inverts the bound roles (`start` upper,
+        // `end` lower).
+        let f = parse_str("def f(n):\n    for i in range(n, 0, -1):\n        g(i)\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert!(ind.descending);
+        assert!(!ind.inclusive);
+        assert!(matches!(&ind.start, Some(Expr::Var(v)) if v == "n"));
+        assert!(matches!(ind.end, Some(Expr::Const(ConstValue::Int(0)))));
+
+        // `range(10, 0, -2)` with literal bounds records too.
+        let f = parse_str("def f():\n    for i in range(10, 0, -2):\n        g(i)\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1);
+        assert!(g.inductions[0].descending);
+    }
+
+    #[test]
     fn for_range_rejects_unmodeled_shapes() {
         for src in [
-            // Descending step.
-            "def f(n):\n    for i in range(n, 0, -1):\n        g(i)\n",
+            // Zero step is not a valid range.
+            "def f(n):\n    for i in range(0, n, 0):\n        g(i)\n",
             // Non-constant step.
             "def f(n, k):\n    for i in range(0, n, k):\n        g(i)\n",
             // Splat arity is unknowable.

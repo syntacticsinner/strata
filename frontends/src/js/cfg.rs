@@ -1061,10 +1061,10 @@ impl<'a> CfgBuilder<'a> {
 
     /// Recognize `for (init; var <cmp> end; step)` induction — the
     /// three-clause `for` shape (`for (let i = 0; i < n; i++)`,
-    /// `for (i = 0; i <= n; i += k)`). Only `<`/`<=` conditions with
-    /// the variable on the left and a single positive-step update
-    /// record; every other shape stays unmodeled. Shared with
-    /// `ts::cfg`.
+    /// `for (i = 0; i <= n; i += k)`, `for (let i = n; i > 0; i--)`).
+    /// Only `<`/`<=`/`>`/`>=` conditions with the variable on the
+    /// left and a single constant step toward `end` record; every
+    /// other shape stays unmodeled. Shared with `ts::cfg`.
     fn for_induction(
         &self,
         node: Node,
@@ -1073,15 +1073,17 @@ impl<'a> CfgBuilder<'a> {
         update_b: Option<usize>,
         done: usize,
     ) -> Option<LoopInduction> {
-        // Condition: `var < end` / `var <= end`, variable on the left.
+        // Condition: `var <cmp> end`, variable on the left.
         let cond = node.child_by_field_name("condition")?;
         if cond.kind() != "binary_expression" {
             return None;
         }
         let op = cond.child_by_field_name("operator")?;
-        let inclusive = match node_text(&op, self.source) {
-            "<" => false,
-            "<=" => true,
+        let (inclusive, descending) = match node_text(&op, self.source) {
+            "<" => (false, false),
+            "<=" => (true, false),
+            ">" => (false, true),
+            ">=" => (true, true),
             _ => return None,
         };
         let lhs = cond.child_by_field_name("left")?;
@@ -1091,9 +1093,10 @@ impl<'a> CfgBuilder<'a> {
         let var = node_text(&lhs, self.source).to_string();
         let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
 
-        // The update must be a single positive step on `var`.
+        // The update must be a single constant step on `var`,
+        // directed toward `end`.
         let update = node.child_by_field_name("increment")?;
-        if !self.is_positive_step(update, &var) {
+        if !self.is_step(update, &var, descending) {
             return None;
         }
 
@@ -1106,7 +1109,7 @@ impl<'a> CfgBuilder<'a> {
             start,
             end: Some(end),
             inclusive,
-            descending: false,
+            descending,
             pos: pos_of(&cond),
             region: Some(LoopRegion {
                 header: cond_b,
@@ -1150,23 +1153,27 @@ impl<'a> CfgBuilder<'a> {
         value.and_then(|v| expr_summary(v, self.source))
     }
 
-    /// Whether `update` is a single positive step on `var`:
-    /// `var++`/`++var`, `var += k`, or `var = var + k` /
-    /// `var = k + var` with `k` a positive integer constant.
-    fn is_positive_step(&self, update: Node, var: &str) -> bool {
+    /// Whether `update` is a single constant step on `var` directed
+    /// toward the loop bound: `var++`/`++var`, `var += k`, or
+    /// `var = var + k` / `var = k + var` ascending; `var--`/`--var`,
+    /// `var -= k`, or `var = var - k` descending (`var = k - var` is
+    /// not monotone and never matches).
+    fn is_step(&self, update: Node, var: &str, descending: bool) -> bool {
         let is_var = |n: Node| n.kind() == "identifier" && node_text(&n, self.source) == var;
         let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
         match update.kind() {
             "update_expression" => {
+                let want = if descending { "--" } else { "++" };
                 update
                     .child_by_field_name("operator")
-                    .is_some_and(|op| node_text(&op, self.source) == "++")
+                    .is_some_and(|op| node_text(&op, self.source) == want)
                     && update.child_by_field_name("argument").is_some_and(is_var)
             }
             "augmented_assignment_expression" => {
+                let want = if descending { "-=" } else { "+=" };
                 update
                     .child_by_field_name("operator")
-                    .is_some_and(|op| node_text(&op, self.source) == "+=")
+                    .is_some_and(|op| node_text(&op, self.source) == want)
                     && update.child_by_field_name("left").is_some_and(is_var)
                     && update
                         .child_by_field_name("right")
@@ -1183,14 +1190,17 @@ impl<'a> CfgBuilder<'a> {
                 let Some(right) = update.child_by_field_name("right") else {
                     return false;
                 };
+                let want_op = if descending { BinOp::Sub } else { BinOp::Add };
                 match expr_summary(right, self.source) {
-                    Some(Expr::Binary {
-                        op: BinOp::Add,
-                        lhs,
-                        rhs,
-                    }) => {
-                        let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
-                        var_side(&lhs) && pos_const(&rhs) || var_side(&rhs) && pos_const(&lhs)
+                    Some(Expr::Binary { op, lhs, rhs }) if op == want_op => {
+                        if descending {
+                            // `i = i - k` only — `i = k - i` is not
+                            // a monotone step.
+                            matches!(&*lhs, Expr::Var(v) if *v == var) && pos_const(&rhs)
+                        } else {
+                            let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
+                            var_side(&lhs) && pos_const(&rhs) || var_side(&rhs) && pos_const(&lhs)
+                        }
                     }
                     _ => false,
                 }
@@ -3057,10 +3067,41 @@ mod tests {
     }
 
     #[test]
+    fn for_clause_descending_records_induction_bounds() {
+        // `for (i = n; i > 0; i--)` — descending toward the bound;
+        // `--`, `-= k`, and `i = i - k` steps all record.
+        for (src, inclusive) in [
+            (
+                "function f(n) {\n\tfor (i = n; i > 0; i--) {\n\t\tg(i);\n\t}\n}\n",
+                false,
+            ),
+            (
+                "function f(n) {\n\tfor (let i = n; i >= 0; i -= 2) {\n\t\tg(i);\n\t}\n}\n",
+                true,
+            ),
+            (
+                "function f(n) {\n\tfor (i = n; i > 0; i = i - 1) {\n\t\tg(i);\n\t}\n}\n",
+                false,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            let ind = &g.inductions[0];
+            assert!(ind.descending, "src: {src}");
+            assert_eq!(ind.inclusive, inclusive, "src: {src}");
+        }
+    }
+
+    #[test]
     fn for_clause_rejects_unmodeled_shapes() {
         for src in [
-            // Descending step.
-            "function f(n) {\n\tfor (i = n; i > 0; i--) {\n\t\tg(i);\n\t}\n}\n",
+            // A descending condition with an ascending step is not
+            // a coherent induction.
+            "function f(n) {\n\tfor (i = n; i > 0; i++) {\n\t\tg(i);\n\t}\n}\n",
+            // `i = k - i` is not a monotone step.
+            "function f(n) {\n\tfor (i = n; i > 0; i = 10 - i) {\n\t\tg(i);\n\t}\n}\n",
             // `!=` condition is not a range bound.
             "function f(n) {\n\tfor (i = 0; i != n; i++) {\n\t\tg(i);\n\t}\n}\n",
             // Variable on the right of the comparison.

@@ -221,7 +221,9 @@ recorded induction variables.
   pair the condition direction with a matching constant step —
   descending requires `--`/`-= k`/`= var - k`, ascending `++`/`+= k`/
   `= var + k` (`= k - var` is not monotone and never matches) — so
-  `for (i = n; i > 0; i++)` records nothing. Rust `while` and the
-  shared C/C++ `for`-clause producer (covering C and C++) emit
-  descending inductions; JS/TS, Java, Python `range`, and Go clause
-  producers remain ascending-only.
+  `for (i = n; i > 0; i++)` records nothing. Rust `while`, the
+  shared C/C++ `for`-clause producer (covering C and C++), the
+  shared JS/TS three-clause `for` producer, the Java `for`-clause
+  producer, the Go clause producer (`for j := n; j > 0; j--`), and
+  Python `range(start, stop, -k)` negative-step `for` loops all emit
+  descending inductions.

@@ -1530,13 +1530,18 @@ fn positive_int_literal(node: Node, source: &str) -> bool {
     )
 }
 
-/// `true` when `update` is a positive step on `var`: `i++`,
-/// `i += <pos int>`, or `i = i + <pos int>` / `i = <pos int> + i`.
-/// Descending steps (`i--`, `i -= k`) and non-constant or
-/// non-positive steps do not fit the [`LoopInduction`] range shape.
-fn update_steps_var(update: Node, var: &str, source: &str) -> bool {
+/// `true` when `update` is a constant step on `var` directed toward
+/// the loop bound: `i++`, `i += <pos int>`, or `i = i + <pos int>` /
+/// `i = <pos int> + i` ascending; `i--`, `i -= <pos int>`, or
+/// `i = i - <pos int>` descending (`i = <pos int> - i` is not
+/// monotone). Non-constant or non-positive steps do not fit the
+/// [`LoopInduction`] range shape.
+fn update_steps_var(update: Node, var: &str, source: &str, descending: bool) -> bool {
     match update.kind() {
-        "inc_statement" => {
+        "inc_statement" | "dec_statement" => {
+            if (update.kind() == "dec_statement") != descending {
+                return false;
+            }
             let kids: Vec<Node> = update.named_children(&mut update.walk()).collect();
             kids.len() == 1 && kids[0].kind() == "identifier" && node_text(&kids[0], source) == var
         }
@@ -1553,8 +1558,15 @@ fn update_steps_var(update: Node, var: &str, source: &str) -> bool {
             if bound_ident(l, source).as_deref() != Some(var) {
                 return false;
             }
+            // Operands arrive wrapped in `expression_list`; unwrap
+            // single-element lists before inspecting them.
+            let Some(r) = single_expression(r) else {
+                return false;
+            };
+            let compound = if descending { "-=" } else { "+=" };
+            let bin_op = if descending { "-" } else { "+" };
             match node_text(&op, source) {
-                "+=" => positive_int_literal(r, source),
+                op_text if op_text == compound => positive_int_literal(r, source),
                 "=" => {
                     if r.kind() != "binary_expression" {
                         return false;
@@ -1562,13 +1574,21 @@ fn update_steps_var(update: Node, var: &str, source: &str) -> bool {
                     let Some((bop, rl, rr)) = binary_parts(r, source) else {
                         return false;
                     };
-                    if bop != "+" {
+                    if bop != bin_op {
                         return false;
                     }
                     let rl_var = rl.kind() == "identifier" && node_text(&rl, source) == var;
                     let rr_var = rr.kind() == "identifier" && node_text(&rr, source) == var;
-                    (rl_var && positive_int_literal(rr, source))
-                        || (rr_var && positive_int_literal(rl, source))
+                    let pos_lit = |n: Node| {
+                        single_expression(n).is_some_and(|e| positive_int_literal(e, source))
+                    };
+                    if descending {
+                        // `i = i - k` only — `i = k - i` is not a
+                        // monotone step.
+                        rl_var && pos_lit(rr)
+                    } else {
+                        (rl_var && pos_lit(rr)) || (rr_var && pos_lit(rl))
+                    }
                 }
                 _ => false,
             }
@@ -1577,11 +1597,12 @@ fn update_steps_var(update: Node, var: &str, source: &str) -> bool {
     }
 }
 
-/// Recognize `for i := start; i <cmp> end; <positive step>` — the Go
-/// while-style induction shape (X10). Returns the variable, start/end
-/// expression summaries, the inclusive flag, and the loop position.
-/// Only ascending `<`/`<=` conditions with the variable on the left
-/// qualify; anything else stays unmodeled.
+/// Recognize `for i := start; i <cmp> end; <constant step>` — the Go
+/// clause induction shape (X10), ascending (`i < n; i++`) or
+/// descending (`i > 0; i--`). Returns the variable, start/end
+/// expression summaries, the inclusive flag, the direction, and the
+/// loop position. Only `<`/`<=`/`>`/`>=` conditions with the
+/// variable on the left qualify; anything else stays unmodeled.
 fn for_clause_induction(
     init: Option<Node>,
     cond: Option<Node>,
@@ -1615,9 +1636,11 @@ fn for_clause_induction(
         return None;
     }
     let (op, l, r) = binary_parts(cond, source)?;
-    let inclusive = match op {
-        "<" => false,
-        "<=" => true,
+    let (inclusive, descending) = match op {
+        "<" => (false, false),
+        "<=" => (true, false),
+        ">" => (false, true),
+        ">=" => (true, true),
         _ => return None,
     };
     if l.kind() != "identifier" || node_text(&l, source) != var {
@@ -1625,7 +1648,7 @@ fn for_clause_induction(
     }
     let end = expr_summary(r, source);
 
-    if !update_steps_var(update, var.as_str(), source) {
+    if !update_steps_var(update, var.as_str(), source, descending) {
         return None;
     }
     Some(LoopInduction {
@@ -1633,7 +1656,7 @@ fn for_clause_induction(
         start,
         end,
         inclusive,
-        descending: false,
+        descending,
         pos: pos_of(&init),
         region: None,
     })
@@ -2055,12 +2078,44 @@ mod tests {
         assert!(facts.iter().any(|f| f.use_pos.row == 5));
     }
 
+    /// `for j := n; j > 0; j--` records a descending [`LoopInduction`]
+    /// (X10): `>`/`>=` conditions pair with `j--`/`j -= k`/`j = j - k`
+    /// steps only.
+    #[test]
+    fn for_clause_descending_records_induction() {
+        for (src, inclusive) in [
+            (
+                "package p\n\nfunc f(n int) {\n\tfor j := n; j > 0; j-- {\n\t\tg(j)\n\t}\n}\n",
+                false,
+            ),
+            (
+                "package p\n\nfunc f(n int) {\n\tfor j := n; j >= 0; j -= 2 {\n\t\tg(j)\n\t}\n}\n",
+                true,
+            ),
+            (
+                "package p\n\nfunc f(n int) {\n\tfor j := n; j > 0; j = j - 1 {\n\t\tg(j)\n\t}\n}\n",
+                false,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            let ind = &g.inductions[0];
+            assert!(ind.descending, "src: {src}");
+            assert_eq!(ind.inclusive, inclusive, "src: {src}");
+        }
+    }
+
     /// Non-ascending or unrecognised clause shapes record nothing.
     #[test]
     fn for_clause_induction_rejects_unsupported_shapes() {
         for src in [
-            // Descending step.
-            "package p\n\nfunc f() {\n\tfor j := 10; j > 0; j-- {\n\t}\n}\n",
+            // A descending condition with an ascending step is not
+            // a coherent induction.
+            "package p\n\nfunc f(n int) {\n\tfor j := n; j > 0; j++ {\n\t}\n}\n",
+            // `j = k - j` is not a monotone step.
+            "package p\n\nfunc f(n int) {\n\tfor j := n; j > 0; j = 10 - j {\n\t}\n}\n",
             // `>` condition with ascending step — wrong direction.
             "package p\n\nfunc f() {\n\tfor j := 0; j > 10; j++ {\n\t}\n}\n",
             // Op-assign initializer does not rebind.
