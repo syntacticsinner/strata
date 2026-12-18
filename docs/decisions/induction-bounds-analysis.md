@@ -110,6 +110,8 @@ recorded induction variables.
 - `frontends/src/python/cfg.rs` — `gen_for` records `range(...)`
   inductions via `range_bounds`; `for_range_*` tests assert
   recorded/rejected shapes
+- `frontends/src/java/cfg.rs` — `gen_for` records clause
+  inductions; `for_clause_*` tests assert recorded/rejected shapes
 - `cli/src/dataflow.rs` — `induction-bounds` arm emitting
   `interval_bound` facts
 - `core/src/passes.rs` — `dataflow.induction-bounds` registry entry
@@ -200,3 +202,11 @@ recorded induction variables.
   *outer* `i`), `region.body` the pattern-bind/body block,
   `region.latch` the next-iteration block, `region.exit` the
   post-loop block; `loop_region` covers body + latch.
+- **Amended 2026-12-18 — Java `for`-clause producer:** `gen_for`
+  records `LoopInduction`s for `for (init; var <cmp> end; step)` —
+  `T i = e` local declarations or `i = e` initializers,
+  `<`/`<=` conditions with the variable on the left, and
+  `i++`/`++i`/`i += k`/`i = i + k` steps with `k` a positive
+  integer constant. Region ids match the C/C++ producer. Enhanced
+  `for` (`for (T x : xs)`), `!=` conditions, non-constant steps,
+  and missing update clauses stay unmodeled.
