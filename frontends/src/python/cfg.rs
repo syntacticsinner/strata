@@ -940,6 +940,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             start,
             end,
             inclusive: false,
+            descending: false,
             pos: pos_of(&node),
             region: Some(LoopRegion {
                 header,

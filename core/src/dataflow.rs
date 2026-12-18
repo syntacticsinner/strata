@@ -592,9 +592,16 @@ pub struct LoopInduction {
     /// Range end expression summary (`None` for `start..`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<Expr>,
-    /// `true` for inclusive ranges (`..=`/`...`).
+    /// `true` for inclusive ranges (`..=`/`...`) — or, for
+    /// descending loops, `>=`-style end comparisons.
     #[serde(default, skip_serializing_if = "is_false")]
     pub inclusive: bool,
+    /// `true` when the induction variable decreases toward `end`
+    /// (`for (i = n; i > 0; i--)`, `while i > 0 { i -= 1 }`).
+    /// `start` then bounds the variable's *upper* side and `end`
+    /// its *lower* side; ascending loops leave this `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub descending: bool,
     /// Source position of the loop for evidence links.
     pub pos: SourcePos,
     /// CFG block ids delimiting the loop region, stamped by the
@@ -3175,11 +3182,14 @@ fn loop_region(func: &FunctionGraph, region: &LoopRegion) -> Vec<bool> {
 
 /// The induction variable's interval implied by its recorded range
 /// bounds alone, evaluated under `env` (the header exit environment).
-/// `start` contributes its lower bound (`i >= start`); `end`
-/// contributes `end.hi` for inclusive ranges and `end.hi - 1` for
-/// exclusive ones (`i < end` over integers). `None` bounds and
-/// `Top` evaluations leave that side unbounded. Returns `None` when
-/// the bounds prove the loop body unreachable (empty range).
+/// Ascending (`descending == false`): `start` contributes its lower
+/// bound (`i >= start`); `end` contributes `end.hi` for inclusive
+/// ranges and `end.hi - 1` for exclusive ones (`i < end` over
+/// integers). Descending inverts the roles: `start` bounds the upper
+/// side and `end` the lower side (`i > end` → `i >= end.lo + 1`,
+/// `i >= end` → `i >= end.lo`). `None` bounds and `Top` evaluations
+/// leave that side unbounded. Returns `None` when the bounds prove
+/// the loop body unreachable (empty range).
 fn induction_bound_interval(
     ind: &LoopInduction,
     env: &HashMap<String, IntervalLat>,
@@ -3204,6 +3214,32 @@ fn induction_bound_interval(
             _ => None,
         }
     };
+    if ind.descending {
+        // Descending: `start` bounds the upper side (`i <= start`),
+        // `end` the lower side (`i > end` exclusive / `i >= end`
+        // inclusive → `i >= end.lo + 1` / `i >= end.lo`).
+        if let (Some(s), Some(e)) = (point(&ind.start), point(&ind.end)) {
+            if s < e || (s == e && !ind.inclusive) {
+                return None;
+            }
+        }
+        let hi = match lat(&ind.start) {
+            Some(IntervalLat::Interval { hi, .. }) => hi,
+            _ => None,
+        };
+        let end_lo = match lat(&ind.end) {
+            Some(IntervalLat::Interval { lo, .. }) => lo,
+            _ => None,
+        };
+        let lo = match (ind.inclusive, end_lo) {
+            (true, l) => l,
+            // `i > i64::MAX` is unsatisfiable — `checked_add` fails
+            // and the whole induction is skipped as empty.
+            (false, Some(l)) => Some(l.checked_add(1)?),
+            (false, None) => None,
+        };
+        return Some((lo, hi));
+    }
     if let (Some(s), Some(e)) = (point(&ind.start), point(&ind.end)) {
         if s > e || (s == e && !ind.inclusive) {
             return None;
@@ -11369,6 +11405,7 @@ mod tests {
                 start,
                 end,
                 inclusive,
+                descending: false,
                 pos: pos(0),
                 region,
             }],
@@ -11508,6 +11545,92 @@ mod tests {
         let facts = induction_bounds(&func);
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].use_pos, pos(2));
+    }
+
+    #[test]
+    fn induction_bounds_descending_exclusive() {
+        // `for (i = 10; i > 0; i--)`: inside the body i ∈ [1, 10].
+        let mut func = induction_graph(
+            Some(int_expr(10)),
+            Some(int_expr(0)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.inductions[0].descending = true;
+        let facts = induction_bounds(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].lo, Some(1));
+        assert_eq!(facts[0].hi, Some(10));
+    }
+
+    #[test]
+    fn induction_bounds_descending_inclusive() {
+        // `i >= 0` keeps the end value in range: i ∈ [0, 10].
+        let mut func = induction_graph(
+            Some(int_expr(10)),
+            Some(int_expr(0)),
+            true,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.inductions[0].descending = true;
+        let facts = induction_bounds(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].lo, Some(0));
+        assert_eq!(facts[0].hi, Some(10));
+    }
+
+    #[test]
+    fn induction_bounds_descending_skips_empty_range() {
+        // `for (i = 0; i > 5; i--)` never iterates.
+        let mut func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(5)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.inductions[0].descending = true;
+        assert!(induction_bounds(&func).is_empty());
+    }
+
+    #[test]
+    fn induction_bounds_descending_symbolic_end_keeps_upper() {
+        // `while i > n { i -= 1 }` from `i = 10`: the upper bound
+        // from `start` still refines; the lower side stays open.
+        let mut func = induction_graph(
+            Some(int_expr(10)),
+            Some(Expr::Var("n".to_string())),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.inductions[0].descending = true;
+        let facts = induction_bounds(&func);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].lo, None);
+        assert_eq!(facts[0].hi, Some(10));
     }
 
     // ----- error-path reachability (X9 consumer) -----
