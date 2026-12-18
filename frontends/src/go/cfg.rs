@@ -62,8 +62,8 @@ use std::collections::{HashMap, HashSet};
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, ReturnValue, SourcePos,
-    Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, Expr, ExprUse, FunctionGraph, LoopInduction,
+    LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -188,8 +188,9 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         // exceptional edges — X9 slice records nothing here.
         error_edges: Vec::new(),
         // Go range loops are value iterations, not recognized
-        // induction bounds — X10 slice records nothing here.
-        inductions: Vec::new(),
+        // induction bounds; C-style `for i := a; i < b; i++`
+        // clauses are recorded by `gen_for_clause` (X10 slice).
+        inductions: b.inductions,
         // Go has no refutable let-patterns — X12 narrowing slice
         // records nothing here.
         variant_refinements: Vec::new(),
@@ -274,6 +275,9 @@ struct CfgBuilder<'a> {
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
+    /// Canonical loop-induction bounds recognized at lowering time
+    /// (X10 while-style slice — `for i := a; i < b; i++`).
+    inductions: Vec<LoopInduction>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -292,6 +296,7 @@ impl<'a> CfgBuilder<'a> {
             pending_label: None,
             branches: Vec::new(),
             pending_calls: Vec::new(),
+            inductions: Vec::new(),
         }
     }
 
@@ -757,6 +762,21 @@ impl<'a> CfgBuilder<'a> {
             self.edge(ub, cond_b);
         }
         self.current = Some(done);
+
+        // X10 while-style slice: `for i := a; i <cmp> b; i++`-shaped
+        // clauses record canonical induction bounds. The condition
+        // block doubles as region header — the consumer excludes it
+        // from refinement since the bound only holds on the body
+        // edge, not at the test itself.
+        if let Some(mut ind) = for_clause_induction(init, cond, update, self.source) {
+            ind.region = Some(LoopRegion {
+                header: cond_b,
+                body: body_b,
+                latch: update_b.unwrap_or(cond_b),
+                exit: done,
+            });
+            self.inductions.push(ind);
+        }
     }
 
     /// `for [left :=] range right { body }`. The range expression is
@@ -1489,6 +1509,135 @@ fn single_expression(node: Node) -> Option<Node> {
     (kids.len() == 1).then_some(kids[0])
 }
 
+/// The identifier an assignment left side binds: a bare `identifier`
+/// or an `expression_list` wrapping exactly one.
+fn bound_ident(node: Node, source: &str) -> Option<String> {
+    let inner = if node.kind() == "expression_list" {
+        let kids: Vec<Node> = node.named_children(&mut node.walk()).collect();
+        (kids.len() == 1).then_some(kids[0])?
+    } else {
+        node
+    };
+    (inner.kind() == "identifier").then(|| node_text(&inner, source).to_string())
+}
+
+/// `true` when `node` summarizes to a positive integer literal — the
+/// only step size the induction model can prove ascending.
+fn positive_int_literal(node: Node, source: &str) -> bool {
+    matches!(
+        rhs_value(node, source),
+        Some(DefValue::Const(ConstValue::Int(v))) if v > 0
+    )
+}
+
+/// `true` when `update` is a positive step on `var`: `i++`,
+/// `i += <pos int>`, or `i = i + <pos int>` / `i = <pos int> + i`.
+/// Descending steps (`i--`, `i -= k`) and non-constant or
+/// non-positive steps do not fit the [`LoopInduction`] range shape.
+fn update_steps_var(update: Node, var: &str, source: &str) -> bool {
+    match update.kind() {
+        "inc_statement" => {
+            let kids: Vec<Node> = update.named_children(&mut update.walk()).collect();
+            kids.len() == 1 && kids[0].kind() == "identifier" && node_text(&kids[0], source) == var
+        }
+        "assignment_statement" => {
+            let Some(op) = update.child_by_field_name("operator") else {
+                return false;
+            };
+            let (Some(l), Some(r)) = (
+                update.child_by_field_name("left"),
+                update.child_by_field_name("right"),
+            ) else {
+                return false;
+            };
+            if bound_ident(l, source).as_deref() != Some(var) {
+                return false;
+            }
+            match node_text(&op, source) {
+                "+=" => positive_int_literal(r, source),
+                "=" => {
+                    if r.kind() != "binary_expression" {
+                        return false;
+                    }
+                    let Some((bop, rl, rr)) = binary_parts(r, source) else {
+                        return false;
+                    };
+                    if bop != "+" {
+                        return false;
+                    }
+                    let rl_var = rl.kind() == "identifier" && node_text(&rl, source) == var;
+                    let rr_var = rr.kind() == "identifier" && node_text(&rr, source) == var;
+                    (rl_var && positive_int_literal(rr, source))
+                        || (rr_var && positive_int_literal(rl, source))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Recognize `for i := start; i <cmp> end; <positive step>` — the Go
+/// while-style induction shape (X10). Returns the variable, start/end
+/// expression summaries, the inclusive flag, and the loop position.
+/// Only ascending `<`/`<=` conditions with the variable on the left
+/// qualify; anything else stays unmodeled.
+fn for_clause_induction(
+    init: Option<Node>,
+    cond: Option<Node>,
+    update: Option<Node>,
+    source: &str,
+) -> Option<LoopInduction> {
+    let init = init?;
+    let cond = cond?;
+    let update = update?;
+    if !matches!(
+        init.kind(),
+        "short_var_declaration" | "assignment_statement"
+    ) {
+        return None;
+    }
+    // The initializer must *bind* the variable (`:=`/`=`), not
+    // op-assign it — `for i += 1; ...` does not reset `i`.
+    if init
+        .child_by_field_name("operator")
+        .is_some_and(|op| !matches!(node_text(&op, source), ":=" | "="))
+    {
+        return None;
+    }
+    let var = bound_ident(init.child_by_field_name("left")?, source)?;
+    let start = init
+        .child_by_field_name("right")
+        .and_then(single_expression)
+        .and_then(|e| expr_summary(e, source));
+
+    if cond.kind() != "binary_expression" {
+        return None;
+    }
+    let (op, l, r) = binary_parts(cond, source)?;
+    let inclusive = match op {
+        "<" => false,
+        "<=" => true,
+        _ => return None,
+    };
+    if l.kind() != "identifier" || node_text(&l, source) != var {
+        return None;
+    }
+    let end = expr_summary(r, source);
+
+    if !update_steps_var(update, var.as_str(), source) {
+        return None;
+    }
+    Some(LoopInduction {
+        var,
+        start,
+        end,
+        inclusive,
+        pos: pos_of(&init),
+        region: None,
+    })
+}
+
 /// Summarize an expression for call arguments, receivers, and return
 /// operands: the [`rhs_value`] leaf summary converted to an [`Expr`]
 /// tree; `None` for unsummarizable expressions.
@@ -1877,6 +2026,52 @@ mod tests {
             .any(|b| { b.successors.iter().any(|&s| s <= b.id) }));
         let results = reaching_definitions(g);
         assert!(!results.is_empty());
+    }
+
+    /// `for j := 0; j < 10; j++` records a [`LoopInduction`]
+    /// (X10 while-style slice) and `induction_bounds` refines uses
+    /// inside the body and update — but not the condition-block use,
+    /// where `j` may already exceed the bound.
+    #[test]
+    fn for_clause_records_induction_bounds() {
+        use strata_core::dataflow::induction_bounds;
+        let src = "package p\n\nfunc f() int {\n\tsum := 0\n\tfor j := 0; j < 10; j++ {\n\t\tsum += j\n\t}\n\treturn sum\n}\n";
+        let f = parse_str(src);
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "j");
+        assert!(!ind.inclusive);
+        assert!(ind.region.is_some());
+        let facts = induction_bounds(g);
+        // Body use (`sum += j`, row 5) and update use (`j++`, row 4)
+        // refine to [0, 9]; the condition use on row 4 stays
+        // unrefined because the header block is excluded.
+        assert_eq!(facts.len(), 2, "facts: {facts:?}");
+        assert!(facts.iter().all(|f| f.variable == "j"));
+        assert!(facts.iter().all(|f| f.lo == Some(0) && f.hi == Some(9)));
+        assert!(facts.iter().any(|f| f.use_pos.row == 5));
+    }
+
+    /// Non-ascending or unrecognised clause shapes record nothing.
+    #[test]
+    fn for_clause_induction_rejects_unsupported_shapes() {
+        for src in [
+            // Descending step.
+            "package p\n\nfunc f() {\n\tfor j := 10; j > 0; j-- {\n\t}\n}\n",
+            // `>` condition with ascending step — wrong direction.
+            "package p\n\nfunc f() {\n\tfor j := 0; j > 10; j++ {\n\t}\n}\n",
+            // Op-assign initializer does not rebind.
+            "package p\n\nfunc f() {\n\tj := 0\n\tfor j += 1; j < 10; j++ {\n\t}\n}\n",
+            // Multi-variable initializer.
+            "package p\n\nfunc f() {\n\tfor j, k := 0, 1; j < 10; j++ {\n\t\t_ = k\n\t}\n}\n",
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert!(g.inductions.is_empty(), "src: {src}");
+        }
     }
 
     #[test]

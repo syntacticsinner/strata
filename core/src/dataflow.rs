@@ -529,6 +529,14 @@ pub struct PanicCall {
     /// (`foo().unwrap()`, `self.x.unwrap()`, ...), which are never
     /// suppression candidates.
     pub receiver: Option<String>,
+    /// Source position of the call, when the frontend records one.
+    /// Suppression folds same-block definitions that textually
+    /// precede the call into the entry variant environment, so
+    /// `let x = Some(..); x.unwrap()` in one block can suppress;
+    /// `None` (older payloads) falls back to the conservative
+    /// any-definition rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<SourcePos>,
 }
 
 /// A CFG edge taken on the error/exception path (capability X9 first
@@ -3278,7 +3286,13 @@ pub fn induction_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
             continue;
         }
         for block in &func.blocks {
-            if !in_region[block.id] || !reachable[block.id] {
+            // The header is excluded: range bounds are evaluated
+            // there once, before the pattern binding — and for
+            // while-style loops (Go `for i := a; i < b; i++`) the
+            // header *is* the condition block on the cycle, where
+            // the induction variable legitimately exceeds the end
+            // bound (that is how the loop exits).
+            if !in_region[block.id] || block.id == region.header || !reachable[block.id] {
                 continue;
             }
             let mut env = ins[block.id].clone();
@@ -3433,27 +3447,44 @@ pub fn error_path_analysis(func: &FunctionGraph) -> Vec<ErrorPath> {
                         all_safe = false;
                         break 'calls;
                     };
-                    // A definition of the receiver inside the source
-                    // block invalidates the entry environment at the
-                    // call site — treat as unproven.
-                    if func.blocks[from]
-                        .statements
-                        .iter()
-                        .flat_map(|s| &s.defs)
-                        .any(|d| &d.variable == recv)
-                    {
+                    let indices: &[usize] = match call.method.as_str() {
+                        "unwrap" | "expect" => &[0, 1],
+                        "unwrap_err" | "expect_err" => &[2, 3],
+                        _ => &[],
+                    };
+                    if indices.is_empty() {
                         all_safe = false;
                         break 'calls;
                     }
-                    let safe = match call.method.as_str() {
-                        "unwrap" | "expect" => {
-                            envs[0].ins[from].contains(recv) || envs[1].ins[from].contains(recv)
+                    let safe = indices.iter().any(|&i| {
+                        match call.pos {
+                            // Statement-level envs: fold the block's
+                            // definitions that textually precede the
+                            // call into the entry environment, so
+                            // `let x = Some(..); x.unwrap()` in one
+                            // block proves safe while `x = None`
+                            // earlier in the block disproves it.
+                            Some(pos) => env_contains_at(
+                                &envs[i].ins[from],
+                                &func.blocks[from],
+                                recv,
+                                pos,
+                                preds[i],
+                            ),
+                            // Older payloads without positions keep
+                            // the conservative rule: any definition
+                            // of the receiver inside the block
+                            // invalidates the entry environment.
+                            None => {
+                                !func.blocks[from]
+                                    .statements
+                                    .iter()
+                                    .flat_map(|s| &s.defs)
+                                    .any(|d| &d.variable == recv)
+                                    && envs[i].ins[from].contains(recv)
+                            }
                         }
-                        "unwrap_err" | "expect_err" => {
-                            envs[2].ins[from].contains(recv) || envs[3].ins[from].contains(recv)
-                        }
-                        _ => false,
-                    };
+                    });
                     if !safe {
                         all_safe = false;
                         break 'calls;
@@ -4296,6 +4327,34 @@ fn variant_apply_defs(
             env.remove(&def.variable);
         }
     }
+}
+
+/// Whether `variable` belongs to the predicate-selected variant set
+/// at a point inside `block`, given the block-entry environment
+/// `entry`: folds every definition that textually precedes `pos`
+/// (same-block straight-line order) through the variant transfer.
+/// Used by panic-edge suppression so `let x = Some(..); x.unwrap()`
+/// in one block proves safe while an earlier `x = None` disproves it.
+fn env_contains_at(
+    entry: &BTreeSet<String>,
+    block: &BasicBlock,
+    variable: &str,
+    pos: SourcePos,
+    is_target: &dyn Fn(&VariantValue) -> bool,
+) -> bool {
+    let mut env = entry.clone();
+    for stmt in &block.statements {
+        for def in &stmt.defs {
+            if def.pos < pos {
+                if variant_transfer_def(def, &env, is_target) {
+                    env.insert(def.variable.clone());
+                } else {
+                    env.remove(&def.variable);
+                }
+            }
+        }
+    }
+    env.contains(variable)
 }
 
 /// Apply one [`VariantRefinement`] to `env` like an entry
@@ -11617,5 +11676,165 @@ mod tests {
             ..Default::default()
         };
         assert!(error_path_analysis(&func).is_empty());
+    }
+
+    // ----- panic-edge suppression with same-block defs (X9) -----
+
+    /// A panic-only error edge `0 -> 1` whose single `unwrap` call on
+    /// `x` sits at `call_row` inside block 0's statements.
+    fn panic_block_graph(stmts: Vec<Statement>, call_pos: Option<SourcePos>) -> FunctionGraph {
+        FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: stmts,
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            error_edges: vec![ErrorEdge {
+                from: 0,
+                to: 1,
+                panic_calls: Some(vec![PanicCall {
+                    method: "unwrap".to_string(),
+                    receiver: Some("x".to_string()),
+                    pos: call_pos,
+                }]),
+            }],
+            propagation_exits: BTreeSet::from([1]),
+            ..Default::default()
+        }
+    }
+
+    /// `let x = Some(..); x.unwrap()` in one block: the same-block def
+    /// preceding the call position proves the receiver safe — the edge
+    /// suppresses even though the entry environment knows nothing.
+    #[test]
+    fn panic_suppression_folds_same_block_defs() {
+        let func = panic_block_graph(vec![stmt(vec![], vec![some_def(1, "x", 0)])], Some(pos(1)));
+        assert!(error_path_analysis(&func).is_empty());
+    }
+
+    /// `let x = None; x.unwrap()` in one block: the same-block def
+    /// disproves safety — the edge still reports.
+    #[test]
+    fn panic_suppression_same_block_unsafe_def_reports() {
+        let func = panic_block_graph(vec![stmt(vec![], vec![none_def(1, "x", 0)])], Some(pos(1)));
+        assert_eq!(error_path_analysis(&func).len(), 1);
+    }
+
+    /// A same-block def *after* the call position does not apply:
+    /// `x` proven `Some` at entry stays proven at `x.unwrap()` even
+    /// though `x = None` follows textually.
+    #[test]
+    fn panic_suppression_ignores_defs_after_call() {
+        let mut func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![stmt(vec![], vec![some_def(1, "x", 0)])],
+                    successors: vec![1],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(vec![], vec![none_def(2, "x", 3)])],
+                    successors: vec![2],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![],
+                    successors: vec![],
+                },
+            ],
+            error_edges: vec![ErrorEdge {
+                from: 1,
+                to: 2,
+                panic_calls: Some(vec![PanicCall {
+                    method: "unwrap".to_string(),
+                    receiver: Some("x".to_string()),
+                    pos: Some(pos(1)),
+                }]),
+            }],
+            propagation_exits: BTreeSet::from([2]),
+            ..Default::default()
+        };
+        // The `x = None` def at row 3 is after the call at row 1, so
+        // the entry proof (Some from block 0) still holds.
+        assert!(error_path_analysis(&func).is_empty());
+        func.blocks[1].statements[0].defs[0].pos = pos(0);
+        // Moving the unsafe def before the call disproves safety.
+        assert_eq!(error_path_analysis(&func).len(), 1);
+    }
+
+    /// Var-copy defs fold through the same rule: `let y = x` where
+    /// `x` is proven `Some` makes `y.unwrap()` suppressible.
+    #[test]
+    fn panic_suppression_var_copy_defs() {
+        let mut func = panic_block_graph(
+            vec![stmt(
+                vec![],
+                vec![def_val(1, "y", 0, Some(DefValue::Var("x".to_string())))],
+            )],
+            Some(pos(1)),
+        );
+        // Receiver is `y`; entry env proves nothing — but `x` is not
+        // proven either, so this must report.
+        func.error_edges[0].panic_calls.as_mut().unwrap()[0].receiver = Some("y".to_string());
+        assert_eq!(error_path_analysis(&func).len(), 1);
+
+        // With `x` proven `Some` at entry (predecessor block), the
+        // copy makes `y` safe at the call.
+        func.blocks.insert(
+            0,
+            BasicBlock {
+                id: 0,
+                statements: vec![stmt(vec![], vec![some_def(0, "x", 0)])],
+                successors: vec![1],
+            },
+        );
+        for (i, b) in func.blocks.iter_mut().enumerate() {
+            b.id = i;
+        }
+        func.blocks[1].successors = vec![2];
+        func.entry = 0;
+        func.error_edges[0].from = 1;
+        func.error_edges[0].to = 2;
+        func.propagation_exits = BTreeSet::from([2]);
+        assert!(error_path_analysis(&func).is_empty());
+    }
+
+    /// Payloads recorded before `PanicCall::pos` existed keep the
+    /// conservative rule: any same-block def of the receiver
+    /// invalidates the entry proof.
+    #[test]
+    fn panic_suppression_without_pos_stays_conservative() {
+        let mut func = panic_block_graph(vec![stmt(vec![], vec![some_def(1, "x", 0)])], None);
+        // Entry env is empty, so the def cannot prove safety either
+        // way — but with an entry proof the def must still block it.
+        func.blocks.insert(
+            0,
+            BasicBlock {
+                id: 0,
+                statements: vec![stmt(vec![], vec![some_def(0, "x", 0)])],
+                successors: vec![1],
+            },
+        );
+        for (i, b) in func.blocks.iter_mut().enumerate() {
+            b.id = i;
+        }
+        func.blocks[1].successors = vec![2];
+        func.entry = 0;
+        func.error_edges[0].from = 1;
+        func.error_edges[0].to = 2;
+        func.propagation_exits = BTreeSet::from([2]);
+        assert_eq!(error_path_analysis(&func).len(), 1);
     }
 }

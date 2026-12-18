@@ -3471,11 +3471,13 @@ fn panic_calls_in_token_tree(tt: Node, source: &str, out: &mut Vec<PanicCall>) {
                 out.push(PanicCall {
                     method,
                     receiver: Some(node_text(&w[0], source).to_string()),
+                    pos: Some(pos_of(&w[0])),
                 });
             }
             "identifier" | "token_tree" => out.push(PanicCall {
                 method,
                 receiver: None,
+                pos: Some(pos_of(&w[0])),
             }),
             _ => {}
         }
@@ -3500,7 +3502,11 @@ fn panic_call_info(call: Node, source: &str) -> PanicCall {
             }
         }
     }
-    PanicCall { method, receiver }
+    PanicCall {
+        method,
+        receiver,
+        pos: Some(pos_of(&call)),
+    }
 }
 
 /// `true` when `pattern` matches every value regardless of type —
@@ -5823,6 +5829,42 @@ fn f() {
         assert!(
             error_path_analysis(&g3).is_empty(),
             "proven-None unwrap_err must be suppressed"
+        );
+    }
+
+    /// `PanicCall::pos` enables statement-level suppression: a
+    /// same-block `let x = Some(..)` before `x.unwrap()` proves the
+    /// receiver safe, while `let x = None` or a later reassignment
+    /// does not (X9 statement-level variant envs).
+    #[test]
+    fn panic_edges_suppress_same_block_variant_defs() {
+        use strata_core::dataflow::error_path_analysis;
+
+        let safe = "fn f() -> i32 {\n    let x = Some(3);\n    x.unwrap()\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), safe.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(
+            error_path_analysis(&g).is_empty(),
+            "same-block Some def must suppress the unwrap edge"
+        );
+
+        let unsafe_src = "fn f() -> i32 {\n    let x = None;\n    x.unwrap()\n}";
+        let f2 = RustFile::parse_str(PathBuf::from("t2.rs"), unsafe_src.to_string());
+        let g2 = function_graphs(&f2).remove(0);
+        assert_eq!(
+            error_path_analysis(&g2).len(),
+            1,
+            "same-block None def must still report"
+        );
+
+        let reassigned =
+            "fn f() -> i32 {\n    let mut x = Some(3);\n    x = None;\n    x.unwrap()\n}";
+        let f3 = RustFile::parse_str(PathBuf::from("t3.rs"), reassigned.to_string());
+        let g3 = function_graphs(&f3).remove(0);
+        assert_eq!(
+            error_path_analysis(&g3).len(),
+            1,
+            "reassignment to None before unwrap must still report"
         );
     }
 

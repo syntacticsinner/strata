@@ -113,3 +113,14 @@ recorded induction variables.
 - Revisit when: `while`-style induction recognition lands; a consumer
   needs post-loop exit values (`i == end`-ish), which this analysis
   deliberately does not report.
+- **Amended 2026-12-18 — Go clause producer + header exclusion:**
+  `frontends::go` now records `LoopInduction`s for C-style
+  `for i := start; i <cmp> end; <step>` clauses (`i++`, `i += k`,
+  `i = i + k` with positive constant steps only; descending and
+  op-assign initializers rejected). The condition block is recorded
+  as `region.header`, and `induction_bounds` now skips the header
+  block when refining uses: for while-style loops the header *is*
+  the on-cycle condition block where the variable legitimately
+  exceeds the end bound — refining it would be unsound. Rust `for`
+  headers never contain pattern-variable uses, so behavior there is
+  unchanged.

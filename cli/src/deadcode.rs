@@ -20,6 +20,7 @@ use strata_core::deadcode::{
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::result::ResultEnvelope;
+use strata_core::suppress::{partition_suppressed, MatchFields};
 
 use crate::cli_error;
 use crate::page::Page;
@@ -116,6 +117,33 @@ pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCo
         }
     }
 
+    // X28: `[[suppress]]` rules partition matching findings out of
+    // the listing — dead-code diagnostics carry
+    // `rule_id = "deadcode.unreachable-function"`, so
+    // `finding = "diagnostic"` + `rule_id`/`entity`/`path` rules
+    // apply. `--store` above persists the raw set (same posture as
+    // `strata findings --record`): stored diagnostics stay
+    // suppression-agnostic and `strata diagnostics` applies its own
+    // partition at view time. `entity` substrings match the
+    // diagnostic message (which embeds the entity id).
+    let (rules, root) = crate::findings::suppressions_for(db_path);
+    let mut suppressed_count = 0usize;
+    let findings = if rules.is_empty() {
+        findings
+    } else {
+        let today = strata_core::suppress::today();
+        let (active, suppressed) =
+            partition_suppressed(&findings, &rules, today, |f| MatchFields {
+                rule: "diagnostic".to_string(),
+                diag_kind: Some(crate::diagnostics::kind_name(&f.diagnostic)),
+                rule_id: f.diagnostic.rule_id.clone(),
+                entity_text: f.diagnostic.message.clone(),
+                path: Some(crate::findings::match_path(&f.diagnostic.file, &root)),
+            });
+        suppressed_count = suppressed.len();
+        active.into_iter().cloned().collect()
+    };
+
     // Offset pagination over the entity-sorted finding list
     // (`--limit`/`--cursor`); `--store` above already persisted the
     // full set.
@@ -129,6 +157,7 @@ pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCo
     });
     let results = serde_json::json!({
         "unreachable": findings.len(),
+        "suppressed": suppressed_count,
         "returned": page.returned,
         "stored": stored,
         "findings": shown,
@@ -142,9 +171,14 @@ pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCo
     } else {
         let _ = writeln!(
             out,
-            "{} possibly-unreachable function(s) in {db_path}{}:",
+            "{} possibly-unreachable function(s) in {db_path}{}{}:",
             findings.len(),
-            page.range_suffix(paginated)
+            page.range_suffix(paginated),
+            if suppressed_count > 0 {
+                format!(" ({suppressed_count} suppressed)")
+            } else {
+                String::new()
+            }
         );
         for f in shown {
             let _ = writeln!(out, "  {}", format_finding(f));
@@ -304,6 +338,55 @@ mod tests {
         assert_eq!(doc["results"]["returned"], 1);
         assert_eq!(doc["page"]["truncated"], false);
         assert!(doc["page"]["cursor"].is_null());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_code_suppresses_matching_findings() {
+        let (dir, store) = temp_store("sup");
+        store.insert(&symbol("function:src/main.rs::main")).unwrap();
+        store
+            .insert(&symbol("function:src/lib.rs::dead_a"))
+            .unwrap();
+        store
+            .insert(&symbol("function:src/lib.rs::dead_b"))
+            .unwrap();
+        drop(store);
+        // `finding = "diagnostic"` + `rule_id` + `entity` substring:
+        // dead-code diagnostics carry `deadcode.unreachable-function`.
+        fs::write(
+            dir.join("strata.toml"),
+            "[[suppress]]\nfinding = \"diagnostic\"\nrule_id = \"deadcode.unreachable-function\"\nentity = \"dead_a\"\n",
+        )
+        .unwrap();
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &DeadCodeOptions {
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["unreachable"], 1);
+        assert_eq!(doc["results"]["suppressed"], 1);
+        let names: Vec<&str> = doc["results"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["diagnostic"]["message"].as_str().unwrap())
+            .collect();
+        assert!(names[0].contains("::dead_b`"), "{names:?}");
+
+        let mut out = Vec::new();
+        let code = run(&db_s, &DeadCodeOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("(1 suppressed)"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
