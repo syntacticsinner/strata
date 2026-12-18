@@ -570,8 +570,9 @@ pub enum Fact {
         provenance: Provenance,
     },
     /// A trip-count analysis result: a loop's affine iteration
-    /// count when start, end, and step are constant (X10). Exact
-    /// absent early exits, an upper bound otherwise.
+    /// count when start, end, and step are constant (X10). `exact`
+    /// is `true` when the loop guard is the only exit; `false`
+    /// marks `count` as an upper bound under early exits.
     TripCount {
         /// Function containing the loop.
         function: String,
@@ -582,6 +583,10 @@ pub enum Fact {
         col: usize,
         /// Iteration count (`0` for empty ranges).
         count: i64,
+        /// `true` when `count` is exact (guard-only exits); `false`
+        /// marks an upper bound. Missing on pre-flag payloads →
+        /// `false` (conservative).
+        exact: bool,
         provenance: Provenance,
     },
     /// An error-path analysis result: a recorded CFG error edge
@@ -2031,6 +2036,7 @@ impl FactStore {
                 row,
                 col,
                 count,
+                exact,
                 provenance,
             } => (
                 "trip_count",
@@ -2038,7 +2044,8 @@ impl FactStore {
                     "function": function,
                     "variable": variable,
                     "pos": { "row": row, "col": col },
-                    "count": count
+                    "count": count,
+                    "exact": exact
                 })
                 .to_string(),
                 provenance,
@@ -4484,6 +4491,7 @@ impl FactStore {
                     row: value["pos"]["row"].as_u64().ok_or("missing pos row")? as usize,
                     col: value["pos"]["col"].as_u64().ok_or("missing pos col")? as usize,
                     count: value["count"].as_i64().ok_or("missing count")?,
+                    exact: value["exact"].as_bool().unwrap_or(false),
                     provenance,
                 })
             }

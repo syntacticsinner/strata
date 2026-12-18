@@ -1946,11 +1946,12 @@ fn run_analysis_inner(
                 if !json {
                     let _ = writeln!(
                         out,
-                        "  loop '{}' at {}:{} trip-count {}",
+                        "  loop '{}' at {}:{} trip-count {}{}",
                         f.variable,
                         f.pos.row + 1,
                         f.pos.col,
                         f.count,
+                        if f.exact { "" } else { " (upper bound)" },
                     );
                 }
                 if dest.active() {
@@ -1960,6 +1961,7 @@ fn run_analysis_inner(
                         row: f.pos.row,
                         col: f.pos.col,
                         count: f.count,
+                        exact: f.exact,
                         provenance: provenance.clone(),
                     };
                     if let Some(fact_variant) = &stored_variant {
