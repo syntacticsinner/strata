@@ -1,4 +1,4 @@
-# Handoff — Work Session (night effort), Rounds 10–15
+# Handoff — Work Session (night effort), Rounds 10–16
 
 ## Task Summary
 
@@ -12,6 +12,7 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 - Round 13: X9 variant-state suppression of provably-safe panic edges — `ErrorEdge::panic_calls` provenance + consumer-side suppression in `error_path_analysis`.
 - Round 14: X9 panic-method edges inside macro token trees — `println!("{}", x.unwrap())` now records `PanicCall`s (with receiver provenance) via token-tree scanning; the `macro_invocation` lowering arm now invokes the panic-method hook.
 - Round 15: X12 same-variant or-pattern pinning — `pattern_variant` resolves `or_pattern` when all alternatives agree (`Some(a) | Some(b)` → `Some`); `variant_pattern_total` treats all-total or-patterns as payload-total for catch-all exclusion.
+- Round 16: post–Round-10 commits audit (`docs/audits/2026-12-17-post-r10-commits-audit.md`) — one finding AUDIT-DF-011 (token-tree scan missed chained receivers → possible unsound suppression), fixed same-round in `5cc0aa6`.
 
 **Status:**
 - [x] Complete — all committed to `main`; loop continues next kickoff
@@ -55,9 +56,9 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 ## Resume State
 
 **Current position:**
-- Active task/increment: none — Round 15 committed; loop continues next kickoff
-- Exact next action: select Round 16 batch per `work` effort table
-- Todo/done state: Rounds 10–15 done; X9 remainder, X10 while-induction, X12 remainder, `strata-result/1` breadth, roadmap 4.4 sandboxing open
+- Active task/increment: none — Round 16 committed; loop continues next kickoff
+- Exact next action: select Round 17 batch per `work` effort table
+- Todo/done state: Rounds 10–16 done; X9 remainder, X10 while-induction, X12 remainder, `strata-result/1` breadth, roadmap 4.4 sandboxing open
 
 **Durable state already written:**
 - [x] Roadmap/status docs updated through Round 13 (`capability-extensions.md` X9 row current)
@@ -85,7 +86,7 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 - `ErrorEdge` grouping in `error_path_analysis` dedups by `(from,to)`; producers emitting duplicate `(from,to)` records with different provenance rely on the all-records rule — keep producers honest
 
 **Follow-up tasks:**
-- [ ] Round 12+ cadence audit due after ~3–5 more landed items (last: Round 10 covered #353–#363; #364 + this session's 9 commits are unaudited)
+- [ ] Round 12+ cadence audit due after ~3–5 more landed items (last: Round 10 covered #353–#363; #364 + this session's 11 commits are unaudited)
 - [ ] Consider statement-level variant envs if same-block suppression proves valuable
 
 ## Where to Look
@@ -175,6 +176,8 @@ cargo test -p strata-frontends panic
 
 **Commit messages:**
 ```
+ebaa6f7 - docs(audit): post-Round-10 commits audit — AUDIT-DF-011 chained receivers
+5cc0aa6 - fix(rust): record chained-receiver panic calls in macro token trees (AUDIT-DF-011)
 c107ea3 - feat(rust): pin same-variant or-patterns in match narrowing (X12)
 01e362a - feat(rust): record panic-method edges inside macro token trees (X9)
 39046f4 - docs(reports): work-night handoff — rounds 10-13 X9 error-flow slices
