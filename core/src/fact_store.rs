@@ -313,6 +313,25 @@ pub enum Fact {
         entity: Option<String>,
         provenance: Provenance,
     },
+    /// Syntactic attributes/decorators/annotations recorded on a
+    /// symbol declaration (capability X16 test-marker slice; X19
+    /// visibility groundwork). `entity_id` is the canonical symbol
+    /// entity id; `attributes` holds the normalized written texts
+    /// (`test`, `cfg(test)`, `org.junit.Test`, `pytest.mark.skip`).
+    /// Emitted only for symbols with at least one attribute.
+    SymbolAttribute {
+        /// Canonical entity id of the attributed symbol.
+        entity_id: String,
+        /// Normalized attribute texts, in source order.
+        attributes: Vec<String>,
+        /// Repo-relative path of the file containing the declaration.
+        file_path: String,
+        /// Source position of the declaration start (zero-based
+        /// row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A build target.
     BuildTarget {
         name: String,
@@ -912,6 +931,7 @@ impl Fact {
             | Fact::Import { provenance, .. }
             | Fact::Reference { provenance, .. }
             | Fact::Comment { provenance, .. }
+            | Fact::SymbolAttribute { provenance, .. }
             | Fact::BuildTarget { provenance, .. }
             | Fact::BuildProject { provenance, .. }
             | Fact::CanonicalTarget { provenance, .. }
@@ -1203,6 +1223,7 @@ fn skips_index_parse(fact_type: &str) -> bool {
         "file"
             | "semantic_entity"
             | "comment"
+            | "symbol_attribute"
             | "build_edge"
             | "build_command"
             | "variant_source"
@@ -1689,6 +1710,24 @@ impl FactStore {
                     "text": text,
                     "position": { "row": row, "col": col },
                     "entity": entity
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::SymbolAttribute {
+                entity_id,
+                attributes,
+                file_path,
+                row,
+                col,
+                provenance,
+            } => (
+                "symbol_attribute",
+                serde_json::json!({
+                    "entity_id": entity_id,
+                    "attributes": attributes,
+                    "file_path": file_path,
+                    "position": { "row": row, "col": col }
                 })
                 .to_string(),
                 provenance,
@@ -3980,6 +4019,38 @@ impl FactStore {
                         .ok_or("missing position col")? as usize,
                     text: value["text"].as_str().ok_or("missing text")?.to_string(),
                     entity: value["entity"].as_str().map(str::to_string),
+                    provenance,
+                })
+            }
+            "symbol_attribute" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse symbol_attribute fact: {}", e))?;
+                let attributes: Vec<String> = value["attributes"]
+                    .as_array()
+                    .ok_or("missing attributes")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or("attributes entry is not a string")
+                            .map(str::to_string)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(Fact::SymbolAttribute {
+                    entity_id: value["entity_id"]
+                        .as_str()
+                        .ok_or("missing entity_id")?
+                        .to_string(),
+                    attributes,
+                    file_path: value["file_path"]
+                        .as_str()
+                        .ok_or("missing file_path")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
                     provenance,
                 })
             }

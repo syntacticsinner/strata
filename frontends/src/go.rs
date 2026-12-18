@@ -419,6 +419,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     continue;
                 }
                 out.push(Symbol {
+                    attributes: Vec::new(),
                     name: name_text,
                     kind,
                     range: range_of(&name),
@@ -438,6 +439,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             {
                 let name = node_text(&ident, source).to_string();
                 out.push(Symbol {
+                    attributes: Vec::new(),
                     name,
                     kind: SymbolKind::Module,
                     range: range_of(node),
@@ -463,6 +465,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 return;
             }
             out.push(Symbol {
+                attributes: Vec::new(),
                 name: text.clone(),
                 kind: SymbolKind::Use,
                 range: range_of(node),
@@ -499,6 +502,7 @@ fn func_symbol(node: &Node, source: &str) -> Option<Symbol> {
     };
     let signature = go_signature(node, source);
     Some(Symbol {
+        attributes: Vec::new(),
         name,
         kind: SymbolKind::Function,
         range: range_of(node),
@@ -528,6 +532,7 @@ fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
         .map(|n| normalize_ws(node_text(&n, source)))
         .unwrap_or_default();
     Some(Symbol {
+        attributes: Vec::new(),
         name,
         kind,
         range: range_of(node),

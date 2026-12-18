@@ -128,6 +128,17 @@ pub struct Symbol {
     /// when the frontend records it, empty when unknown. Whitespace is
     /// collapsed so it is stable across formatting changes.
     pub signature: String,
+    /// Syntactic attributes/decorators/annotations attached to the
+    /// declaration, normalized to their written text with whitespace
+    /// collapsed (`test`, `cfg(test)`, `derive(Debug, Clone)`,
+    /// `pytest.mark.skip`, `org.junit.Test`). Populated only where the
+    /// frontend identifies them syntactically; the Rust frontend also
+    /// records test-context gates (`#[cfg(test)]`-family attributes)
+    /// inherited from enclosing scopes, since the item only exists
+    /// under that configuration. Empty for languages without an
+    /// attribute syntax.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<String>,
 }
 
 impl Symbol {
@@ -141,6 +152,99 @@ impl Symbol {
             _ => self.name.clone(),
         }
     }
+}
+
+/// Whether a normalized [`Symbol::attributes`] entry marks its
+/// declaration as test/benchmark code — the shared test-recognition
+/// vocabulary used by `deadcode` entry-point roots and `testimpact`
+/// coverage roots (capability X16).
+///
+/// Recognized forms:
+///
+/// - Bare attribute/annotation names whose final path segment is a
+///   test marker: `test` (Rust `#[test]`, `tokio::test`), `bench`,
+///   `Test`/`ParameterizedTest`/`RepeatedTest`/`TestFactory` (JUnit
+///   annotations, qualified or not).
+/// - Rust `cfg(...)` predicates that *require* test context:
+///   `cfg(test)` and `cfg(all(..., test, ...))` conjuncts. `cfg(any(...))`
+///   and `cfg(not(test))` do not qualify — the item is not test-only.
+pub fn is_test_marker_attribute(attribute: &str) -> bool {
+    let attr = attribute.trim();
+    if let Some(inner) = attr.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        return cfg_predicate_requires_test(inner.trim());
+    }
+    let head = attr.split(['(', ' ']).next().unwrap_or(attr);
+    let leaf = head.rsplit(['.', ':', '>']).next().unwrap_or(head).trim();
+    matches!(
+        leaf,
+        "test"
+            | "Test"
+            | "bench"
+            | "Benchmark"
+            | "ParameterizedTest"
+            | "RepeatedTest"
+            | "TestFactory"
+    )
+}
+
+/// Whether a `cfg(...)` predicate inner expression requires test
+/// context: exactly `test`, or an `all(...)` conjunction with a
+/// (possibly nested-`all`) `test` conjunct. `any(...)`/`not(...)`
+/// operands never make the item test-only.
+fn cfg_predicate_requires_test(inner: &str) -> bool {
+    let inner = inner.trim();
+    inner == "test"
+        || (inner.starts_with("all(")
+            && inner.ends_with(')')
+            && cfg_all_requires_test(&inner[4..inner.len() - 1]))
+}
+
+/// Whether an `all(...)` argument list contains a conjunct that
+/// requires test context — `test` itself or a nested `all(...)` that
+/// does. Other conjuncts (`unix`, `feature = "x"`, `any(...)`,
+/// `not(test)`) neither require nor forbid test context.
+fn cfg_all_requires_test(args: &str) -> bool {
+    split_top_level_commas(args).iter().any(|seg| {
+        let seg = seg.trim();
+        seg == "test"
+            || (seg.starts_with("all(")
+                && seg.ends_with(')')
+                && cfg_all_requires_test(&seg[4..seg.len() - 1]))
+    })
+}
+
+/// Split on commas not nested inside parens/brackets/braces or string
+/// literals (mirrors the Rust frontend's `split_top_level_commas`).
+fn split_top_level_commas(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in input.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(input[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(input[start..].to_string());
+    parts
 }
 
 /// How a call's callee was written at the call site.
@@ -255,8 +359,11 @@ pub struct Reference {
 /// Payloads written before versioning existed deserialize with
 /// `schema_version == 0` (unspecified). Version 2 added `diagnostics`;
 /// version 3 added `Diagnostic::rule_id`; version 4 added
-/// `SymbolKind::Variant` (Rust enum-variant symbols, X12 prerequisite).
-pub const SEMANTIC_SCHEMA_VERSION: u32 = 5;
+/// `SymbolKind::Variant` (Rust enum-variant symbols, X12 prerequisite);
+/// version 5 extended variant extraction across languages (X12);
+/// version 6 added `Symbol::attributes` (capability X16 test-marker
+/// slice).
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 6;
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.
@@ -464,6 +571,7 @@ mod tests {
 
     fn symbol(start_row: usize) -> Symbol {
         Symbol {
+            attributes: Vec::new(),
             name: "f".to_string(),
             kind: SymbolKind::Function,
             range: TextRange {
@@ -574,5 +682,36 @@ mod tests {
         assert!(sf.symbols.is_empty());
         assert!(sf.imports.is_empty());
         assert!(sf.symbol_docs.is_empty());
+    }
+
+    #[test]
+    fn test_marker_attributes_recognized() {
+        for attr in [
+            "test",
+            "tokio::test",
+            "test(flavor = \"multi_thread\")",
+            "cfg(test)",
+            "cfg(all(test, feature = \"x\"))",
+            "cfg(all(unix, all(test, target_os = \"linux\")))",
+            "Test",
+            "org.junit.jupiter.api.Test",
+            "ParameterizedTest(name = \"x\")",
+            "bench",
+        ] {
+            assert!(is_test_marker_attribute(attr), "{attr}");
+        }
+        for attr in [
+            "derive(Debug)",
+            "cfg(feature = \"test-utils\")",
+            "cfg(any(test, feature = \"x\"))",
+            "cfg(not(test))",
+            "cfg(all(unix, feature = \"test\"))",
+            "inline",
+            "pytest.mark.skip",
+            "fixture",
+            "",
+        ] {
+            assert!(!is_test_marker_attribute(attr), "{attr}");
+        }
     }
 }

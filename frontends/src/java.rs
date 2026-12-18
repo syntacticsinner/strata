@@ -322,6 +322,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     detail: String::new(),
                     container: None,
                     signature: String::new(),
+                    attributes: Vec::new(),
                 });
             }
             return;
@@ -349,6 +350,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     detail: String::new(),
                     container: None,
                     signature: String::new(),
+                    attributes: Vec::new(),
                 });
             }
             return;
@@ -366,6 +368,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     detail: text,
                     container: None,
                     signature: String::new(),
+                    attributes: Vec::new(),
                 });
             }
             return;
@@ -391,6 +394,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
             detail: String::new(),
             container,
             signature: String::new(),
+            attributes: java_attributes(node, source),
         });
         scopes.push(name.clone());
         for_each_named_child(node, |child| {
@@ -445,6 +449,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     detail: String::new(),
                     container: container.clone(),
                     signature: signature.clone(),
+                    attributes: java_attributes(node, source),
                 });
             }
             // Field initializers can contain anonymous class declarations;
@@ -474,6 +479,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     detail: "unit".to_string(),
                     container: container_of(scopes),
                     signature: String::new(),
+                    attributes: java_attributes(node, source),
                 });
             }
             // An enum constant may carry an anonymous class body.
@@ -518,6 +524,7 @@ fn method_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Symbol>
         detail: String::new(),
         container: container_of(scopes),
         signature,
+        attributes: java_attributes(node, source),
     })
 }
 
@@ -547,6 +554,7 @@ fn constructor_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Sy
         detail: "constructor".to_string(),
         container: container_of(scopes),
         signature: params,
+        attributes: java_attributes(node, source),
     })
 }
 
@@ -571,7 +579,30 @@ fn annotation_element_symbol(node: &Node, source: &str, scopes: &[String]) -> Op
         detail: "annotation-element".to_string(),
         container: container_of(scopes),
         signature: ty,
+        attributes: java_attributes(node, source),
     })
+}
+
+/// Annotation texts (`@`-stripped, whitespace-normalized) from the
+/// declaration's `modifiers` child, in source order — e.g. `Test`,
+/// `org.junit.jupiter.api.Test`, `ParameterizedTest(name = "x")`.
+fn java_attributes(node: &Node, source: &str) -> Vec<String> {
+    let mut attrs = Vec::new();
+    for child in named_children(node) {
+        if child.kind() != "modifiers" {
+            continue;
+        }
+        for m in named_children(&child) {
+            if !matches!(m.kind(), "marker_annotation" | "annotation") {
+                continue;
+            }
+            let text = normalize_ws(node_text(&m, source).trim().trim_start_matches('@'));
+            if !text.is_empty() {
+                attrs.push(text);
+            }
+        }
+    }
+    attrs
 }
 
 /// Depth-first collection of [`FunctionCalls`] entries. Type scopes
@@ -966,6 +997,27 @@ mod tests {
         let f = parse("class A { void m( { }\n");
         assert!(f.has_error());
         assert!(!f.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn annotations_recorded_on_declarations() {
+        let f = parse(
+            "class A {\n    @Test\n    void check() {}\n    @org.junit.jupiter.api.Test\n    void other() {}\n    void plain() {}\n}\n",
+        );
+        let attrs_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .attributes
+                .clone()
+        };
+        assert_eq!(attrs_of("check"), vec!["Test".to_string()]);
+        assert_eq!(
+            attrs_of("other"),
+            vec!["org.junit.jupiter.api.Test".to_string()]
+        );
+        assert!(attrs_of("plain").is_empty());
     }
 }
 

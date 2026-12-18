@@ -746,6 +746,7 @@ fn collect_target_names(target: &Node, source: &str, scopes: &[String], out: &mu
                     Some(scopes.join("::"))
                 },
                 signature: String::new(),
+                attributes: Vec::new(),
             });
         }
         "pattern_list" | "tuple_pattern" | "list_pattern" => {
@@ -805,6 +806,10 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         _ => String::new(),
     };
 
+    // Decorators on `function_definition`/`class_definition` live in
+    // the enclosing `decorated_definition` node.
+    let attributes = python_attributes(node, source);
+
     Some(Symbol {
         name,
         kind,
@@ -812,7 +817,30 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         detail,
         container: None,
         signature,
+        attributes,
     })
+}
+
+/// Decorator texts (`@`-stripped, whitespace-normalized) from the
+/// enclosing `decorated_definition`, in source order.
+fn python_attributes(node: &Node, source: &str) -> Vec<String> {
+    let Some(parent) = node.parent() else {
+        return Vec::new();
+    };
+    if parent.kind() != "decorated_definition" {
+        return Vec::new();
+    }
+    let mut attrs = Vec::new();
+    for child in parent.named_children(&mut parent.walk()) {
+        if child.kind() != "decorator" {
+            continue;
+        }
+        let text = normalize_ws(node_text(&child, source).trim().trim_start_matches('@'));
+        if !text.is_empty() {
+            attrs.push(text);
+        }
+    }
+    attrs
 }
 
 /// Collapse all whitespace runs to single spaces for stable comparison.
@@ -878,6 +906,15 @@ mod tests {
         assert!(names.contains(&"A"));
         assert!(names.contains(&"method"));
         assert!(names.contains(&"top"));
+        // `@decorator` on `top` is recorded, `@`-stripped.
+        let top = symbols.iter().find(|s| s.name == "top").unwrap();
+        assert_eq!(top.attributes, vec!["decorator".to_string()]);
+        assert!(symbols
+            .iter()
+            .find(|s| s.name == "method")
+            .unwrap()
+            .attributes
+            .is_empty());
     }
 
     #[test]

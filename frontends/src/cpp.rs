@@ -665,6 +665,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         _ => SymbolKind::Enum,
                     };
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind,
                         range: range_of(node),
@@ -690,6 +691,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 let name = namespace_text(&name_node, source);
                 if !name.is_empty() {
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind: SymbolKind::Module,
                         range: range_of(node),
@@ -713,6 +715,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         .map(|c| qualified_text(&c, source))
                         .unwrap_or_default();
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind: SymbolKind::Use,
                         range: range_of(node),
@@ -732,6 +735,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 .unwrap_or_default();
             if !target.is_empty() {
                 out.push(Symbol {
+                    attributes: Vec::new(),
                     name: target.clone(),
                     kind: SymbolKind::Use,
                     range: range_of(node),
@@ -751,6 +755,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 let name = node_text(&name_node, source).to_string();
                 if !name.is_empty() {
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind: SymbolKind::Variant,
                         range: range_of(node),
@@ -766,6 +771,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 let name = node_text(&name_node, source).to_string();
                 if !name.is_empty() {
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind: SymbolKind::Macro,
                         range: range_of(node),
@@ -822,6 +828,7 @@ fn declarator_symbol(
     if let Some(func) = function_declarator_for(&name_node) {
         let signature = signature_for(decl, declarator, &func, source, CPP_SPECIFIER_KINDS);
         Some(Symbol {
+            attributes: Vec::new(),
             name,
             kind: SymbolKind::Function,
             range: if prototype {
@@ -841,6 +848,7 @@ fn declarator_symbol(
         let signature =
             variable_signature_for(decl, declarator, &name_node, source, CPP_SPECIFIER_KINDS);
         Some(Symbol {
+            attributes: Vec::new(),
             name,
             kind: SymbolKind::Variable,
             range: range_of(declarator),
@@ -881,6 +889,7 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
         String::new()
     };
     Some(Symbol {
+        attributes: Vec::new(),
         name,
         kind,
         range: range_of(node),
@@ -903,6 +912,7 @@ fn alias_symbol(node: &Node, source: &str) -> Option<Symbol> {
         .map(|n| normalize_ws(node_text(&n, source)))
         .unwrap_or_default();
     Some(Symbol {
+        attributes: Vec::new(),
         name,
         kind: SymbolKind::TypeAlias,
         range: range_of(node),

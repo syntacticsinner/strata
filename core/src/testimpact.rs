@@ -5,7 +5,9 @@
 //!
 //! Test recognition reuses [`crate::deadcode::entry_point`]'s
 //! `EntryPoint::Test` classification (test path components/basenames,
-//! `test_*`/`Test*` names, `tests/` directories) so the two features
+//! `test_*`/`Test*` names, `tests/` directories) plus
+//! `symbol_attribute` facts carrying test-marker attributes
+//! (`#[test]`, `#[cfg(test)]`, `@Test`, ...) so the two features
 //! share one convention. Traversal walks resolved `call_edge` facts
 //! only by default; `call_candidate` hints (unresolved call sites'
 //! possible targets) are low-confidence and opt-in via
@@ -13,14 +15,15 @@
 //! [`TestCoverage::candidates`], one hop from the exercised set,
 //! never merged into `exercised`.
 //! Per-language test-framework conventions beyond the shared markers
-//! (e.g., Rust `#[test]` attributes on non-test-named functions,
-//! pytest fixtures) remain future work.
+//! (e.g., pytest fixtures, Rust `#[tokio::test]`-style attribute
+//! arguments) remain future work.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::deadcode::{entry_point, EntryPoint};
 use crate::entity::EntityKey;
 use crate::fact_store::{Fact, FactStore, ReachableEntity};
+use crate::semantic_model::is_test_marker_attribute;
 
 /// The set of entities one test-attributed function transitively
 /// exercises through resolved call edges.
@@ -72,6 +75,33 @@ pub fn test_coverage(
         };
         if entry_point(&key) == Some(EntryPoint::Test) {
             roots.push(id.clone());
+        }
+    }
+
+    // Attribute-marked test roots: `symbol_attribute` facts whose
+    // attributes include a test marker (`#[test]`, `#[cfg(test)]`,
+    // `@Test`, ...) root coverage even when path/name heuristics
+    // miss (capability X16).
+    for fact in store
+        .query_by_type("symbol_attribute")
+        .map_err(|e| e.to_string())?
+    {
+        let Fact::SymbolAttribute {
+            entity_id,
+            attributes,
+            ..
+        } = &fact
+        else {
+            continue;
+        };
+        if !attributes.iter().any(|a| is_test_marker_attribute(a)) {
+            continue;
+        }
+        let Some(key) = EntityKey::parse(entity_id) else {
+            continue;
+        };
+        if key.kind == crate::entity::EntityKind::Function {
+            roots.push(entity_id.clone());
         }
     }
     roots.sort();
@@ -348,6 +378,48 @@ mod tests {
                 ("function:src/lib.rs::maybe_a", 2),
             ]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attribute_marked_functions_are_coverage_roots() {
+        let (dir, store) = temp_store("attr");
+        // `verify` has a plain name/path but carries `#[test]`;
+        // `ignored` carries a non-marker attribute and is not a root.
+        for id in [
+            "function:src/lib.rs::verify",
+            "function:src/lib.rs::subject",
+            "function:src/lib.rs::ignored",
+        ] {
+            store.insert(&symbol(id)).unwrap();
+        }
+        for (entity_id, attrs) in [
+            ("function:src/lib.rs::verify", vec!["test"]),
+            ("function:src/lib.rs::ignored", vec!["inline"]),
+        ] {
+            store
+                .insert(&Fact::SymbolAttribute {
+                    entity_id: entity_id.into(),
+                    attributes: attrs.into_iter().map(str::to_string).collect(),
+                    file_path: "src/lib.rs".into(),
+                    row: 0,
+                    col: 0,
+                    provenance: Default::default(),
+                })
+                .unwrap();
+        }
+        store
+            .insert(&edge(
+                "function:src/lib.rs::verify",
+                "function:src/lib.rs::subject",
+            ))
+            .unwrap();
+
+        let coverage = test_coverage(&store, 8, usize::MAX, false).unwrap();
+        assert_eq!(coverage.len(), 1, "{coverage:?}");
+        assert!(coverage[0].test.ends_with("::verify"));
+        assert_eq!(coverage[0].exercised.len(), 1);
+        assert!(coverage[0].exercised[0].entity.ends_with("::subject"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -586,14 +586,27 @@ fn entity_facts(
         };
         facts.push((
             Fact::Symbol {
-                id,
+                id: id.clone(),
                 name: sym.name.clone(),
                 kind: sym.kind.name().to_string(),
                 file_path: rel.to_string(),
                 provenance: provenance.clone(),
             },
-            fact_variant,
+            fact_variant.clone(),
         ));
+        if !sym.attributes.is_empty() {
+            facts.push((
+                Fact::SymbolAttribute {
+                    entity_id: id,
+                    attributes: sym.attributes.clone(),
+                    file_path: rel.to_string(),
+                    row: sym.range.start_row,
+                    col: sym.range.start_col,
+                    provenance: provenance.clone(),
+                },
+                fact_variant,
+            ));
+        }
     }
 
     for import in &sf.imports {
@@ -765,6 +778,7 @@ mod tests {
         };
         let mut sf = SemanticFile::empty(Language::Python);
         sf.symbols.push(Symbol {
+            attributes: Vec::new(),
             name: "f".to_string(),
             kind: SymbolKind::Function,
             range,
@@ -832,6 +846,7 @@ mod tests {
         let mut sf = SemanticFile::empty(Language::Rust);
         // `outer` spans rows 0-20; `inner` spans rows 5-10.
         sf.symbols.push(Symbol {
+            attributes: Vec::new(),
             name: "outer".into(),
             kind: SymbolKind::Function,
             range: range(0, 20),
@@ -840,6 +855,7 @@ mod tests {
             signature: String::new(),
         });
         sf.symbols.push(Symbol {
+            attributes: Vec::new(),
             name: "inner".into(),
             kind: SymbolKind::Function,
             range: range(5, 10),
@@ -848,6 +864,7 @@ mod tests {
             signature: String::new(),
         });
         sf.symbols.push(Symbol {
+            attributes: Vec::new(),
             name: "after".into(),
             kind: SymbolKind::Function,
             range: range(25, 30),

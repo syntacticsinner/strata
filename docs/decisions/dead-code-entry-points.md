@@ -22,9 +22,11 @@ Constraints discovered while surveying the store:
   covers `function_definition` bodies only, so `if __name__ ==
   "__main__":` blocks and script top level produce no edges; JS
   top-level requires behave similarly.
-- `symbol`/`call_edge` facts carry no visibility, annotation, or
-  source-position data — `pub`, `#[no_mangle]`, `#[test]`, and JUnit
-  `@Test` are invisible to a store-only analysis.
+- `symbol`/`call_edge` facts carry no visibility data — `pub` and
+  FFI-export markers remain invisible to a store-only analysis.
+  Attributes are now persisted separately as `symbol_attribute`
+  facts (2026-12-19 amendment), so `#[test]`/`#[cfg(test)]`/`@Test`
+  markers *are* visible.
 - Findings must stay honest: this is a candidate generator at
   `Certainty::Likely`, not a gate.
 
@@ -55,7 +57,11 @@ safe direction for a dead-code claim.
    or a basename matching `test_*`, `*_test.*`, `*.test.*`, or a
    `test*.py` module) or whose qualified name marks tests (leaf
    `test`/`test_*`/`*_test`/`*_tests`/`Test*`/`*Test`/`*Tests`, or any
-   container segment that is a test directory name or `Test*` class).
+   container segment that is a test directory name or `Test*` class),
+   *or* whose `symbol_attribute` fact carries a test-marker attribute
+   per `semantic_model::is_test_marker_attribute` (`test`/`Test`/
+   `bench` leaf names, `cfg(test)` and `cfg(all(..., test, ...))`
+   conjuncts — `any`/`not` forms excluded). Added 2026-12-19.
 3. Everything reachable from the roots via the graph above.
 
 **Report:** universe members not visited by the BFS become one
@@ -72,10 +78,12 @@ reflection).
   rejected — functions called only by dead code would escape
   detection, which is the main value of the analysis.
 - **Visibility/annotation-aware roots (`pub`, `#[no_mangle]`,
-  `#[test]`):** rejected for this slice — the fact schema does not
-  persist visibility or attributes; adding it is a frontend/schema
-  change, not a store query. Recorded as the follow-up that would
-  shrink the false-positive classes below.
+  `#[test]`):** partially landed 2026-12-19 — attributes are
+  persisted as `symbol_attribute` facts and test markers now root
+  reachability (shared with `testimpact` via
+  `is_test_marker_attribute`). Visibility (`pub`, `no_mangle`,
+  `export`) remains unpersisted and is still rejected for a
+  store-only slice until a visibility model lands (capability X19).
 - **File-level orphan detection (unimported modules):** deferred —
   module→file resolution is project-layer and per-language; the
   function-level slice ships first.
@@ -94,6 +102,6 @@ reflection).
   same-named functions alive; the bias is deliberate.
 - `explain-debt` `derived_from` coverage gains a producer
   (`strata-dead-code`) for the symbol-anchor links.
-- Follow-ups: persist visibility/attributes on `symbol` facts;
+- Follow-ups: persist visibility on `symbol` facts (X19);
   file-level orphanage; a `--entry`/`strata.toml` root override once
   the model proves useful on the corpus.

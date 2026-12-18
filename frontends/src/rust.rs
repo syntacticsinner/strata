@@ -87,10 +87,24 @@ impl RustFile {
     /// `mod`/`impl`/`trait` names and self types, and enclosing function
     /// names for items declared inside bodies — `::`-joined, matching
     /// [`FunctionCalls::container`].
+    ///
+    /// `Symbol::attributes` carries the item's outer `#[...]`
+    /// attributes plus test-context gates (`#[cfg(test)]`-family
+    /// attributes, per [`strata_core::semantic_model::is_test_marker_attribute`])
+    /// inherited from enclosing `mod`/`impl`/`trait`/`fn` scopes — an
+    /// item inside `#[cfg(test)] mod tests` only exists under test
+    /// configuration, so the gate is recorded on every nested symbol.
     pub fn symbols(&self) -> Vec<Symbol> {
         let mut out = Vec::new();
         let mut scopes = Vec::new();
-        collect_rust_symbols(self.tree.root_node(), &self.source, &mut scopes, &mut out);
+        let mut test_gates = Vec::new();
+        collect_rust_symbols(
+            self.tree.root_node(),
+            &self.source,
+            &mut scopes,
+            &mut test_gates,
+            &mut out,
+        );
         out
     }
 
@@ -431,6 +445,36 @@ fn immediate_cfg_predicates(node: &Node, source: &str) -> Vec<String> {
     predicates
 }
 
+/// Outer `#[...]` attribute texts immediately preceding `node`, in
+/// source order, whitespace-normalized (`test`, `cfg(test)`,
+/// `derive(Debug, Clone)`, ...). Doc comments are plain comments in
+/// the grammar and are not attributes.
+fn immediate_attributes(node: &Node, source: &str) -> Vec<String> {
+    let mut attrs = Vec::new();
+    let mut current = node.prev_named_sibling();
+    while let Some(sibling) = current {
+        match sibling.kind() {
+            "attribute_item" => {
+                let mut cursor = sibling.walk();
+                let attr = sibling
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "attribute");
+                if let Some(attr) = attr {
+                    let text = normalize_ws(node_text(&attr, source));
+                    if !text.is_empty() {
+                        attrs.push(text);
+                    }
+                };
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        current = sibling.prev_named_sibling();
+    }
+    attrs.reverse();
+    attrs
+}
+
 /// `cfg(...)` predicate expressions from `inner_attribute_item` children
 /// of a `source_file` or `declaration_list` container.
 fn inner_cfg_predicates(container: &Node, source: &str) -> Vec<String> {
@@ -541,13 +585,22 @@ fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
 /// Depth-first collection of symbol declarations with their enclosing
 /// scope qualifiers. Scope-creating nodes (`mod_item`, `impl_item`,
 /// `trait_item`, `function_item`) push their qualifier before descending
-/// so nested declarations record `Symbol::container`.
-fn collect_rust_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out: &mut Vec<Symbol>) {
+/// so nested declarations record `Symbol::container`. `test_gates`
+/// carries test-marker attributes (`#[cfg(test)]`-family) inherited
+/// from enclosing scopes so nested symbols record their effective test
+/// context in `Symbol::attributes`.
+fn collect_rust_symbols(
+    node: Node,
+    source: &str,
+    scopes: &mut Vec<String>,
+    test_gates: &mut Vec<String>,
+    out: &mut Vec<Symbol>,
+) {
     let _depth = DepthGuard::enter();
     if !_depth.is_active() {
         return;
     }
-    if let Some(mut sym) = symbol_for_node(&node, source) {
+    if let Some(mut sym) = symbol_for_node(&node, source, test_gates) {
         sym.container = if scopes.is_empty() {
             None
         } else {
@@ -556,15 +609,25 @@ fn collect_rust_symbols(node: Node, source: &str, scopes: &mut Vec<String>, out:
         out.push(sym);
     }
     let scope = rust_scope_name(&node, source);
+    let mut pushed_gates = 0usize;
     if let Some(name) = &scope {
         scopes.push(name.clone());
+        for attr in immediate_attributes(&node, source) {
+            if strata_core::semantic_model::is_test_marker_attribute(&attr)
+                && !test_gates.contains(&attr)
+            {
+                test_gates.push(attr);
+                pushed_gates += 1;
+            }
+        }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_rust_symbols(child, source, scopes, out);
+        collect_rust_symbols(child, source, scopes, test_gates, out);
     }
     if scope.is_some() {
         scopes.pop();
+        test_gates.truncate(test_gates.len() - pushed_gates);
     }
 }
 
@@ -590,7 +653,7 @@ fn rust_scope_name(node: &Node, source: &str) -> Option<String> {
     }
 }
 
-fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
+fn symbol_for_node(node: &Node, source: &str, inherited: &[String]) -> Option<Symbol> {
     let kind = match node.kind() {
         "function_item" => SymbolKind::Function,
         "struct_item" => SymbolKind::Struct,
@@ -680,6 +743,15 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         _ => String::new(),
     };
 
+    // Own outer attributes plus test-context gates inherited from
+    // enclosing scopes (deduplicated, source order).
+    let mut attributes = immediate_attributes(node, source);
+    for attr in inherited {
+        if !attributes.contains(attr) {
+            attributes.push(attr.clone());
+        }
+    }
+
     Some(Symbol {
         name,
         kind,
@@ -687,6 +759,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         detail,
         container: None,
         signature,
+        attributes,
     })
 }
 
@@ -1049,6 +1122,47 @@ mod inner {
             predicates_for("mod_gated"),
             vec!["unix".to_string(), "feature = \"alloc\"".to_string()]
         );
+    }
+
+    #[test]
+    fn attributes_record_outer_attrs_and_cfg_test_gates() {
+        let src = r#"
+#[test]
+fn it_works() {}
+
+#[cfg(test)]
+mod tests {
+    fn helper() {}
+    #[test]
+    fn case() {}
+}
+
+fn plain() {}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let attrs_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .attributes
+                .clone()
+        };
+        assert_eq!(attrs_of("it_works"), vec!["test".to_string()]);
+        // Items inside `#[cfg(test)] mod tests` inherit the gate.
+        assert_eq!(attrs_of("helper"), vec!["cfg(test)".to_string()]);
+        assert_eq!(
+            attrs_of("case"),
+            vec!["test".to_string(), "cfg(test)".to_string()]
+        );
+        assert!(attrs_of("plain").is_empty());
+        // The `mod tests` symbol itself records its own attribute.
+        let symbols = f.symbols();
+        let module = symbols
+            .iter()
+            .find(|s| s.name == "tests")
+            .expect("tests mod");
+        assert_eq!(module.attributes, vec!["cfg(test)".to_string()]);
     }
 }
 
