@@ -78,8 +78,8 @@
 use std::collections::BTreeSet;
 
 use strata_core::dataflow::{
-    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    prune_unreachable_edges, reaching_definitions, swap_cmp, BasicBlock, BinOp, BranchGuard,
+    CallRecord, ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
     LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use tree_sitter::{Node, Tree};
@@ -894,19 +894,56 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         let Expr::Binary { op, lhs, rhs } = &guard else {
             return None;
         };
-        let (inclusive, descending) = match op {
-            BinOp::Lt => (false, false),
-            BinOp::Le => (true, false),
-            BinOp::Gt => (false, true),
-            BinOp::Ge => (true, true),
-            _ => return None,
-        };
-        let Expr::Var(var) = &**lhs else {
-            return None;
-        };
-        let var = var.clone();
-        let end = Some((**rhs).clone());
+        // `var <cmp> end` with the variable on either side — `end >
+        // var` normalizes to `var < end` via `swap_cmp`. When both
+        // sides are variables, try the left binding first, then the
+        // right (`n > i` updates `i`, not `n`).
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op) in [(&**lhs, &**rhs, *op), (&**rhs, &**lhs, swap_cmp(*op))] {
+            let Expr::Var(var) = var_side else {
+                continue;
+            };
+            let (inclusive, descending) = match op {
+                BinOp::Lt => (false, false),
+                BinOp::Le => (true, false),
+                BinOp::Gt => (false, true),
+                BinOp::Ge => (true, true),
+                _ => continue,
+            };
+            if let Some(ind) = self.while_induction_for(
+                var.clone(),
+                end_side.clone(),
+                inclusive,
+                descending,
+                pre,
+                header,
+                body,
+                exit,
+                pos,
+            ) {
+                return Some(ind);
+            }
+        }
+        None
+    }
 
+    /// The region/def/update checks shared by every `while`-induction
+    /// candidate: exactly one in-region def of `var`, a constant
+    /// step toward `end`, no post-update uses, and a summarized
+    /// pre-header start.
+    #[allow(clippy::too_many_arguments)]
+    fn while_induction_for(
+        &self,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // Loop region: descendants of `body` that can reach `header`
         // — the condition block doubles as latch (`continue` and the
         // back edge both target it), so `bwd(header)` covers every
@@ -1025,10 +1062,10 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         Some(LoopInduction {
             var,
             start,
-            end,
+            end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header,
                 body,
@@ -3754,6 +3791,32 @@ def f(x):
         assert_eq!(g.inductions.len(), 1);
         assert!(g.inductions[0].descending);
         assert!(g.inductions[0].inclusive);
+    }
+
+    #[test]
+    fn while_induction_accepts_flipped_comparisons() {
+        // `n > i` ≡ `i < n` (ascending); `0 < i` ≡ `i > 0`
+        // (descending) — the variable may sit on either side.
+        let f = parse_str(
+            "def f(n):\n    i = 0\n    while n > i:\n        g(i)\n        i += 1\n    return i\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert!(!ind.descending);
+        assert!(!ind.inclusive);
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+
+        let f = parse_str(
+            "def f(n):\n    i = 10\n    while 0 < i:\n        g(i)\n        i -= 1\n    return i\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert!(ind.descending);
+        assert!(matches!(ind.end, Some(Expr::Const(ConstValue::Int(0)))));
     }
 
     #[test]

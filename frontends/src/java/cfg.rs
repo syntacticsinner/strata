@@ -72,8 +72,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use strata_core::dataflow::{
-    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    prune_unreachable_edges, reaching_definitions, swap_cmp, BasicBlock, BinOp, BranchGuard,
+    CallRecord, ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
     LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
@@ -844,26 +844,62 @@ impl<'a> CfgBuilder<'a> {
         update_b: Option<usize>,
         done: usize,
     ) -> Option<LoopInduction> {
-        // Condition: `var <cmp> end`, variable on the left.
+        // Condition: `var <cmp> end`, variable on either side —
+        // `end > var` flips the comparison. When both sides are
+        // identifiers, try the left binding first, then the right
+        // (`n > i` updates `i`, not `n`).
         let cond = node.child_by_field_name("condition")?;
         if cond.kind() != "binary_expression" {
             return None;
         }
         let op = cond.child_by_field_name("operator")?;
-        let (inclusive, descending) = match node_text(&op, self.source) {
-            "<" => (false, false),
-            "<=" => (true, false),
-            ">" => (false, true),
-            ">=" => (true, true),
-            _ => return None,
-        };
+        let op_text = node_text(&op, self.source);
         let lhs = cond.child_by_field_name("left")?;
-        if lhs.kind() != "identifier" {
-            return None;
+        let rhs = cond.child_by_field_name("right")?;
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op_text) in
+            [(lhs, rhs, op_text), (rhs, lhs, flip_cmp_text(op_text))]
+        {
+            if var_side.kind() != "identifier" {
+                continue;
+            }
+            let (inclusive, descending) = match op_text {
+                "<" => (false, false),
+                "<=" => (true, false),
+                ">" => (false, true),
+                ">=" => (true, true),
+                _ => continue,
+            };
+            let var = node_text(&var_side, self.source).to_string();
+            let Some(end) = expr_summary(end_side, self.source) else {
+                continue;
+            };
+            if let Some(ind) = self.for_induction_for(
+                node, cond_b, body_b, update_b, done, var, end, inclusive, descending, pos,
+            ) {
+                return Some(ind);
+            }
         }
-        let var = node_text(&lhs, self.source).to_string();
-        let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
+        None
+    }
 
+    /// The update/init checks shared by every `for`-clause induction
+    /// candidate: a single constant step on `var` toward `end` and a
+    /// best-effort summarized start.
+    #[allow(clippy::too_many_arguments)]
+    fn for_induction_for(
+        &self,
+        node: Node,
+        cond_b: usize,
+        body_b: usize,
+        update_b: Option<usize>,
+        done: usize,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // The update must be a single constant step on `var`,
         // directed toward `end`.
         let update = node.child_by_field_name("update")?;
@@ -881,7 +917,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header: cond_b,
                 body: body_b,
@@ -1123,19 +1159,56 @@ impl<'a> CfgBuilder<'a> {
         let Expr::Binary { op, lhs, rhs } = &guard else {
             return None;
         };
-        let (inclusive, descending) = match op {
-            BinOp::Lt => (false, false),
-            BinOp::Le => (true, false),
-            BinOp::Gt => (false, true),
-            BinOp::Ge => (true, true),
-            _ => return None,
-        };
-        let Expr::Var(var) = &**lhs else {
-            return None;
-        };
-        let var = var.clone();
-        let end = Some((**rhs).clone());
+        // `var <cmp> end` with the variable on either side — `end >
+        // var` normalizes to `var < end` via `swap_cmp`. When both
+        // sides are variables, try the left binding first, then the
+        // right (`n > i` updates `i`, not `n`).
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op) in [(&**lhs, &**rhs, *op), (&**rhs, &**lhs, swap_cmp(*op))] {
+            let Expr::Var(var) = var_side else {
+                continue;
+            };
+            let (inclusive, descending) = match op {
+                BinOp::Lt => (false, false),
+                BinOp::Le => (true, false),
+                BinOp::Gt => (false, true),
+                BinOp::Ge => (true, true),
+                _ => continue,
+            };
+            if let Some(ind) = self.while_induction_for(
+                var.clone(),
+                end_side.clone(),
+                inclusive,
+                descending,
+                pre,
+                header,
+                body,
+                exit,
+                pos,
+            ) {
+                return Some(ind);
+            }
+        }
+        None
+    }
 
+    /// The region/def/update checks shared by every `while`-induction
+    /// candidate: exactly one in-region def of `var`, a constant
+    /// step toward `end`, no post-update uses, and a summarized
+    /// pre-header start.
+    #[allow(clippy::too_many_arguments)]
+    fn while_induction_for(
+        &self,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // Loop region: descendants of `body` that can reach `header`
         // — the condition block doubles as latch (`continue` and the
         // back edge both target it), so `bwd(header)` covers every
@@ -1252,10 +1325,10 @@ impl<'a> CfgBuilder<'a> {
         Some(LoopInduction {
             var,
             start,
-            end,
+            end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header,
                 body,
@@ -1911,6 +1984,20 @@ fn compound_assign_op(text: &str) -> Option<BinOp> {
 
 /// `true` when `expr` mentions `var` — used by the while-induction
 /// recognizer to reject updates followed by in-block uses.
+/// Flip a comparison operator text when the variable sits on the
+/// right side of the condition (`end > var` → `var < end`). Non-
+/// comparison operators pass through unchanged and are rejected by
+/// the direction match.
+fn flip_cmp_text(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => op,
+    }
+}
+
 fn expr_has_var(expr: &Expr, var: &str) -> bool {
     match expr {
         Expr::Var(v) => v == var,
@@ -2989,6 +3076,33 @@ mod tests {
     }
 
     #[test]
+    fn for_clause_flipped_comparison_records_induction() {
+        // `n > i` ≡ `i < n` (ascending); `0 <= i` ≡ `i >= 0`
+        // (descending) — the variable may sit on either side.
+        for (src, descending, inclusive) in [
+            (
+                "class T {\n\tvoid f(int n) {\n\t\tfor (i = 0; n > i; i++) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+                false,
+                false,
+            ),
+            (
+                "class T {\n\tvoid f(int n) {\n\t\tfor (i = n; 0 <= i; i--) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+                true,
+                true,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            let ind = &g.inductions[0];
+            assert_eq!(ind.var, "i", "src: {src}");
+            assert_eq!(ind.descending, descending, "src: {src}");
+            assert_eq!(ind.inclusive, inclusive, "src: {src}");
+        }
+    }
+
+    #[test]
     fn while_induction_records_bounds() {
         // `while (i < n) { g(i); i++; }` — ascending; `i--` under
         // `i > 0` records descending. `++`, `+= k`, `= i + k`,
@@ -3021,6 +3135,18 @@ mod tests {
             ),
             (
                 "class T {\n\tint f(int n) {\n\t\tint i = n;\n\t\twhile (i > 0) {\n\t\t\tg(i);\n\t\t\ti = i - 1;\n\t\t}\n\t\treturn i;\n\t}\n}\n",
+                true,
+                false,
+            ),
+            // Flipped: `n > i` ≡ `i < n` (ascending).
+            (
+                "class T {\n\tint f(int n) {\n\t\tint i = 0;\n\t\twhile (n > i) {\n\t\t\tg(i);\n\t\t\ti++;\n\t\t}\n\t\treturn i;\n\t}\n}\n",
+                false,
+                false,
+            ),
+            // Flipped: `0 < i` ≡ `i > 0` (descending).
+            (
+                "class T {\n\tint f(int n) {\n\t\tint i = n;\n\t\twhile (0 < i) {\n\t\t\tg(i);\n\t\t\ti--;\n\t\t}\n\t\treturn i;\n\t}\n}\n",
                 true,
                 false,
             ),

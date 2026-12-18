@@ -2740,7 +2740,7 @@ fn tighten(
 }
 
 /// Comparison operator with operands swapped (`a < b` becomes `b > a`).
-fn swap_cmp(op: BinOp) -> BinOp {
+pub fn swap_cmp(op: BinOp) -> BinOp {
     match op {
         BinOp::Lt => BinOp::Gt,
         BinOp::Le => BinOp::Ge,

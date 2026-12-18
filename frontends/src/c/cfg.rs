@@ -1393,7 +1393,7 @@ impl<'a> CfgBuilder<'a> {
     /// C-style clause shape (`for (i = 0; i < n; i++)`,
     /// `for (int i = 0; i <= n; i += k)`, and the descending
     /// `for (i = n; i > 0; i--)`). Only `<`/`<=`/`>`/`>=` conditions
-    /// with the variable on the left and a single constant step
+    /// with the variable on either side and a single constant step
     /// toward `end` record; every other shape stays unmodeled.
     fn for_induction(
         &self,
@@ -1403,27 +1403,62 @@ impl<'a> CfgBuilder<'a> {
         update_b: Option<usize>,
         done: usize,
     ) -> Option<LoopInduction> {
-        // Condition: `var <cmp> end`, variable on the left.
+        // Condition: `var <cmp> end`, variable on either side —
+        // `end > var` flips the comparison. When both sides are
+        // identifiers, try the left binding first, then the right
+        // (`n > i` updates `i`, not `n`).
         let cond = node.child_by_field_name("condition")?;
         if cond.kind() != "binary_expression" {
             return None;
         }
         let op = cond.child_by_field_name("operator")?;
         let op_text = node_text(&op, self.source);
-        let (inclusive, descending) = match op_text {
-            "<" => (false, false),
-            "<=" => (true, false),
-            ">" => (false, true),
-            ">=" => (true, true),
-            _ => return None,
-        };
         let lhs = cond.child_by_field_name("left")?;
-        if lhs.kind() != "identifier" {
-            return None;
+        let rhs = cond.child_by_field_name("right")?;
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op_text) in
+            [(lhs, rhs, op_text), (rhs, lhs, flip_cmp_text(op_text))]
+        {
+            if var_side.kind() != "identifier" {
+                continue;
+            }
+            let (inclusive, descending) = match op_text {
+                "<" => (false, false),
+                "<=" => (true, false),
+                ">" => (false, true),
+                ">=" => (true, true),
+                _ => continue,
+            };
+            let var = node_text(&var_side, self.source).to_string();
+            let Some(end) = expr_summary(end_side, self.source) else {
+                continue;
+            };
+            if let Some(ind) = self.for_induction_for(
+                node, cond_b, body_b, update_b, done, var, end, inclusive, descending, pos,
+            ) {
+                return Some(ind);
+            }
         }
-        let var = node_text(&lhs, self.source).to_string();
-        let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
+        None
+    }
 
+    /// The update/init checks shared by every `for`-clause induction
+    /// candidate: a single constant step on `var` toward `end` and a
+    /// best-effort summarized start.
+    #[allow(clippy::too_many_arguments)]
+    fn for_induction_for(
+        &self,
+        node: Node,
+        cond_b: usize,
+        body_b: usize,
+        update_b: Option<usize>,
+        done: usize,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // The update must be a single constant step on `var`,
         // directed toward `end` (`++`/`+= k` ascending, `--`/`-= k`
         // descending).
@@ -1444,7 +1479,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header: cond_b,
                 body: body_b,
@@ -1684,27 +1719,65 @@ impl<'a> CfgBuilder<'a> {
         body: usize,
         exit: usize,
     ) -> Option<LoopInduction> {
-        // Condition: `var <cmp> end`, variable on the left. `while`
-        // conditions arrive wrapped in `parenthesized_expression`.
+        // Condition: `var <cmp> end`, variable on either side — `end
+        // > var` flips the comparison. `while` conditions arrive
+        // wrapped in `parenthesized_expression`.
         let cond = unparen(cond);
         if cond.kind() != "binary_expression" {
             return None;
         }
         let op = cond.child_by_field_name("operator")?;
-        let (inclusive, descending) = match node_text(&op, self.source) {
-            "<" => (false, false),
-            "<=" => (true, false),
-            ">" => (false, true),
-            ">=" => (true, true),
-            _ => return None,
-        };
+        let op_text = node_text(&op, self.source);
         let lhs = cond.child_by_field_name("left")?;
-        if lhs.kind() != "identifier" {
-            return None;
+        let rhs = cond.child_by_field_name("right")?;
+        // `var <cmp> end` with the variable on either side — `end >
+        // var` flips the comparison. When both sides are identifiers,
+        // try the left binding first, then the right (`n > i`
+        // updates `i`, not `n`).
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op_text) in
+            [(lhs, rhs, op_text), (rhs, lhs, flip_cmp_text(op_text))]
+        {
+            if var_side.kind() != "identifier" {
+                continue;
+            }
+            let (inclusive, descending) = match op_text {
+                "<" => (false, false),
+                "<=" => (true, false),
+                ">" => (false, true),
+                ">=" => (true, true),
+                _ => continue,
+            };
+            let var = node_text(&var_side, self.source).to_string();
+            let Some(end) = expr_summary(end_side, self.source) else {
+                continue;
+            };
+            if let Some(ind) = self.while_induction_for(
+                var, end, inclusive, descending, pre, header, body, exit, pos,
+            ) {
+                return Some(ind);
+            }
         }
-        let var = node_text(&lhs, self.source).to_string();
-        let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
+        None
+    }
 
+    /// The region/def/update checks shared by every `while`-induction
+    /// candidate: exactly one in-region def of `var`, a constant
+    /// step toward `end`, no post-update uses, and a summarized
+    /// pre-header start.
+    #[allow(clippy::too_many_arguments)]
+    fn while_induction_for(
+        &self,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // Loop region: descendants of `body` that can reach `header`
         // — the condition block doubles as latch (`continue` and the
         // back edge both target it), so `bwd(header)` covers every
@@ -1824,7 +1897,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header,
                 body,
@@ -2458,6 +2531,20 @@ fn first_named_child(node: Node) -> Option<Node> {
     let mut cursor = node.walk();
     let child = node.named_children(&mut cursor).next();
     child
+}
+
+/// Flip a comparison operator text when the variable sits on the
+/// right side of the condition (`end > var` → `var < end`). Non-
+/// comparison operators pass through unchanged and are rejected by
+/// the direction match.
+fn flip_cmp_text(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => op,
+    }
 }
 
 /// Strip `parenthesized_expression` wrappers.
@@ -4239,6 +4326,33 @@ int f(int n) {
     }
 
     #[test]
+    fn for_clause_flipped_comparison_records_induction() {
+        // `n > i` ≡ `i < n` (ascending); `0 < i` ≡ `i > 0`
+        // (descending) — the variable may sit on either side.
+        for (src, descending, inclusive) in [
+            (
+                "int f(int n) {\n\tfor (i = 0; n > i; i++) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+                false,
+                false,
+            ),
+            (
+                "int f(int n) {\n\tfor (i = n; 0 <= i; i--) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+                true,
+                true,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            let ind = &g.inductions[0];
+            assert_eq!(ind.var, "i", "src: {src}");
+            assert_eq!(ind.descending, descending, "src: {src}");
+            assert_eq!(ind.inclusive, inclusive, "src: {src}");
+        }
+    }
+
+    #[test]
     fn while_induction_records_bounds() {
         // `while (i < n) { g(i); i++; }` — ascending; `i--` under
         // `i > 0` records descending. `++`, `+= k`, `= i + k`,
@@ -4271,6 +4385,18 @@ int f(int n) {
             ),
             (
                 "int f(int n) {\n\tint i = n;\n\twhile (i > 0) {\n\t\tg(i);\n\t\ti = i - 1;\n\t}\n\treturn i;\n}\n",
+                true,
+                false,
+            ),
+            // Flipped: `n > i` ≡ `i < n` (ascending).
+            (
+                "int f(int n) {\n\tint i = 0;\n\twhile (n > i) {\n\t\tg(i);\n\t\ti++;\n\t}\n\treturn i;\n}\n",
+                false,
+                false,
+            ),
+            // Flipped: `0 < i` ≡ `i > 0` (descending).
+            (
+                "int f(int n) {\n\tint i = n;\n\twhile (0 < i) {\n\t\tg(i);\n\t\ti--;\n\t}\n\treturn i;\n}\n",
                 true,
                 false,
             ),
@@ -4326,8 +4452,8 @@ int f(int n) {
             "int f(int n) {\n\tfor (i = n; i > 0; i = 10 - i) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
             // `!=` condition is not a range bound.
             "int f(int n) {\n\tfor (i = 0; i != n; i++) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
-            // Variable on the right of the comparison.
-            "int f(int n) {\n\tfor (i = 0; n > i; i++) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+            // Flipped comparison with a mismatched step direction.
+            "int f(int n) {\n\tfor (i = n; n > i; i--) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
             // Non-constant step.
             "int f(int n, int k) {\n\tfor (i = 0; i < n; i += k) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
             // Comma update is not a single step.
