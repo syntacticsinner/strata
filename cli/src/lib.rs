@@ -5,6 +5,7 @@
 //! tests in `tests/`.
 
 pub mod analyze;
+pub mod api;
 pub mod buildmodel;
 pub mod bundle;
 pub mod cache_dir;

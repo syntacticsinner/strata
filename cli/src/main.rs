@@ -25,10 +25,10 @@ use strata_frontends::model::{Symbol, SymbolKind};
 use strata_frontends::{python::PythonFile, rust::RustFile, ts::TsFile};
 
 use strata_cli::{
-    analyze, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow, deadcode,
-    diagnostics, diff, disagree, discover_config, dossier, engine_disabled, engine_disabled_quiet,
-    entities, eval, explain, facts, findings, impact, ingest, mutate, oracles, page, summaries,
-    testimpact, workarounds,
+    analyze, api, buildmodel, bundle, calls, cli_error, clusters, concepts, corpus, dataflow,
+    deadcode, diagnostics, diff, disagree, discover_config, dossier, engine_disabled,
+    engine_disabled_quiet, entities, eval, explain, facts, findings, impact, ingest, mutate,
+    oracles, page, summaries, testimpact, workarounds,
 };
 
 fn usage() -> ! {
@@ -149,6 +149,10 @@ fn usage() -> ! {
     eprintln!("                           possibly-unreachable functions over call facts; --store persists findings as diagnostic facts (X2)");
     eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--limit N] [--cursor N] [--json]");
     eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
+    eprintln!(
+        "  api <facts.db> [--entity SUBSTR] [--visibility LABEL] [--limit N] [--cursor N] [--json]"
+    );
+    eprintln!("                           public/protected API surface from stored symbol_visibility facts (X19)");
     eprintln!("  dossier <facts.db> <entity> [--limit N] [--json]");
     eprintln!("                           entity card: identity, callers/callees, findings, classifications, variants (X43)");
     eprintln!("  test-impact <facts.db> [--entity SUBSTR] [--depth N] [--limit N] [--candidates] [--json]");
@@ -4276,6 +4280,39 @@ fn real_main() -> ExitCode {
                 }
             }
             workarounds::run(&db, &opts, &mut std::io::stdout())
+        }
+        Some("api") => {
+            let Some(db) = args.next() else {
+                usage();
+            };
+            let mut opts = api::ApiOptions::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => opts.json = true,
+                    "--entity" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        opts.entity = Some(value);
+                    }
+                    "--visibility" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        opts.visibility = Some(value);
+                    }
+                    "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.limit = Some(n),
+                        None => usage(),
+                    },
+                    "--cursor" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) => opts.cursor = Some(n),
+                        None => usage(),
+                    },
+                    _ => usage(),
+                }
+            }
+            api::run(&db, &opts, &mut std::io::stdout())
         }
         Some("dossier") => {
             let (Some(db), Some(entity)) = (args.next(), args.next()) else {

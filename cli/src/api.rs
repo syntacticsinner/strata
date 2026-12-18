@@ -1,0 +1,295 @@
+//! `strata api`: public/protected API surface listing over stored
+//! `symbol_visibility` facts (capability catalog X19 —
+//! `docs/planning/capability-extensions.md`).
+//!
+//! `core` visibility extraction (`Symbol::visibility`) is emitted
+//! by `strata entities --db` as one `symbol_visibility` fact per
+//! symbol that carries a visibility; this command renders the
+//! surface grouped by visibility label. Variant-scoped filtering
+//! is deferred — the query returns facts across all variants, so
+//! multi-variant stores may list an entity once per variant.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+
+use rusqlite::Result as SqliteResult;
+
+use strata_core::error::ErrorClass;
+use strata_core::fact_store::{Fact, FactStore};
+use strata_core::result::ResultEnvelope;
+
+use crate::cli_error;
+use crate::page::Page;
+
+/// Parsed `strata api` options.
+#[derive(Debug, Default)]
+pub struct ApiOptions {
+    /// Emit the `strata-result/1` envelope instead of text.
+    pub json: bool,
+    /// Restrict the listing to symbols whose entity id contains
+    /// this substring (case-insensitive).
+    pub entity: Option<String>,
+    /// Restrict the listing to one visibility label
+    /// (`public`, `protected`, `private`, `internal`, `package`,
+    /// `file`, `friend`).
+    pub visibility: Option<String>,
+    /// Maximum rows returned (`--limit`); offset-paginated like
+    /// `strata findings`.
+    pub limit: Option<usize>,
+    /// Offset into the row list (`--cursor`, default 0).
+    pub cursor: Option<usize>,
+}
+
+/// One rendered API-surface row.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ApiRow {
+    /// Entity id of the visible symbol.
+    pub entity_id: String,
+    /// Visibility label as extracted by the frontend.
+    pub visibility: String,
+    /// File the symbol is defined in.
+    pub file_path: String,
+    /// 1-based row of the definition.
+    pub row: usize,
+    /// 1-based column of the definition.
+    pub col: usize,
+}
+
+/// Collect `symbol_visibility` facts into sorted rows, applying
+/// the `--entity`/`--visibility` filters.
+fn collect(store: &FactStore, opts: &ApiOptions) -> SqliteResult<Vec<ApiRow>> {
+    let facts = store.query_by_type("symbol_visibility")?;
+    let mut rows: Vec<ApiRow> = facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::SymbolVisibility {
+                entity_id,
+                visibility,
+                file_path,
+                row,
+                col,
+                ..
+            } => Some(ApiRow {
+                entity_id: entity_id.clone(),
+                visibility: visibility.clone(),
+                file_path: file_path.clone(),
+                row: *row + 1,
+                col: *col + 1,
+            }),
+            _ => None,
+        })
+        .collect();
+    if let Some(entity) = &opts.entity {
+        let needle = entity.to_lowercase();
+        rows.retain(|r| r.entity_id.to_lowercase().contains(&needle));
+    }
+    if let Some(visibility) = &opts.visibility {
+        rows.retain(|r| r.visibility == *visibility);
+    }
+    rows.sort_by(|a, b| {
+        a.entity_id
+            .cmp(&b.entity_id)
+            .then(a.file_path.cmp(&b.file_path))
+            .then(a.row.cmp(&b.row))
+    });
+    Ok(rows)
+}
+
+/// Run `strata api <facts.db>`.
+pub fn run(db_path: &str, opts: &ApiOptions, out: &mut dyn Write) -> ExitCode {
+    let store = match FactStore::open(Path::new(db_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error opening fact store {db_path}: {e}"),
+            );
+        }
+    };
+    let rows = match collect(&store, opts) {
+        Ok(rows) => rows,
+        Err(e) => {
+            return cli_error(
+                opts.json,
+                "store_error",
+                ErrorClass::Internal,
+                format!("error querying symbol_visibility facts: {e}"),
+            );
+        }
+    };
+
+    // Offset pagination over the entity-sorted row list.
+    let (page, shown) = Page::slice(&rows, opts.limit, opts.cursor);
+    let paginated = Page::requested(opts.limit, opts.cursor);
+    let request = serde_json::json!({
+        "db": db_path,
+        "entity": opts.entity,
+        "visibility": opts.visibility,
+        "limit": opts.limit,
+        "cursor": opts.cursor,
+    });
+    if opts.json {
+        let mut env = ResultEnvelope::new(
+            "api",
+            request,
+            serde_json::json!({
+                "count": rows.len(),
+                "returned": page.returned,
+                "symbols": shown,
+            }),
+        );
+        if paginated {
+            env = env.page(page.info(opts.limit));
+        }
+        let _ = writeln!(out, "{}", env.to_json_string_pretty());
+    } else {
+        let _ = writeln!(
+            out,
+            "{} visible symbol(s) in {db_path}{}:",
+            rows.len(),
+            page.range_suffix(paginated)
+        );
+        for row in shown {
+            let _ = writeln!(
+                out,
+                "  {:<10} {} {}:{}:{}",
+                row.visibility, row.entity_id, row.file_path, row.row, row.col
+            );
+        }
+        if let Some(line) = page.more_line("symbol(s)") {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use strata_core::fact_store::Provenance;
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, FactStore) {
+        let dir = std::env::temp_dir().join(format!("strata-api-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = FactStore::open(&dir.join("facts.db")).unwrap();
+        (dir, store)
+    }
+
+    fn insert_visibility(
+        store: &FactStore,
+        entity: &str,
+        visibility: &str,
+        path: &str,
+        row: usize,
+    ) {
+        store
+            .insert(&Fact::SymbolVisibility {
+                entity_id: entity.into(),
+                visibility: visibility.into(),
+                file_path: path.into(),
+                row,
+                col: 0,
+                provenance: Provenance {
+                    source: path.into(),
+                    producer: "strata entities".into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn run_lists_and_filters() {
+        let (dir, store) = temp_store("run");
+        insert_visibility(&store, "crate::api::public_fn", "public", "a.rs", 3);
+        insert_visibility(&store, "crate::api::helper", "private", "a.rs", 9);
+        insert_visibility(&store, "crate::other::open", "protected", "b.rs", 1);
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(&db_s, &ApiOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("3 visible symbol(s)"), "{text}");
+        assert!(text.contains("crate::api::public_fn a.rs:4:1"), "{text}");
+
+        // --visibility filter narrows to one label.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                visibility: Some("public".into()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1 visible symbol(s)"), "{text}");
+        assert!(!text.contains("helper"), "{text}");
+
+        // --entity filter matches entity ids case-insensitively.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                entity: Some("OTHER".into()),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1 visible symbol(s)"), "{text}");
+        assert!(text.contains("crate::other::open"), "{text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_paginates_with_limit_and_cursor() {
+        let (dir, store) = temp_store("page");
+        for i in 0..3 {
+            insert_visibility(&store, &format!("m::s{i}"), "public", "a.rs", i);
+        }
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                limit: Some(2),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["count"], 3);
+        assert_eq!(doc["results"]["returned"], 2);
+        assert_eq!(doc["page"]["truncated"], true);
+        assert_eq!(doc["page"]["cursor"], "2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_store_reports_zero() {
+        let (dir, _store) = temp_store("empty");
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let code = run(&db_s, &ApiOptions::default(), &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("0 visible symbol(s)"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
