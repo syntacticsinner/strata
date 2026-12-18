@@ -569,6 +569,21 @@ pub enum Fact {
         hi: Option<i64>,
         provenance: Provenance,
     },
+    /// A trip-count analysis result: a loop's affine iteration
+    /// count when start, end, and step are constant (X10). Exact
+    /// absent early exits, an upper bound otherwise.
+    TripCount {
+        /// Function containing the loop.
+        function: String,
+        /// Induction variable name.
+        variable: String,
+        /// Loop position (zero-based row/col).
+        row: usize,
+        col: usize,
+        /// Iteration count (`0` for empty ranges).
+        count: i64,
+        provenance: Provenance,
+    },
     /// An error-path analysis result: a recorded CFG error edge
     /// classified by where its destination can reach (X9 consumer —
     /// `docs/decisions/error-flow-edges.md`).
@@ -912,6 +927,7 @@ impl Fact {
             | Fact::DeadBranch { provenance, .. }
             | Fact::ConstantPropagation { provenance, .. }
             | Fact::IntervalBound { provenance, .. }
+            | Fact::TripCount { provenance, .. }
             | Fact::ErrorPath { provenance, .. }
             | Fact::TaintedUse { provenance, .. }
             | Fact::NullUse { provenance, .. }
@@ -2005,6 +2021,24 @@ impl FactStore {
                     "use": { "row": use_row, "col": use_col },
                     "lo": lo,
                     "hi": hi
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::TripCount {
+                function,
+                variable,
+                row,
+                col,
+                count,
+                provenance,
+            } => (
+                "trip_count",
+                serde_json::json!({
+                    "function": function,
+                    "variable": variable,
+                    "pos": { "row": row, "col": col },
+                    "count": count
                 })
                 .to_string(),
                 provenance,
@@ -4432,6 +4466,24 @@ impl FactStore {
                     use_col: value["use"]["col"].as_u64().ok_or("missing use col")? as usize,
                     lo: value["lo"].as_i64(),
                     hi: value["hi"].as_i64(),
+                    provenance,
+                })
+            }
+            "trip_count" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse trip_count fact: {}", e))?;
+                Ok(Fact::TripCount {
+                    function: value["function"]
+                        .as_str()
+                        .ok_or("missing function")?
+                        .to_string(),
+                    variable: value["variable"]
+                        .as_str()
+                        .ok_or("missing variable")?
+                        .to_string(),
+                    row: value["pos"]["row"].as_u64().ok_or("missing pos row")? as usize,
+                    col: value["pos"]["col"].as_u64().ok_or("missing pos col")? as usize,
+                    count: value["count"].as_i64().ok_or("missing count")?,
                     provenance,
                 })
             }

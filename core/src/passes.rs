@@ -193,6 +193,9 @@ pub static PASSES: &[AnalysisPass] = &[
     // induction variables — same fact family, `analysis` field
     // distinguishes them.
     dataflow_pass("dataflow.induction-exit", &["interval_bound"]),
+    // Trip counts report per-loop affine iteration counts for
+    // constant-bound inductions — a distinct fact family.
+    dataflow_pass("dataflow.trip-count", &["trip_count"]),
     dataflow_pass("dataflow.error-path", &["error_path"]),
     dataflow_pass("dataflow.taint-analysis", &["tainted_use"]),
     dataflow_pass("dataflow.null-analysis", &["null_use"]),

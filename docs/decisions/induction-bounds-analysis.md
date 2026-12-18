@@ -302,3 +302,22 @@ recorded induction variables.
   `for ... in range`) have no comparison operand and are
   unaffected. E2E: `while (0 < i) { i-- }` from `i = 10` reports
   `[1, 10]` via `strata dataflow --analysis induction-bounds`.
+- **Amended 2026-12-18 — `trip-count` analysis:** a new data-flow
+  analysis (`core::dataflow::trip_count_bounds`, `strata dataflow
+  --analysis trip-count`, pass `dataflow.trip-count`) computes the
+  exact iteration count when `start`/`end` const-evaluate to
+  intervals and the step is a known positive constant. `LoopInduction`
+  gained a serde-defaulted `step: Option<i64>` field — producers
+  record it only where the step magnitude is not recoverable
+  consumer-side (Python `range(..., step)`, Rust `for` implicit
+  step 1); all other producers leave it `None` and the consumer
+  falls back to `induction_region_step`, which prefers the
+  producer-recorded value and otherwise extracts `i <op> k` from
+  the region's single def. Count = `ceil(span / step)` (ascending)
+  or `ceil(-span / step)` (descending), +1 when `inclusive`,
+  clamped at 0 for empty ranges. Symbolic/open bounds and
+  non-constant steps are skipped. Emits `trip_count` facts
+  (`variable`, `count`, `inclusive`, `descending`, `step`,
+  `pos`) — a new `Fact` variant — through the pass registry,
+  explain path, and CLI. E2E: `while (i < 10) { i++ }` → 10,
+  `while (j > 0) { j-- }` → 10, `while (k < 10) { k += 3 }` → 4.

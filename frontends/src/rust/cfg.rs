@@ -1795,6 +1795,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
+            step: None,
             pos,
             region: Some(LoopRegion {
                 header,
@@ -1973,6 +1974,7 @@ impl<'a> CfgBuilder<'a> {
                 end,
                 inclusive,
                 descending: false,
+                step: Some(1),
                 pos: pos_of(&node),
                 region: Some(LoopRegion {
                     header: src,
