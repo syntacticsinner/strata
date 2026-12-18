@@ -414,7 +414,7 @@ impl ProjectConfig {
                 for key in t.keys() {
                     if !matches!(
                         key.as_str(),
-                        "finding" | "kind" | "entity" | "path" | "until" | "note"
+                        "finding" | "kind" | "rule_id" | "entity" | "path" | "until" | "note"
                     ) {
                         warnings.push(format!("unknown [[suppress]] key '{key}' (ignored)"));
                     }
@@ -455,6 +455,7 @@ impl ProjectConfig {
                 suppressions.push(crate::suppress::Suppression {
                     finding,
                     kind: opt_str("kind")?,
+                    rule_id: opt_str("rule_id")?,
                     entity: opt_str("entity")?,
                     path: opt_str("path")?,
                     until,
@@ -1260,6 +1261,7 @@ note = "tracked in #123"
 [[suppress]]
 finding = "diagnostic"
 kind = "parse_error"
+rule_id = "rust.parse.unexpected-token"
 "#,
         );
         let cfg = ProjectConfig::load(&root.join(CONFIG_FILE_NAME)).unwrap();
@@ -1272,6 +1274,7 @@ kind = "parse_error"
         let d = &cfg.suppress[1];
         assert_eq!(d.finding, "diagnostic");
         assert_eq!(d.kind.as_deref(), Some("parse_error"));
+        assert_eq!(d.rule_id.as_deref(), Some("rust.parse.unexpected-token"));
         assert!(cfg.warnings.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }

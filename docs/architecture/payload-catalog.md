@@ -174,7 +174,7 @@ payload is the versioned envelope around
                      "end_row": null, "end_col": null,
                      "snippet": null, "producer": "..." } ],
   "coverage": { "matched_rows": 0, "malformed_rows": 0,
-                "files_with_diagnostics": 0 }
+                "files_with_diagnostics": 0, "suppressed": 0 }
 }
 ```
 
@@ -190,7 +190,10 @@ payload is the versioned envelope around
   required because an empty `diagnostics` array is ambiguous without
   it. `strata diagnostics` emits `matched_rows`, `malformed_rows`
   (fact payloads that failed `Diagnostic` deserialization), and
-  `files_with_diagnostics` (distinct `file` values).
+  `files_with_diagnostics` (distinct `file` values). `suppressed`
+  counts diagnostics partitioned out by `[[suppress]]` rules
+  (`finding = "diagnostic"`, optional `kind`/`rule_id`/`entity`/`path`
+  narrowing — X28; 2026-12-18).
 - Producers of the *element* shape: `dataflow --db`, `entities --db`,
   and `analyze` store `diagnostic` facts (producers `dataflow.parse`,
   `entities.parse`, analysis engines); `strata diagnostics` reads them

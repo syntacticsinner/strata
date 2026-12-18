@@ -1636,6 +1636,69 @@ fn diagnostics_collects_diagnostic_facts_as_payload() {
 }
 
 #[test]
+fn diagnostics_suppress_rules_partition_by_rule_id() {
+    use strata_cli::diagnostics;
+    use strata_core::diagnostics::{Diagnostic, DiagnosticKind, Severity};
+    use strata_core::fact_store::{Fact, FactQuery, FactStore, Provenance};
+    use strata_core::variant::Variant;
+
+    let dir = std::env::temp_dir().join(format!("strata-diag-sup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // `finding = "diagnostic"` + `rule_id` suppresses only the
+    // matching-rule diagnostic; `kind` narrows independently.
+    std::fs::write(
+        dir.join("strata.toml"),
+        "[[suppress]]\nfinding = \"diagnostic\"\nrule_id = \"F401\"\n",
+    )
+    .unwrap();
+    let db = dir.join("facts.db");
+    let store = FactStore::open(&db).unwrap();
+    let diag = |rule_id: &str| Fact::Diagnostic {
+        diagnostic: Diagnostic::new(
+            DiagnosticKind::AnalysisFinding,
+            Severity::Warning,
+            "unused import",
+            "src/lib.rs",
+            1,
+            0,
+            "ruff",
+        )
+        .with_rule_id(rule_id),
+        provenance: Provenance {
+            source: "src/lib.rs".to_string(),
+            producer: "ingest.ruff".to_string(),
+            ..Default::default()
+        },
+    };
+    store
+        .insert_with_variant(&diag("F401"), &Variant::agnostic())
+        .unwrap();
+    store
+        .insert_with_variant(&diag("F841"), &Variant::agnostic())
+        .unwrap();
+    drop(store);
+
+    let query = FactQuery {
+        fact_type: Some("diagnostic".to_string()),
+        ..Default::default()
+    };
+    let mut report = diagnostics::collect(&FactStore::open(&db).unwrap(), &query).unwrap();
+    assert_eq!(report.diagnostics.len(), 2);
+    diagnostics::apply_suppressions(&mut report, &db.to_string_lossy());
+    assert_eq!(report.suppressed, 1);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].rule_id.as_deref(), Some("F841"));
+    assert_eq!(report.files, 1);
+    assert_eq!(
+        diagnostics::payload(&report)["coverage"]["suppressed"],
+        serde_json::json!(1)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyze_with_callgraph_stores_call_edges() {
     let dir = std::env::temp_dir().join(format!("strata-analyze-cg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

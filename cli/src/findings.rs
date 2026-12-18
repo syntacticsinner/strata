@@ -157,7 +157,7 @@ fn collect(store: &FactStore, opts: &FindingsOptions) -> Result<Vec<(FindingKey,
 /// list output and gate computations but never touches the store,
 /// and `--record` keeps the raw set so baselines stay
 /// suppression-agnostic.
-fn suppressions_for(db_path: &str) -> (Vec<Suppression>, std::path::PathBuf) {
+pub(crate) fn suppressions_for(db_path: &str) -> (Vec<Suppression>, std::path::PathBuf) {
     discover_config(Path::new(db_path))
         .map(|c| (c.suppress.clone(), c.root.clone()))
         .unwrap_or_default()
@@ -172,7 +172,7 @@ fn entity_text(k: &FindingKey) -> String {
 /// The path a suppression rule's `path` glob matches: the fact's
 /// recorded source, relativized to the config root when it is
 /// absolute and beneath it.
-fn match_path(source: &str, root: &Path) -> String {
+pub(crate) fn match_path(source: &str, root: &Path) -> String {
     let p = Path::new(source);
     if p.is_absolute() {
         if let Ok(rel) = p.strip_prefix(root) {
@@ -197,6 +197,7 @@ fn partition_keys(
     let (active, suppressed) = partition_suppressed(pairs, rules, today, |(k, src)| MatchFields {
         rule: k.fact_type.clone(),
         diag_kind: None,
+        rule_id: None,
         entity_text: entity_text(k),
         path: Some(match_path(src, root)),
     });
