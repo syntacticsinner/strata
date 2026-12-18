@@ -227,3 +227,39 @@ recorded induction variables.
   producer, the Go clause producer (`for j := n; j > 0; j--`), and
   Python `range(start, stop, -k)` negative-step `for` loops all emit
   descending inductions.
+- **Amended 2026-12-18 — Python `while` producer + augmented
+  values:** `assign_parts` now records the spelled-out `x <op> e`
+  `DefValue::Expr` for arithmetic augmented assignments (`+=`, `-=`,
+  `*=`, `/=`, `%=`; `//=`/`**=`/bitwise/shift forms keep `value:
+  None`) — the same lowering gap Rust compound assignments had, with
+  the same constant-propagation benefit. `gen_while` records
+  `LoopInduction`s for `while var <cmp> end:` bodies whose update is
+  the region's single `var` definition exiting only to the header
+  with no post-update uses — `<`/`<=`/`>`/`>=` with the variable on
+  the left, constant positive steps only, direction-matched
+  (`+=`/`= var + k` ascending, `-= `/`= var - k` descending).
+  `region.header`/`latch` is the condition block (it doubles as the
+  back-edge target); `while ... else` clauses sit outside the region.
+- **Amended 2026-12-18 — `while`-style producers for C/C++, JS/TS,
+  Java, and Go:** the remaining canonical loop shapes now record
+  `LoopInduction`s. Each frontend gained def-value synthesis so
+  in-body updates carry the spelled-out `x <op> e` shape — C
+  `gen_update` (`i++`/`i--` → `i ± 1`) and compound `gen_assignment`
+  (`+=`/`-=`/`*=`/`/=`/`%=`, new `compound_assign_op`), JS `gen_assign`
+  (augmented ops) + `gen_update` (`++`/`--`, shared with TS), Java
+  `gen_assign` + `gen_update` (Java `update_expression` carries no
+  operator field — detected via `++`/`--` text), and Go `gen_inc_dec`
+  (`i++`/`i--` → `i ± 1`) + `gen_assign` compound ops (`+=`/`-=`/
+  `*=`/`/=`/`%=`, new `compound_assign_op`; `i = i ± k` already
+  summarized via `rhs_value`→`binary_def_value`). Each `while`
+  recognizer mirrors the Python/Rust shape: `var <cmp> end` with the
+  variable on the left (`<`/`<=`/`>`/`>=`), exactly one `var`
+  definition in the loop region shaped `var ± positive-const`
+  direction-matched to the comparison, the update's block exiting
+  only to the header, and no `var` use after the update in its own
+  block. Go's while-style loop is the condition-only `for cond {}`
+  form (`gen_for_clause` with no init/update clauses); its condition
+  block doubles as header *and* latch. C conditions arrive wrapped in
+  `parenthesized_expression` (unwrapped via `unparen`); Go conditions
+  unwrap `expression_list`/`parenthesized_expression` via the new
+  `unwrap_expr`.

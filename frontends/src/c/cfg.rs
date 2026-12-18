@@ -911,14 +911,34 @@ impl<'a> CfgBuilder<'a> {
         }
         // `x = <literal|ident>`: record the summarized RHS for
         // constant propagation (plain identifier targets only).
-        if !reads_target && defs.len() == 1 {
+        // Compound assigns (`x += e`) record the spelled-out
+        // `x <op> e` value for arithmetic ops so they feed constant
+        // propagation and satisfy induction update shapes.
+        if defs.len() == 1 {
             if let (Some(l), Some(r)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
             ) {
                 if l.kind() == "identifier" {
-                    defs[0].value = rhs_value(r, self.source);
-                    defs[0].rhs_is_call = is_bare_call(r);
+                    if reads_target {
+                        defs[0].value = node
+                            .child_by_field_name("operator")
+                            .and_then(|op| compound_assign_op(node_text(&op, self.source)))
+                            .and_then(|bop| {
+                                expr_summary(r, self.source).map(|re| {
+                                    DefValue::Expr(Expr::Binary {
+                                        op: bop,
+                                        lhs: Box::new(Expr::Var(
+                                            node_text(&l, self.source).to_string(),
+                                        )),
+                                        rhs: Box::new(re),
+                                    })
+                                })
+                            });
+                    } else {
+                        defs[0].value = rhs_value(r, self.source);
+                        defs[0].rhs_is_call = is_bare_call(r);
+                    }
                 }
             }
         }
@@ -933,11 +953,30 @@ impl<'a> CfgBuilder<'a> {
 
     /// `++x` / `x--`: the argument is read and written when it is a
     /// plain identifier; other operand shapes contribute uses only.
+    /// Identifier targets record the spelled-out `x + 1`/`x - 1`
+    /// value so updates feed constant propagation and induction
+    /// update shapes.
     fn gen_update(&mut self, node: Node) {
         let Some(arg) = node.child_by_field_name("argument") else {
             return;
         };
-        let (uses, defs) = self.assign_target_parts(arg, true);
+        let (uses, mut defs) = self.assign_target_parts(arg, true);
+        if defs.len() == 1 && arg.kind() == "identifier" {
+            let bop = node.child_by_field_name("operator").and_then(|op| {
+                match node_text(&op, self.source) {
+                    "++" => Some(BinOp::Add),
+                    "--" => Some(BinOp::Sub),
+                    _ => None,
+                }
+            });
+            if let Some(bop) = bop {
+                defs[0].value = Some(DefValue::Expr(Expr::Binary {
+                    op: bop,
+                    lhs: Box::new(Expr::Var(node_text(&arg, self.source).to_string())),
+                    rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+                }));
+            }
+        }
         let expr_uses = self.expr_uses_of(arg);
         if !uses.is_empty()
             || !defs.is_empty()
@@ -1612,7 +1651,187 @@ impl<'a> CfgBuilder<'a> {
         if let Some(t) = self.current.take() {
             self.edge(t, cond_b);
         }
+
+        // X10 while-style slice: `while var <cmp> end { ...;
+        // var++ / var += k / var = var + k }` records induction
+        // bounds when the update is the region's single definition
+        // positioned so no use can observe the post-update value.
+        if let Some(cond) = node.child_by_field_name("condition") {
+            if let Some(ind) = self.while_induction(cond, c, cond_b, body_b, done) {
+                self.inductions.push(ind);
+            }
+        }
         self.current = Some(done);
+    }
+
+    /// X10 while-style slice: recognize `while var <cmp> end` with a
+    /// single constant-step update of `var` inside the body and
+    /// record the induction bounds. Mirrors the Rust `while`
+    /// producer — `<`/`<=`/`>`/`>=` conditions with the variable on
+    /// the left; the step must be `var++`/`var--`, `var += k`/
+    /// `var -= k`, or `var = var + k`/`var = var - k` with `k` a
+    /// positive integer constant, direction-matched to the
+    /// comparison. The update must be the region's *single*
+    /// definition of `var`, live in a block whose only successor is
+    /// the condition header, with no later use of `var` in that
+    /// block. `start` is the last pre-header `var` definition when
+    /// its value summarizes to an expression.
+    fn while_induction(
+        &self,
+        cond: Node,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+    ) -> Option<LoopInduction> {
+        // Condition: `var <cmp> end`, variable on the left. `while`
+        // conditions arrive wrapped in `parenthesized_expression`.
+        let cond = unparen(cond);
+        if cond.kind() != "binary_expression" {
+            return None;
+        }
+        let op = cond.child_by_field_name("operator")?;
+        let (inclusive, descending) = match node_text(&op, self.source) {
+            "<" => (false, false),
+            "<=" => (true, false),
+            ">" => (false, true),
+            ">=" => (true, true),
+            _ => return None,
+        };
+        let lhs = cond.child_by_field_name("left")?;
+        if lhs.kind() != "identifier" {
+            return None;
+        }
+        let var = node_text(&lhs, self.source).to_string();
+        let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
+
+        // Loop region: descendants of `body` that can reach `header`
+        // — the condition block doubles as latch (`continue` and the
+        // back edge both target it), so `bwd(header)` covers every
+        // loop-internal block while excluding the pre-header and
+        // post-loop code.
+        let n = self.blocks.len();
+        let mut fwd = vec![false; n];
+        let mut stack = vec![body];
+        while let Some(b) = stack.pop() {
+            if b >= n || fwd[b] {
+                continue;
+            }
+            fwd[b] = true;
+            stack.extend(self.blocks[b].successors.iter().copied());
+        }
+        let mut preds = vec![Vec::new(); n];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &s in &block.successors {
+                if s < n {
+                    preds[s].push(b);
+                }
+            }
+        }
+        let mut bwd = vec![false; n];
+        let mut stack = vec![header];
+        while let Some(b) = stack.pop() {
+            if b >= n || bwd[b] {
+                continue;
+            }
+            bwd[b] = true;
+            stack.extend(preds[b].iter().copied());
+        }
+        let in_region: Vec<bool> = (0..n).map(|i| fwd[i] && bwd[i]).collect();
+
+        // Exactly one definition of `var` in the region — the
+        // update. The consumer re-checks this count, but gathering
+        // the def here lets us validate its shape and position.
+        let mut defs = 0usize;
+        let mut found = None;
+        for (i, &r) in in_region.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for (si, stmt) in self.blocks[i].statements.iter().enumerate() {
+                for d in &stmt.defs {
+                    if d.variable == var {
+                        defs += 1;
+                        found = Some((i, si, d));
+                    }
+                }
+            }
+        }
+        if defs != 1 {
+            return None;
+        }
+        let (def_block, def_stmt, def) = found?;
+
+        // The update must step `var` toward `end` by a positive
+        // integer constant — the def's spelled-out `x <op> e` value
+        // (`i++` → `i + 1`, `i += k` → `i + k`, `i = i + k` →
+        // `i + k` ascending; `i--`/`i -= k`/`i = i - k` descending).
+        // `i = k - i` is not monotone and never matches.
+        let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
+        match &def.value {
+            Some(DefValue::Expr(Expr::Binary { op, lhs, rhs })) => {
+                let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
+                let ok = if descending {
+                    *op == BinOp::Sub && var_side(lhs) && pos_const(rhs)
+                } else {
+                    *op == BinOp::Add
+                        && (var_side(lhs) && pos_const(rhs) || var_side(rhs) && pos_const(lhs))
+                };
+                if !ok {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+
+        // The update's block must exit only to the header — nothing
+        // in-region executes after it within an iteration.
+        let succ = &self.blocks[def_block].successors;
+        if succ.is_empty() || !succ.iter().all(|&s| s == header) {
+            return None;
+        }
+        // No use of `var` may follow the update in its own block (the
+        // def statement's own RHS read is fine — it sees the old
+        // value).
+        for stmt in &self.blocks[def_block].statements[def_stmt + 1..] {
+            if stmt.uses.iter().any(|u| u.variable == var)
+                || stmt.expr_uses.iter().any(|u| expr_has_var(&u.expr, &var))
+            {
+                return None;
+            }
+        }
+
+        // Start: the last definition of `var` in the pre-header
+        // block, when its value summarizes to an expression.
+        let mut start = None;
+        'outer: for stmt in self.blocks[pre].statements.iter().rev() {
+            for d in stmt.defs.iter().rev() {
+                if d.variable == var {
+                    start = match &d.value {
+                        Some(DefValue::Const(c)) => Some(Expr::Const(c.clone())),
+                        Some(DefValue::Expr(e)) => Some(e.clone()),
+                        Some(DefValue::Var(v)) => Some(Expr::Var(v.clone())),
+                        _ => None,
+                    };
+                    break 'outer;
+                }
+            }
+        }
+
+        Some(LoopInduction {
+            var,
+            start,
+            end: Some(end),
+            inclusive,
+            descending,
+            pos: pos_of(&cond),
+            region: Some(LoopRegion {
+                header,
+                body,
+                latch: header,
+                exit,
+            }),
+        })
     }
 
     /// `do stmt while (cond)`: body runs first, then the condition
@@ -2691,6 +2910,31 @@ fn binary_parts<'s, 't>(node: Node<'t>, source: &'s str) -> Option<(&'s str, Nod
 
 /// Map an operator token to a [`BinOp`]; unsupported operators
 /// (bitwise, shifts, `in`, `is`, `instanceof`, ...) return `None`.
+/// Map a compound-assignment operator token (`+=`, `-=`, ...) to the
+/// [`BinOp`] spelling of `x <op> e`; operators without an `Expr`
+/// spelling (`&=`, `|=`, `^=`, `<<=`, `>>=`) return `None`.
+fn compound_assign_op(text: &str) -> Option<BinOp> {
+    Some(match text {
+        "+=" => BinOp::Add,
+        "-=" => BinOp::Sub,
+        "*=" => BinOp::Mul,
+        "/=" => BinOp::Div,
+        "%=" => BinOp::Rem,
+        _ => return None,
+    })
+}
+
+/// `true` when `expr` mentions `var` — used by the while-induction
+/// recognizer to reject updates followed by in-block uses.
+fn expr_has_var(expr: &Expr, var: &str) -> bool {
+    match expr {
+        Expr::Var(v) => v == var,
+        Expr::Unary { expr, .. } => expr_has_var(expr, var),
+        Expr::Binary { lhs, rhs, .. } => expr_has_var(lhs, var) || expr_has_var(rhs, var),
+        _ => false,
+    }
+}
+
 fn binop(text: &str) -> Option<BinOp> {
     Some(match text {
         "+" => BinOp::Add,
@@ -3991,6 +4235,84 @@ int f(int n) {
             assert!(ind.descending, "src: {src}");
             assert_eq!(ind.inclusive, inclusive, "src: {src}");
             assert!(matches!(&ind.end, Some(Expr::Const(ConstValue::Int(0)))), "src: {src}");
+        }
+    }
+
+    #[test]
+    fn while_induction_records_bounds() {
+        // `while (i < n) { g(i); i++; }` — ascending; `i--` under
+        // `i > 0` records descending. `++`, `+= k`, `= i + k`,
+        // `--`, `-= k`, `= i - k` steps all record.
+        for (src, descending, inclusive) in [
+            (
+                "int f(int n) {\n\tint i = 0;\n\twhile (i < n) {\n\t\tg(i);\n\t\ti++;\n\t}\n\treturn i;\n}\n",
+                false,
+                false,
+            ),
+            (
+                "int f(int n) {\n\tint i = 0;\n\twhile (i <= n) {\n\t\tg(i);\n\t\ti += 2;\n\t}\n\treturn i;\n}\n",
+                false,
+                true,
+            ),
+            (
+                "int f(int n) {\n\tint i = 0;\n\twhile (i < n) {\n\t\tg(i);\n\t\ti = i + 3;\n\t}\n\treturn i;\n}\n",
+                false,
+                false,
+            ),
+            (
+                "int f(int n) {\n\tint i = n;\n\twhile (i > 0) {\n\t\tg(i);\n\t\ti--;\n\t}\n\treturn i;\n}\n",
+                true,
+                false,
+            ),
+            (
+                "int f(int n) {\n\tint i = n;\n\twhile (i >= 0) {\n\t\tg(i);\n\t\ti -= 2;\n\t}\n\treturn i;\n}\n",
+                true,
+                true,
+            ),
+            (
+                "int f(int n) {\n\tint i = n;\n\twhile (i > 0) {\n\t\tg(i);\n\t\ti = i - 1;\n\t}\n\treturn i;\n}\n",
+                true,
+                false,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            let ind = &g.inductions[0];
+            assert_eq!(ind.var, "i", "src: {src}");
+            assert_eq!(ind.descending, descending, "src: {src}");
+            assert_eq!(ind.inclusive, inclusive, "src: {src}");
+            let r = ind.region.expect("region ids");
+            for id in [r.header, r.body, r.latch, r.exit] {
+                assert!(id < g.blocks.len(), "region id {id} out of range");
+            }
+        }
+    }
+
+    #[test]
+    fn while_induction_rejects_unmodeled_shapes() {
+        for src in [
+            // Nonlinear step.
+            "int f(int n) {\n\tint i = 1;\n\twhile (i < n) {\n\t\tg(i);\n\t\ti *= 2;\n\t}\n\treturn i;\n}\n",
+            // Descending condition with an ascending step.
+            "int f(int n) {\n\tint i = n;\n\twhile (i > 0) {\n\t\tg(i);\n\t\ti++;\n\t}\n\treturn i;\n}\n",
+            // `i = k - i` is not a monotone step.
+            "int f(int n) {\n\tint i = n;\n\twhile (i > 0) {\n\t\tg(i);\n\t\ti = 10 - i;\n\t}\n\treturn i;\n}\n",
+            // A use after the update could observe the post-step
+            // value.
+            "int f(int n) {\n\tint i = 0;\n\twhile (i < n) {\n\t\ti++;\n\t\tg(i);\n\t}\n\treturn i;\n}\n",
+            // Two updates in the region are not a single step.
+            "int f(int n) {\n\tint i = 0;\n\twhile (i < n) {\n\t\tg(i);\n\t\ti++;\n\t\ti++;\n\t}\n\treturn i;\n}\n",
+            // Non-constant step.
+            "int f(int n, int k) {\n\tint i = 0;\n\twhile (i < n) {\n\t\tg(i);\n\t\ti += k;\n\t}\n\treturn i;\n}\n",
+            // `!=` is not a range bound.
+            "int f(int n) {\n\tint i = 0;\n\twhile (i != n) {\n\t\tg(i);\n\t\ti++;\n\t}\n\treturn i;\n}\n",
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert!(g.inductions.is_empty(), "src: {src}");
         }
     }
 
