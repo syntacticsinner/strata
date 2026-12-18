@@ -317,7 +317,6 @@ recorded induction variables.
   or `ceil(-span / step)` (descending), +1 when `inclusive`,
   clamped at 0 for empty ranges. Symbolic/open bounds and
   non-constant steps are skipped. Emits `trip_count` facts
-  (`variable`, `count`, `inclusive`, `descending`, `step`,
-  `pos`) — a new `Fact` variant — through the pass registry,
+  (`function`, `variable`, `pos`, `count`) — a new `Fact` variant — through the pass registry,
   explain path, and CLI. E2E: `while (i < 10) { i++ }` → 10,
   `while (j > 0) { j-- }` → 10, `while (k < 10) { k += 3 }` → 4.
