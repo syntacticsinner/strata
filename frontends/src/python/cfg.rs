@@ -1065,6 +1065,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             end: Some(end),
             inclusive,
             descending,
+            step: None,
             pos,
             region: Some(LoopRegion {
                 header,
@@ -1173,13 +1174,14 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         }
         let var = node_text(&left, self.source).to_string();
         let right = node.child_by_field_name("right")?;
-        let (start, end, descending) = range_bounds(right, self.source)?;
+        let (start, end, descending, step) = range_bounds(right, self.source)?;
         Some(LoopInduction {
             var,
             start,
             end,
             inclusive: false,
             descending,
+            step: Some(step),
             pos: pos_of(&node),
             region: Some(LoopRegion {
                 header,
@@ -2473,7 +2475,7 @@ fn expr_summary(node: Node, source: &str) -> Option<Expr> {
 /// ascend (`i < stop`), negative steps descend (`i > stop`, recorded
 /// via `descending`). Splat arguments are rejected: `range(*xs)`
 /// arity is unknowable.
-fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>, bool)> {
+fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>, bool, i64)> {
     if node.kind() != "call" {
         return None;
     }
@@ -2501,14 +2503,18 @@ fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>,
         _ => return None,
     };
     let mut descending = false;
-    if let [_, _, step] = args.as_slice() {
-        match expr_summary(*step, source) {
-            Some(Expr::Const(ConstValue::Int(k))) if k > 0 => {}
-            Some(Expr::Const(ConstValue::Int(k))) if k < 0 => descending = true,
+    let mut step = 1i64;
+    if let [_, _, step_node] = args.as_slice() {
+        match expr_summary(*step_node, source) {
+            Some(Expr::Const(ConstValue::Int(k))) if k > 0 => step = k,
+            Some(Expr::Const(ConstValue::Int(k))) if k < 0 => {
+                descending = true;
+                step = k.checked_abs()?;
+            }
             _ => return None,
         }
     }
-    Some((start, end, descending))
+    Some((start, end, descending, step))
 }
 
 /// The bound name of one `parameters` child for

@@ -19,8 +19,8 @@ use strata_core::dataflow::{
     error_path_analysis, induction_bounds, induction_exit_bounds, interprocedural_summaries,
     interval_analysis, liveness, maybe_null_analysis, maybe_option_none_analysis,
     maybe_result_err_analysis, null_analysis, option_none_analysis, reaching_definitions,
-    result_err_analysis, taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables,
-    use_def_chains,
+    result_err_analysis, taint_analysis, trip_count_bounds, uninitialized_uses, unreachable_blocks,
+    unused_variables, use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
@@ -1919,6 +1919,57 @@ fn run_analysis_inner(
         }
         if !json {
             let _ = writeln!(out, "{} induction-exit-bounded uses", total);
+        }
+    } else if analysis == "trip-count" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in graphs {
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
+            let facts = trip_count_bounds(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  loop '{}' at {}:{} trip-count {}",
+                        f.variable,
+                        f.pos.row + 1,
+                        f.pos.col,
+                        f.count,
+                    );
+                }
+                if dest.active() {
+                    let fact = Fact::TripCount {
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        row: f.pos.row,
+                        col: f.pos.col,
+                        count: f.count,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        dest.insert(fact, fact_variant.clone());
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} loop trip counts", total);
         }
     } else if analysis == "error-path" {
         let mut total = 0usize;

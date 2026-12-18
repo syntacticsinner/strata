@@ -1025,6 +1025,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
+            step: None,
             pos,
             region: Some(LoopRegion {
                 header,
@@ -1962,6 +1963,7 @@ fn for_clause_induction(
             end: expr_summary(end_side, source),
             inclusive,
             descending,
+            step: None,
             pos,
             region: None,
         });

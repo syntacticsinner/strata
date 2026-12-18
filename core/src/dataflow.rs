@@ -81,6 +81,7 @@ pub const ANALYSES: &[&str] = &[
     "uninitialized-uses",
     "induction-bounds",
     "induction-exit",
+    "trip-count",
     "error-path",
 ];
 
@@ -603,6 +604,15 @@ pub struct LoopInduction {
     /// its *lower* side; ascending loops leave this `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub descending: bool,
+    /// Constant step magnitude recorded by the producer when the
+    /// loop's step is not recoverable from the region's update def
+    /// (Python `range(start, stop, step)` bindings and Rust `for`
+    /// pattern bindings carry no spelled-out `var <op> e` value).
+    /// Comparison-based producers leave this `None` — consumers
+    /// extract the step from the region def via [`induction_step`].
+    /// Always positive; direction comes from `descending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
     /// Source position of the loop for evidence links.
     pub pos: SourcePos,
     /// CFG block ids delimiting the loop region, stamped by the
@@ -3398,6 +3408,46 @@ fn induction_step(value: &Option<DefValue>, var: &str, descending: bool) -> Opti
     }
 }
 
+/// The constant positive step of an induction's update —
+/// [`LoopInduction::step`] when the producer recorded it (Python
+/// `range` and Rust `for` pattern bindings carry no spelled-out
+/// `var <op> e` value), else extracted from the region's single
+/// definition via [`induction_step`]. `None` when the step is
+/// unmodeled (non-constant, nonlinear, or ambiguous defs).
+fn induction_region_step(func: &FunctionGraph, ind: &LoopInduction) -> Option<i64> {
+    if let Some(k) = ind.step {
+        return Some(k);
+    }
+    let region = ind.region?;
+    let n = func.blocks.len();
+    if region.header >= n || region.body >= n || region.latch >= n || region.exit >= n {
+        return None;
+    }
+    // Exactly one definition of the variable may exist in the
+    // region — the same guard as `induction_bounds`; collecting
+    // the def also yields the step shape.
+    let in_region = loop_region(func, &region);
+    let mut defs = 0usize;
+    let mut found = None;
+    for (i, &r) in in_region.iter().enumerate() {
+        if !r {
+            continue;
+        }
+        for (si, stmt) in func.blocks[i].statements.iter().enumerate() {
+            for d in &stmt.defs {
+                if d.variable == ind.var {
+                    defs += 1;
+                    found = Some((i, si, d));
+                }
+            }
+        }
+    }
+    if defs != 1 {
+        return None;
+    }
+    induction_step(&found?.2.value, &ind.var, ind.descending)
+}
+
 /// `bound + delta` clamped to the `i64` domain: `None` (unbounded)
 /// stays unbounded; finite overflow degrades to unbounded.
 fn iv_bound_add(bound: Option<i64>, delta: i128) -> Option<i64> {
@@ -3537,32 +3587,7 @@ pub fn induction_exit_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
         if !reachable[region.exit] {
             continue;
         }
-        let in_region = loop_region(func, &region);
-        // Exactly one definition of the variable may exist in the
-        // region — the same guard as `induction_bounds`; collecting
-        // the def also yields the step shape.
-        let mut defs = 0usize;
-        let mut found = None;
-        for (i, &r) in in_region.iter().enumerate() {
-            if !r {
-                continue;
-            }
-            for (si, stmt) in func.blocks[i].statements.iter().enumerate() {
-                for d in &stmt.defs {
-                    if d.variable == ind.var {
-                        defs += 1;
-                        found = Some((i, si, d));
-                    }
-                }
-            }
-        }
-        if defs != 1 {
-            continue;
-        }
-        let Some((_, _, def)) = found else {
-            continue;
-        };
-        let Some(step) = induction_step(&def.value, &ind.var, ind.descending) else {
+        let Some(step) = induction_region_step(func, ind) else {
             continue;
         };
         let Some((exit_lo, exit_hi)) = induction_exit_interval(ind, step, &outs[region.header])
@@ -3696,6 +3721,100 @@ pub fn induction_exit_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
                 }
             }
         }
+    }
+    results
+}
+
+/// A loop's affine trip count when start, end, and step are all
+/// constant (capability X10 trip-count slice). The count is the
+/// number of iterations the induction variable takes through its
+/// `start, start ± k, ...` sequence while the guard holds — exact
+/// when the loop has no early exits (`break`, `return`, `throw`,
+/// `goto` out), an upper bound otherwise.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TripCountFact {
+    /// Function containing the loop.
+    pub function: String,
+    /// Induction variable name.
+    pub variable: String,
+    /// Source position of the loop.
+    pub pos: SourcePos,
+    /// Iteration count (`0` for empty ranges).
+    pub count: i64,
+}
+
+/// Point-integer evaluation of an [`Expr`] with no environment:
+/// literals and constant-foldable arithmetic only — any variable
+/// or unsummarizable subexpression yields `None`.
+fn expr_point_int(e: &Expr) -> Option<i64> {
+    if let Expr::Const(ConstValue::Int(i)) = e {
+        return Some(*i);
+    }
+    match e.eval_interval(&HashMap::new()) {
+        IntervalLat::Interval {
+            lo: Some(lo),
+            hi: Some(hi),
+        } if lo == hi => Some(lo),
+        _ => None,
+    }
+}
+
+/// Iterations of `var = start; var <cmp> end; var ±= step` — the
+/// affine sequence count. `i128` arithmetic keeps the span math
+/// overflow-free; the result is `None` when it exceeds `i64`.
+fn trip_count(start: i64, end: i64, step: i64, inclusive: bool, descending: bool) -> Option<i64> {
+    debug_assert!(step > 0);
+    let (s, e, k) = (start as i128, end as i128, step as i128);
+    let span = if descending { s - e } else { e - s };
+    if span < 0 {
+        return Some(0);
+    }
+    let count = if inclusive {
+        span / k + 1
+    } else if span == 0 {
+        0
+    } else {
+        (span + k - 1) / k
+    };
+    i64::try_from(count).ok()
+}
+
+/// Run trip-count analysis over a function CFG (capability X10
+/// trip-count slice — the consumer completing the induction
+/// arc begun by [`induction_bounds`]/[`induction_exit_bounds`]).
+///
+/// For each [`LoopInduction`] whose `start` and `end` summaries are
+/// point integers and whose step is constant (producer-recorded
+/// [`LoopInduction::step`] or the region update def via
+/// [`induction_region_step`]), reports the affine iteration count.
+/// Inductions with open bounds (`..`, `start..`), non-constant
+/// bounds, or unmodeled steps are skipped. The count assumes the
+/// loop guard is the only exit — `break`/early exits make it an
+/// upper bound on dynamic iterations.
+pub fn trip_count_bounds(func: &FunctionGraph) -> Vec<TripCountFact> {
+    let mut results = Vec::new();
+    for ind in &func.inductions {
+        let (Some(start), Some(end)) = (
+            ind.start.as_ref().and_then(expr_point_int),
+            ind.end.as_ref().and_then(expr_point_int),
+        ) else {
+            continue;
+        };
+        let Some(step) = induction_region_step(func, ind) else {
+            continue;
+        };
+        if step <= 0 {
+            continue;
+        }
+        let Some(count) = trip_count(start, end, step, ind.inclusive, ind.descending) else {
+            continue;
+        };
+        results.push(TripCountFact {
+            function: func.name.clone(),
+            variable: ind.var.clone(),
+            pos: ind.pos,
+            count,
+        });
     }
     results
 }
@@ -11743,6 +11862,7 @@ mod tests {
                 end,
                 inclusive,
                 descending: false,
+                step: None,
                 pos: pos(0),
                 region,
             }],
@@ -12155,6 +12275,89 @@ mod tests {
             rhs: Box::new(int_expr(1)),
         }));
         assert!(induction_exit_bounds(&func).is_empty());
+    }
+
+    // ----- trip-count bounds (X10 trip-count consumer) -----
+
+    #[test]
+    fn trip_count_ascending_unit_step() {
+        // `i := 0; while i < 10 { i++ }` — ten iterations.
+        let func = exit_graph(0, 10, false, false, 1);
+        let facts = trip_count_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].count, 10);
+        assert_eq!(facts[0].variable, "i");
+    }
+
+    #[test]
+    fn trip_count_step_and_inclusive_forms() {
+        // Step 2 under `i < 10`: i = 0,2,4,6,8 → 5.
+        let func = exit_graph(0, 10, false, false, 2);
+        assert_eq!(trip_count_bounds(&func)[0].count, 5);
+        // `i <= 10` step 1: i = 0..=10 → 11.
+        let func = exit_graph(0, 10, true, false, 1);
+        assert_eq!(trip_count_bounds(&func)[0].count, 11);
+        // Overshoot: `i < 9` step 2 → i = 0,2,4,6,8 → 5.
+        let func = exit_graph(0, 9, false, false, 2);
+        assert_eq!(trip_count_bounds(&func)[0].count, 5);
+    }
+
+    #[test]
+    fn trip_count_descending_and_empty() {
+        // `i := 10; while i > 0 { i-- }` — ten iterations.
+        let func = exit_graph(10, 0, false, true, 1);
+        assert_eq!(trip_count_bounds(&func)[0].count, 10);
+        // `i >= 0` step 2 descending: i = 10,8,...,0 → 6.
+        let func = exit_graph(10, 0, true, true, 2);
+        assert_eq!(trip_count_bounds(&func)[0].count, 6);
+        // Empty range: `i := 10; while i < 0` → 0 iterations.
+        let func = exit_graph(10, 0, false, false, 1);
+        assert_eq!(trip_count_bounds(&func)[0].count, 0);
+    }
+
+    #[test]
+    fn trip_count_uses_producer_recorded_step() {
+        // `for i in range(0, 10, 2)`-style inductions carry no
+        // spelled-out step def — the producer-recorded `step`
+        // field supplies it.
+        let mut func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.inductions[0].step = Some(2);
+        let facts = trip_count_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].count, 5);
+    }
+
+    #[test]
+    fn trip_count_skips_unmodeled_shapes() {
+        // Symbolic end → skipped.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.inductions[0].end = Some(Expr::Var("n".to_string()));
+        assert!(trip_count_bounds(&func).is_empty());
+
+        // Open end (`start..`) → skipped.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.inductions[0].end = None;
+        assert!(trip_count_bounds(&func).is_empty());
+
+        // Non-constant step → skipped.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.blocks[2].statements[0].defs[0].value = Some(DefValue::Expr(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("i".to_string())),
+            rhs: Box::new(Expr::Var("k".to_string())),
+        }));
+        assert!(trip_count_bounds(&func).is_empty());
     }
 
     // ----- error-path reachability (X9 consumer) -----

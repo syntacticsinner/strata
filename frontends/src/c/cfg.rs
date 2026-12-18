@@ -1479,6 +1479,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
+            step: None,
             pos,
             region: Some(LoopRegion {
                 header: cond_b,
@@ -1897,6 +1898,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
+            step: None,
             pos,
             region: Some(LoopRegion {
                 header,
