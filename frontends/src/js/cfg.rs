@@ -63,7 +63,7 @@
 //! - Variable identity is by name only (see `core::dataflow`);
 //!   `var` hoisting and TDZ are not modeled
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
@@ -208,6 +208,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         deferred,
         branches: b.branches,
         error_edges: b.error_edges,
+        propagation_exits: b.propagation_exits,
         ..Default::default()
     }
 }
@@ -255,6 +256,9 @@ struct CfgBuilder<'a> {
     /// Exception-flow edges (capability X9): try-exit → catch edges
     /// recorded by [`Self::gen_try`].
     error_edges: Vec<ErrorEdge>,
+    /// Blocks where an uncaught `throw` kills the path (X9
+    /// propagation exits) — see `docs/decisions/uncaught-propagation-exits.md`.
+    propagation_exits: BTreeSet<usize>,
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
@@ -273,6 +277,7 @@ impl<'a> CfgBuilder<'a> {
             pending_label: None,
             branches: Vec::new(),
             error_edges: Vec::new(),
+            propagation_exits: BTreeSet::new(),
             pending_calls: Vec::new(),
         }
     }
@@ -319,7 +324,11 @@ impl<'a> CfgBuilder<'a> {
     /// by `error-path` analysis.
     fn edge_error(&mut self, from: usize, to: usize) {
         self.edge(from, to);
-        self.error_edges.push(ErrorEdge { from, to });
+        self.error_edges.push(ErrorEdge {
+            from,
+            to,
+            panic_calls: None,
+        });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->
@@ -405,6 +414,9 @@ impl<'a> CfgBuilder<'a> {
             "return_statement" => self.gen_return(node),
             "throw_statement" => {
                 self.emit_expr_stmt(node);
+                if let Some(b) = self.current {
+                    self.propagation_exits.insert(b);
+                }
                 self.current = None;
             }
             "break_statement" | "continue_statement" => self.gen_jump(node),

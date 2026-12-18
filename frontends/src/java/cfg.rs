@@ -69,7 +69,7 @@
 //!   expression only; the referenced member is not resolved
 //! - Variable identity is by name only (see `core::dataflow`)
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
@@ -221,6 +221,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         deferred: func.kind() == "lambda_expression",
         branches: b.branches,
         error_edges: b.error_edges,
+        propagation_exits: b.propagation_exits,
         ..Default::default()
     }
 }
@@ -273,6 +274,9 @@ struct CfgBuilder<'a> {
     /// Exception-flow edges (capability X9): try-body → catch/finally
     /// edges recorded by [`Self::gen_try`].
     error_edges: Vec<ErrorEdge>,
+    /// Blocks where an uncaught `throw` kills the path (X9
+    /// propagation exits) — see `docs/decisions/uncaught-propagation-exits.md`.
+    propagation_exits: BTreeSet<usize>,
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
@@ -292,6 +296,7 @@ impl<'a> CfgBuilder<'a> {
             switch_stack: Vec::new(),
             branches: Vec::new(),
             error_edges: Vec::new(),
+            propagation_exits: BTreeSet::new(),
             pending_calls: Vec::new(),
         }
     }
@@ -338,7 +343,11 @@ impl<'a> CfgBuilder<'a> {
     /// by `error-path` analysis.
     fn edge_error(&mut self, from: usize, to: usize) {
         self.edge(from, to);
-        self.error_edges.push(ErrorEdge { from, to });
+        self.error_edges.push(ErrorEdge {
+            from,
+            to,
+            panic_calls: None,
+        });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->
@@ -435,6 +444,9 @@ impl<'a> CfgBuilder<'a> {
             "return_statement" => self.gen_return(node),
             "throw_statement" => {
                 self.emit_uses(node);
+                if let Some(b) = self.current {
+                    self.propagation_exits.insert(b);
+                }
                 self.current = None;
             }
             "yield_statement" => self.gen_yield(node),

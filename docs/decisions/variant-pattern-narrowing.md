@@ -111,11 +111,14 @@ it.
 - `match x { Some(v) => .., _ => x.unwrap() }`-style catch-all
   complement uses now produce `none_use`/`err_use` facts too.
 - Explicitly out of scope (X12 remainder): fallthrough arms that
-  are not catch-alls (e.g. `Some(_) | None` unions), payload
-  bindings (`Some(v)`'s `v` contents),
-  or-pattern unions, non-identifier scrutinees (place
-  expressions), other languages' pattern systems, and
-  interprocedural sources.
+  are not catch-alls beyond same-variant or-patterns (landed
+  2026-12-17: `pattern_variant` pins an `or_pattern` when every
+  alternative pins the same variant, and `variant_pattern_total`
+  treats an all-total or-pattern as payload-total for catch-all
+  exclusion; mixed or-patterns like `Some(_) | None` still pin
+  nothing), payload bindings (`Some(v)`'s `v` contents),
+  non-identifier scrutinees (place expressions), other languages'
+  pattern systems, and interprocedural sources.
 
 ## Alternatives considered
 

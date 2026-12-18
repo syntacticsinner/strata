@@ -87,7 +87,7 @@ use strata_core::cfgexpr;
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
     ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
-    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
+    LoopInduction, LoopRegion, PanicCall, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
     VariantRefinement, VariantValue,
 };
 use strata_core::variant::Variant;
@@ -283,6 +283,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         error_edges: b.error_edges,
         inductions: b.inductions,
         variant_refinements: b.variant_refinements,
+        propagation_exits: b.exit_block.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -371,6 +372,7 @@ fn build_closure(source: &str, closure: Node) -> FunctionGraph {
         error_edges: b.error_edges,
         inductions: b.inductions,
         variant_refinements: b.variant_refinements,
+        propagation_exits: b.exit_block.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -406,6 +408,7 @@ fn build_async_block(source: &str, node: Node) -> FunctionGraph {
         error_edges: b.error_edges,
         inductions: b.inductions,
         variant_refinements: b.variant_refinements,
+        propagation_exits: b.exit_block.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -588,7 +591,11 @@ impl<'a> CfgBuilder<'a> {
         if let Some(c) = self.current {
             let exit = self.exit_block();
             self.edge(c, exit);
-            self.error_edges.push(ErrorEdge { from: c, to: exit });
+            self.error_edges.push(ErrorEdge {
+                from: c,
+                to: exit,
+                panic_calls: None,
+            });
         }
         self.current = None;
     }
@@ -596,14 +603,26 @@ impl<'a> CfgBuilder<'a> {
     /// Record a may-panic edge from the live block to the shared
     /// exit block, deduplicated: several panic sites in one block
     /// share a single `successors` entry and `ErrorEdge` record.
+    /// Assert-style producers cannot be variant-suppressed, so an
+    /// existing successor downgrades any panic-only record for the
+    /// edge — the group must stay reportable.
     fn may_exit_edge(&mut self) {
         let Some(c) = self.current else { return };
         let exit = self.exit_block();
         if self.blocks[c].successors.contains(&exit) {
+            for e in &mut self.error_edges {
+                if e.from == c && e.to == exit {
+                    e.panic_calls = None;
+                }
+            }
             return;
         }
         self.edge(c, exit);
-        self.error_edges.push(ErrorEdge { from: c, to: exit });
+        self.error_edges.push(ErrorEdge {
+            from: c,
+            to: exit,
+            panic_calls: None,
+        });
     }
 
     /// `assert!`/`assert_eq!`/`assert_ne!`/`debug_assert!`/
@@ -622,13 +641,51 @@ impl<'a> CfgBuilder<'a> {
     /// shared exit block as error flow (X9) without killing it — the
     /// success path continues normally. Spelling-based like variant
     /// tracking: any receiver counts (these methods panic on
-    /// `Err`/`None`/poisoned locks etc. regardless of type); suppressing
-    /// edges the variant state proves safe is deferred to consumers.
+    /// `Err`/`None`/poisoned locks etc. regardless of type). Each
+    /// call is recorded on the edge's `panic_calls` so consumers can
+    /// suppress the edge when variant state proves every call safe.
     fn panic_method_edges(&mut self, node: Node) {
         let mut calls = Vec::new();
         panic_method_calls(node, self.source, &mut calls);
-        if !calls.is_empty() {
-            self.may_exit_edge();
+        let mut token_calls = Vec::new();
+        panic_token_calls(node, self.source, &mut token_calls);
+        if calls.is_empty() && token_calls.is_empty() {
+            return;
+        }
+        let Some(c) = self.current else { return };
+        let exit = self.exit_block();
+        if !self.blocks[c].successors.contains(&exit) {
+            self.edge(c, exit);
+        }
+        let mut panic_calls: Vec<PanicCall> = calls
+            .iter()
+            .map(|&call| panic_call_info(call, self.source))
+            .collect();
+        panic_calls.extend(token_calls);
+        // Fold into an existing panic-only record for this edge when
+        // present — the hook runs per visited node so the same call
+        // sites can be collected more than once (deduplicated on
+        // insert). A record shared with other producers
+        // (`panic_calls: None`) is left alone; the (from, to) group
+        // then stays unsuppressible.
+        if let Some(rec) = self
+            .error_edges
+            .iter_mut()
+            .find(|e| e.from == c && e.to == exit && e.panic_calls.is_some())
+        {
+            let existing = rec.panic_calls.as_mut().unwrap();
+            for pc in panic_calls {
+                if !existing.contains(&pc) {
+                    existing.push(pc);
+                }
+            }
+        } else {
+            panic_calls.dedup();
+            self.error_edges.push(ErrorEdge {
+                from: c,
+                to: exit,
+                panic_calls: Some(panic_calls),
+            });
         }
     }
 
@@ -653,7 +710,11 @@ impl<'a> CfgBuilder<'a> {
         let cont = self.new_block();
         self.edge(c, exit);
         self.edge(c, cont);
-        self.error_edges.push(ErrorEdge { from: c, to: exit });
+        self.error_edges.push(ErrorEdge {
+            from: c,
+            to: exit,
+            panic_calls: None,
+        });
         self.current = Some(cont);
         cont
     }
@@ -948,6 +1009,10 @@ impl<'a> CfgBuilder<'a> {
                     self.diverging_macro_exit(expr);
                 }
                 self.panic_macro_edge(expr);
+                // `x.unwrap()` inside the argument token tree is flat
+                // tokens, not a `call_expression` — scan for it so
+                // the may-panic edge is still recorded (X9).
+                self.panic_method_edges(expr);
             }
             "block" => self.gen_seq(expr),
             k if is_item_or_comment(k) => {}
@@ -3143,8 +3208,11 @@ fn unit_path_variant(node: Node, source: &str) -> Option<VariantValue> {
 /// Variant a `match`/`if let`/`while let` pattern pins its scrutinee
 /// to (X12 narrowing), when the pattern is exactly one tracked
 /// constructor: bare `None`, tuple `Some(_)`/`Ok(_)`/`Err(_)`, or
-/// qualified `Option::`/`Result::` spellings. Or-patterns, references,
-/// struct patterns, wildcards, and bindings return `None`.
+/// qualified `Option::`/`Result::` spellings. Or-patterns pin only
+/// when *every* alternative pins the same variant (`Some(a) |
+/// Some(b)` still proves `Some`; `Some(_) | None` pins nothing).
+/// References, struct patterns, wildcards, and bindings return
+/// `None`.
 fn pattern_variant(node: Node, source: &str) -> Option<VariantValue> {
     match node.kind() {
         "identifier" => (node_text(&node, source) == "None").then(|| VariantValue {
@@ -3156,6 +3224,18 @@ fn pattern_variant(node: Node, source: &str) -> Option<VariantValue> {
             .next()
             .and_then(|ctor| ctor_variant(ctor, source)),
         "scoped_identifier" | "scoped_type_identifier" => unit_path_variant(node, source),
+        "or_pattern" => {
+            let mut pinned = None;
+            for alt in node.named_children(&mut node.walk()) {
+                let v = pattern_variant(alt, source)?;
+                match &pinned {
+                    None => pinned = Some(v),
+                    Some(p) if *p == v => {}
+                    _ => return None,
+                }
+            }
+            pinned
+        }
         _ => None,
     }
 }
@@ -3252,6 +3332,11 @@ fn variant_pattern_total(mut pat: Node, source: &str) -> bool {
                     .skip(1)
                     .all(|c| variant_pattern_total(c, source));
             }
+            "or_pattern" => {
+                return pat
+                    .named_children(&mut pat.walk())
+                    .all(|c| variant_pattern_total(c, source));
+            }
             _ => return false,
         }
     }
@@ -3332,6 +3417,92 @@ fn panic_method_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<Node<'a>>)
     }
 }
 
+/// [`PanicCall`] sites inside macro `token_tree`s under `node`.
+/// Token-tree contents are flat tokens — `x.unwrap()` inside
+/// `println!("{}", x.unwrap())` appears as
+/// `identifier . identifier token_tree` — so
+/// [`panic_method_calls`]'s `call_expression` matching cannot see
+/// them. Same descent rules as [`panic_method_calls`].
+fn panic_token_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<PanicCall>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
+    if matches!(node.kind(), "closure_expression" | "async_block") {
+        return;
+    }
+    if node.kind() == "token_tree" {
+        panic_calls_in_token_tree(node, source, out);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        panic_token_calls(child, source, out);
+    }
+}
+
+/// Scan one macro `token_tree` for `recv.method(..)` shapes and
+/// record [`PanicCall`]s for [`PANIC_METHODS`]. Mirrors
+/// [`push_trait_uses_in_token_tree`]'s `IDENT . IDENT (..)` window,
+/// plus a `token_tree . IDENT (..)` arm for receivers ending in `)`
+/// or `]` (`x.unwrap().unwrap()`, `(x).unwrap()`, `v[0].unwrap()`).
+/// Those receivers aren't nameable variables, so they record
+/// `receiver: None` and stay unsuppressible — missing a chained call
+/// would let a proven-safe outer receiver suppress an edge whose
+/// inner panic is unproven. The `IDENT` receiver counts as a plain
+/// variable only when the token before it is not `.`/`::` —
+/// `self.x.unwrap()` spells `self . x . unwrap` and `x` there is a
+/// field, not the local `x`.
+fn panic_calls_in_token_tree(tt: Node, source: &str, out: &mut Vec<PanicCall>) {
+    let children: Vec<Node> = tt.children(&mut tt.walk()).collect();
+    for (i, w) in children.windows(4).enumerate() {
+        if w[1].kind() != "."
+            || w[2].kind() != "identifier"
+            || !PANIC_METHODS.contains(&node_text(&w[2], source))
+            || w[3].kind() != "token_tree"
+            || !node_text(&w[3], source).starts_with('(')
+        {
+            continue;
+        }
+        let method = node_text(&w[2], source).to_string();
+        match w[0].kind() {
+            "identifier"
+                if i == 0 || !matches!(node_text(&children[i - 1], source), "." | "::") =>
+            {
+                out.push(PanicCall {
+                    method,
+                    receiver: Some(node_text(&w[0], source).to_string()),
+                });
+            }
+            "identifier" | "token_tree" => out.push(PanicCall {
+                method,
+                receiver: None,
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// Summarize one panic-method `call_expression` for
+/// [`ErrorEdge::panic_calls`]: the method name plus the receiver
+/// variable when the receiver expression is a plain identifier.
+fn panic_call_info(call: Node, source: &str) -> PanicCall {
+    let mut method = String::new();
+    let mut receiver = None;
+    if let Some(func) = call.child_by_field_name("function") {
+        if func.kind() == "field_expression" {
+            if let Some(field) = func.child_by_field_name("field") {
+                method = node_text(&field, source).to_string();
+            }
+            if let Some(value) = func.child_by_field_name("value") {
+                if value.kind() == "identifier" {
+                    receiver = Some(node_text(&value, source).to_string());
+                }
+            }
+        }
+    }
+    PanicCall { method, receiver }
+}
+
 /// `true` when `pattern` matches every value regardless of type —
 /// `_`, a lowercase identifier binding, or `mut`/`ref`/`&` wrappers
 /// thereof. `None` and other uppercase consts are not catch-alls.
@@ -3392,11 +3563,15 @@ fn pattern_may_match_variant(pat: Node, source: &str) -> bool {
 /// Variant a catch-all `match` arm pins its scrutinee to (X12 negative
 /// narrowing): the arm is reached only when every *preceding* arm
 /// failed, so when exactly one variant is excluded by a preceding
-/// unguarded payload-total pin, the scrutinee must be the
-/// two-variant complement. Bails when an earlier arm is itself a
-/// catch-all (this arm unreachable), when any unpinned preceding arm
-/// could match a tracked variant value (or-patterns, unresolved
-/// paths), or when zero/multiple variants are excluded.
+/// unguarded arm that covers its whole variant, the scrutinee must be
+/// the two-variant complement. An arm covers its whole variant when
+/// its pattern is payload-total (`variant_pattern_total`) or a unit
+/// variant (`None`, `Option::None` — no payload to be refutable);
+/// refutable payloads (`Some(5)`) exclude nothing. Bails when an
+/// earlier arm is itself a catch-all (this arm unreachable), when any
+/// unpinned preceding arm could match a tracked variant value
+/// (or-patterns, unresolved paths), or when zero/multiple variants
+/// are excluded.
 fn match_catch_all_refinement(preceding: &[MatchArm]) -> Option<VariantValue> {
     let mut excluded: Vec<VariantValue> = Vec::new();
     for arm in preceding {
@@ -3404,7 +3579,14 @@ fn match_catch_all_refinement(preceding: &[MatchArm]) -> Option<VariantValue> {
             return None;
         }
         if let Some(v) = &arm.pinned {
-            if !arm.guarded && arm.total && !excluded.contains(v) {
+            let covers_variant = arm.total
+                || arm.pat.is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "identifier" | "scoped_identifier" | "scoped_type_identifier"
+                    )
+                });
+            if !arm.guarded && covers_variant && !excluded.contains(v) {
                 excluded.push(v.clone());
             }
         } else if arm.may_match {
@@ -4600,6 +4782,52 @@ fn f(x: Option<i32>, y: Option<i32>, z: Result<i32, i32>) -> i32 {
         );
     }
 
+    /// AUDIT-FE-003: a preceding unit-variant arm (`None`) covers its
+    /// whole variant, so `Some` + `None` + catch-all excludes both —
+    /// the catch-all records nothing. With only `None` preceding, the
+    /// catch-all pins the `Some` complement.
+    #[test]
+    fn match_catch_all_counts_unit_variant_exclusions() {
+        let src = r#"
+fn f(x: Option<i32>) -> i32 {
+    match x {
+        Some(v) => v,
+        None => 0,
+        _ => x.unwrap(),
+    }
+}
+fn g(x: Option<i32>) -> i32 {
+    match x {
+        None => 0,
+        _ => x.unwrap(),
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+        let mut got: Vec<(String, String)> = graphs
+            .iter()
+            .flat_map(|g| {
+                g.variant_refinements
+                    .iter()
+                    .map(|r| (r.variable.clone(), r.variant.variant.clone()))
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                // f: `Some` arm pins Some, `None` arm pins None; the
+                // catch-all is unreachable for Option — no pin.
+                // g: `None` arm pins None; the catch-all pins Some.
+                ("x".to_string(), "None".to_string()),
+                ("x".to_string(), "None".to_string()),
+                ("x".to_string(), "Some".to_string()),
+                ("x".to_string(), "Some".to_string()),
+            ]
+        );
+    }
+
     /// `if let .. else` pins the complement variant on the else
     /// entry and `let .. else` pins the matched variant on the
     /// continuation — both only for payload-total patterns on
@@ -4658,6 +4886,79 @@ fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
             ]
+        );
+    }
+
+    /// Or-patterns whose alternatives all pin the same variant record
+    /// the pin (`Some(a) | Some(b)` → `Some`, `None | Option::None`
+    /// → `None`); mixed or-patterns (`Some(_) | None`) pin nothing.
+    /// A payload-total same-variant or-arm also excludes its variant
+    /// for catch-all complement reasoning (X12 or-pattern slice).
+    #[test]
+    fn or_pattern_same_variant_pins_and_excludes() {
+        use strata_core::dataflow::error_path_analysis;
+
+        let src = r#"
+fn f(x: Option<i32>) -> i32 {
+    match x {
+        Some(a) | Some(b) => x.unwrap(),
+        None => 0,
+    }
+}
+fn g(x: Option<i32>) -> i32 {
+    match x {
+        Some(a) | Some(b) => 0,
+        _ => x.unwrap(),
+    }
+}
+fn h(x: Option<i32>) -> i32 {
+    match x {
+        Some(_) | None => 0,
+        _ => x.unwrap(),
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+
+        // f: the or-arm pins `Some`, so `x.unwrap()` is proven safe.
+        let gf = graph_for(&graphs, "f");
+        assert!(
+            gf.variant_refinements
+                .iter()
+                .any(|r| r.variable == "x" && r.variant.variant == "Some"),
+            "refinements: {:?}",
+            gf.variant_refinements
+        );
+        assert!(
+            error_path_analysis(gf).is_empty(),
+            "same-variant or-arm must pin Some and suppress unwrap"
+        );
+
+        // g: the payload-total or-arm excludes `Some`, so the
+        // catch-all pins `None` — `x.unwrap()` there is unsafe and
+        // still reports.
+        let gg = graph_for(&graphs, "g");
+        assert!(
+            gg.variant_refinements
+                .iter()
+                .any(|r| r.variable == "x" && r.variant.variant == "None"),
+            "refinements: {:?}",
+            gg.variant_refinements
+        );
+        assert_eq!(
+            error_path_analysis(gg).len(),
+            1,
+            "unwrap on proven-None catch-all must report"
+        );
+
+        // h: mixed or-pattern pins nothing; the trailing `_` arm is
+        // unreachable for Option but records no refinement, so
+        // `x.unwrap()` stays unproven and reports.
+        let gh = graph_for(&graphs, "h");
+        assert!(
+            !error_path_analysis(gh).is_empty(),
+            "mixed or-pattern must not pin"
         );
     }
 
@@ -5360,9 +5661,15 @@ fn f() {
             g.error_edges,
             vec![ErrorEdge {
                 from: pre.id,
-                to: exits[0]
+                to: exits[0],
+                panic_calls: None
             }],
             "the `?` failure edge must be recorded as an error edge"
+        );
+        // The shared `?`/panic exit block is a propagation exit (X9).
+        assert_eq!(
+            g.propagation_exits,
+            std::collections::BTreeSet::from([exits[0]])
         );
     }
 
@@ -5464,6 +5771,107 @@ fn f() {
         if let Some(g) = clo {
             assert_eq!(g.error_edges.len(), 1, "edges: {:?}", g.error_edges);
         }
+    }
+
+    /// Panic-method edges record their call sites on
+    /// [`ErrorEdge::panic_calls`], and `error_path_analysis`
+    /// suppresses an edge whose calls are all proven safe by variant
+    /// state (X9 suppression slice): `unwrap` inside a `Some`/`Ok`
+    /// arm is safe, inside a `None`/`Err` arm it is not.
+    #[test]
+    fn panic_edges_record_calls_and_suppress_safe() {
+        use strata_core::dataflow::{error_path_analysis, PanicCall};
+
+        let safe = "fn f(x: Option<i32>) -> i32 {\n    match x {\n        Some(_) => x.unwrap(),\n        None => 0,\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), safe.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(
+            g.error_edges.iter().all(|e| e.panic_calls.is_some()),
+            "edges: {:?}",
+            g.error_edges
+        );
+        let calls: Vec<&PanicCall> = g
+            .error_edges
+            .iter()
+            .flat_map(|e| e.panic_calls.iter().flatten())
+            .collect();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "unwrap" && c.receiver.as_deref() == Some("x")),
+            "calls: {:?}",
+            calls
+        );
+        assert!(
+            error_path_analysis(&g).is_empty(),
+            "proven-Some unwrap must be suppressed"
+        );
+
+        let unsafe_src = "fn f(x: Option<i32>) -> i32 {\n    match x {\n        None => x.unwrap(),\n        Some(_) => 0,\n    }\n}";
+        let f2 = RustFile::parse_str(PathBuf::from("t2.rs"), unsafe_src.to_string());
+        let g2 = function_graphs(&f2).remove(0);
+        assert_eq!(
+            error_path_analysis(&g2).len(),
+            1,
+            "unwrap on a proven-None receiver must still report"
+        );
+
+        // `unwrap_err` is safe on the *other* variant.
+        let err_safe = "fn f(x: Option<i32>) -> i32 {\n    match x {\n        None => x.unwrap_err(),\n        Some(_) => 0,\n    }\n}";
+        let f3 = RustFile::parse_str(PathBuf::from("t3.rs"), err_safe.to_string());
+        let g3 = function_graphs(&f3).remove(0);
+        assert!(
+            error_path_analysis(&g3).is_empty(),
+            "proven-None unwrap_err must be suppressed"
+        );
+    }
+
+    /// Panic-method calls inside macro token trees (`println!("{}",
+    /// x.unwrap())`) are flat tokens, not `call_expression`s — they
+    /// still record panic edges with receiver provenance so variant
+    /// suppression applies (X9 token-tree slice).
+    #[test]
+    fn panic_methods_in_macro_token_trees_record_edges() {
+        use strata_core::dataflow::error_path_analysis;
+
+        let src = "fn f(x: Option<i32>) {\n    match x {\n        Some(_) => println!(\"{:?}\", x.unwrap()),\n        None => {}\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(
+            g.error_edges
+                .iter()
+                .any(|e| e.panic_calls.as_ref().is_some_and(|c| !c.is_empty())),
+            "edges: {:?}",
+            g.error_edges
+        );
+        assert!(
+            error_path_analysis(&g).is_empty(),
+            "proven-Some unwrap inside a macro must be suppressed"
+        );
+
+        // Field receivers (`self.x.unwrap()`) are not nameable
+        // variables — the edge stays unsuppressible.
+        let field = "struct S { x: Option<i32> }\nimpl S {\n    fn f(&self) {\n        println!(\"{:?}\", self.x.unwrap());\n    }\n}";
+        let f2 = RustFile::parse_str(PathBuf::from("t2.rs"), field.to_string());
+        let graphs = function_graphs(&f2);
+        let g2 = graphs.iter().find(|g| g.name.contains("f")).unwrap();
+        assert_eq!(
+            error_path_analysis(g2).len(),
+            1,
+            "field-receiver unwrap must still report"
+        );
+
+        // Chained receivers (`x.unwrap().unwrap()`) record the inner
+        // call with an unnameable receiver — a proven-safe outer
+        // `x` must not suppress the edge (AUDIT-DF-011).
+        let chained = "fn f(x: Option<Option<i32>>) {\n    match x {\n        Some(_) => println!(\"{:?}\", x.unwrap().unwrap()),\n        None => {}\n    }\n}";
+        let f3 = RustFile::parse_str(PathBuf::from("t3.rs"), chained.to_string());
+        let g3 = function_graphs(&f3).remove(0);
+        assert_eq!(
+            error_path_analysis(&g3).len(),
+            1,
+            "chained unwrap must stay unsuppressible"
+        );
     }
 
     #[test]

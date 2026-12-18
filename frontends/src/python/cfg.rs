@@ -75,6 +75,8 @@
 //!   runtime for locals)
 //! - Variable identity is by name only (see `core::dataflow`)
 
+use std::collections::BTreeSet;
+
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
     ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
@@ -214,6 +216,7 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
         qualifier,
         branches: b.branches,
         error_edges: b.error_edges,
+        propagation_exits: b.propagation_exits,
 
         ..Default::default()
     }
@@ -281,6 +284,7 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         deferred: true,
         branches: b.branches,
         error_edges: b.error_edges,
+        propagation_exits: b.propagation_exits,
 
         ..Default::default()
     }
@@ -318,6 +322,12 @@ struct CfgBuilder<'a, 't> {
     /// Exception-flow edges (capability X9): try-body → handler
     /// edges recorded by [`Self::gen_try`].
     error_edges: Vec<ErrorEdge>,
+    /// Blocks where an uncaught `raise` terminates the path (X9
+    /// propagation exits): the live block after `run_finally_exits`,
+    /// so a `raise` inside `try`/`finally` marks the post-finally
+    /// point and a `return` inside `finally` (which suppresses the
+    /// exception) marks nothing.
+    propagation_exits: BTreeSet<usize>,
     /// Call records collected by [`Self::uses_of`] since the last
     /// emitted statement; drained into `Statement::calls` by
     /// [`Self::emit`] (interprocedural summaries, roadmap 2D/D4).
@@ -336,6 +346,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             finally_stack: Vec::new(),
             branches: Vec::new(),
             error_edges: Vec::new(),
+            propagation_exits: BTreeSet::new(),
             pending_calls: Vec::new(),
         }
     }
@@ -382,7 +393,11 @@ impl<'a, 't> CfgBuilder<'a, 't> {
     /// by `error-path` analysis.
     fn edge_error(&mut self, from: usize, to: usize) {
         self.edge(from, to);
-        self.error_edges.push(ErrorEdge { from, to });
+        self.error_edges.push(ErrorEdge {
+            from,
+            to,
+            panic_calls: None,
+        });
     }
 
     /// Record a conditional edge guarded by `guard`: taking `from ->
@@ -459,6 +474,14 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             "raise_statement" => {
                 self.emit_expr_stmt(node);
                 self.run_finally_exits(0);
+                // Uncaught `raise` is a propagation exit (X9); a
+                // `return`/`raise` inside `finally` already killed
+                // the path, so `current` is `None` and nothing is
+                // marked — matching the exception-suppression
+                // semantics.
+                if let Some(b) = self.current {
+                    self.propagation_exits.insert(b);
+                }
                 self.current = None;
             }
             "break_statement" | "continue_statement" => self.gen_jump(node),
@@ -3274,5 +3297,22 @@ def f(x):
             })
             .expect("handler block");
         assert!(g.error_edges.iter().all(|e| e.to == handler.id));
+    }
+
+    /// Uncaught `raise` marks a propagation exit; `return` inside a
+    /// handler does not (X9 propagation-exit annotations).
+    #[test]
+    fn raise_marks_propagation_exit_return_does_not() {
+        let f = parse_str(
+            "def f():\n    try:\n        g()\n    except Exception:\n        raise\n\n\
+             def h():\n    try:\n        g()\n    except Exception:\n        return 0\n",
+        );
+        let graphs = function_graphs(&f);
+        let f = graph_for(&graphs, "f");
+        assert_eq!(f.propagation_exits.len(), 1);
+        let raise_block = f.propagation_exits.iter().next().unwrap();
+        assert!(f.blocks[*raise_block].successors.is_empty());
+        let h = graph_for(&graphs, "h");
+        assert!(h.propagation_exits.is_empty());
     }
 }
