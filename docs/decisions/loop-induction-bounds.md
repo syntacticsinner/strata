@@ -67,9 +67,10 @@ pub struct LoopInduction {
   `eval_interval` directly.
 - **Negative:** annotation can drift if a lowering records bounds
   for a loop it lowered differently; only Rust produces it so far.
-- **Trade-off:** `while`-style induction (`let mut i = 0; while i <
-  n { i += 1 }`) is not recognized — it needs pattern matching over
-  statement sequences, deferred to a later slice.
+- **Trade-off:** `while`-style induction needed dedicated
+  recognition over emitted CFG blocks (single positive-step update
+  exiting only to the condition header, no post-update uses) —
+  landed 2026-12-18 for Rust ascending `<`/`<=` shapes.
 
 ## Evidence
 
