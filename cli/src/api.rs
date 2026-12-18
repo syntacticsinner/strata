@@ -5,9 +5,13 @@
 //! `core` visibility extraction (`Symbol::visibility`) is emitted
 //! by `strata entities --db` as one `symbol_visibility` fact per
 //! symbol that carries a visibility; this command renders the
-//! surface grouped by visibility label. Variant-scoped filtering
-//! is deferred — the query returns facts across all variants, so
-//! multi-variant stores may list an entity once per variant.
+//! surface grouped by visibility label. Rows carry the canonical
+//! variant string they were extracted under; `--variant` keeps only
+//! facts whose stored variant constraints are satisfied by the
+//! requested configuration (`Variant::allows` direction, mirroring
+//! `FactStore::query_by_type_for_configuration`). Without `--variant`
+//! all variants are listed, so multi-variant stores may show an
+//! entity once per variant.
 
 use std::io::Write;
 use std::path::Path;
@@ -18,6 +22,7 @@ use rusqlite::Result as SqliteResult;
 use strata_core::error::ErrorClass;
 use strata_core::fact_store::{Fact, FactStore};
 use strata_core::result::ResultEnvelope;
+use strata_core::variant::Variant;
 
 use crate::cli_error;
 use crate::page::Page;
@@ -34,6 +39,11 @@ pub struct ApiOptions {
     /// (`public`, `protected`, `package`, `restricted`,
     /// `private` — the canonical `Symbol::visibility` vocabulary).
     pub visibility: Option<String>,
+    /// Restrict the listing to facts whose stored variant
+    /// constraints are satisfied by this configuration
+    /// (canonical `Variant` string, e.g. `{"platform":"linux"}`;
+    /// `"{}"` selects only variant-agnostic facts).
+    pub variant: Option<Variant>,
     /// Maximum rows returned (`--limit`); offset-paginated like
     /// `strata findings`.
     pub limit: Option<usize>,
@@ -54,30 +64,51 @@ pub struct ApiRow {
     pub row: usize,
     /// 1-based column of the definition.
     pub col: usize,
+    /// Canonical variant string the fact was extracted under
+    /// (`"{}"` for variant-agnostic or untagged legacy rows).
+    pub variant: String,
 }
 
 /// Collect `symbol_visibility` facts into sorted rows, applying
 /// the `--entity`/`--visibility` filters.
 fn collect(store: &FactStore, opts: &ApiOptions) -> SqliteResult<Vec<ApiRow>> {
-    let facts = store.query_by_type("symbol_visibility")?;
+    let facts = store.query_by_type_with_variants("symbol_visibility")?;
     let mut rows: Vec<ApiRow> = facts
         .iter()
-        .filter_map(|fact| match fact {
-            Fact::SymbolVisibility {
+        .filter_map(|(fact, variant)| {
+            let Fact::SymbolVisibility {
                 entity_id,
                 visibility,
                 file_path,
                 row,
                 col,
                 ..
-            } => Some(ApiRow {
+            } = fact
+            else {
+                return None;
+            };
+            // `--variant` keeps facts whose stored variant tag is
+            // satisfied by the requested configuration — the same
+            // `allows` direction as
+            // `FactStore::query_by_type_for_configuration`. Untagged
+            // legacy rows count as agnostic.
+            if let Some(requested) = &opts.variant {
+                let stored = variant
+                    .as_deref()
+                    .and_then(Variant::from_canonical_string)
+                    .unwrap_or_default();
+                if !stored.allows(requested) {
+                    return None;
+                }
+            }
+            Some(ApiRow {
                 entity_id: entity_id.clone(),
                 visibility: visibility.clone(),
                 file_path: file_path.clone(),
                 row: *row + 1,
                 col: *col + 1,
-            }),
-            _ => None,
+                variant: variant.clone().unwrap_or_else(|| "{}".to_string()),
+            })
         })
         .collect();
     if let Some(entity) = &opts.entity {
@@ -128,6 +159,7 @@ pub fn run(db_path: &str, opts: &ApiOptions, out: &mut dyn Write) -> ExitCode {
         "db": db_path,
         "entity": opts.entity,
         "visibility": opts.visibility,
+        "variant": opts.variant.as_ref().map(Variant::to_canonical_string),
         "limit": opts.limit,
         "cursor": opts.cursor,
     });
@@ -153,10 +185,15 @@ pub fn run(db_path: &str, opts: &ApiOptions, out: &mut dyn Write) -> ExitCode {
             page.range_suffix(paginated)
         );
         for row in shown {
+            let variant = if row.variant == "{}" {
+                String::new()
+            } else {
+                format!(" [{}]", row.variant)
+            };
             let _ = writeln!(
                 out,
-                "  {:<10} {} {}:{}:{}",
-                row.visibility, row.entity_id, row.file_path, row.row, row.col
+                "  {:<10} {} {}:{}:{}{}",
+                row.visibility, row.entity_id, row.file_path, row.row, row.col, variant
             );
         }
         if let Some(line) = page.more_line("symbol(s)") {
@@ -277,6 +314,97 @@ mod tests {
         assert_eq!(doc["results"]["returned"], 2);
         assert_eq!(doc["page"]["truncated"], true);
         assert_eq!(doc["page"]["cursor"], "2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn insert_visibility_tagged(
+        store: &FactStore,
+        entity: &str,
+        visibility: &str,
+        path: &str,
+        row: usize,
+        variant: Option<&Variant>,
+    ) {
+        store
+            .insert_with_variant(
+                &Fact::SymbolVisibility {
+                    entity_id: entity.into(),
+                    visibility: visibility.into(),
+                    file_path: path.into(),
+                    row,
+                    col: 0,
+                    provenance: Provenance {
+                        source: path.into(),
+                        producer: "strata entities".into(),
+                        ..Default::default()
+                    },
+                },
+                &variant.cloned().unwrap_or_default(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn variant_filter_keeps_satisfied_facts() {
+        let (dir, store) = temp_store("variant");
+        let linux = Variant::platform("linux");
+        let windows = Variant::platform("windows");
+        insert_visibility_tagged(&store, "m::unix_only", "public", "a.rs", 0, Some(&linux));
+        insert_visibility_tagged(&store, "m::win_only", "public", "a.rs", 1, Some(&windows));
+        insert_visibility_tagged(&store, "m::everywhere", "public", "a.rs", 2, None);
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        // No --variant: all three rows, tagged rows carry their
+        // canonical variant string.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["count"], 3);
+        let symbols = doc["results"]["symbols"].as_array().unwrap();
+        let unix = symbols
+            .iter()
+            .find(|s| s["entity_id"] == "m::unix_only")
+            .unwrap();
+        assert_eq!(unix["variant"], linux.to_canonical_string());
+        let everywhere = symbols
+            .iter()
+            .find(|s| s["entity_id"] == "m::everywhere")
+            .unwrap();
+        assert_eq!(everywhere["variant"], "{}");
+
+        // --variant linux keeps the linux-tagged and agnostic rows.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                variant: Some(linux.clone()),
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["results"]["count"], 2);
+        let ids: Vec<&str> = doc["results"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["entity_id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"m::unix_only"), "{ids:?}");
+        assert!(ids.contains(&"m::everywhere"), "{ids:?}");
+        assert!(!ids.contains(&"m::win_only"), "{ids:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
