@@ -227,3 +227,16 @@ recorded induction variables.
   producer, the Go clause producer (`for j := n; j > 0; j--`), and
   Python `range(start, stop, -k)` negative-step `for` loops all emit
   descending inductions.
+- **Amended 2026-12-18 — Python `while` producer + augmented
+  values:** `assign_parts` now records the spelled-out `x <op> e`
+  `DefValue::Expr` for arithmetic augmented assignments (`+=`, `-=`,
+  `*=`, `/=`, `%=`; `//=`/`**=`/bitwise/shift forms keep `value:
+  None`) — the same lowering gap Rust compound assignments had, with
+  the same constant-propagation benefit. `gen_while` records
+  `LoopInduction`s for `while var <cmp> end:` bodies whose update is
+  the region's single `var` definition exiting only to the header
+  with no post-update uses — `<`/`<=`/`>`/`>=` with the variable on
+  the left, constant positive steps only, direction-matched
+  (`+=`/`= var + k` ascending, `-= `/`= var - k` descending).
+  `region.header`/`latch` is the condition block (it doubles as the
+  back-edge target); `while ... else` clauses sit outside the region.

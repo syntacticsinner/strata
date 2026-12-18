@@ -690,11 +690,32 @@ impl<'a, 't> CfgBuilder<'a, 't> {
         if let Some(left) = node.child_by_field_name("left") {
             if augmented && matches!(left.kind(), "identifier" | "keyword_identifier") {
                 // `x += e` reads x before redefining it.
+                let name = node_text(&left, self.source).to_string();
                 uses.push(VariableUse {
-                    variable: node_text(&left, self.source).to_string(),
+                    variable: name.clone(),
                     pos: pos_of(&left),
                 });
-                defs.push(self.def(node_text(&left, self.source), pos_of(&left)));
+                let mut d = self.def(&name, pos_of(&left));
+                // Record the spelled-out `x <op> e` value for
+                // arithmetic compound assigns so they feed constant
+                // propagation and satisfy induction update shapes.
+                if let Some(bop) = node
+                    .children(&mut node.walk())
+                    .find(|c| !c.is_named())
+                    .and_then(|op| aug_assign_op(node_text(&op, self.source)))
+                {
+                    if let Some(re) = node
+                        .child_by_field_name("right")
+                        .and_then(|r| expr_summary(r, self.source))
+                    {
+                        d.value = Some(DefValue::Expr(Expr::Binary {
+                            op: bop,
+                            lhs: Box::new(Expr::Var(name)),
+                            rhs: Box::new(re),
+                        }));
+                    }
+                }
+                defs.push(d);
             } else {
                 let (u, d) = self.lhs_parts(left);
                 uses.extend(u);
@@ -833,8 +854,188 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             self.edge(t, cond_b); // back edge
         }
 
+        // X10 while-style slice: `while var <cmp> end: ...;
+        // var += k` records induction bounds (ascending and
+        // descending) when the update is the region's single
+        // definition positioned so no use observes the post-update
+        // value.
+        if let Some(cond) = node.child_by_field_name("condition") {
+            if let Some(ind) = self.while_induction(cond, c, cond_b, body_b, done) {
+                self.inductions.push(ind);
+            }
+        }
+
         self.gen_loop_else(node, else_b, done);
         self.current = Some(done);
+    }
+
+    /// X10 while-style slice: recognize `while var <cmp> end:` with
+    /// a single constant-step update of `var` (`var += k`,
+    /// `var = var + k` ascending; `var -= k`, `var = var - k`
+    /// descending; `k` a positive integer constant) and record the
+    /// induction bounds. Mirrors the Rust `while` producer — only
+    /// `<`/`<=`/`>`/`>=` conditions with the variable on the left
+    /// qualify. The update must be the region's *single* definition
+    /// of `var`, live in a block whose only successor is the
+    /// condition header, with no later use of `var` in that block —
+    /// otherwise a use could observe the post-update value and the
+    /// bound refinement would be unsound. `start` is the last
+    /// pre-header definition of `var` when its value summarizes to
+    /// an expression (`None` leaves that side open).
+    fn while_induction(
+        &self,
+        cond: Node,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+    ) -> Option<LoopInduction> {
+        let guard = self.guard_expr(cond)?;
+        let Expr::Binary { op, lhs, rhs } = &guard else {
+            return None;
+        };
+        let (inclusive, descending) = match op {
+            BinOp::Lt => (false, false),
+            BinOp::Le => (true, false),
+            BinOp::Gt => (false, true),
+            BinOp::Ge => (true, true),
+            _ => return None,
+        };
+        let Expr::Var(var) = &**lhs else {
+            return None;
+        };
+        let var = var.clone();
+        let end = Some((**rhs).clone());
+
+        // Loop region: descendants of `body` that can reach `header`
+        // — the condition block doubles as latch (`continue` and the
+        // back edge both target it), so `bwd(header)` covers every
+        // loop-internal block while excluding the pre-header and
+        // post-loop code.
+        let n = self.blocks.len();
+        let mut fwd = vec![false; n];
+        let mut stack = vec![body];
+        while let Some(b) = stack.pop() {
+            if b >= n || fwd[b] {
+                continue;
+            }
+            fwd[b] = true;
+            stack.extend(self.blocks[b].successors.iter().copied());
+        }
+        let mut preds = vec![Vec::new(); n];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &s in &block.successors {
+                if s < n {
+                    preds[s].push(b);
+                }
+            }
+        }
+        let mut bwd = vec![false; n];
+        let mut stack = vec![header];
+        while let Some(b) = stack.pop() {
+            if b >= n || bwd[b] {
+                continue;
+            }
+            bwd[b] = true;
+            stack.extend(preds[b].iter().copied());
+        }
+        let in_region: Vec<bool> = (0..n).map(|i| fwd[i] && bwd[i]).collect();
+
+        // Exactly one definition of `var` in the region — the
+        // update. The consumer re-checks this count, but gathering
+        // the def here lets us validate its shape and position.
+        let mut defs = 0usize;
+        let mut found = None;
+        for (i, &r) in in_region.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for (si, stmt) in self.blocks[i].statements.iter().enumerate() {
+                for d in &stmt.defs {
+                    if d.variable == var {
+                        defs += 1;
+                        found = Some((i, si, d));
+                    }
+                }
+            }
+        }
+        if defs != 1 {
+            return None;
+        }
+        let (def_block, def_stmt, def) = found?;
+
+        // The update must step `var` toward `end` by a positive
+        // integer constant: `var = var + k` / `var += k` ascending,
+        // `var = var - k` / `var -= k` descending (`var = k - var`
+        // is not monotone). Compound arithmetic lowers to the same
+        // `x <op> e` value shape via `assign_parts`.
+        let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
+        match &def.value {
+            Some(DefValue::Expr(Expr::Binary { op, lhs, rhs })) => {
+                let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
+                let ok = if descending {
+                    *op == BinOp::Sub && var_side(lhs) && pos_const(rhs)
+                } else {
+                    *op == BinOp::Add
+                        && (var_side(lhs) && pos_const(rhs) || var_side(rhs) && pos_const(lhs))
+                };
+                if !ok {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+
+        // The update's block must exit only to the header — nothing
+        // in-region executes after it within an iteration.
+        let succ = &self.blocks[def_block].successors;
+        if succ.is_empty() || !succ.iter().all(|&s| s == header) {
+            return None;
+        }
+        // No use of `var` may follow the update in its own block (the
+        // def statement's own RHS read is fine — it sees the old
+        // value).
+        for stmt in &self.blocks[def_block].statements[def_stmt + 1..] {
+            if stmt.uses.iter().any(|u| u.variable == var)
+                || stmt.expr_uses.iter().any(|u| expr_has_var(&u.expr, &var))
+            {
+                return None;
+            }
+        }
+
+        // Start: the last definition of `var` in the pre-header
+        // block, when its value summarizes to an expression. The
+        // pre-header executes on every path into the loop, so its
+        // last `var` def is the reaching definition.
+        let mut start = None;
+        'outer: for stmt in self.blocks[pre].statements.iter().rev() {
+            for d in stmt.defs.iter().rev() {
+                if d.variable == var {
+                    start = match &d.value {
+                        Some(DefValue::Const(c)) => Some(Expr::Const(c.clone())),
+                        Some(DefValue::Expr(e)) => Some(e.clone()),
+                        Some(DefValue::Var(v)) => Some(Expr::Var(v.clone())),
+                        _ => None,
+                    };
+                    break 'outer;
+                }
+            }
+        }
+
+        Some(LoopInduction {
+            var,
+            start,
+            end,
+            inclusive,
+            descending,
+            pos: pos_of(&cond),
+            region: Some(LoopRegion {
+                header,
+                body,
+                latch: header,
+                exit,
+            }),
+        })
     }
 
     /// `for target in iter: body [else: ...]`, desugared like the Rust
@@ -2164,6 +2365,20 @@ fn binary_parts<'s, 't>(node: Node<'t>, source: &'s str) -> Option<(&'s str, Nod
     Some((op, left, right))
 }
 
+/// Map an augmented-assignment operator token (`+=`, `-=`, ...) to
+/// the [`BinOp`] spelling of `x <op> e`; operators without an `Expr`
+/// spelling (`//=`, `**=`, bitwise, shifts) return `None`.
+fn aug_assign_op(text: &str) -> Option<BinOp> {
+    Some(match text {
+        "+=" => BinOp::Add,
+        "-=" => BinOp::Sub,
+        "*=" => BinOp::Mul,
+        "/=" => BinOp::Div,
+        "%=" => BinOp::Rem,
+        _ => return None,
+    })
+}
+
 /// Map an operator token to a [`BinOp`]; unsupported operators
 /// (bitwise, shifts, `in`, `is`, `instanceof`, ...) return `None`.
 fn binop(text: &str) -> Option<BinOp> {
@@ -2192,6 +2407,17 @@ fn def_to_expr(d: DefValue) -> Expr {
         DefValue::Var(v) => Expr::Var(v),
         DefValue::Variant(v) => Expr::Variant(v),
         DefValue::Expr(e) => e,
+    }
+}
+
+/// `true` when `expr` mentions `var` — used by the while-induction
+/// recognizer to reject updates followed by in-block uses.
+fn expr_has_var(expr: &Expr, var: &str) -> bool {
+    match expr {
+        Expr::Var(v) => v == var,
+        Expr::Unary { expr, .. } => expr_has_var(expr, var),
+        Expr::Binary { lhs, rhs, .. } => expr_has_var(lhs, var) || expr_has_var(rhs, var),
+        _ => false,
     }
 }
 
@@ -3476,6 +3702,82 @@ def f(x):
         let g = graph_for(&graphs, "f");
         assert_eq!(g.inductions.len(), 1);
         assert!(g.inductions[0].descending);
+    }
+
+    #[test]
+    fn while_induction_records_bounds() {
+        // `while i < n: g(i); i += 1` — ascending; `i -= 1` under
+        // `i > 0` records descending.
+        let f = parse_str(
+            "def f(n):\n    i = 0\n    while i < n:\n        g(i)\n        i += 1\n    return i\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(!ind.descending);
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+
+        let f = parse_str(
+            "def f():\n    i = 10\n    while i > 0:\n        g(i)\n        i -= 1\n    return i\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert!(ind.descending);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(10)))));
+        assert!(matches!(ind.end, Some(Expr::Const(ConstValue::Int(0)))));
+    }
+
+    #[test]
+    fn while_induction_accepts_spelled_out_and_inclusive() {
+        // `i = i + k` spells the same value shape as `i += k`;
+        // `<=`/`>=` mark the end bound inclusive.
+        let f = parse_str(
+            "def f(n):\n    i = 0\n    while i <= n:\n        g(i)\n        i = i + 2\n    return i\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1);
+        assert!(g.inductions[0].inclusive);
+        assert!(!g.inductions[0].descending);
+
+        let f = parse_str(
+            "def f(n):\n    i = 10\n    while i >= n:\n        g(i)\n        i = i - 1\n    return i\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1);
+        assert!(g.inductions[0].descending);
+        assert!(g.inductions[0].inclusive);
+    }
+
+    #[test]
+    fn while_induction_rejects_unmodeled_shapes() {
+        for src in [
+            // Nonlinear step.
+            "def f(n):\n    i = 1\n    while i < n:\n        g(i)\n        i *= 2\n",
+            // Bitwise compound assign carries no value summary.
+            "def f(n):\n    i = 0\n    while i < n:\n        g(i)\n        i <<= 1\n",
+            // Descending condition with an ascending step.
+            "def f(n):\n    i = 10\n    while i > n:\n        g(i)\n        i += 1\n",
+            // A use after the update could observe the post-step
+            // value.
+            "def f(n):\n    i = 0\n    while i < n:\n        i += 1\n        g(i)\n",
+            // Two updates in the region are not a single step.
+            "def f(n):\n    i = 0\n    while i < n:\n        g(i)\n        i += 1\n        i += 1\n",
+            // Non-constant step.
+            "def f(n, k):\n    i = 0\n    while i < n:\n        g(i)\n        i += k\n",
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert!(g.inductions.is_empty(), "src: {src}");
+        }
     }
 
     #[test]
