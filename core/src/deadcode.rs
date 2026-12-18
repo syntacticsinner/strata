@@ -18,6 +18,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::entity::{EntityKey, EntityKind};
 use crate::explain::{fact_ref, MAX_DERIVED_FROM};
 use crate::fact_store::{Certainty, Fact, FactStore, Provenance};
+use crate::semantic_model::is_test_marker_attribute;
 
 /// Producer name recorded on persisted dead-code diagnostics.
 pub const DEAD_CODE_PRODUCER: &str = "strata-dead-code";
@@ -38,7 +39,8 @@ pub struct DeadCodeFinding {
 pub enum EntryPoint {
     /// `main` with at most one container segment.
     Main,
-    /// Test-attributed by file path or qualified name.
+    /// Test-attributed by file path, qualified name, or a recorded
+    /// test-marker attribute (`symbol_attribute` facts).
     Test,
 }
 
@@ -170,11 +172,32 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
         }
     }
 
+    // Test-attributed entities: `symbol_attribute` facts carrying a
+    // test-marker attribute (`#[test]`, `#[cfg(test)]`, `@Test`,
+    // `pytest.mark.*`, ...) mark their entity as an entry-point root
+    // even when path/name heuristics miss (capability X16).
+    let mut attribute_roots: BTreeSet<String> = BTreeSet::new();
+    for fact in store
+        .query_by_type("symbol_attribute")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::SymbolAttribute {
+            entity_id,
+            attributes,
+            ..
+        } = &fact
+        {
+            if attributes.iter().any(|a| is_test_marker_attribute(a)) {
+                attribute_roots.insert(entity_id.clone());
+            }
+        }
+    }
+
     // BFS from entry-point roots.
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     for (id, key) in &universe {
-        if entry_point(key).is_some() {
+        if entry_point(key).is_some() || attribute_roots.contains(id) {
             visited.insert(id.clone());
             queue.push_back(id.clone());
         }
@@ -394,6 +417,80 @@ mod tests {
             .insert(&edge(
                 "function:tests/it.rs::check",
                 "function:src/lib.rs::helper_used_by_test",
+            ))
+            .unwrap();
+        let findings = dead_functions(&store).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn symbol_attribute(entity_id: &str, attributes: &[&str]) -> Fact {
+        Fact::SymbolAttribute {
+            entity_id: entity_id.into(),
+            attributes: attributes.iter().map(|s| s.to_string()).collect(),
+            file_path: "src/lib.rs".into(),
+            row: 0,
+            col: 0,
+            provenance: Provenance::default(),
+        }
+    }
+
+    #[test]
+    fn attribute_marked_tests_are_roots() {
+        let (dir, store) = temp_store("attr");
+        // `check` has a plain name and lives outside test paths, but
+        // carries `#[test]`; `skipped` carries a non-marker attribute
+        // and stays reachable-subject.
+        store.insert(&symbol("function:src/lib.rs::check")).unwrap();
+        store
+            .insert(&symbol("function:src/lib.rs::used_by_check"))
+            .unwrap();
+        store
+            .insert(&symbol("function:src/lib.rs::skipped"))
+            .unwrap();
+        store
+            .insert(&symbol_attribute("function:src/lib.rs::check", &["test"]))
+            .unwrap();
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::skipped",
+                &["inline"],
+            ))
+            .unwrap();
+        store
+            .insert(&edge(
+                "function:src/lib.rs::check",
+                "function:src/lib.rs::used_by_check",
+            ))
+            .unwrap();
+
+        let findings = dead_functions(&store).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].diagnostic.message.contains("::skipped`"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_test_gated_symbols_are_roots() {
+        let (dir, store) = temp_store("cfgt");
+        // `#[cfg(test)]`-gated helper: only exists under test
+        // configuration, so it is an entry-point root.
+        store
+            .insert(&symbol("function:src/lib.rs::gated_helper"))
+            .unwrap();
+        store
+            .insert(&symbol("function:src/lib.rs::gated_target"))
+            .unwrap();
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::gated_helper",
+                &["cfg(test)"],
+            ))
+            .unwrap();
+        store
+            .insert(&edge(
+                "function:src/lib.rs::gated_helper",
+                "function:src/lib.rs::gated_target",
             ))
             .unwrap();
         let findings = dead_functions(&store).unwrap();

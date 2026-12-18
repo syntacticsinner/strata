@@ -595,6 +595,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     };
 
     Some(Symbol {
+        attributes: Vec::new(),
         name,
         kind,
         range: range_of(node),

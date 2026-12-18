@@ -520,6 +520,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         _ => SymbolKind::Enum,
                     };
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind,
                         range: range_of(node),
@@ -540,6 +541,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 let name = node_text(&name_node, source).to_string();
                 if !name.is_empty() {
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind: SymbolKind::Const,
                         range: range_of(node),
@@ -555,6 +557,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 let name = node_text(&name_node, source).to_string();
                 if !name.is_empty() {
                     out.push(Symbol {
+                        attributes: Vec::new(),
                         name,
                         kind: SymbolKind::Macro,
                         range: range_of(node),
@@ -600,6 +603,7 @@ fn declarator_symbol(
     if let Some(func) = function_declarator_for(&name_node) {
         let signature = c_signature(decl, declarator, &func, source);
         Some(Symbol {
+            attributes: Vec::new(),
             name,
             kind: SymbolKind::Function,
             range: if prototype {
@@ -618,6 +622,7 @@ fn declarator_symbol(
     } else {
         let signature = c_variable_signature(decl, declarator, &name_node, source);
         Some(Symbol {
+            attributes: Vec::new(),
             name,
             kind: SymbolKind::Variable,
             range: range_of(declarator),
@@ -699,6 +704,7 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
         String::new()
     };
     Some(Symbol {
+        attributes: Vec::new(),
         name,
         kind,
         range: range_of(node),
