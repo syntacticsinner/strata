@@ -31,8 +31,8 @@ pub struct ApiOptions {
     /// this substring (case-insensitive).
     pub entity: Option<String>,
     /// Restrict the listing to one visibility label
-    /// (`public`, `protected`, `private`, `internal`, `package`,
-    /// `file`, `friend`).
+    /// (`public`, `protected`, `package`, `restricted`,
+    /// `private` — the canonical `Symbol::visibility` vocabulary).
     pub visibility: Option<String>,
     /// Maximum rows returned (`--limit`); offset-paginated like
     /// `strata findings`.
