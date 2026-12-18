@@ -2688,17 +2688,6 @@ fn refine_hi(env: &mut HashMap<String, IntervalLat>, var: &str, bound: i128) -> 
     tighten(env, var, candidate, false)
 }
 
-/// Set `var` to the point interval `[k, k]`.
-fn refine_eq(env: &mut HashMap<String, IntervalLat>, var: &str, k: i64) {
-    env.insert(
-        var.to_string(),
-        IntervalLat::Interval {
-            lo: Some(k),
-            hi: Some(k),
-        },
-    );
-}
-
 /// Apply one bound to `var`'s interval (`is_lo` selects the side).
 /// `None` bounds are the unbounded side. Returns `false` when the
 /// resulting interval is empty.
@@ -2758,9 +2747,40 @@ fn negate_cmp(op: BinOp) -> BinOp {
     }
 }
 
+/// Tighten `var`'s bound on one side assuming `var <op> bound_iv`
+/// holds, where `bound_iv` is the other operand's interval. `Lt`/`Le`
+/// cap the upper bound (`v < n` ⇒ `v ≤ n.hi - 1`), `Gt`/`Ge` raise the
+/// lower bound symmetrically, and `Eq` confines `var` to the operand
+/// interval. `Ne` and non-comparison operators cannot tighten; a `Top`
+/// operand carries no information. Returns `false` when the
+/// refinement empties the interval (infeasible edge).
+fn refine_cmp_side(
+    env: &mut HashMap<String, IntervalLat>,
+    op: BinOp,
+    var: &str,
+    bound_iv: &IntervalLat,
+) -> bool {
+    let Some(iv) = iv_of(bound_iv) else {
+        return true;
+    };
+    match op {
+        BinOp::Lt => refine_hi(env, var, iv.hi.saturating_sub(1)),
+        BinOp::Le => refine_hi(env, var, iv.hi),
+        BinOp::Gt => refine_lo(env, var, iv.lo.saturating_add(1)),
+        BinOp::Ge => refine_lo(env, var, iv.lo),
+        BinOp::Eq => refine_lo(env, var, iv.lo) && refine_hi(env, var, iv.hi),
+        // `!=` cannot be expressed in the interval domain.
+        _ => true,
+    }
+}
+
 /// Refine `env` assuming comparison `op` between `lhs`/`rhs` holds
-/// (`positive`) or fails (`!positive`). Only `var <cmp> const`
-/// constraints tighten bounds; anything else is ignored.
+/// (`positive`) or fails (`!positive`). `var <cmp> expr` constraints
+/// tighten bounds from the other operand's interval evaluated under
+/// `env` — a constant is the degenerate point interval, so
+/// `var <cmp> const` is a special case. `var <cmp> var` refines both
+/// sides independently against the *input* environment (each bound
+/// derivation is sound on its own); anything else is ignored.
 fn refine_cmp(
     env: &mut HashMap<String, IntervalLat>,
     op: BinOp,
@@ -2768,31 +2788,35 @@ fn refine_cmp(
     lhs: &Expr,
     rhs: &Expr,
 ) -> bool {
-    let const_int = |e: &Expr| match e {
-        Expr::Const(ConstValue::Int(i)) => Some(*i as i128),
-        Expr::Const(ConstValue::Bool(b)) => Some(*b as i128),
-        _ => None,
-    };
-    let (var, op, k) = match (lhs, rhs) {
-        (Expr::Var(v), e) if const_int(e).is_some() => (v.clone(), op, const_int(e).unwrap()),
-        (e, Expr::Var(v)) if const_int(e).is_some() => {
-            (v.clone(), swap_cmp(op), const_int(e).unwrap())
-        }
-        _ => return true,
-    };
-    let op = if positive { op } else { negate_cmp(op) };
-    match op {
-        BinOp::Lt => refine_hi(env, &var, k - 1),
-        BinOp::Le => refine_hi(env, &var, k),
-        BinOp::Gt => refine_lo(env, &var, k + 1),
-        BinOp::Ge => refine_lo(env, &var, k),
-        BinOp::Eq => {
-            refine_eq(env, &var, k as i64);
-            true
-        }
-        // `!=` cannot be expressed in the interval domain.
-        _ => true,
+    if !matches!(
+        op,
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+    ) {
+        return true;
     }
+    let op = if positive { op } else { negate_cmp(op) };
+    let l_var = matches!(lhs, Expr::Var(_));
+    let r_var = matches!(rhs, Expr::Var(_));
+    if !l_var && !r_var {
+        return true;
+    }
+    // Evaluate both operands before mutating `env` so `i < j` sees the
+    // pre-refinement bounds on both sides.
+    let l_iv = lhs.eval_interval(env);
+    let r_iv = rhs.eval_interval(env);
+    if l_var {
+        let Expr::Var(v) = lhs else { unreachable!() };
+        if !refine_cmp_side(env, op, v, &r_iv) {
+            return false;
+        }
+    }
+    if r_var {
+        let Expr::Var(v) = rhs else { unreachable!() };
+        if !refine_cmp_side(env, swap_cmp(op), v, &l_iv) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Join two alternative refined environments (the two sides of a
@@ -8785,6 +8809,207 @@ mod tests {
         assert_eq!((true_edge.lo, true_edge.hi), (Some(6), Some(10)));
         let false_edge = facts.iter().find(|f| f.use_pos.row == 5).unwrap();
         assert_eq!((false_edge.lo, false_edge.hi), (Some(0), Some(5)));
+    }
+
+    /// `x < n` with `n` a non-constant interval refines `x`'s upper
+    /// bound from `n`'s upper bound (`x ≤ n.hi - 1`), and the negated
+    /// edge `x >= n` raises `x`'s lower bound from `n`'s lower bound.
+    #[test]
+    fn interval_analysis_refines_var_cmp_expr_guards() {
+        let lt = || Expr::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Var("n".to_string())),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(1, "x", 0, int(0)), def_val(2, "n", 0, int(3))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(3, "x", 0, int(10)), def_val(4, "n", 0, int(5))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4, 5],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+                BasicBlock {
+                    id: 5,
+                    statements: vec![stmt(vec![use_("x", 5)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![
+                BranchGuard {
+                    from: 3,
+                    to: 4,
+                    guard: lt(),
+                },
+                BranchGuard {
+                    from: 3,
+                    to: 5,
+                    guard: Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(lt()),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        // `x < n` under `x ∈ [0,10]`, `n ∈ [3,5]`: `x ≤ 5 - 1 = 4`.
+        let true_edge = facts.iter().find(|f| f.use_pos.row == 4).unwrap();
+        assert_eq!((true_edge.lo, true_edge.hi), (Some(0), Some(4)));
+        // `!(x < n)` ⇒ `x >= n`: `x ≥ 3`.
+        let false_edge = facts.iter().find(|f| f.use_pos.row == 5).unwrap();
+        assert_eq!((false_edge.lo, false_edge.hi), (Some(3), Some(10)));
+    }
+
+    /// `i < j` refines both variables: `i ≤ j.hi - 1` and
+    /// `j ≥ i.lo + 1`, each against the pre-refinement environment.
+    #[test]
+    fn interval_analysis_refines_var_cmp_var_guards() {
+        let lt = || Expr::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr::Var("i".to_string())),
+            rhs: Box::new(Expr::Var("j".to_string())),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(1, "i", 0, int(0)), def_val(2, "j", 0, int(0))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(3, "i", 0, int(10)), def_val(4, "j", 0, int(8))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("i", 4), use_("j", 4)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![BranchGuard {
+                from: 3,
+                to: 4,
+                guard: lt(),
+            }],
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        // `i < j` under `i ∈ [0,10]`, `j ∈ [0,8]`: `i ≤ 7`, `j ≥ 1`.
+        let i_fact = facts.iter().find(|f| f.variable == "i").unwrap();
+        assert_eq!((i_fact.lo, i_fact.hi), (Some(0), Some(7)));
+        let j_fact = facts.iter().find(|f| f.variable == "j").unwrap();
+        assert_eq!((j_fact.lo, j_fact.hi), (Some(1), Some(8)));
+    }
+
+    /// `x == n + 1` confines `x` to the compound operand's interval
+    /// (`n ∈ [3,5]` ⇒ `n + 1 ∈ [4,6]` ⇒ `x ∈ [4,6]`).
+    #[test]
+    fn interval_analysis_refines_eq_compound_guard() {
+        let eq = || Expr::Binary {
+            op: BinOp::Eq,
+            lhs: Box::new(Expr::Var("x".to_string())),
+            rhs: Box::new(Expr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var("n".to_string())),
+                rhs: Box::new(Expr::Const(ConstValue::Int(1))),
+            }),
+        };
+        let int = |i: i64| Some(DefValue::Const(ConstValue::Int(i)));
+        let func = FunctionGraph {
+            name: "f".to_string(),
+            entry: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    statements: vec![],
+                    successors: vec![1, 2],
+                },
+                BasicBlock {
+                    id: 1,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(1, "x", 0, int(0)), def_val(2, "n", 0, int(3))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 2,
+                    statements: vec![stmt(
+                        vec![],
+                        vec![def_val(3, "x", 0, int(10)), def_val(4, "n", 0, int(5))],
+                    )],
+                    successors: vec![3],
+                },
+                BasicBlock {
+                    id: 3,
+                    statements: vec![],
+                    successors: vec![4],
+                },
+                BasicBlock {
+                    id: 4,
+                    statements: vec![stmt(vec![use_("x", 4)], vec![])],
+                    successors: vec![],
+                },
+            ],
+            branches: vec![BranchGuard {
+                from: 3,
+                to: 4,
+                guard: eq(),
+            }],
+            ..Default::default()
+        };
+        let facts = interval_analysis(&func);
+        let fact = facts.iter().find(|f| f.variable == "x").unwrap();
+        assert_eq!((fact.lo, fact.hi), (Some(4), Some(6)));
     }
 
     /// Inside the `x > 5` true branch `x ∈ [6, 10]`, so a repeated

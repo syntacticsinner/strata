@@ -61,8 +61,11 @@ over a per-variable lattice {integer interval, `Top`}:
   (`x > 5 || x > 3` leaves `x ≥ 4`), an infeasible side drops out, and
   both sides infeasible proves the edge dead (`x < 0 || x > 10`
   under `x ∈ [0, 10]`). Negations (`!`) swap the polarity, and
-  `var <cmp> const` comparisons (`< <= > >= ==`, bool constants as
-  0/1) tighten bounds; `!=` and non-comparison guards are ignored. A
+  `var <cmp> expr` comparisons (`< <= > >= ==`, any operand
+  expressible as an interval — constants are the degenerate point
+  case, `var <cmp> var` refines both sides) tighten bounds from the
+  other operand's interval (`x < n` caps `x` at `n.hi - 1`); `!=`
+  and non-comparison guards are ignored. A
   guard that contradicts the environment makes the edge infeasible —
   it contributes bottom to the join rather than `Top`. This is what
   lets `if (x > 5) { if (x > 5) ... }` prune the inner false edge and
