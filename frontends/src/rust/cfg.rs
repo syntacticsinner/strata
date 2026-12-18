@@ -3208,8 +3208,11 @@ fn unit_path_variant(node: Node, source: &str) -> Option<VariantValue> {
 /// Variant a `match`/`if let`/`while let` pattern pins its scrutinee
 /// to (X12 narrowing), when the pattern is exactly one tracked
 /// constructor: bare `None`, tuple `Some(_)`/`Ok(_)`/`Err(_)`, or
-/// qualified `Option::`/`Result::` spellings. Or-patterns, references,
-/// struct patterns, wildcards, and bindings return `None`.
+/// qualified `Option::`/`Result::` spellings. Or-patterns pin only
+/// when *every* alternative pins the same variant (`Some(a) |
+/// Some(b)` still proves `Some`; `Some(_) | None` pins nothing).
+/// References, struct patterns, wildcards, and bindings return
+/// `None`.
 fn pattern_variant(node: Node, source: &str) -> Option<VariantValue> {
     match node.kind() {
         "identifier" => (node_text(&node, source) == "None").then(|| VariantValue {
@@ -3221,6 +3224,18 @@ fn pattern_variant(node: Node, source: &str) -> Option<VariantValue> {
             .next()
             .and_then(|ctor| ctor_variant(ctor, source)),
         "scoped_identifier" | "scoped_type_identifier" => unit_path_variant(node, source),
+        "or_pattern" => {
+            let mut pinned = None;
+            for alt in node.named_children(&mut node.walk()) {
+                let v = pattern_variant(alt, source)?;
+                match &pinned {
+                    None => pinned = Some(v),
+                    Some(p) if *p == v => {}
+                    _ => return None,
+                }
+            }
+            pinned
+        }
         _ => None,
     }
 }
@@ -3315,6 +3330,11 @@ fn variant_pattern_total(mut pat: Node, source: &str) -> bool {
                 return pat
                     .named_children(&mut pat.walk())
                     .skip(1)
+                    .all(|c| variant_pattern_total(c, source));
+            }
+            "or_pattern" => {
+                return pat
+                    .named_children(&mut pat.walk())
                     .all(|c| variant_pattern_total(c, source));
             }
             _ => return false,
@@ -4850,6 +4870,79 @@ fn f(x: Option<i32>, r: Result<i32, i32>) -> i32 {
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
                 ("x".to_string(), "Option".to_string(), "Some".to_string()),
             ]
+        );
+    }
+
+    /// Or-patterns whose alternatives all pin the same variant record
+    /// the pin (`Some(a) | Some(b)` → `Some`, `None | Option::None`
+    /// → `None`); mixed or-patterns (`Some(_) | None`) pin nothing.
+    /// A payload-total same-variant or-arm also excludes its variant
+    /// for catch-all complement reasoning (X12 or-pattern slice).
+    #[test]
+    fn or_pattern_same_variant_pins_and_excludes() {
+        use strata_core::dataflow::error_path_analysis;
+
+        let src = r#"
+fn f(x: Option<i32>) -> i32 {
+    match x {
+        Some(a) | Some(b) => x.unwrap(),
+        None => 0,
+    }
+}
+fn g(x: Option<i32>) -> i32 {
+    match x {
+        Some(a) | Some(b) => 0,
+        _ => x.unwrap(),
+    }
+}
+fn h(x: Option<i32>) -> i32 {
+    match x {
+        Some(_) | None => 0,
+        _ => x.unwrap(),
+    }
+}
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let graphs = function_graphs(&f);
+
+        // f: the or-arm pins `Some`, so `x.unwrap()` is proven safe.
+        let gf = graph_for(&graphs, "f");
+        assert!(
+            gf.variant_refinements
+                .iter()
+                .any(|r| r.variable == "x" && r.variant.variant == "Some"),
+            "refinements: {:?}",
+            gf.variant_refinements
+        );
+        assert!(
+            error_path_analysis(gf).is_empty(),
+            "same-variant or-arm must pin Some and suppress unwrap"
+        );
+
+        // g: the payload-total or-arm excludes `Some`, so the
+        // catch-all pins `None` — `x.unwrap()` there is unsafe and
+        // still reports.
+        let gg = graph_for(&graphs, "g");
+        assert!(
+            gg.variant_refinements
+                .iter()
+                .any(|r| r.variable == "x" && r.variant.variant == "None"),
+            "refinements: {:?}",
+            gg.variant_refinements
+        );
+        assert_eq!(
+            error_path_analysis(gg).len(),
+            1,
+            "unwrap on proven-None catch-all must report"
+        );
+
+        // h: mixed or-pattern pins nothing; the trailing `_` arm is
+        // unreachable for Option but records no refinement, so
+        // `x.unwrap()` stays unproven and reports.
+        let gh = graph_for(&graphs, "h");
+        assert!(
+            !error_path_analysis(gh).is_empty(),
+            "mixed or-pattern must not pin"
         );
     }
 
