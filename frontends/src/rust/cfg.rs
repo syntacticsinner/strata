@@ -85,8 +85,8 @@ use std::rc::Rc;
 
 use strata_core::cfgexpr;
 use strata_core::dataflow::{
-    prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    prune_unreachable_edges, reaching_definitions, swap_cmp, BasicBlock, BinOp, BranchGuard,
+    CallRecord, ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
     LoopInduction, LoopRegion, PanicCall, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
     VariantRefinement, VariantValue,
 };
@@ -1618,25 +1618,61 @@ impl<'a> CfgBuilder<'a> {
         body: usize,
         exit: usize,
     ) -> Option<LoopInduction> {
-        // `var < end` / `var <= end` (ascending) or `var > end` /
-        // `var >= end` (descending), variable on the left only.
+        // `var <cmp> end` with the variable on either side — `end >
+        // var` normalizes to `var < end` via `swap_cmp`. `<`/`<=`
+        // ascend, `>`/`>=` descend. When both sides are variables,
+        // try the left binding first, then the right (`n > i` updates
+        // `i`, not `n`).
         let guard = self.guard_expr(cond)?;
         let Expr::Binary { op, lhs, rhs } = &guard else {
             return None;
         };
-        let (inclusive, descending) = match op {
-            BinOp::Lt => (false, false),
-            BinOp::Le => (true, false),
-            BinOp::Gt => (false, true),
-            BinOp::Ge => (true, true),
-            _ => return None,
-        };
-        let Expr::Var(var) = &**lhs else {
-            return None;
-        };
-        let var = var.clone();
-        let end = Some((**rhs).clone());
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op) in [(&**lhs, &**rhs, *op), (&**rhs, &**lhs, swap_cmp(*op))] {
+            let Expr::Var(var) = var_side else {
+                continue;
+            };
+            let (inclusive, descending) = match op {
+                BinOp::Lt => (false, false),
+                BinOp::Le => (true, false),
+                BinOp::Gt => (false, true),
+                BinOp::Ge => (true, true),
+                _ => continue,
+            };
+            if let Some(ind) = self.while_induction_for(
+                var.clone(),
+                end_side.clone(),
+                inclusive,
+                descending,
+                pre,
+                header,
+                body,
+                exit,
+                pos,
+            ) {
+                return Some(ind);
+            }
+        }
+        None
+    }
 
+    /// The region/def/update checks shared by every `while`-induction
+    /// candidate: exactly one in-region def of `var`, a constant
+    /// step toward `end`, no post-update uses, and a summarized
+    /// pre-header start.
+    #[allow(clippy::too_many_arguments)]
+    fn while_induction_for(
+        &self,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // Loop region: descendants of `body` that can reach `header`
         // — the condition block doubles as latch (`continue` and the
         // back edge both target it), so `bwd(header)` covers every
@@ -1756,10 +1792,10 @@ impl<'a> CfgBuilder<'a> {
         Some(LoopInduction {
             var,
             start,
-            end,
+            end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header,
                 body,
@@ -4762,6 +4798,28 @@ fn f() -> i32 {
         let g = function_graphs(&f).remove(0);
         assert_eq!(g.inductions.len(), 1);
         assert_eq!(g.inductions[0].var, "i");
+    }
+
+    #[test]
+    fn while_flipped_comparison_records_induction_bounds() {
+        // `n > i` ≡ `i < n` (ascending); `0 < i` ≡ `i > 0`
+        // (descending) — the variable may sit on either side.
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while n > i {\n        use_i(i);\n        i = i + 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        let ind = &g.inductions[0];
+        assert!(!ind.descending);
+        assert!(!ind.inclusive);
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+
+        let src = "fn f(n: i32) {\n    let mut i = n;\n    while 0 < i {\n        use_i(i);\n        i -= 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        let ind = &g.inductions[0];
+        assert!(ind.descending);
+        assert!(matches!(ind.end, Some(Expr::Const(ConstValue::Int(0)))));
     }
 
     #[test]

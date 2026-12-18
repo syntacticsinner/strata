@@ -848,29 +848,64 @@ impl<'a> CfgBuilder<'a> {
         body: usize,
         exit: usize,
     ) -> Option<LoopInduction> {
-        // Condition: `var <cmp> end`, variable on the left.
-        // Conditions may arrive wrapped in `expression_list` or
-        // `parenthesized_expression`.
+        // Condition: `var <cmp> end`, variable on either side —
+        // `end > var` flips the comparison. Conditions may arrive
+        // wrapped in `expression_list` or `parenthesized_expression`.
         let cond = unwrap_expr(cond);
         if cond.kind() != "binary_expression" {
             return None;
         }
         let (op_text, lhs, rhs) = binary_parts(cond, self.source)?;
-        let (inclusive, descending) = match op_text {
-            "<" => (false, false),
-            "<=" => (true, false),
-            ">" => (false, true),
-            ">=" => (true, true),
-            _ => return None,
-        };
         let lhs = unwrap_expr(lhs);
-        if lhs.kind() != "identifier" {
-            return None;
-        }
-        let var = node_text(&lhs, self.source).to_string();
         let rhs = unwrap_expr(rhs);
-        let end = expr_summary(rhs, self.source)?;
+        // `var <cmp> end` with the variable on either side — `end >
+        // var` flips the comparison. When both sides are identifiers,
+        // try the left binding first, then the right (`n > i`
+        // updates `i`, not `n`).
+        let pos = pos_of(&cond);
+        for (var_side, end_side, op_text) in
+            [(lhs, rhs, op_text), (rhs, lhs, flip_cmp_text(op_text))]
+        {
+            if var_side.kind() != "identifier" {
+                continue;
+            }
+            let (inclusive, descending) = match op_text {
+                "<" => (false, false),
+                "<=" => (true, false),
+                ">" => (false, true),
+                ">=" => (true, true),
+                _ => continue,
+            };
+            let var = node_text(&var_side, self.source).to_string();
+            let Some(end) = expr_summary(end_side, self.source) else {
+                continue;
+            };
+            if let Some(ind) = self.while_induction_for(
+                var, end, inclusive, descending, pre, header, body, exit, pos,
+            ) {
+                return Some(ind);
+            }
+        }
+        None
+    }
 
+    /// The region/def/update checks shared by every `while`-induction
+    /// candidate: exactly one in-region def of `var`, a constant
+    /// step toward `end`, no post-update uses, and a summarized
+    /// pre-header start.
+    #[allow(clippy::too_many_arguments)]
+    fn while_induction_for(
+        &self,
+        var: String,
+        end: Expr,
+        inclusive: bool,
+        descending: bool,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+        pos: SourcePos,
+    ) -> Option<LoopInduction> {
         // Loop region: descendants of `body` that can reach `header`
         // — the condition block doubles as latch, so `bwd(header)`
         // covers every loop-internal block while excluding the
@@ -990,7 +1025,7 @@ impl<'a> CfgBuilder<'a> {
             end: Some(end),
             inclusive,
             descending,
-            pos: pos_of(&cond),
+            pos,
             region: Some(LoopRegion {
                 header,
                 body,
@@ -1749,6 +1784,20 @@ fn unwrap_expr(mut node: Node) -> Node {
     }
 }
 
+/// Flip a comparison operator text when the variable sits on the
+/// right side of the condition (`end > var` → `var < end`). Non-
+/// comparison operators pass through unchanged and are rejected by
+/// the direction match.
+fn flip_cmp_text(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => op,
+    }
+}
+
 /// `true` when `expr` mentions `var` — used by the while-induction
 /// recognizer to reject updates followed by in-block uses.
 fn expr_has_var(expr: &Expr, var: &str) -> bool {
@@ -1853,7 +1902,7 @@ fn update_steps_var(update: Node, var: &str, source: &str, descending: bool) -> 
 /// descending (`i > 0; i--`). Returns the variable, start/end
 /// expression summaries, the inclusive flag, the direction, and the
 /// loop position. Only `<`/`<=`/`>`/`>=` conditions with the
-/// variable on the left qualify; anything else stays unmodeled.
+/// variable on either side qualify; anything else stays unmodeled.
 fn for_clause_induction(
     init: Option<Node>,
     cond: Option<Node>,
@@ -1887,30 +1936,37 @@ fn for_clause_induction(
         return None;
     }
     let (op, l, r) = binary_parts(cond, source)?;
-    let (inclusive, descending) = match op {
-        "<" => (false, false),
-        "<=" => (true, false),
-        ">" => (false, true),
-        ">=" => (true, true),
-        _ => return None,
-    };
-    if l.kind() != "identifier" || node_text(&l, source) != var {
-        return None;
+    let l = unwrap_expr(l);
+    let r = unwrap_expr(r);
+    // `var <cmp> end` with the variable on either side — `end >
+    // var` flips the comparison. `var` is fixed by the initializer,
+    // so try the left operand first, then the right.
+    let pos = pos_of(&init);
+    for (var_side, end_side, op) in [(l, r, op), (r, l, flip_cmp_text(op))] {
+        if var_side.kind() != "identifier" || node_text(&var_side, source) != var {
+            continue;
+        }
+        let (inclusive, descending) = match op {
+            "<" => (false, false),
+            "<=" => (true, false),
+            ">" => (false, true),
+            ">=" => (true, true),
+            _ => continue,
+        };
+        if !update_steps_var(update, var.as_str(), source, descending) {
+            continue;
+        }
+        return Some(LoopInduction {
+            var: var.clone(),
+            start: start.clone(),
+            end: expr_summary(end_side, source),
+            inclusive,
+            descending,
+            pos,
+            region: None,
+        });
     }
-    let end = expr_summary(r, source);
-
-    if !update_steps_var(update, var.as_str(), source, descending) {
-        return None;
-    }
-    Some(LoopInduction {
-        var,
-        start,
-        end,
-        inclusive,
-        descending,
-        pos: pos_of(&init),
-        region: None,
-    })
+    None
 }
 
 /// Summarize an expression for call arguments, receivers, and return
@@ -2382,6 +2438,18 @@ mod tests {
                 true,
                 false,
             ),
+            // Flipped: `n > i` ≡ `i < n` (ascending).
+            (
+                "package p\n\nfunc f(n int) {\n\ti := 0\n\tfor n > i {\n\t\tg(i)\n\t\ti++\n\t}\n}\n",
+                false,
+                false,
+            ),
+            // Flipped: `0 < i` ≡ `i > 0` (descending).
+            (
+                "package p\n\nfunc f(n int) {\n\ti := n\n\tfor 0 < i {\n\t\tg(i)\n\t\ti--\n\t}\n}\n",
+                true,
+                false,
+            ),
         ] {
             let f = parse_str(src);
             let graphs = function_graphs(&f);
@@ -2469,6 +2537,33 @@ mod tests {
             assert_eq!(g.inductions.len(), 1, "src: {src}");
             let ind = &g.inductions[0];
             assert!(ind.descending, "src: {src}");
+            assert_eq!(ind.inclusive, inclusive, "src: {src}");
+        }
+    }
+
+    /// Flipped comparisons (`n > j`, `0 <= j`) normalize to the
+    /// variable-on-left form before direction checks (X10).
+    #[test]
+    fn for_clause_flipped_comparison_records_induction() {
+        for (src, descending, inclusive) in [
+            (
+                "package p\n\nfunc f(n int) {\n\tfor j := 0; n > j; j++ {\n\t\tg(j)\n\t}\n}\n",
+                false,
+                false,
+            ),
+            (
+                "package p\n\nfunc f(n int) {\n\tfor j := n; 0 <= j; j-- {\n\t\tg(j)\n\t}\n}\n",
+                true,
+                true,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            let ind = &g.inductions[0];
+            assert_eq!(ind.var, "j", "src: {src}");
+            assert_eq!(ind.descending, descending, "src: {src}");
             assert_eq!(ind.inclusive, inclusive, "src: {src}");
         }
     }

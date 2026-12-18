@@ -285,3 +285,20 @@ recorded induction variables.
   standard interval environment. E2E: `while (i < 10) { i++ }`
   post-loop use reports `[10, 10]` where `interval-analysis`
   alone gives `[10, +inf)`.
+- **Amended 2026-12-18 — flipped comparisons:** every
+  comparison-based recognizer (Rust/Python/JS/TS/Java `while`,
+  C/C++/JS/TS/Java `for` clauses, Go `for cond {}` and clause
+  `for`, C/C++ `while`) now accepts the induction variable on
+  either side of `<`/`<=`/`>`/`>=`. `end > var` normalizes to
+  `var < end` via `swap_cmp` (Expr-based recognizers) or a
+  per-frontend `flip_cmp_text` (syntax-level recognizers). When
+  both operands are variables (`n > i`), recognizers try the left
+  binding first, then the right — the in-region single-def and
+  step-shape checks pick the variable actually updated, so `n > i`
+  with `i++` records `i` ascending toward `n`, not `n` descending
+  toward `i`. The shared tail of each recognizer moved into a
+  `*_for`/`while_induction_for`/`for_induction_for` helper tried
+  per candidate. `range()`-based producers (Rust `for`, Python
+  `for ... in range`) have no comparison operand and are
+  unaffected. E2E: `while (0 < i) { i-- }` from `i = 10` reports
+  `[1, 10]` via `strata dataflow --analysis induction-bounds`.
