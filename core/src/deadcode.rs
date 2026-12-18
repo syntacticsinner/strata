@@ -5,7 +5,8 @@
 //! Reachability over stored call facts: `call_edge` resolved
 //! caller→callee pairs plus `call_candidate` name-match hints form an
 //! over-approximating graph; function entities unreachable from the
-//! entry-point roots (`main`, test-attributed entities) are reported
+//! entry-point roots (`main`, test-attributed entities, externally
+//! visible `public`/`protected` symbols) are reported
 //! as `possibly unreachable` diagnostics under the `strata-dead-code`
 //! producer. Module/file-scope calls and unrecognized dynamic entry
 //! surfaces are disclosed as provenance assumptions — results are
@@ -193,11 +194,38 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
         }
     }
 
+    // Externally visible entities: `symbol_visibility` facts recording
+    // `public`/`protected` mark library/API surface that external
+    // callers may reach even when the internal call graph shows no
+    // path (capability X19 first slice — shrinks the documented
+    // "public API consumed externally" false-positive class).
+    // `restricted`/`package`/`private`/`None` stay subject to
+    // reachability.
+    let mut visibility_roots: BTreeSet<String> = BTreeSet::new();
+    for fact in store
+        .query_by_type("symbol_visibility")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::SymbolVisibility {
+            entity_id,
+            visibility,
+            ..
+        } = &fact
+        {
+            if matches!(visibility.as_str(), "public" | "protected") {
+                visibility_roots.insert(entity_id.clone());
+            }
+        }
+    }
+
     // BFS from entry-point roots.
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     for (id, key) in &universe {
-        if entry_point(key).is_some() || attribute_roots.contains(id) {
+        if entry_point(key).is_some()
+            || attribute_roots.contains(id)
+            || visibility_roots.contains(id)
+        {
             visited.insert(id.clone());
             queue.push_back(id.clone());
         }
@@ -467,6 +495,62 @@ mod tests {
         let findings = dead_functions(&store).unwrap();
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert!(findings[0].diagnostic.message.contains("::skipped`"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn symbol_visibility(entity_id: &str, visibility: &str) -> Fact {
+        Fact::SymbolVisibility {
+            entity_id: entity_id.into(),
+            visibility: visibility.into(),
+            file_path: "src/lib.rs".into(),
+            row: 0,
+            col: 0,
+            provenance: Provenance::default(),
+        }
+    }
+
+    #[test]
+    fn public_visibility_is_entry_root() {
+        let (dir, store) = temp_store("vis");
+        // `api` is public but never called internally — externally
+        // visible, so it and its callee are live. `helper` is
+        // private and unreferenced — dead. `restricted`/`package`
+        // stay subject to reachability.
+        for id in [
+            "function:src/lib.rs::api",
+            "function:src/lib.rs::api_helper",
+            "function:src/lib.rs::helper",
+            "function:src/lib.rs::crate_only",
+        ] {
+            store.insert(&symbol(id)).unwrap();
+        }
+        store
+            .insert(&symbol_visibility("function:src/lib.rs::api", "public"))
+            .unwrap();
+        store
+            .insert(&symbol_visibility(
+                "function:src/lib.rs::crate_only",
+                "restricted",
+            ))
+            .unwrap();
+        store
+            .insert(&symbol_visibility("function:src/lib.rs::helper", "private"))
+            .unwrap();
+        store
+            .insert(&edge(
+                "function:src/lib.rs::api",
+                "function:src/lib.rs::api_helper",
+            ))
+            .unwrap();
+
+        let findings = dead_functions(&store).unwrap();
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings
+            .iter()
+            .any(|f| f.diagnostic.message.contains("::helper`")));
+        assert!(findings
+            .iter()
+            .any(|f| f.diagnostic.message.contains("::crate_only`")));
         let _ = fs::remove_dir_all(&dir);
     }
 

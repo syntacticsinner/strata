@@ -760,7 +760,31 @@ fn symbol_for_node(node: &Node, source: &str, inherited: &[String]) -> Option<Sy
         container: None,
         signature,
         attributes,
+        visibility: rust_visibility(node, source),
     })
+}
+
+/// Rust `visibility_modifier` → canonical visibility: `pub` →
+/// `"public"`, any restricted form (`pub(crate)`, `pub(super)`,
+/// `pub(in path)`) → `"restricted"`, absent → `"private"` (Rust's
+/// default is unambiguously private).
+fn rust_visibility(node: &Node, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "visibility_modifier" {
+            continue;
+        }
+        let text = node_text(&child, source).trim();
+        return Some(
+            if text == "pub" {
+                "public"
+            } else {
+                "restricted"
+            }
+            .to_string(),
+        );
+    }
+    Some("private".to_string())
 }
 
 /// Collapse all whitespace runs to single spaces for stable comparison.
@@ -1163,6 +1187,29 @@ fn plain() {}
             .find(|s| s.name == "tests")
             .expect("tests mod");
         assert_eq!(module.attributes, vec!["cfg(test)".to_string()]);
+    }
+
+    #[test]
+    fn visibility_records_pub_forms() {
+        let src = r#"
+pub fn a() {}
+pub(crate) fn b() {}
+fn c() {}
+pub struct S;
+"#;
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("a").as_deref(), Some("public"));
+        assert_eq!(vis_of("b").as_deref(), Some("restricted"));
+        assert_eq!(vis_of("c").as_deref(), Some("private"));
+        assert_eq!(vis_of("S").as_deref(), Some("public"));
     }
 }
 

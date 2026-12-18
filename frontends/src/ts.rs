@@ -481,6 +481,7 @@ fn ts_symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
 
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: ts_visibility(node, source),
         name,
         kind,
         range: range_of(node),
@@ -488,6 +489,41 @@ fn ts_symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         container: None,
         signature,
     })
+}
+
+/// TypeScript visibility: an explicit accessibility modifier on the
+/// declaration itself (`public`/`private`/`protected` — keyword
+/// tokens or an `accessibility_modifier` wrapper) wins over module
+/// export visibility; otherwise defers to the shared JS `export`
+/// climb. Non-exported, unmodified declarations stay `None`.
+fn ts_visibility(node: &Node, source: &str) -> Option<String> {
+    let mut candidates: Vec<Node> = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "modifiers" {
+            candidates.extend(child.children(&mut child.walk()).collect::<Vec<_>>());
+        } else {
+            candidates.push(child);
+        }
+    }
+    for child in candidates {
+        let v = match child.kind() {
+            "public" => Some("public"),
+            "private" => Some("private"),
+            "protected" => Some("protected"),
+            "accessibility_modifier" => match node_trimmed(&child, source).trim() {
+                "public" => Some("public"),
+                "private" => Some("private"),
+                "protected" => Some("protected"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(v) = v {
+            return Some(v.to_string());
+        }
+    }
+    js::js_visibility(node)
 }
 
 /// Declared name for TypeScript declaration nodes: the `name` field
@@ -715,6 +751,27 @@ mod tests {
             "export const el = <div className=\"x\">hi</div>;".to_string(),
         );
         assert!(!f.has_error());
+    }
+
+    #[test]
+    fn visibility_records_export_and_modifiers() {
+        let f = TsFile::parse_str(
+            PathBuf::from("t.ts"),
+            "export function f() {}\nclass A {\n    private x: number = 0;\n    protected m() {}\n    n() {}\n}\n".to_string(),
+        );
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("f").as_deref(), Some("public"));
+        assert_eq!(vis_of("A"), None);
+        assert_eq!(vis_of("x").as_deref(), Some("private"));
+        assert_eq!(vis_of("m").as_deref(), Some("protected"));
+        assert_eq!(vis_of("n"), None);
     }
 }
 

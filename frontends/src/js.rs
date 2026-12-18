@@ -596,6 +596,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
 
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: js_visibility(node),
         name,
         kind,
         range: range_of(node),
@@ -610,6 +611,29 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
 pub(crate) fn bound_by_declarator(node: &Node) -> bool {
     node.parent()
         .is_some_and(|p| p.kind() == "variable_declarator")
+}
+
+/// `"public"` when the declaration sits under an `export_statement`
+/// (`export function f`, `export const x`, `export default ...`),
+/// else `None` — non-exported script/module members stay unrecorded
+/// (see [`Symbol::visibility`]). Climbs only through declaration
+/// wrappers so nested declarations inside an exported function do not
+/// inherit its visibility. Shared with the TypeScript frontend.
+pub(crate) fn js_visibility(node: &Node) -> Option<String> {
+    if node.kind() == "export_statement" {
+        return Some("public".to_string());
+    }
+    let mut current = *node;
+    loop {
+        let parent = current.parent()?;
+        match parent.kind() {
+            "export_statement" => return Some("public".to_string()),
+            "lexical_declaration" | "variable_declarator" | "ambient_declaration" => {
+                current = parent
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Extract a [`JsExport`] list from an `export_statement` node.
@@ -1401,6 +1425,22 @@ mod tests {
         let sf = f.semantic_model();
         assert_eq!(sf.language, Language::JavaScript);
         assert_eq!(sf.symbols.len(), 1);
+    }
+
+    #[test]
+    fn visibility_marks_exports() {
+        let f = parse_str("export function f() {}\nfunction g() {}\nexport const x = 1;\n");
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("f").as_deref(), Some("public"));
+        assert_eq!(vis_of("x").as_deref(), Some("public"));
+        assert_eq!(vis_of("g"), None);
     }
 }
 

@@ -323,6 +323,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     container: None,
                     signature: String::new(),
                     attributes: Vec::new(),
+                    visibility: None,
                 });
             }
             return;
@@ -351,6 +352,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     container: None,
                     signature: String::new(),
                     attributes: Vec::new(),
+                    visibility: None,
                 });
             }
             return;
@@ -369,6 +371,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     container: None,
                     signature: String::new(),
                     attributes: Vec::new(),
+                    visibility: None,
                 });
             }
             return;
@@ -395,6 +398,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
             container,
             signature: String::new(),
             attributes: java_attributes(node, source),
+            visibility: java_visibility(node, source),
         });
         scopes.push(name.clone());
         for_each_named_child(node, |child| {
@@ -450,6 +454,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     container: container.clone(),
                     signature: signature.clone(),
                     attributes: java_attributes(node, source),
+                    visibility: java_visibility(node, source),
                 });
             }
             // Field initializers can contain anonymous class declarations;
@@ -480,6 +485,7 @@ fn collect_symbols(node: &Node, source: &str, scopes: &mut Vec<String>, out: &mu
                     container: container_of(scopes),
                     signature: String::new(),
                     attributes: java_attributes(node, source),
+                    visibility: java_visibility(node, source),
                 });
             }
             // An enum constant may carry an anonymous class body.
@@ -525,6 +531,7 @@ fn method_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Symbol>
         container: container_of(scopes),
         signature,
         attributes: java_attributes(node, source),
+        visibility: java_visibility(node, source),
     })
 }
 
@@ -555,6 +562,7 @@ fn constructor_symbol(node: &Node, source: &str, scopes: &[String]) -> Option<Sy
         container: container_of(scopes),
         signature: params,
         attributes: java_attributes(node, source),
+        visibility: java_visibility(node, source),
     })
 }
 
@@ -580,7 +588,33 @@ fn annotation_element_symbol(node: &Node, source: &str, scopes: &[String]) -> Op
         container: container_of(scopes),
         signature: ty,
         attributes: java_attributes(node, source),
+        visibility: java_visibility(node, source),
     })
+}
+
+/// Explicit access modifier from the declaration's `modifiers`
+/// child (`public`/`private`/`protected` keyword tokens),
+/// canonicalized. Absent modifiers record `None` — Java's implicit
+/// package-private default and interface-member implicit `public`
+/// are not modeled in this slice (see [`Symbol::visibility`]).
+fn java_visibility(node: &Node, _source: &str) -> Option<String> {
+    for child in named_children(node) {
+        if child.kind() != "modifiers" {
+            continue;
+        }
+        for m in child.children(&mut child.walk()) {
+            let v = match m.kind() {
+                "public" => Some("public"),
+                "private" => Some("private"),
+                "protected" => Some("protected"),
+                _ => None,
+            };
+            if let Some(v) = v {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Annotation texts (`@`-stripped, whitespace-normalized) from the
@@ -1018,6 +1052,27 @@ mod tests {
             vec!["org.junit.jupiter.api.Test".to_string()]
         );
         assert!(attrs_of("plain").is_empty());
+    }
+
+    #[test]
+    fn visibility_records_access_modifiers() {
+        let f = parse(
+            "public class A {\n    public void m() {}\n    private void n() {}\n    protected void p() {}\n    void q() {}\n}\n",
+        );
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("A").as_deref(), Some("public"));
+        assert_eq!(vis_of("m").as_deref(), Some("public"));
+        assert_eq!(vis_of("n").as_deref(), Some("private"));
+        assert_eq!(vis_of("p").as_deref(), Some("protected"));
+        // Package-private default is not modeled — stays None.
+        assert_eq!(vis_of("q"), None);
     }
 }
 

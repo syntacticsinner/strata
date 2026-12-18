@@ -332,6 +332,26 @@ pub enum Fact {
         col: usize,
         provenance: Provenance,
     },
+    /// Effective visibility recorded on a symbol declaration
+    /// (capability X19 first slice). `entity_id` is the canonical
+    /// symbol entity id; `visibility` is one of the canonical
+    /// vocabulary values documented on
+    /// [`crate::semantic_model::Symbol::visibility`] (`public`,
+    /// `protected`, `package`, `restricted`, `private`). Emitted only
+    /// for symbols where the frontend records a visibility.
+    SymbolVisibility {
+        /// Canonical entity id of the symbol.
+        entity_id: String,
+        /// Canonical visibility value.
+        visibility: String,
+        /// Repo-relative path of the file containing the declaration.
+        file_path: String,
+        /// Source position of the declaration start (zero-based
+        /// row/col).
+        row: usize,
+        col: usize,
+        provenance: Provenance,
+    },
     /// A build target.
     BuildTarget {
         name: String,
@@ -932,6 +952,7 @@ impl Fact {
             | Fact::Reference { provenance, .. }
             | Fact::Comment { provenance, .. }
             | Fact::SymbolAttribute { provenance, .. }
+            | Fact::SymbolVisibility { provenance, .. }
             | Fact::BuildTarget { provenance, .. }
             | Fact::BuildProject { provenance, .. }
             | Fact::CanonicalTarget { provenance, .. }
@@ -1224,6 +1245,7 @@ fn skips_index_parse(fact_type: &str) -> bool {
             | "semantic_entity"
             | "comment"
             | "symbol_attribute"
+            | "symbol_visibility"
             | "build_edge"
             | "build_command"
             | "variant_source"
@@ -1726,6 +1748,24 @@ impl FactStore {
                 serde_json::json!({
                     "entity_id": entity_id,
                     "attributes": attributes,
+                    "file_path": file_path,
+                    "position": { "row": row, "col": col }
+                })
+                .to_string(),
+                provenance,
+            ),
+            Fact::SymbolVisibility {
+                entity_id,
+                visibility,
+                file_path,
+                row,
+                col,
+                provenance,
+            } => (
+                "symbol_visibility",
+                serde_json::json!({
+                    "entity_id": entity_id,
+                    "visibility": visibility,
                     "file_path": file_path,
                     "position": { "row": row, "col": col }
                 })
@@ -4041,6 +4081,31 @@ impl FactStore {
                         .ok_or("missing entity_id")?
                         .to_string(),
                     attributes,
+                    file_path: value["file_path"]
+                        .as_str()
+                        .ok_or("missing file_path")?
+                        .to_string(),
+                    row: value["position"]["row"]
+                        .as_u64()
+                        .ok_or("missing position row")? as usize,
+                    col: value["position"]["col"]
+                        .as_u64()
+                        .ok_or("missing position col")? as usize,
+                    provenance,
+                })
+            }
+            "symbol_visibility" => {
+                let value: serde_json::Value = serde_json::from_str(data)
+                    .map_err(|e| format!("failed to parse symbol_visibility fact: {}", e))?;
+                Ok(Fact::SymbolVisibility {
+                    entity_id: value["entity_id"]
+                        .as_str()
+                        .ok_or("missing entity_id")?
+                        .to_string(),
+                    visibility: value["visibility"]
+                        .as_str()
+                        .ok_or("missing visibility")?
+                        .to_string(),
                     file_path: value["file_path"]
                         .as_str()
                         .ok_or("missing file_path")?

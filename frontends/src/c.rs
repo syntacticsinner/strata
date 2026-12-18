@@ -521,6 +521,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     };
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: c_visibility(node, source),
                         name,
                         kind,
                         range: range_of(node),
@@ -542,6 +543,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 if !name.is_empty() {
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: c_visibility(node, source),
                         name,
                         kind: SymbolKind::Const,
                         range: range_of(node),
@@ -558,6 +560,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 if !name.is_empty() {
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: c_visibility(node, source),
                         name,
                         kind: SymbolKind::Macro,
                         range: range_of(node),
@@ -604,6 +607,7 @@ fn declarator_symbol(
         let signature = c_signature(decl, declarator, &func, source);
         Some(Symbol {
             attributes: Vec::new(),
+            visibility: c_visibility(decl, source),
             name,
             kind: SymbolKind::Function,
             range: if prototype {
@@ -623,6 +627,7 @@ fn declarator_symbol(
         let signature = c_variable_signature(decl, declarator, &name_node, source);
         Some(Symbol {
             attributes: Vec::new(),
+            visibility: c_visibility(decl, source),
             name,
             kind: SymbolKind::Variable,
             range: range_of(declarator),
@@ -705,6 +710,7 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
     };
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: c_visibility(node, source),
         name,
         kind,
         range: range_of(node),
@@ -712,6 +718,18 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
         container: None,
         signature,
     })
+}
+
+/// `static` storage class → file-local linkage (`"private"`). C has
+/// no other visibility modifiers, and default `extern` linkage is
+/// deliberately unrecorded (see [`Symbol::visibility`]). Shared with
+/// the C++ frontend, which adds a class-scope guard.
+pub(crate) fn c_visibility(node: &Node, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    let is_static = node
+        .children(&mut cursor)
+        .any(|c| c.kind() == "storage_class_specifier" && node_text(&c, source).trim() == "static");
+    is_static.then(|| "private".to_string())
 }
 
 /// The declared name node inside a declarator, descending through
@@ -1131,6 +1149,25 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.kind == strata_core::diagnostics::DiagnosticKind::UnsupportedConstruct));
+    }
+
+    #[test]
+    fn visibility_marks_static_only() {
+        let f = CFile::parse_str(
+            PathBuf::from("t.c"),
+            "static int hidden(void) { return 0; }\nint exported(void) { return 0; }\n".to_string(),
+        );
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("hidden").as_deref(), Some("private"));
+        // Default extern linkage is deliberately unrecorded.
+        assert_eq!(vis_of("exported"), None);
     }
 }
 

@@ -99,6 +99,7 @@ Each decision record should contain:
 | [`result-err-analysis.md`](result-err-analysis.md) | Accepted | 2026-12-15 | `Ok`/`Err`/`Result::*` lowering + `result-err-analysis`/`maybe-result-err-analysis` over the predicate-parameterized variant-state machinery reporting `err_use` facts (capability X12 `Result` slice; `CACHE_FORMAT_VERSION` 6) |
 | [`variant-pattern-narrowing.md`](variant-pattern-narrowing.md) | Accepted | 2026-12-15 | `FunctionGraph::variant_refinements` block-entry annotations + Rust `match`/`if let`/`while let` lowering pin scrutinee variants inside arm/body blocks, consumed by `variant_envs` (capability X12 narrowing slice; `CACHE_FORMAT_VERSION` 7) |
 | [`uncaught-propagation-exits.md`](uncaught-propagation-exits.md) | Accepted | 2026-12-17 | `FunctionGraph::propagation_exits` block set marks uncaught `raise`/`throw`/`?`-exit points; `error_path_analysis::reaches_exit` tests propagation exits in the error-only region instead of any sink — closes the AUDIT-DF-010 `except: return` residual (capability X9 follow-on; `CACHE_FORMAT_VERSION` 9) |
+| [`symbol-visibility.md`](symbol-visibility.md) | Accepted | 2026-12-19 | `Symbol::visibility` canonical vocabulary (`public`/`protected`/`package`/`restricted`/`private`) + `symbol_visibility` facts; per-language extraction across all eight frontends; `deadcode` treats `public`/`protected` as entry-point roots (capability X19 first slice; `SEMANTIC_SCHEMA_VERSION` 7, `CACHE_FORMAT_VERSION` 13) |
 
 ## Creating a decision record
 

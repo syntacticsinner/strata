@@ -119,6 +119,13 @@ impl GoFile {
         }
         // Stack-based DFS is reversed; restore source order.
         out.reverse();
+        // Go visibility is name-based (spec): capitalized identifiers
+        // are exported outside the package, lowercase are
+        // package-scoped. Applies uniformly to funcs, methods, types,
+        // fields, and vars.
+        for sym in &mut out {
+            sym.visibility = go_visibility(&sym.name);
+        }
         out
     }
 
@@ -420,6 +427,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 }
                 out.push(Symbol {
                     attributes: Vec::new(),
+                    visibility: None,
                     name: name_text,
                     kind,
                     range: range_of(&name),
@@ -440,6 +448,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 let name = node_text(&ident, source).to_string();
                 out.push(Symbol {
                     attributes: Vec::new(),
+                    visibility: None,
                     name,
                     kind: SymbolKind::Module,
                     range: range_of(node),
@@ -466,6 +475,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             }
             out.push(Symbol {
                 attributes: Vec::new(),
+                visibility: None,
                 name: text.clone(),
                 kind: SymbolKind::Use,
                 range: range_of(node),
@@ -503,6 +513,7 @@ fn func_symbol(node: &Node, source: &str) -> Option<Symbol> {
     let signature = go_signature(node, source);
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: None,
         name,
         kind: SymbolKind::Function,
         range: range_of(node),
@@ -533,6 +544,7 @@ fn type_symbol(node: &Node, source: &str) -> Option<Symbol> {
         .unwrap_or_default();
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: None,
         name,
         kind,
         range: range_of(node),
@@ -563,6 +575,24 @@ fn go_signature(node: &Node, source: &str) -> String {
 /// Collapse all whitespace runs to single spaces for stable comparison.
 fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Go export rule: a capitalized first rune makes the identifier
+/// visible outside its package (`"public"`); anything else is
+/// package-scoped (`"package"`). Unicode-aware via `char::is_uppercase`.
+fn go_visibility(name: &str) -> Option<String> {
+    let first = name.chars().next()?;
+    if !first.is_alphabetic() {
+        return Some("package".to_string());
+    }
+    Some(
+        if first.is_uppercase() {
+            "public"
+        } else {
+            "package"
+        }
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -774,6 +804,27 @@ mod tests {
         };
         assert!(has("transform", "TransformRecord"));
         assert!(has("fmt", "Println"));
+    }
+
+    #[test]
+    fn visibility_follows_export_case() {
+        let f = GoFile::parse_str(
+            PathBuf::from("t.go"),
+            "package p\n\nfunc Exported() {}\nfunc hidden() {}\ntype T struct{}\ntype t struct{}\n"
+                .to_string(),
+        );
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("Exported").as_deref(), Some("public"));
+        assert_eq!(vis_of("hidden").as_deref(), Some("package"));
+        assert_eq!(vis_of("T").as_deref(), Some("public"));
+        assert_eq!(vis_of("t").as_deref(), Some("package"));
     }
 }
 

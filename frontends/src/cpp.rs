@@ -81,8 +81,8 @@ pub use crate::model::{
 };
 
 use crate::c::{
-    c_import, c_include_directive, is_doc_comment, node_text, normalize_ws, signature_for,
-    variable_signature_for, IncludeDirective,
+    c_import, c_include_directive, c_visibility, is_doc_comment, node_text, normalize_ws,
+    signature_for, variable_signature_for, IncludeDirective,
 };
 
 use crate::depth::DepthGuard;
@@ -433,6 +433,26 @@ const TRANSPARENT_SCOPES: &[&str] = &[
 /// The walk stops at the translation unit or the first ancestor outside
 /// the declaration scope (e.g. a function body), so function-local
 /// types contribute only their own name.
+/// C++ visibility first slice: namespace-scope `static` → file-local
+/// linkage (`"private"`, via the shared C helper). `static` inside a
+/// class/struct/union is a storage-class member specifier, not
+/// linkage — member access labels (`public:`/`private:`/`protected:`)
+/// are not modeled yet, so class members record `None`. Default
+/// extern linkage stays unrecorded (see [`Symbol::visibility`]).
+fn cpp_visibility(node: &Node, source: &str) -> Option<String> {
+    let mut ancestor = node.parent();
+    while let Some(a) = ancestor {
+        if matches!(
+            a.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        ) {
+            return None;
+        }
+        ancestor = a.parent();
+    }
+    c_visibility(node, source)
+}
+
 fn scope_prefix(node: &Node, source: &str) -> Vec<String> {
     let mut scopes = Vec::new();
     let mut current = node.parent();
@@ -666,6 +686,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                     };
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: cpp_visibility(node, source),
                         name,
                         kind,
                         range: range_of(node),
@@ -692,6 +713,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 if !name.is_empty() {
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: cpp_visibility(node, source),
                         name,
                         kind: SymbolKind::Module,
                         range: range_of(node),
@@ -716,6 +738,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                         .unwrap_or_default();
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: cpp_visibility(node, source),
                         name,
                         kind: SymbolKind::Use,
                         range: range_of(node),
@@ -736,6 +759,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
             if !target.is_empty() {
                 out.push(Symbol {
                     attributes: Vec::new(),
+                    visibility: cpp_visibility(node, source),
                     name: target.clone(),
                     kind: SymbolKind::Use,
                     range: range_of(node),
@@ -756,6 +780,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 if !name.is_empty() {
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: cpp_visibility(node, source),
                         name,
                         kind: SymbolKind::Variant,
                         range: range_of(node),
@@ -772,6 +797,7 @@ fn symbols_for_node(node: &Node, source: &str, out: &mut Vec<Symbol>) {
                 if !name.is_empty() {
                     out.push(Symbol {
                         attributes: Vec::new(),
+                        visibility: cpp_visibility(node, source),
                         name,
                         kind: SymbolKind::Macro,
                         range: range_of(node),
@@ -829,6 +855,7 @@ fn declarator_symbol(
         let signature = signature_for(decl, declarator, &func, source, CPP_SPECIFIER_KINDS);
         Some(Symbol {
             attributes: Vec::new(),
+            visibility: cpp_visibility(decl, source),
             name,
             kind: SymbolKind::Function,
             range: if prototype {
@@ -849,6 +876,7 @@ fn declarator_symbol(
             variable_signature_for(decl, declarator, &name_node, source, CPP_SPECIFIER_KINDS);
         Some(Symbol {
             attributes: Vec::new(),
+            visibility: cpp_visibility(decl, source),
             name,
             kind: SymbolKind::Variable,
             range: range_of(declarator),
@@ -890,6 +918,7 @@ fn typedef_symbol(node: &Node, source: &str) -> Option<Symbol> {
     };
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: cpp_visibility(node, source),
         name,
         kind,
         range: range_of(node),
@@ -913,6 +942,7 @@ fn alias_symbol(node: &Node, source: &str) -> Option<Symbol> {
         .unwrap_or_default();
     Some(Symbol {
         attributes: Vec::new(),
+        visibility: cpp_visibility(node, source),
         name,
         kind: SymbolKind::TypeAlias,
         range: range_of(node),
@@ -1261,6 +1291,26 @@ mod tests {
         let node = f.function_node(&gated.range).expect("function node");
         let v = f.variant_for(&node);
         assert!(v.features.contains("FEATURE_X"), "{:?}", v.features);
+    }
+
+    #[test]
+    fn visibility_static_linkage_vs_class_members() {
+        let src = "static int hidden() { return 0; }\nint open() { return 0; }\nstruct S { static void m() {} void n() {} };\n";
+        let f = CppFile::parse_str(PathBuf::from("t.cpp"), src.to_string());
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("hidden").as_deref(), Some("private"));
+        assert_eq!(vis_of("open"), None);
+        // `static` inside a class is a member specifier, not linkage —
+        // and access labels are not modeled, so both stay None.
+        assert_eq!(vis_of("m"), None);
+        assert_eq!(vis_of("n"), None);
     }
 }
 

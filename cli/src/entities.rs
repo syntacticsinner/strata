@@ -597,8 +597,21 @@ fn entity_facts(
         if !sym.attributes.is_empty() {
             facts.push((
                 Fact::SymbolAttribute {
-                    entity_id: id,
+                    entity_id: id.clone(),
                     attributes: sym.attributes.clone(),
+                    file_path: rel.to_string(),
+                    row: sym.range.start_row,
+                    col: sym.range.start_col,
+                    provenance: provenance.clone(),
+                },
+                fact_variant.clone(),
+            ));
+        }
+        if let Some(visibility) = &sym.visibility {
+            facts.push((
+                Fact::SymbolVisibility {
+                    entity_id: id,
+                    visibility: visibility.clone(),
                     file_path: rel.to_string(),
                     row: sym.range.start_row,
                     col: sym.range.start_col,
@@ -779,6 +792,7 @@ mod tests {
         let mut sf = SemanticFile::empty(Language::Python);
         sf.symbols.push(Symbol {
             attributes: Vec::new(),
+            visibility: None,
             name: "f".to_string(),
             kind: SymbolKind::Function,
             range,
@@ -847,6 +861,7 @@ mod tests {
         // `outer` spans rows 0-20; `inner` spans rows 5-10.
         sf.symbols.push(Symbol {
             attributes: Vec::new(),
+            visibility: None,
             name: "outer".into(),
             kind: SymbolKind::Function,
             range: range(0, 20),
@@ -856,6 +871,7 @@ mod tests {
         });
         sf.symbols.push(Symbol {
             attributes: Vec::new(),
+            visibility: None,
             name: "inner".into(),
             kind: SymbolKind::Function,
             range: range(5, 10),
@@ -865,6 +881,7 @@ mod tests {
         });
         sf.symbols.push(Symbol {
             attributes: Vec::new(),
+            visibility: None,
             name: "after".into(),
             kind: SymbolKind::Function,
             range: range(25, 30),
@@ -925,6 +942,82 @@ mod tests {
         assert_eq!(comments.len(), 4);
         assert_eq!(comments[0], ("// TODO: inside inner", Some("inner")));
         assert_eq!(comments[3], ("// stray note", None));
+    }
+
+    #[test]
+    fn attribute_and_visibility_facts_emitted() {
+        let range = TextRange {
+            start_byte: 0,
+            end_byte: 10,
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 10,
+        };
+        let mut sf = SemanticFile::empty(Language::Rust);
+        sf.symbols.push(Symbol {
+            attributes: vec!["test".to_string()],
+            visibility: Some("public".to_string()),
+            name: "api_fn".to_string(),
+            kind: SymbolKind::Function,
+            range,
+            detail: String::new(),
+            container: None,
+            signature: String::new(),
+        });
+        sf.symbols.push(Symbol {
+            attributes: Vec::new(),
+            visibility: None,
+            name: "plain".to_string(),
+            kind: SymbolKind::Function,
+            range,
+            detail: String::new(),
+            container: None,
+            signature: String::new(),
+        });
+        let prov = Provenance {
+            source: "a.rs".to_string(),
+            producer: PRODUCER.to_string(),
+            ..Default::default()
+        };
+        let agnostic = Variant::agnostic();
+        let facts = entity_facts(
+            "a.rs",
+            &sf,
+            0,
+            &prov,
+            &agnostic,
+            &Variant::agnostic(),
+            &|_| Variant::agnostic(),
+        );
+        let attrs: Vec<_> = facts
+            .iter()
+            .filter_map(|(f, _)| match f {
+                Fact::SymbolAttribute {
+                    entity_id,
+                    attributes,
+                    ..
+                } => Some((entity_id.as_str(), attributes.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attrs.len(), 1);
+        assert!(attrs[0].0.ends_with("::api_fn"));
+        assert_eq!(attrs[0].1, &["test".to_string()][..]);
+        let vis: Vec<_> = facts
+            .iter()
+            .filter_map(|(f, _)| match f {
+                Fact::SymbolVisibility {
+                    entity_id,
+                    visibility,
+                    ..
+                } => Some((entity_id.as_str(), visibility.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vis.len(), 1);
+        assert!(vis[0].0.ends_with("::api_fn"));
+        assert_eq!(vis[0].1, "public");
     }
 
     #[test]
