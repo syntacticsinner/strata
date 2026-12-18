@@ -79,8 +79,8 @@ use std::collections::BTreeSet;
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
-    SourcePos, Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use tree_sitter::{Node, Tree};
 
@@ -217,6 +217,7 @@ fn build_function(source: &str, func: Node, tree: &Tree) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         propagation_exits: b.propagation_exits,
+        inductions: b.inductions,
 
         ..Default::default()
     }
@@ -285,6 +286,7 @@ fn build_lambda(source: &str, lambda: Node, tree: &Tree) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         propagation_exits: b.propagation_exits,
+        inductions: b.inductions,
 
         ..Default::default()
     }
@@ -332,6 +334,9 @@ struct CfgBuilder<'a, 't> {
     /// emitted statement; drained into `Statement::calls` by
     /// [`Self::emit`] (interprocedural summaries, roadmap 2D/D4).
     pending_calls: Vec<CallRecord>,
+    /// Canonical loop-induction bounds recognized at lowering time
+    /// (capability X10): `for i in range(...)` loops.
+    inductions: Vec<LoopInduction>,
 }
 
 impl<'a, 't> CfgBuilder<'a, 't> {
@@ -348,6 +353,7 @@ impl<'a, 't> CfgBuilder<'a, 't> {
             error_edges: Vec::new(),
             propagation_exits: BTreeSet::new(),
             pending_calls: Vec::new(),
+            inductions: Vec::new(),
         }
     }
 
@@ -904,6 +910,44 @@ impl<'a, 't> CfgBuilder<'a, 't> {
 
         self.gen_loop_else(node, else_b, done);
         self.current = Some(done);
+        if let Some(ind) = self.for_induction(node, header, body_b, next_b, done) {
+            self.inductions.push(ind);
+        }
+    }
+
+    /// Recognize `for var in range(...)` induction — Python's
+    /// canonical counted loop. `range(stop)`, `range(start, stop)`,
+    /// and `range(start, stop, step)` with `step` a positive integer
+    /// constant record; every other iterable or arity stays
+    /// unmodeled.
+    fn for_induction(
+        &self,
+        node: Node,
+        header: usize,
+        body_b: usize,
+        next_b: usize,
+        done: usize,
+    ) -> Option<LoopInduction> {
+        let left = node.child_by_field_name("left")?;
+        if left.kind() != "identifier" {
+            return None;
+        }
+        let var = node_text(&left, self.source).to_string();
+        let right = node.child_by_field_name("right")?;
+        let (start, end) = range_bounds(right, self.source)?;
+        Some(LoopInduction {
+            var,
+            start,
+            end,
+            inclusive: false,
+            pos: pos_of(&node),
+            region: Some(LoopRegion {
+                header,
+                body: body_b,
+                latch: next_b,
+                exit: done,
+            }),
+        })
     }
 
     /// Emit the `else` clause of a loop into `else_b`, joining at
@@ -2156,6 +2200,48 @@ fn expr_summary(node: Node, source: &str) -> Option<Expr> {
     rhs_value(node, source).map(def_to_expr)
 }
 
+/// `(start, end)` bound summaries for a `range(...)` call iterable —
+/// `None` when `node` is not a bare `range` call with 1–3 positional
+/// arguments and a non-negative step. `range(stop)` yields start 0;
+/// a three-argument form requires its step to summarize to a
+/// positive integer constant (descending `range`s stay unmodeled).
+/// Splat arguments are rejected: `range(*xs)` arity is unknowable.
+fn range_bounds(node: Node, source: &str) -> Option<(Option<Expr>, Option<Expr>)> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let func = node.child_by_field_name("function")?;
+    if func.kind() != "identifier" || node_text(&func, source) != "range" {
+        return None;
+    }
+    let args_node = node.child_by_field_name("arguments")?;
+    let mut cursor = args_node.walk();
+    let mut args = Vec::new();
+    for c in args_node.named_children(&mut cursor) {
+        match c.kind() {
+            "keyword_argument" | "list_splat" | "dictionary_splat" => return None,
+            _ => args.push(c),
+        }
+    }
+    let (start, end) = match args.as_slice() {
+        [stop] => (
+            Some(Expr::Const(ConstValue::Int(0))),
+            expr_summary(*stop, source),
+        ),
+        [start, end] | [start, end, _] => {
+            (expr_summary(*start, source), expr_summary(*end, source))
+        }
+        _ => return None,
+    };
+    if let [_, _, step] = args.as_slice() {
+        match expr_summary(*step, source) {
+            Some(Expr::Const(ConstValue::Int(k))) if k > 0 => {}
+            _ => return None,
+        }
+    }
+    Some((start, end))
+}
+
 /// The bound name of one `parameters` child for
 /// [`FunctionGraph::params`]: plain/typed/defaulted identifiers and
 /// `*args`/`**kwargs` splats; `None` for separators and anything
@@ -3314,5 +3400,76 @@ def f(x):
         assert!(f.blocks[*raise_block].successors.is_empty());
         let h = graph_for(&graphs, "h");
         assert!(h.propagation_exits.is_empty());
+    }
+
+    #[test]
+    fn for_range_records_induction_bounds() {
+        let f = parse_str(
+            "def f(n):\n    s = 0\n    for i in range(n):\n        s += i\n    return s\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+        let r = ind.region.expect("induction records region ids");
+        for id in [r.header, r.body, r.latch, r.exit] {
+            assert!(id < g.blocks.len(), "region id {id} out of range");
+        }
+    }
+
+    #[test]
+    fn for_range_start_stop_step_forms() {
+        // `range(1, n)` → start 1; `range(0, n, 2)` records (step is
+        // a positive constant — interval bounds stay sound); explicit
+        // `range(a, b)` leaves both bounds as variable summaries.
+        let f = parse_str("def f(n):\n    for i in range(1, n):\n        g(i)\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1);
+        assert!(matches!(
+            g.inductions[0].start,
+            Some(Expr::Const(ConstValue::Int(1)))
+        ));
+        assert!(matches!(&g.inductions[0].end, Some(Expr::Var(v)) if v == "n"));
+
+        let f = parse_str("def f(n):\n    for i in range(0, n, 2):\n        g(i)\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1);
+
+        let f = parse_str("def f(a, b):\n    for i in range(a, b):\n        g(i)\n");
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1);
+        assert!(matches!(&g.inductions[0].start, Some(Expr::Var(v)) if v == "a"));
+        assert!(matches!(&g.inductions[0].end, Some(Expr::Var(v)) if v == "b"));
+    }
+
+    #[test]
+    fn for_range_rejects_unmodeled_shapes() {
+        for src in [
+            // Descending step.
+            "def f(n):\n    for i in range(n, 0, -1):\n        g(i)\n",
+            // Non-constant step.
+            "def f(n, k):\n    for i in range(0, n, k):\n        g(i)\n",
+            // Splat arity is unknowable.
+            "def f(xs):\n    for i in range(*xs):\n        g(i)\n",
+            // Keyword argument.
+            "def f(n):\n    for i in range(stop=n):\n        g(i)\n",
+            // Not `range`.
+            "def f(xs):\n    for i in xs:\n        g(i)\n",
+            "def f(n):\n    for i in itertools.count():\n        g(i)\n",
+            // Tuple target is not a single variable.
+            "def f(n):\n    for i, j in enumerate(range(n)):\n        g(i)\n",
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert!(g.inductions.is_empty(), "src: {src}");
+        }
     }
 }
