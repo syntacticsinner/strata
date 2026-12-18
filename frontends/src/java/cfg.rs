@@ -73,8 +73,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
-    SourcePos, Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -222,6 +222,7 @@ fn build_function(source: &str, func: Node) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         propagation_exits: b.propagation_exits,
+        inductions: b.inductions,
         ..Default::default()
     }
 }
@@ -280,6 +281,10 @@ struct CfgBuilder<'a> {
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
+    /// Canonical loop-induction bounds recognized at lowering time
+    /// (capability X10): `for (init; var <cmp> end; step)` clauses
+    /// with a single positive step.
+    inductions: Vec<LoopInduction>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -298,6 +303,7 @@ impl<'a> CfgBuilder<'a> {
             error_edges: Vec::new(),
             propagation_exits: BTreeSet::new(),
             pending_calls: Vec::new(),
+            inductions: Vec::new(),
         }
     }
 
@@ -777,6 +783,154 @@ impl<'a> CfgBuilder<'a> {
             self.edge(ub, cond_b);
         }
         self.current = Some(done);
+        if let Some(ind) = self.for_induction(node, cond_b, body_b, update_b, done) {
+            self.inductions.push(ind);
+        }
+    }
+
+    /// Recognize `for (init; var <cmp> end; step)` induction — the
+    /// Java clause shape (`for (int i = 0; i < n; i++)`,
+    /// `for (i = 0; i <= n; i += k)`). Only `<`/`<=` conditions with
+    /// the variable on the left and a single positive-step update
+    /// record; every other shape stays unmodeled.
+    fn for_induction(
+        &self,
+        node: Node,
+        cond_b: usize,
+        body_b: usize,
+        update_b: Option<usize>,
+        done: usize,
+    ) -> Option<LoopInduction> {
+        // Condition: `var < end` / `var <= end`, variable on the left.
+        let cond = node.child_by_field_name("condition")?;
+        if cond.kind() != "binary_expression" {
+            return None;
+        }
+        let op = cond.child_by_field_name("operator")?;
+        let inclusive = match node_text(&op, self.source) {
+            "<" => false,
+            "<=" => true,
+            _ => return None,
+        };
+        let lhs = cond.child_by_field_name("left")?;
+        if lhs.kind() != "identifier" {
+            return None;
+        }
+        let var = node_text(&lhs, self.source).to_string();
+        let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
+
+        // The update must be a single positive step on `var`.
+        let update = node.child_by_field_name("update")?;
+        if !self.is_positive_step(update, &var) {
+            return None;
+        }
+
+        // `start` is best-effort from the initializer (`T i = e`
+        // declaration or `i = e`); anything else leaves it open.
+        let start = self.for_init_start(node, &var);
+
+        Some(LoopInduction {
+            var,
+            start,
+            end: Some(end),
+            inclusive,
+            pos: pos_of(&cond),
+            region: Some(LoopRegion {
+                header: cond_b,
+                body: body_b,
+                latch: update_b.unwrap_or(cond_b),
+                exit: done,
+            }),
+        })
+    }
+
+    /// Summary of the `for` initializer's bound for `var`, when the
+    /// initializer binds it (`T i = e` or `i = e`). Anything else —
+    /// no initializer, a different target, multiple declarators —
+    /// yields `None`.
+    fn for_init_start(&self, node: Node, var: &str) -> Option<Expr> {
+        let init = node.child_by_field_name("init")?;
+        let (target, value) = match init.kind() {
+            "local_variable_declaration" => {
+                let mut cursor = init.walk();
+                let mut declarators = init
+                    .children_by_field_name("declarator", &mut cursor)
+                    .filter(|d| d.kind() == "variable_declarator");
+                let d = declarators.next()?;
+                if declarators.next().is_some() {
+                    return None;
+                }
+                (
+                    d.child_by_field_name("name")?,
+                    d.child_by_field_name("value"),
+                )
+            }
+            "assignment_expression" => {
+                let op = init.child_by_field_name("operator")?;
+                if node_text(&op, self.source) != "=" {
+                    return None;
+                }
+                (
+                    init.child_by_field_name("left")?,
+                    init.child_by_field_name("right"),
+                )
+            }
+            _ => return None,
+        };
+        if target.kind() != "identifier" || node_text(&target, self.source) != var {
+            return None;
+        }
+        value.and_then(|v| expr_summary(v, self.source))
+    }
+
+    /// Whether `update` is a single positive step on `var`:
+    /// `var++`/`++var`, `var += k`, or `var = var + k` /
+    /// `var = k + var` with `k` a positive integer constant.
+    fn is_positive_step(&self, update: Node, var: &str) -> bool {
+        let is_var = |n: Node| n.kind() == "identifier" && node_text(&n, self.source) == var;
+        let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
+        match update.kind() {
+            "update_expression" => {
+                // `update_expression` has no operator field — the
+                // `++`/`--` token is anonymous; the named child is
+                // the operand.
+                node_text(&update, self.source).contains("++")
+                    && update
+                        .named_children(&mut update.walk())
+                        .next()
+                        .is_some_and(is_var)
+            }
+            "assignment_expression" => {
+                let Some(op) = update.child_by_field_name("operator") else {
+                    return false;
+                };
+                let Some(left) = update.child_by_field_name("left") else {
+                    return false;
+                };
+                if !is_var(left) {
+                    return false;
+                }
+                let Some(right) = update.child_by_field_name("right") else {
+                    return false;
+                };
+                match node_text(&op, self.source) {
+                    "+=" => expr_summary(right, self.source).is_some_and(|e| pos_const(&e)),
+                    "=" => match expr_summary(right, self.source) {
+                        Some(Expr::Binary {
+                            op: BinOp::Add,
+                            lhs,
+                            rhs,
+                        }) => {
+                            let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
+                            var_side(&lhs) && pos_const(&rhs) || var_side(&rhs) && pos_const(&lhs)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// `for (T x : expr) stmt` — the collection expression is
@@ -2502,5 +2656,67 @@ mod tests {
             })
             .expect("handler block");
         assert!(g.error_edges.iter().all(|e| e.to == handler.id));
+    }
+
+    #[test]
+    fn for_clause_records_induction_bounds() {
+        let f = parse_str(
+            "class T {\n\tint f(int n) {\n\t\tint s = 0;\n\t\tfor (int i = 0; i < n; i++) {\n\t\t\ts += i;\n\t\t}\n\t\treturn s;\n\t}\n}\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+        let r = ind.region.expect("induction records region ids");
+        for id in [r.header, r.body, r.latch, r.exit] {
+            assert!(id < g.blocks.len(), "region id {id} out of range");
+        }
+    }
+
+    #[test]
+    fn for_clause_step_and_bound_forms() {
+        for (src, inclusive) in [
+            (
+                "class T {\n\tvoid f(int n) {\n\t\tfor (i = 0; i <= n; i += 2) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+                true,
+            ),
+            (
+                "class T {\n\tvoid f(int n) {\n\t\tfor (i = 0; i < n; i = i + 3) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+                false,
+            ),
+            (
+                "class T {\n\tvoid f(int n) {\n\t\tfor (i = 0; i < n; ++i) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+                false,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            assert_eq!(g.inductions[0].inclusive, inclusive, "src: {src}");
+        }
+    }
+
+    #[test]
+    fn for_clause_rejects_unmodeled_shapes() {
+        for src in [
+            // Descending step.
+            "class T {\n\tvoid f(int n) {\n\t\tfor (i = n; i > 0; i--) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+            // `!=` condition is not a range bound.
+            "class T {\n\tvoid f(int n) {\n\t\tfor (i = 0; i != n; i++) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+            // Non-constant step.
+            "class T {\n\tvoid f(int n, int k) {\n\t\tfor (i = 0; i < n; i += k) {\n\t\t\tg(i);\n\t\t}\n\t}\n}\n",
+            // Enhanced for is not a clause loop.
+            "class T {\n\tvoid f(int[] xs) {\n\t\tfor (int x : xs) {\n\t\t\tg(x);\n\t\t}\n\t}\n}\n",
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+            let g = graph_for(&graphs, "f");
+            assert!(g.inductions.is_empty(), "src: {src}");
+        }
     }
 }
