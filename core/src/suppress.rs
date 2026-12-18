@@ -8,10 +8,12 @@
 //! everything. Matching is conjunctive over the populated fields —
 //! `finding` (required rule name: a finding fact-family type, or
 //! `"diagnostic"` for the diagnostic family), `kind` (optional
-//! diagnostic-kind narrowing), `entity` (optional case-insensitive
-//! substring on the finding's entity text), `path` (optional glob on
-//! the finding's recorded source path), and `until` (optional expiry
-//! date; expired rules never match).
+//! diagnostic-kind narrowing), `rule_id` (optional exact match on a
+//! diagnostic's stable rule id — `F401`, `E0106`,
+//! `rust.parse.unexpected-token`, ...), `entity` (optional
+//! case-insensitive substring on the finding's entity text), `path`
+//! (optional glob on the finding's recorded source path), and `until`
+//! (optional expiry date; expired rules never match).
 
 use jiff::civil::Date;
 
@@ -24,6 +26,10 @@ pub struct Suppression {
     /// Optional diagnostic-kind narrowing — only meaningful with
     /// `finding = "diagnostic"`.
     pub kind: Option<String>,
+    /// Optional exact-match diagnostic rule id (`F401`, `E0106`,
+    /// `no-unused-vars`, `rust.parse.unexpected-token`, ...) — only
+    /// meaningful with `finding = "diagnostic"`.
+    pub rule_id: Option<String>,
     /// Optional case-insensitive substring matched against the
     /// finding's entity text (function name / subject context).
     pub entity: Option<String>,
@@ -48,6 +54,8 @@ pub struct MatchFields {
     pub rule: String,
     /// Diagnostic kind when `rule == "diagnostic"`.
     pub diag_kind: Option<String>,
+    /// Diagnostic rule id when `rule == "diagnostic"`.
+    pub rule_id: Option<String>,
     /// Display string for the finding's entity (function, subject,
     /// qualifier).
     pub entity_text: String,
@@ -69,6 +77,11 @@ impl Suppression {
         }
         if let Some(kind) = &self.kind {
             if m.diag_kind.as_deref() != Some(kind.as_str()) {
+                return false;
+            }
+        }
+        if let Some(rule_id) = &self.rule_id {
+            if m.rule_id.as_deref() != Some(rule_id.as_str()) {
                 return false;
             }
         }
@@ -198,6 +211,7 @@ mod tests {
         Suppression {
             finding: finding.into(),
             kind: None,
+            rule_id: None,
             entity: None,
             path: None,
             until: None,
@@ -209,6 +223,7 @@ mod tests {
         MatchFields {
             rule: rule.into(),
             diag_kind: None,
+            rule_id: None,
             entity_text: entity.into(),
             path: None,
         }
@@ -252,6 +267,40 @@ mod tests {
             today
         ));
         // kind never matches non-diagnostic rules.
+        assert!(!s.matches(&fields("dead_store", "x"), today));
+    }
+
+    #[test]
+    fn rule_id_exact_match() {
+        let today = Date::new(2026, 12, 13).unwrap();
+        let s = Suppression {
+            rule_id: Some("F401".into()),
+            ..rule("diagnostic")
+        };
+        assert!(s.matches(
+            &MatchFields {
+                rule_id: Some("F401".into()),
+                ..fields("diagnostic", "a.py")
+            },
+            today
+        ));
+        // Different id, prefix-only id, and missing id all fail.
+        assert!(!s.matches(
+            &MatchFields {
+                rule_id: Some("F841".into()),
+                ..fields("diagnostic", "a.py")
+            },
+            today
+        ));
+        assert!(!s.matches(
+            &MatchFields {
+                rule_id: Some("F40".into()),
+                ..fields("diagnostic", "a.py")
+            },
+            today
+        ));
+        assert!(!s.matches(&fields("diagnostic", "a.py"), today));
+        // rule_id never matches non-diagnostic rules.
         assert!(!s.matches(&fields("dead_store", "x"), today));
     }
 
@@ -323,6 +372,7 @@ mod tests {
             partition_suppressed(&items, &rules, today, |(t, f)| MatchFields {
                 rule: t.to_string(),
                 diag_kind: None,
+                rule_id: None,
                 entity_text: f.to_string(),
                 path: None,
             });

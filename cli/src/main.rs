@@ -678,8 +678,14 @@ fn real_main() -> ExitCode {
                             if let Some(k) = &s.kind {
                                 line.push_str(&format!(" kind={k}"));
                             }
+                            if let Some(r) = &s.rule_id {
+                                line.push_str(&format!(" rule_id={r}"));
+                            }
                             if let Some(e) = &s.entity {
                                 line.push_str(&format!(" entity={e}"));
+                            }
+                            if let Some(p) = &s.path {
+                                line.push_str(&format!(" path={p}"));
                             }
                             if let Some(u) = s.until {
                                 line.push_str(&format!(" until={u}"));
@@ -4405,7 +4411,8 @@ fn real_main() -> ExitCode {
             }
             match FactStore::open(Path::new(&db)) {
                 Ok(store) => match diagnostics::collect(&store, &query) {
-                    Ok(report) => {
+                    Ok(mut report) => {
+                        diagnostics::apply_suppressions(&mut report, &db);
                         if json {
                             let doc = diagnostics::payload(&report);
                             let env = ResultEnvelope::new(
@@ -4442,9 +4449,14 @@ fn real_main() -> ExitCode {
                             println!("{}", env.to_json_string_pretty());
                         } else {
                             println!(
-                                "{} diagnostic(s) across {} file(s)",
+                                "{} diagnostic(s) across {} file(s){}",
                                 report.diagnostics.len(),
-                                report.files
+                                report.files,
+                                if report.suppressed > 0 {
+                                    format!(" ({} suppressed)", report.suppressed)
+                                } else {
+                                    String::new()
+                                }
                             );
                             for d in &report.diagnostics {
                                 println!("  {}", diagnostics::format_diagnostic(d));

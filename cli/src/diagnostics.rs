@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use strata_core::diagnostics::Diagnostic;
 use strata_core::fact_store::{FactQuery, FactStore};
+use strata_core::suppress::{partition_suppressed, MatchFields};
 
 /// Schema name for the diagnostics payload.
 pub const DIAGNOSTICS_SCHEMA: &str = "strata-diagnostics/1";
@@ -28,6 +29,9 @@ pub struct DiagnosticsReport {
     pub files: usize,
     /// Total matching rows before deserialization.
     pub matched: usize,
+    /// Diagnostics partitioned out by `[[suppress]]` rules
+    /// (`apply_suppressions`, X28 remainder).
+    pub suppressed: usize,
     /// Next-page cursor from keyset pagination, when more rows exist.
     pub cursor: Option<i64>,
 }
@@ -55,6 +59,48 @@ pub fn collect(store: &FactStore, query: &FactQuery) -> SqliteResult<Diagnostics
     Ok(report)
 }
 
+/// The diagnostic kind as the stored `diag_kind` column renders it.
+fn kind_name(d: &Diagnostic) -> String {
+    serde_json::to_value(d.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Partition `[[suppress]]`-matched diagnostics out of `report`
+/// (X28 remainder — `finding = "diagnostic"` rules now have a
+/// consumer). Suppression is a view-layer filter: facts stay in the
+/// store, `strata explain`/`export` still see everything, and the
+/// suppressed count stays visible in output. `entity` substrings
+/// match `"<producer> <file>"`; `path` globs match the diagnostic's
+/// file relativized to the config root; `rule_id` exact-matches
+/// `Diagnostic.rule_id`.
+pub fn apply_suppressions(report: &mut DiagnosticsReport, db_path: &str) {
+    let (rules, root) = crate::findings::suppressions_for(db_path);
+    if rules.is_empty() {
+        return;
+    }
+    let today = strata_core::suppress::today();
+    let (active, suppressed) =
+        partition_suppressed(&report.diagnostics, &rules, today, |d| MatchFields {
+            rule: "diagnostic".to_string(),
+            diag_kind: Some(kind_name(d)),
+            rule_id: d.rule_id.clone(),
+            entity_text: format!("{} {}", d.producer, d.file),
+            path: Some(crate::findings::match_path(&d.file, &root)),
+        });
+    report.suppressed = suppressed.len();
+    if !suppressed.is_empty() {
+        report.diagnostics = active.into_iter().cloned().collect();
+        report.files = report
+            .diagnostics
+            .iter()
+            .map(|d| d.file.clone())
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+}
+
 /// The `strata-diagnostics/1` document for `report`.
 pub fn payload(report: &DiagnosticsReport) -> Value {
     json!({
@@ -64,6 +110,7 @@ pub fn payload(report: &DiagnosticsReport) -> Value {
             "matched_rows": report.matched,
             "malformed_rows": report.malformed,
             "files_with_diagnostics": report.files,
+            "suppressed": report.suppressed,
         },
     })
 }

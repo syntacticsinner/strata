@@ -99,3 +99,16 @@ Forces:
   conjunctively with `finding`/`kind`/`entity`.
 - `--record` baselines include suppressed findings; the gate filters
   them at diff time, so baselines remain valid across config changes.
+- **Amended 2026-12-18 — diagnostics surface + `rule_id`:**
+  `strata diagnostics` now applies `[[suppress]]` rules
+  (`cli::diagnostics::apply_suppressions`): `finding = "diagnostic"`
+  entries partition matching diagnostics out of the listing with the
+  suppressed count reported in text and `coverage.suppressed` in the
+  `strata-diagnostics/1` payload. `[[suppress]]` gains an optional
+  `rule_id` field — an exact match on `Diagnostic.rule_id` (`F401`,
+  `E0106`, `no-unused-vars`, `rust.parse.unexpected-token`, ...) —
+  composing conjunctively with `kind`/`entity`/`path`. For
+  diagnostics, `entity` substrings match `"<producer> <file>"` and
+  `path` globs match the diagnostic's file relativized to the config
+  root. `strata findings --sarif`/`--variant-diff` remain raw per the
+  original decision.
