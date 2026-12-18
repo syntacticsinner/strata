@@ -592,11 +592,13 @@ fn annotation_element_symbol(node: &Node, source: &str, scopes: &[String]) -> Op
     })
 }
 
-/// Explicit access modifier from the declaration's `modifiers`
-/// child (`public`/`private`/`protected` keyword tokens),
-/// canonicalized. Absent modifiers record `None` — Java's implicit
-/// package-private default and interface-member implicit `public`
-/// are not modeled in this slice (see [`Symbol::visibility`]).
+/// Effective access for a declaration: an explicit `public`/
+/// `private`/`protected` modifier from the declaration's `modifiers`
+/// child wins; otherwise the JLS default applies — `public` for
+/// members of interfaces and annotation types (and enum constants,
+/// which are implicitly `public static final`), `package` for
+/// class/enum/record members, nested types, and top-level types
+/// (see [`Symbol::visibility`]).
 fn java_visibility(node: &Node, _source: &str) -> Option<String> {
     for child in named_children(node) {
         if child.kind() != "modifiers" {
@@ -614,7 +616,29 @@ fn java_visibility(node: &Node, _source: &str) -> Option<String> {
             }
         }
     }
-    None
+    java_default_visibility(node)
+}
+
+/// JLS implicit-access default for `node` based on its nearest
+/// enclosing type declaration.
+fn java_default_visibility(node: &Node) -> Option<String> {
+    if node.kind() == "enum_constant" {
+        return Some("public".to_string());
+    }
+    let mut ancestor = node.parent();
+    while let Some(a) = ancestor {
+        match a.kind() {
+            "interface_declaration" | "annotation_type_declaration" => {
+                return Some("public".to_string());
+            }
+            "class_declaration" | "enum_declaration" | "record_declaration" => {
+                return Some("package".to_string());
+            }
+            _ => {}
+        }
+        ancestor = a.parent();
+    }
+    Some("package".to_string())
 }
 
 /// Annotation texts (`@`-stripped, whitespace-normalized) from the
@@ -1071,8 +1095,37 @@ mod tests {
         assert_eq!(vis_of("m").as_deref(), Some("public"));
         assert_eq!(vis_of("n").as_deref(), Some("private"));
         assert_eq!(vis_of("p").as_deref(), Some("protected"));
-        // Package-private default is not modeled — stays None.
-        assert_eq!(vis_of("q"), None);
+        // Package-private class-member default.
+        assert_eq!(vis_of("q").as_deref(), Some("package"));
+    }
+
+    #[test]
+    fn visibility_records_implicit_interface_and_type_defaults() {
+        let f = parse(
+            "interface I {\n    void m();\n    int X = 1;\n    class C {}\n}\nenum E {\n    A, B;\n    void n() {}\n}\n",
+        );
+        let vis_of = |name: &str, kind: SymbolKind| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name && s.kind == kind)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        // Interface members and nested types are implicitly public.
+        assert_eq!(vis_of("m", SymbolKind::Function).as_deref(), Some("public"));
+        assert_eq!(vis_of("X", SymbolKind::Const).as_deref(), Some("public"));
+        assert_eq!(vis_of("C", SymbolKind::Class).as_deref(), Some("public"));
+        // Enum constants are implicitly public; other enum members
+        // follow class rules (package-private default).
+        assert_eq!(vis_of("A", SymbolKind::Variant).as_deref(), Some("public"));
+        assert_eq!(
+            vis_of("n", SymbolKind::Function).as_deref(),
+            Some("package")
+        );
+        // Top-level types without a modifier are package-private.
+        assert_eq!(vis_of("I", SymbolKind::Class).as_deref(), Some("package"));
+        assert_eq!(vis_of("E", SymbolKind::Enum).as_deref(), Some("package"));
     }
 }
 

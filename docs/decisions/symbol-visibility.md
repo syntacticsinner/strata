@@ -37,8 +37,10 @@ Per-language extraction (first slice):
   `pub(crate)`/`pub(super)`/`pub(in path)` = `restricted`, absent =
   `private` (Rust's default is unambiguously private).
 - **Java:** explicit `public`/`private`/`protected` modifier tokens →
-  same values; absent → `None` (package-private default and
-  interface-member implicit `public` are not modeled).
+  same values; absent → JLS default — `public` inside interfaces and
+  annotation types and for enum constants (implicitly `public static
+  final`), `package` for class/enum/record members, nested types, and
+  top-level types (amended 2026-12-19 — defaults now modeled).
 - **Go:** spec name-case rule — capitalized = `public`, lowercase =
   `package`, applied uniformly to funcs, methods, types, fields, vars.
 - **JS:** `export_statement` ancestor (through declaration wrappers
@@ -48,9 +50,12 @@ Per-language extraction (first slice):
   export climb; `modifiers` wrapper and bare keyword tokens both
   recognized.
 - **C/C++:** `static` storage class at non-class scope → `private`
-  (file-local linkage); C++ `static` inside a class is a member
-  specifier, not linkage → `None` (access labels `public:`/`private:`/
-  `protected:` not modeled). Default `extern` linkage → `None`.
+  (file-local linkage); inside a class/struct/union body, members
+  take the access label in effect at their position — last
+  `access_specifier` preceding the member, defaulting to the
+  class-key rule (`class` → `private`, `struct`/`union` → `public`;
+  amended 2026-12-19 — access labels now modeled). Default `extern`
+  linkage → `None`.
 - **Python:** `_`-prefixed names → `private`; else `None`.
 
 **Deliberately unrecorded:** C/C++ default extern linkage, Python
@@ -90,13 +95,13 @@ reachability.
 ## Consequences
 
 - `SEMANTIC_SCHEMA_VERSION` 6→7, `CACHE_FORMAT_VERSION` 12→13.
-- Known gaps (documented, safe direction): Java package-private and
-  interface implicit-public members record `None`; C++ access labels
-  and member-visibility inheritance (public class → public members)
-  are not modeled; Go method visibility follows the method name, not
-  the receiver's; `pub` inside a private module still records
-  `public` (over-approximation — safe for dead-code).
-- Follow-ups: C++ access-specifier tracking, Java package-private +
-  interface-member defaults, member-visibility inheritance,
-  `strata api`/`X19` surface queries over `symbol_visibility` facts,
-  `pub use` re-export surface (Rust `Use` symbols).
+- Known gaps (documented, safe direction): member-visibility
+  inheritance beyond the immediate type context (e.g. Java
+  interface members inherited by implementing classes, C++
+  `using`-introduced members) is not modeled; Go method visibility
+  follows the method name, not the receiver's; `pub` inside a
+  private module still records `public` (over-approximation — safe
+  for dead-code); C++ `friend` declarations and access specifiers
+  on `enum class` bodies are not specially handled.
+- Follow-ups: member-visibility inheritance, `pub use` re-export
+  surface (Rust `Use` symbols), per-variant `strata api` diffs.

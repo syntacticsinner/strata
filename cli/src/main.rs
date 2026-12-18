@@ -150,7 +150,7 @@ fn usage() -> ! {
     eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--limit N] [--cursor N] [--json]");
     eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
     eprintln!(
-        "  api <facts.db> [--entity SUBSTR] [--visibility LABEL] [--limit N] [--cursor N] [--json]"
+        "  api <facts.db> [--entity SUBSTR] [--visibility LABEL] [--variant JSON] [--limit N] [--cursor N] [--json]"
     );
     eprintln!("                           public/protected API surface from stored symbol_visibility facts (X19)");
     eprintln!("  dossier <facts.db> <entity> [--limit N] [--json]");
@@ -4300,6 +4300,18 @@ fn real_main() -> ExitCode {
                             usage();
                         };
                         opts.visibility = Some(value);
+                    }
+                    "--variant" => {
+                        let Some(value) = args.next() else {
+                            usage();
+                        };
+                        match Variant::from_canonical_string(&value) {
+                            Some(v) => opts.variant = Some(v),
+                            None => {
+                                eprintln!("error: invalid --variant '{value}' (expected canonical variant JSON)");
+                                std::process::exit(2);
+                            }
+                        }
                     }
                     "--limit" => match args.next().and_then(|s| s.parse::<usize>().ok()) {
                         Some(n) => opts.limit = Some(n),

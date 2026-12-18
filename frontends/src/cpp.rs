@@ -433,24 +433,72 @@ const TRANSPARENT_SCOPES: &[&str] = &[
 /// The walk stops at the translation unit or the first ancestor outside
 /// the declaration scope (e.g. a function body), so function-local
 /// types contribute only their own name.
-/// C++ visibility first slice: namespace-scope `static` → file-local
-/// linkage (`"private"`, via the shared C helper). `static` inside a
-/// class/struct/union is a storage-class member specifier, not
-/// linkage — member access labels (`public:`/`private:`/`protected:`)
-/// are not modeled yet, so class members record `None`. Default
-/// extern linkage stays unrecorded (see [`Symbol::visibility`]).
+/// C++ visibility: inside a class/struct/union body, members take
+/// the access label in effect at their position — the last
+/// `access_specifier` (`public:`/`private:`/`protected:`) preceding
+/// the top-level member containing the node, defaulting to the
+/// class-key rule (`class` → `private`, `struct`/`union` →
+/// `public`). Outside type bodies, namespace-scope `static` →
+/// file-local linkage (`"private"`, via the shared C helper);
+/// default extern linkage stays unrecorded (see
+/// [`Symbol::visibility`]).
 fn cpp_visibility(node: &Node, source: &str) -> Option<String> {
     let mut ancestor = node.parent();
+    let mut spec = None;
     while let Some(a) = ancestor {
         if matches!(
             a.kind(),
             "class_specifier" | "struct_specifier" | "union_specifier"
         ) {
-            return None;
+            spec = Some(a);
+            break;
         }
         ancestor = a.parent();
     }
-    c_visibility(node, source)
+    let Some(spec) = spec else {
+        return c_visibility(node, source);
+    };
+    let body = spec.child_by_field_name("body")?;
+    // Climb to the direct child of the body that contains `node`.
+    let mut member = *node;
+    while let Some(p) = member.parent() {
+        if p.id() == body.id() {
+            break;
+        }
+        member = p;
+    }
+    let mut label = if spec.kind() == "class_specifier" {
+        "private"
+    } else {
+        "public"
+    };
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        if child.id() == member.id() {
+            break;
+        }
+        if child.kind() == "access_specifier" {
+            if let Some(v) = access_label(&child) {
+                label = v;
+            }
+        }
+    }
+    Some(label.to_string())
+}
+
+/// The keyword carried by an `access_specifier` node
+/// (`public`/`private`/`protected`).
+fn access_label(node: &Node) -> Option<&'static str> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "public" => return Some("public"),
+            "private" => return Some("private"),
+            "protected" => return Some("protected"),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn scope_prefix(node: &Node, source: &str) -> Vec<String> {
@@ -1164,6 +1212,34 @@ mod tests {
     }
 
     #[test]
+    fn visibility_records_access_labels_and_class_key_defaults() {
+        let src = "class K {\n    int hidden;\npublic:\n    int shown;\n    void m();\nprivate:\n    int secret;\nprotected:\n    int mid;\n};\nstruct S { int x; };\nunion U { int a; };\n";
+        let f = CppFile::parse_str(PathBuf::from("t.cpp"), src.to_string());
+        let symbols = f.symbols();
+        let vis_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .visibility
+                .clone()
+        };
+        // `class` default is private; labels apply to following members.
+        assert_eq!(vis_of("hidden").as_deref(), Some("private"));
+        assert_eq!(vis_of("shown").as_deref(), Some("public"));
+        assert_eq!(vis_of("m").as_deref(), Some("public"));
+        assert_eq!(vis_of("secret").as_deref(), Some("private"));
+        assert_eq!(vis_of("mid").as_deref(), Some("protected"));
+        // `struct`/`union` default to public.
+        assert_eq!(vis_of("x").as_deref(), Some("public"));
+        assert_eq!(vis_of("a").as_deref(), Some("public"));
+        // The type declarations themselves sit at namespace scope —
+        // extern linkage records no visibility.
+        let k = symbols.iter().find(|s| s.name == "K").unwrap();
+        assert_eq!(k.visibility, None);
+    }
+
+    #[test]
     fn records_qualified_destructor_and_operator_names() {
         let src = "struct S {\n    S();\n    ~S();\n    S operator+(const S& o) const;\n};\nS::S() {}\nS::~S() {}\nS S::operator+(const S& o) const { return S{}; }\n";
         let f = CppFile::parse_str(PathBuf::from("t.cpp"), src.to_string());
@@ -1307,10 +1383,10 @@ mod tests {
         };
         assert_eq!(vis_of("hidden").as_deref(), Some("private"));
         assert_eq!(vis_of("open"), None);
-        // `static` inside a class is a member specifier, not linkage —
-        // and access labels are not modeled, so both stay None.
-        assert_eq!(vis_of("m"), None);
-        assert_eq!(vis_of("n"), None);
+        // `static` inside a class is a member specifier, not linkage;
+        // struct members default to public access.
+        assert_eq!(vis_of("m").as_deref(), Some("public"));
+        assert_eq!(vis_of("n").as_deref(), Some("public"));
     }
 }
 
