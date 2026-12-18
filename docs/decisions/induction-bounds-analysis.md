@@ -99,8 +99,11 @@ recorded induction variables.
 - `core/src/dataflow.rs` — `LoopRegion`, `LoopInduction::region`,
   `loop_region`, `induction_bound_interval`, `induction_bounds`,
   `ANALYSES` entry; tests `induction_bounds_*`
-- `frontends/src/rust/cfg.rs` — `gen_for` stamps region ids;
-  `for_range_records_induction_bounds` asserts valid region ids
+- `frontends/src/rust/cfg.rs` — `gen_for`/`gen_while` stamp region
+  ids; `for_range_records_induction_bounds` and the `while_*`
+  tests assert recorded bounds
+- `frontends/src/c/cfg.rs` — `gen_for` records C/C++ clause
+  inductions; `for_clause_*` tests assert recorded/rejected shapes
 - `cli/src/dataflow.rs` — `induction-bounds` arm emitting
   `interval_bound` facts
 - `core/src/passes.rs` — `dataflow.induction-bounds` registry entry
@@ -156,3 +159,16 @@ recorded induction variables.
   Side benefit: compound defs now feed constant propagation
   (`x = 5; x += 1` → `x ∈ [6,6]`-style precision where the
   expression subset allows).
+- **Amended 2026-12-18 — C/C++ `for`-clause producer:** the shared
+  `c::cfg` builder (C and C++) now records `LoopInduction`s for
+  `for (init; var <cmp> end; step)` clauses — `var++`/`++var`,
+  `var += k`, `var = var + k`/`var = k + var` with `k` a positive
+  integer constant only; `<`/`<=` conditions with the variable on
+  the left. `region.header` is the condition block, `region.latch`
+  the update block (`region.body`/`region.exit` the body entry and
+  post-loop block), so `loop_region` covers the whole cycle
+  including the update block. `start` comes from the initializer
+  when it binds `var` (`i = e` or a lone `T i = e` declaration);
+  anything else leaves the lower bound open. `!=` conditions,
+  variable-on-the-right comparisons, comma updates, non-constant
+  steps, and missing update clauses stay unmodeled.
