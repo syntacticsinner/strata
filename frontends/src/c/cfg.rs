@@ -87,8 +87,8 @@ use std::rc::Rc;
 
 use strata_core::dataflow::{
     prune_unreachable_edges, reaching_definitions, BasicBlock, BinOp, BranchGuard, CallRecord,
-    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph, ReturnValue,
-    SourcePos, Statement, UnOp, VariableUse,
+    ConstValue, DefId, DefValue, Definition, ErrorEdge, Expr, ExprUse, FunctionGraph,
+    LoopInduction, LoopRegion, ReturnValue, SourcePos, Statement, UnOp, VariableUse,
 };
 use strata_core::variant::Variant;
 use tree_sitter::Node;
@@ -256,6 +256,7 @@ pub(crate) fn build_lambda_graph(source: &str, lambda: Node) -> FunctionGraph {
         branches: b.branches,
         error_edges: b.error_edges,
         propagation_exits: b.propagation_exits,
+        inductions: b.inductions,
         ..Default::default()
     }
 }
@@ -383,6 +384,7 @@ pub(crate) fn build_function_inner(
         branches: b.branches,
         error_edges: b.error_edges,
         propagation_exits: b.propagation_exits,
+        inductions: b.inductions,
         ..Default::default()
     }
 }
@@ -444,6 +446,10 @@ struct CfgBuilder<'a> {
     /// Call records gathered while computing a statement's uses,
     /// drained into [`Statement::calls`] by [`Self::emit`].
     pending_calls: Vec<CallRecord>,
+    /// Canonical loop-induction bounds recognized at lowering time
+    /// (capability X10): C-style `for (init; var <cmp> end; step)`
+    /// clauses with a single positive step.
+    inductions: Vec<LoopInduction>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -464,6 +470,7 @@ impl<'a> CfgBuilder<'a> {
             pending_result: None,
             nested_captures: false,
             pending_calls: Vec::new(),
+            inductions: Vec::new(),
         }
     }
 
@@ -1338,6 +1345,156 @@ impl<'a> CfgBuilder<'a> {
             self.edge(ub, cond_b);
         }
         self.current = Some(done);
+        if let Some(ind) = self.for_induction(node, cond_b, body_b, update_b, done) {
+            self.inductions.push(ind);
+        }
+    }
+
+    /// Recognize `for (init; var <cmp> end; step)` induction — the
+    /// C-style clause shape (`for (i = 0; i < n; i++)`,
+    /// `for (int i = 0; i <= n; i += k)`). Only `<`/`<=` conditions
+    /// with the variable on the left and a single positive-step
+    /// update record; every other shape stays unmodeled.
+    fn for_induction(
+        &self,
+        node: Node,
+        cond_b: usize,
+        body_b: usize,
+        update_b: Option<usize>,
+        done: usize,
+    ) -> Option<LoopInduction> {
+        // Condition: `var < end` / `var <= end`, variable on the left.
+        let cond = node.child_by_field_name("condition")?;
+        if cond.kind() != "binary_expression" {
+            return None;
+        }
+        let op = cond.child_by_field_name("operator")?;
+        let op_text = node_text(&op, self.source);
+        let inclusive = match op_text {
+            "<" => false,
+            "<=" => true,
+            _ => return None,
+        };
+        let lhs = cond.child_by_field_name("left")?;
+        if lhs.kind() != "identifier" {
+            return None;
+        }
+        let var = node_text(&lhs, self.source).to_string();
+        let end = expr_summary(cond.child_by_field_name("right")?, self.source)?;
+
+        // The update must be a single positive step on `var`.
+        let update = node.child_by_field_name("update")?;
+        if !self.is_positive_step(update, &var) {
+            return None;
+        }
+
+        // `start` is best-effort: the initializer's summary when it
+        // binds `var` to a summable expression (`i = 0`,
+        // `int i = 0`); `None` leaves the lower bound open (e.g.
+        // `for (; i < n; i++)` or a call initializer).
+        let start = self.for_init_start(node, &var);
+
+        Some(LoopInduction {
+            var,
+            start,
+            end: Some(end),
+            inclusive,
+            pos: pos_of(&cond),
+            region: Some(LoopRegion {
+                header: cond_b,
+                body: body_b,
+                latch: update_b.unwrap_or(cond_b),
+                exit: done,
+            }),
+        })
+    }
+
+    /// Summary of the `for` initializer's bound for `var`, when the
+    /// initializer binds it (`i = e` or a lone `T i = e`
+    /// declaration). Anything else — no initializer, a different
+    /// target, multiple declarators — yields `None`.
+    fn for_init_start(&self, node: Node, var: &str) -> Option<Expr> {
+        let init = node.child_by_field_name("initializer")?;
+        let (target, value) = match init.kind() {
+            "declaration" => {
+                let mut cursor = init.walk();
+                let mut declarators = init
+                    .children(&mut cursor)
+                    .filter(|c| c.kind() == "init_declarator");
+                let d = declarators.next()?;
+                if declarators.next().is_some() {
+                    return None;
+                }
+                (
+                    d.child_by_field_name("declarator")?,
+                    d.child_by_field_name("value"),
+                )
+            }
+            "assignment_expression" => {
+                let op = init.child_by_field_name("operator")?;
+                if node_text(&op, self.source) != "=" {
+                    return None;
+                }
+                (
+                    init.child_by_field_name("left")?,
+                    init.child_by_field_name("right"),
+                )
+            }
+            _ => return None,
+        };
+        if target.kind() != "identifier" || node_text(&target, self.source) != var {
+            return None;
+        }
+        value.and_then(|v| expr_summary(v, self.source))
+    }
+
+    /// Whether `update` is a single positive step on `var`:
+    /// `var++`/`++var`, `var += k`, or `var = var + k` /
+    /// `var = k + var` with `k` a positive integer constant.
+    fn is_positive_step(&self, update: Node, var: &str) -> bool {
+        let is_var = |n: Node| n.kind() == "identifier" && node_text(&n, self.source) == var;
+        let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
+        match update.kind() {
+            "update_expression" => {
+                update
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| node_text(&op, self.source) == "++")
+                    && update.child_by_field_name("argument").is_some_and(is_var)
+            }
+            "assignment_expression" => {
+                let Some(op) = update.child_by_field_name("operator") else {
+                    return false;
+                };
+                let Some(left) = update.child_by_field_name("left") else {
+                    return false;
+                };
+                if !is_var(left) {
+                    return false;
+                }
+                let Some(right) = update.child_by_field_name("right") else {
+                    return false;
+                };
+                match node_text(&op, self.source) {
+                    "+=" => expr_summary(right, self.source).is_some_and(|e| pos_const(&e)),
+                    "=" => match (right.kind(), expr_summary(right, self.source)) {
+                        (
+                            "binary_expression",
+                            Some(Expr::Binary {
+                                op: BinOp::Add,
+                                lhs,
+                                rhs,
+                            }),
+                        ) => {
+                            let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
+                            var_side(&lhs) && pos_const(&rhs) || var_side(&rhs) && pos_const(&lhs)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// `for (type declarator : iterable) stmt` (C++ range-for). The
@@ -3740,5 +3897,73 @@ int f(int n) {
             .find(|d| d.variable == "y")
             .expect("def for y");
         assert!(!init_def.uninitialized);
+    }
+
+    #[test]
+    fn for_clause_records_induction_bounds() {
+        let f = parse_str(
+            "int f(int n) {\n\tint s = 0;\n\tfor (int i = 0; i < n; i++) {\n\t\ts += i;\n\t}\n\treturn s;\n}\n",
+        );
+        let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+        assert_eq!(g.inductions.len(), 1, "inductions: {:?}", g.inductions);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+        let r = ind.region.expect("induction records region ids");
+        for id in [r.header, r.body, r.latch, r.exit] {
+            assert!(id < g.blocks.len(), "region id {id} out of range");
+        }
+    }
+
+    #[test]
+    fn for_clause_step_and_bound_forms() {
+        // `i <= n` is inclusive; `i += k`, `i = i + k`, `++i`, and
+        // assignment-expression initializers all record.
+        for (src, inclusive) in [
+            (
+                "int f(int n) {\n\tfor (i = 0; i <= n; i += 2) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+                true,
+            ),
+            (
+                "int f(int n) {\n\tfor (i = 0; i < n; i = i + 3) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+                false,
+            ),
+            (
+                "int f(int n) {\n\tfor (i = 0; i < n; ++i) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+                false,
+            ),
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+            assert_eq!(g.inductions.len(), 1, "src: {src}");
+            assert_eq!(g.inductions[0].inclusive, inclusive, "src: {src}");
+        }
+    }
+
+    #[test]
+    fn for_clause_rejects_unmodeled_shapes() {
+        for src in [
+            // Descending step.
+            "int f(int n) {\n\tfor (i = n; i > 0; i--) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+            // `!=` condition is not a range bound.
+            "int f(int n) {\n\tfor (i = 0; i != n; i++) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+            // Variable on the right of the comparison.
+            "int f(int n) {\n\tfor (i = 0; n > i; i++) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+            // Non-constant step.
+            "int f(int n, int k) {\n\tfor (i = 0; i < n; i += k) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+            // Comma update is not a single step.
+            "int f(int n) {\n\tfor (i = 0; i < n; i++, j++) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+            // No update clause.
+            "int f(int n) {\n\tfor (i = 0; i < n;) {\n\t\tg(i);\n\t}\n\treturn 0;\n}\n",
+        ] {
+            let f = parse_str(src);
+            let graphs = function_graphs(&f);
+        let g = graph_for(&graphs, "f");
+            assert!(g.inductions.is_empty(), "src: {src}");
+        }
     }
 }
