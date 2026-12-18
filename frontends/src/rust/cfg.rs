@@ -3442,26 +3442,42 @@ fn panic_token_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<PanicCall>)
 
 /// Scan one macro `token_tree` for `recv.method(..)` shapes and
 /// record [`PanicCall`]s for [`PANIC_METHODS`]. Mirrors
-/// [`push_trait_uses_in_token_tree`]'s `IDENT . IDENT (..)` window.
-/// The receiver counts as a plain variable only when the token before
-/// it is not `.`/`::` — `self.x.unwrap()` spells `self . x . unwrap`
-/// and `x` there is a field, not the local `x`.
+/// [`push_trait_uses_in_token_tree`]'s `IDENT . IDENT (..)` window,
+/// plus a `token_tree . IDENT (..)` arm for receivers ending in `)`
+/// or `]` (`x.unwrap().unwrap()`, `(x).unwrap()`, `v[0].unwrap()`).
+/// Those receivers aren't nameable variables, so they record
+/// `receiver: None` and stay unsuppressible — missing a chained call
+/// would let a proven-safe outer receiver suppress an edge whose
+/// inner panic is unproven. The `IDENT` receiver counts as a plain
+/// variable only when the token before it is not `.`/`::` —
+/// `self.x.unwrap()` spells `self . x . unwrap` and `x` there is a
+/// field, not the local `x`.
 fn panic_calls_in_token_tree(tt: Node, source: &str, out: &mut Vec<PanicCall>) {
     let children: Vec<Node> = tt.children(&mut tt.walk()).collect();
     for (i, w) in children.windows(4).enumerate() {
-        if w[0].kind() == "identifier"
-            && w[1].kind() == "."
-            && w[2].kind() == "identifier"
-            && PANIC_METHODS.contains(&node_text(&w[2], source))
-            && w[3].kind() == "token_tree"
-            && node_text(&w[3], source).starts_with('(')
+        if w[1].kind() != "."
+            || w[2].kind() != "identifier"
+            || !PANIC_METHODS.contains(&node_text(&w[2], source))
+            || w[3].kind() != "token_tree"
+            || !node_text(&w[3], source).starts_with('(')
         {
-            let plain_receiver =
-                i == 0 || !matches!(node_text(&children[i - 1], source), "." | "::");
-            out.push(PanicCall {
-                method: node_text(&w[2], source).to_string(),
-                receiver: plain_receiver.then(|| node_text(&w[0], source).to_string()),
-            });
+            continue;
+        }
+        let method = node_text(&w[2], source).to_string();
+        match w[0].kind() {
+            "identifier"
+                if i == 0 || !matches!(node_text(&children[i - 1], source), "." | "::") =>
+            {
+                out.push(PanicCall {
+                    method,
+                    receiver: Some(node_text(&w[0], source).to_string()),
+                });
+            }
+            "identifier" | "token_tree" => out.push(PanicCall {
+                method,
+                receiver: None,
+            }),
+            _ => {}
         }
     }
 }
@@ -5843,6 +5859,18 @@ fn f() {
             error_path_analysis(g2).len(),
             1,
             "field-receiver unwrap must still report"
+        );
+
+        // Chained receivers (`x.unwrap().unwrap()`) record the inner
+        // call with an unnameable receiver — a proven-safe outer
+        // `x` must not suppress the edge (AUDIT-DF-011).
+        let chained = "fn f(x: Option<Option<i32>>) {\n    match x {\n        Some(_) => println!(\"{:?}\", x.unwrap().unwrap()),\n        None => {}\n    }\n}";
+        let f3 = RustFile::parse_str(PathBuf::from("t3.rs"), chained.to_string());
+        let g3 = function_graphs(&f3).remove(0);
+        assert_eq!(
+            error_path_analysis(&g3).len(),
+            1,
+            "chained unwrap must stay unsuppressible"
         );
     }
 
