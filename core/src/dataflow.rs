@@ -3590,6 +3590,9 @@ pub fn induction_exit_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
         let Some(step) = induction_region_step(func, ind) else {
             continue;
         };
+        if step <= 0 {
+            continue;
+        }
         let Some((exit_lo, exit_hi)) = induction_exit_interval(ind, step, &outs[region.header])
         else {
             continue;
@@ -3741,6 +3744,13 @@ pub struct TripCountFact {
     pub pos: SourcePos,
     /// Iteration count (`0` for empty ranges).
     pub count: i64,
+    /// `true` when the loop guard is the only exit — `count` is then
+    /// the exact dynamic iteration count. `false` marks an upper
+    /// bound: an early `break`/`return`/`throw`/`goto` exit was
+    /// detected in the loop region, or the region was not recorded.
+    /// Defaults to `false` on payloads predating the flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact: bool,
 }
 
 /// Point-integer evaluation of an [`Expr`] with no environment:
@@ -3779,6 +3789,39 @@ fn trip_count(start: i64, end: i64, step: i64, inclusive: bool, descending: bool
     i64::try_from(count).ok()
 }
 
+/// `true` when the recorded loop region has an exit edge other than
+/// the header's guard-failure edge to `region.exit` — a `break`,
+/// `return`, `throw`, or `goto` leaving the loop early, which makes
+/// any affine iteration count an upper bound rather than exact.
+/// The loop body is the [`loop_region`] set plus the header and
+/// latch; every successor edge leaving that set is an early exit
+/// except the header's edge to `region.exit`. Out-of-range region
+/// ids report `true` (exactness cannot be proven).
+fn loop_has_early_exit(func: &FunctionGraph, region: &LoopRegion, reachable: &[bool]) -> bool {
+    let n = func.blocks.len();
+    if region.header >= n || region.body >= n || region.latch >= n || region.exit >= n {
+        return true;
+    }
+    let mut inside = loop_region(func, region);
+    inside[region.header] = true;
+    inside[region.latch] = true;
+    for b in 0..n {
+        if !inside[b] || !reachable.get(b).copied().unwrap_or(false) {
+            continue;
+        }
+        for &s in &func.blocks[b].successors {
+            if s >= n || inside[s] {
+                continue;
+            }
+            if b == region.header && s == region.exit {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Run trip-count analysis over a function CFG (capability X10
 /// trip-count slice — the consumer completing the induction
 /// arc begun by [`induction_bounds`]/[`induction_exit_bounds`]).
@@ -3788,11 +3831,13 @@ fn trip_count(start: i64, end: i64, step: i64, inclusive: bool, descending: bool
 /// [`LoopInduction::step`] or the region update def via
 /// [`induction_region_step`]), reports the affine iteration count.
 /// Inductions with open bounds (`..`, `start..`), non-constant
-/// bounds, or unmodeled steps are skipped. The count assumes the
-/// loop guard is the only exit — `break`/early exits make it an
-/// upper bound on dynamic iterations.
+/// bounds, or unmodeled steps are skipped. [`TripCountFact::exact`]
+/// is `true` only when the loop guard is the sole exit — early
+/// `break`/`return`/`throw`/`goto` exits make `count` an upper
+/// bound on dynamic iterations.
 pub fn trip_count_bounds(func: &FunctionGraph) -> Vec<TripCountFact> {
     let mut results = Vec::new();
+    let reachable = reachable_blocks(func);
     for ind in &func.inductions {
         let (Some(start), Some(end)) = (
             ind.start.as_ref().and_then(expr_point_int),
@@ -3809,11 +3854,15 @@ pub fn trip_count_bounds(func: &FunctionGraph) -> Vec<TripCountFact> {
         let Some(count) = trip_count(start, end, step, ind.inclusive, ind.descending) else {
             continue;
         };
+        let exact = ind
+            .region
+            .is_some_and(|r| !loop_has_early_exit(func, &r, &reachable));
         results.push(TripCountFact {
             function: func.name.clone(),
             variable: ind.var.clone(),
             pos: ind.pos,
             count,
+            exact,
         });
     }
     results
@@ -12277,6 +12326,16 @@ mod tests {
         assert!(induction_exit_bounds(&func).is_empty());
     }
 
+    #[test]
+    fn induction_exit_skips_nonpositive_step() {
+        // A producer-recorded non-positive step would corrupt the
+        // overshoot math — `trip_count_bounds` skips it, and the
+        // exit analysis must too.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.inductions[0].step = Some(-1);
+        assert!(induction_exit_bounds(&func).is_empty());
+    }
+
     // ----- trip-count bounds (X10 trip-count consumer) -----
 
     #[test]
@@ -12287,6 +12346,9 @@ mod tests {
         assert_eq!(facts.len(), 1, "facts: {facts:?}");
         assert_eq!(facts[0].count, 10);
         assert_eq!(facts[0].variable, "i");
+        // `exit_graph` rewires the body/latch edges so the header's
+        // guard edge is the only exit — the count is exact.
+        assert!(facts[0].exact);
     }
 
     #[test]
@@ -12336,6 +12398,24 @@ mod tests {
         let facts = trip_count_bounds(&func);
         assert_eq!(facts.len(), 1, "facts: {facts:?}");
         assert_eq!(facts[0].count, 5);
+        // The stock fixture keeps body/latch break edges to the
+        // exit block — the count is an upper bound, not exact.
+        assert!(!facts[0].exact);
+    }
+
+    #[test]
+    fn trip_count_unrecorded_region_is_not_exact() {
+        // Without a `LoopRegion` early exits cannot be checked —
+        // conservatively reported as an upper bound. The producer-
+        // recorded step keeps the induction eligible (region defs
+        // are unreachable without a region).
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.inductions[0].region = None;
+        func.inductions[0].step = Some(1);
+        let facts = trip_count_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].count, 10);
+        assert!(!facts[0].exact);
     }
 
     #[test]

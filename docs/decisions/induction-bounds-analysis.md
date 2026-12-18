@@ -320,3 +320,20 @@ recorded induction variables.
   (`function`, `variable`, `pos`, `count`) — a new `Fact` variant — through the pass registry,
   explain path, and CLI. E2E: `while (i < 10) { i++ }` → 10,
   `while (j > 0) { j-- }` → 10, `while (k < 10) { k += 3 }` → 4.
+- **Amended 2026-12-18 — trip-count `exact` flag + exit-analysis
+  step guard:** `TripCountFact`/`Fact::TripCount` gained an
+  `exact: bool` field (serde-defaulted on the analysis payload,
+  `false` on pre-flag stored payloads — conservative). The
+  consumer computes it via `loop_has_early_exit`, an edge-scan of
+  the `loop_region` block set (plus header and latch) for
+  successors leaving the loop other than the header's
+  guard-failure edge to `region.exit` — `break`/`return`/`throw`/
+  `goto` early exits make `count` an upper bound (`exact =
+  false`); unrecorded regions also report `false` since exactness
+  cannot be proven. The `strata dataflow --analysis trip-count`
+  text output appends "(upper bound)" for inexact counts. The
+  same-day audit of the X10 arc also added a `step <= 0` guard to
+  `induction_exit_bounds` mirroring `trip_count_bounds` (latent —
+  no producer records non-positive steps). E2E: `while (i < 10)
+  { i++ }` → `trip-count 10` exact; `while (j < 10) { if (c)
+  break; j++ }` → `trip-count 10 (upper bound)`.
