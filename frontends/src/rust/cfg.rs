@@ -845,7 +845,7 @@ impl<'a> CfgBuilder<'a> {
             "loop_expression" => self.gen_loop(node),
             "return_expression" => self.gen_return(node),
             "break_expression" | "continue_expression" => self.gen_jump(node),
-            "assignment_expression" => self.gen_assign(node),
+            "assignment_expression" | "compound_assignment_expr" => self.gen_assign(node),
             "block" => self.gen_seq(node),
             k if is_item_or_comment(k) => self.gen_item(node),
             _ => {
@@ -981,7 +981,7 @@ impl<'a> CfgBuilder<'a> {
             "loop_expression" => self.gen_loop(expr),
             "return_expression" => self.gen_return(expr),
             "break_expression" | "continue_expression" => self.gen_jump(expr),
-            "assignment_expression" => self.gen_assign(expr),
+            "assignment_expression" | "compound_assignment_expr" => self.gen_assign(expr),
             "macro_invocation" => {
                 // Uses come from the argument token tree only; the macro
                 // name itself is not a variable use. The invocation still
@@ -1177,17 +1177,25 @@ impl<'a> CfgBuilder<'a> {
         let right = node.child_by_field_name("right");
 
         // Detect compound assignment (`+=`, `-=`, ...) vs plain `=`.
-        let compound = node
-            .children(&mut node.walk())
-            .filter(|c| !c.is_named())
-            .any(|c| {
-                let t = node_text(&c, self.source);
-                t != "="
-                    && matches!(
-                        t,
-                        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-                    )
-            });
+        // `compound_assignment_expr` carries the operator in its
+        // `operator` field; arithmetic ops map to a [`BinOp`] so the
+        // def can record a value summary — bitwise/shift ops have no
+        // `Expr` spelling.
+        let (compound, compound_op) = match node.child_by_field_name("operator") {
+            Some(op) => {
+                let t = node_text(&op, self.source);
+                let binop = match t {
+                    "+=" => Some(BinOp::Add),
+                    "-=" => Some(BinOp::Sub),
+                    "*=" => Some(BinOp::Mul),
+                    "/=" => Some(BinOp::Div),
+                    "%=" => Some(BinOp::Rem),
+                    _ => None,
+                };
+                (true, binop)
+            }
+            None => (false, None),
+        };
 
         // `place_uses` are assignee place evaluations (`a[i]`,
         // destructure place expressions); `read_uses` is the compound
@@ -1270,6 +1278,23 @@ impl<'a> CfgBuilder<'a> {
                 if l.kind() == "identifier" {
                     defs[0].value = rhs_value(r, self.source);
                     defs[0].rhs_is_call = is_bare_call(r);
+                }
+            }
+        }
+        // `x += e` reads `x`: record the value as `x + e` when the op
+        // is arithmetic and the RHS summarizes, so constant
+        // propagation and loop-induction see the same shape as the
+        // spelled-out `x = x + e`.
+        if compound && defs.len() == 1 {
+            if let (Some(l), Some(r), Some(op)) = (left, right, compound_op) {
+                if l.kind() == "identifier" {
+                    if let Some(e) = expr_summary(r, self.source) {
+                        defs[0].value = Some(DefValue::Expr(Expr::Binary {
+                            op,
+                            lhs: Box::new(Expr::Var(node_text(&l, self.source).to_string())),
+                            rhs: Box::new(e),
+                        }));
+                    }
                 }
             }
         }
@@ -1666,9 +1691,9 @@ impl<'a> CfgBuilder<'a> {
         }
         let (def_block, def_stmt, def) = found?;
 
-        // The update must be `var = var + k` / `var = k + var` with
-        // k a positive integer constant. Compound `var += k` lowers
-        // with `value: None` and stays unmodeled.
+        // The update must be `var = var + k` / `var = k + var` /
+        // `var += k` with k a positive integer constant — compound
+        // arithmetic lowers to the same `x + e` value shape.
         match &def.value {
             Some(DefValue::Expr(Expr::Binary {
                 op: BinOp::Add,
@@ -4719,9 +4744,25 @@ fn f() -> i32 {
     }
 
     #[test]
-    fn while_induction_rejects_unsafe_shapes() {
-        // `i += 1` lowers with no summarized value — unmodeled.
+    fn while_compound_step_records_induction_bounds() {
+        // `i += k` summarizes to the same `i + k` value shape as the
+        // spelled-out assignment.
         let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i < n {\n        use_i(i);\n        i += 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        assert_eq!(g.inductions[0].var, "i");
+    }
+
+    #[test]
+    fn while_induction_rejects_unsafe_shapes() {
+        // Nonlinear steps are out of scope for the affine model.
+        let src = "fn f(n: i32) {\n    let mut i = 1;\n    while i < n {\n        use_i(i);\n        i *= 2;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        assert!(function_graphs(&f)[0].inductions.is_empty());
+
+        // Bitwise compound ops carry no `Expr` value summary.
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i < n {\n        use_i(i);\n        i <<= 1;\n    }\n}";
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         assert!(function_graphs(&f)[0].inductions.is_empty());
 
