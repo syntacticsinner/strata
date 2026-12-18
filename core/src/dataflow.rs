@@ -80,6 +80,7 @@ pub const ANALYSES: &[&str] = &[
     "effect-analysis",
     "uninitialized-uses",
     "induction-bounds",
+    "induction-exit",
     "error-path",
 ];
 
@@ -3356,6 +3357,342 @@ pub fn induction_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
                 }
                 for def in &stmt.defs {
                     env.insert(def.variable.clone(), interval_transfer(def, &env));
+                }
+            }
+        }
+    }
+    results
+}
+
+/// Extract the constant positive step `k` from a region update
+/// definition's spelled-out `var <op> e` value — `i + k`/`k + i`
+/// ascending, `i - k` descending. Mirrors the producer-side step
+/// gate; `None` when the def carries no summarizable step (e.g.
+/// Python `range` pattern bindings, Rust `for` pattern defs),
+/// which skips the induction.
+fn induction_step(value: &Option<DefValue>, var: &str, descending: bool) -> Option<i64> {
+    let Some(DefValue::Expr(Expr::Binary { op, lhs, rhs })) = value else {
+        return None;
+    };
+    let pos = |e: &Expr| match e {
+        Expr::Const(ConstValue::Int(k)) if *k > 0 => Some(*k),
+        _ => None,
+    };
+    let var_side = |e: &Expr| matches!(e, Expr::Var(v) if v == var);
+    if descending {
+        if *op == BinOp::Sub && var_side(lhs) {
+            pos(rhs)
+        } else {
+            None
+        }
+    } else if *op == BinOp::Add {
+        if var_side(lhs) {
+            pos(rhs)
+        } else if var_side(rhs) {
+            pos(lhs)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// `bound + delta` clamped to the `i64` domain: `None` (unbounded)
+/// stays unbounded; finite overflow degrades to unbounded.
+fn iv_bound_add(bound: Option<i64>, delta: i128) -> Option<i64> {
+    let v = bound?;
+    let r = v as i128 + delta;
+    if r < i64::MIN as i128 || r > i64::MAX as i128 {
+        None
+    } else {
+        Some(r as i64)
+    }
+}
+
+/// Widening step for the single-variable exit-value track, mirroring
+/// [`interval_env_widen`]: a bound that grows past the previous
+/// iteration's bound jumps to unbounded.
+fn interval_lat_widen(old: &IntervalLat, new: &IntervalLat) -> IntervalLat {
+    match (old, new) {
+        (IntervalLat::Top, _) | (_, IntervalLat::Top) => IntervalLat::Top,
+        (
+            IntervalLat::Interval { lo: olo, hi: ohi },
+            IntervalLat::Interval { lo: nlo, hi: nhi },
+        ) => IntervalLat::Interval {
+            lo: if iv_lo(*nlo) < iv_lo(*olo) {
+                None
+            } else {
+                *olo
+            },
+            hi: if iv_hi(*nhi) > iv_hi(*ohi) {
+                None
+            } else {
+                *ohi
+            },
+        },
+    }
+}
+
+/// The induction variable's interval immediately after the loop on
+/// the guard-failure edge. Ascending: `i < end` exits with `i >=
+/// end`, `i <= end` with `i > end`; descending inverts
+/// (`i > end` → `i <= end`, `i >= end` → `i < end`). The overshoot
+/// side is bounded by the last in-body value plus the constant step
+/// (`end.hi - 1 + k` exclusive / `end.hi + k` inclusive ascending;
+/// mirrored descending). An empty-range induction exits with the
+/// start value instead. `env` is the header exit environment, the
+/// same one [`induction_bound_interval`] evaluates bounds under.
+fn induction_exit_interval(
+    ind: &LoopInduction,
+    step: i64,
+    env: &HashMap<String, IntervalLat>,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let lat = |e: &Option<Expr>| e.as_ref().map(|e| e.eval_interval(env));
+    if induction_bound_interval(ind, env).is_none() {
+        // The body never runs: the variable keeps its start value.
+        return match lat(&ind.start) {
+            Some(IntervalLat::Interval { lo, hi }) => Some((lo, hi)),
+            _ => None,
+        };
+    }
+    let (elo, ehi) = match lat(&ind.end) {
+        Some(IntervalLat::Interval { lo, hi }) => (lo, hi),
+        _ => return None,
+    };
+    let k = step as i128;
+    if ind.descending {
+        // Exclusive `i > end` → exit `i <= end`; inclusive `i >= end`
+        // → exit `i < end` → `i <= end - 1`.
+        let hi = if ind.inclusive {
+            iv_bound_add(ehi, -1)
+        } else {
+            ehi
+        };
+        // Last in-body value is `>= end.lo + 1` (exclusive) /
+        // `>= end.lo` (inclusive); the exit value is that minus `k`.
+        let base = if ind.inclusive {
+            elo
+        } else {
+            iv_bound_add(elo, 1)
+        };
+        Some((iv_bound_add(base, -k), hi))
+    } else {
+        // Exclusive `i < end` → exit `i >= end`; inclusive `i <= end`
+        // → exit `i > end` → `i >= end + 1`.
+        let lo = if ind.inclusive {
+            iv_bound_add(elo, 1)
+        } else {
+            elo
+        };
+        // Last in-body value is `<= end.hi - 1` (exclusive) /
+        // `<= end.hi` (inclusive); the exit value is that plus `k`.
+        let base = if ind.inclusive {
+            ehi
+        } else {
+            iv_bound_add(ehi, -1)
+        };
+        Some((lo, iv_bound_add(base, k)))
+    }
+}
+
+/// Run induction-exit analysis over a function CFG (capability X10
+/// exit-value slice — the consumer for the recorded
+/// [`LoopRegion::exit`] ids).
+///
+/// For each [`LoopInduction`] whose region update carries a
+/// constant positive step, computes the induction variable's
+/// interval on the guard-failure exit edge and propagates it
+/// forward from `region.exit` until the variable is redefined or
+/// the CFG ends. Uses reached only through `break`-style edges keep
+/// the in-body interval (the exit seed is hull-joined with the body
+/// bound whenever a non-header reachable predecessor exists), and
+/// results reuse [`IntervalFact`] — only strictly-tighter intervals
+/// are reported, matching [`induction_bounds`]. Inductions whose
+/// update def carries no constant step (Python `range` bindings,
+/// Rust `for` patterns) or whose exit interval is fully unbounded
+/// are skipped.
+pub fn induction_exit_bounds(func: &FunctionGraph) -> Vec<IntervalFact> {
+    if func.inductions.is_empty() {
+        return Vec::new();
+    }
+    let IntervalEnvs {
+        ins,
+        outs,
+        reachable,
+        ..
+    } = interval_envs(func);
+    let preds = predecessors(func);
+    let on_cycle = blocks_on_cycle(func);
+    let n = func.blocks.len();
+
+    let mut results = Vec::new();
+    for ind in &func.inductions {
+        let Some(region) = ind.region else {
+            continue;
+        };
+        if region.header >= n || region.body >= n || region.latch >= n || region.exit >= n {
+            continue;
+        }
+        if !reachable[region.exit] {
+            continue;
+        }
+        let in_region = loop_region(func, &region);
+        // Exactly one definition of the variable may exist in the
+        // region — the same guard as `induction_bounds`; collecting
+        // the def also yields the step shape.
+        let mut defs = 0usize;
+        let mut found = None;
+        for (i, &r) in in_region.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for (si, stmt) in func.blocks[i].statements.iter().enumerate() {
+                for d in &stmt.defs {
+                    if d.variable == ind.var {
+                        defs += 1;
+                        found = Some((i, si, d));
+                    }
+                }
+            }
+        }
+        if defs != 1 {
+            continue;
+        }
+        let Some((_, _, def)) = found else {
+            continue;
+        };
+        let Some(step) = induction_step(&def.value, &ind.var, ind.descending) else {
+            continue;
+        };
+        let Some((exit_lo, exit_hi)) = induction_exit_interval(ind, step, &outs[region.header])
+        else {
+            continue;
+        };
+        if exit_lo.is_none() && exit_hi.is_none() {
+            continue;
+        }
+
+        // Seed the exit block: the guard-failure edge carries the
+        // exit interval; any other reachable predecessor (break or
+        // early-exit paths) carries the in-body interval instead.
+        let mut seed = IntervalLat::Interval {
+            lo: exit_lo,
+            hi: exit_hi,
+        };
+        let has_early_exit = preds[region.exit]
+            .iter()
+            .any(|&p| p != region.header && p != region.latch && reachable[p]);
+        if has_early_exit {
+            if let Some((blo, bhi)) = induction_bound_interval(ind, &outs[region.header]) {
+                seed = interval_lat_join(&seed, &IntervalLat::Interval { lo: blo, hi: bhi });
+            }
+        }
+
+        // Forward-propagate the variable's interval from the exit
+        // block: joins hull, cycle blocks widen (mirroring
+        // `interval_envs`), and definitions transfer through
+        // `interval_transfer` with the tracked value feeding the
+        // right-hand side.
+        let mut in_lat: Vec<Option<IntervalLat>> = vec![None; n];
+        let mut out_lat: Vec<Option<IntervalLat>> = vec![None; n];
+        in_lat[region.exit] = Some(seed);
+        let mut work = vec![region.exit];
+        let mut in_work = vec![false; n];
+        in_work[region.exit] = true;
+        while let Some(b) = work.pop() {
+            in_work[b] = false;
+            let Some(cur_in) = in_lat[b].clone() else {
+                continue;
+            };
+            let mut cur = cur_in;
+            let mut env = ins[b].clone();
+            env.insert(ind.var.clone(), cur.clone());
+            for stmt in &func.blocks[b].statements {
+                for d in &stmt.defs {
+                    if d.variable == ind.var {
+                        let new = interval_transfer(d, &env);
+                        env.insert(ind.var.clone(), new.clone());
+                        cur = new;
+                    } else {
+                        env.insert(d.variable.clone(), interval_transfer(d, &env));
+                    }
+                }
+            }
+            out_lat[b] = Some(cur);
+            for &s in &func.blocks[b].successors {
+                if s >= n || !reachable[s] {
+                    continue;
+                }
+                let joined = match (&in_lat[s], &out_lat[b]) {
+                    (None, o) => o.clone(),
+                    (Some(i), None) => Some(i.clone()),
+                    (Some(i), Some(o)) => {
+                        let j = interval_lat_join(i, o);
+                        Some(if on_cycle[s] {
+                            interval_lat_widen(i, &j)
+                        } else {
+                            j
+                        })
+                    }
+                };
+                if joined != in_lat[s] {
+                    in_lat[s] = joined;
+                    if !in_work[s] {
+                        work.push(s);
+                        in_work[s] = true;
+                    }
+                }
+            }
+        }
+
+        // Report uses where the tracked interval is strictly tighter
+        // than the standard environment's — the same rule as
+        // `induction_bounds`.
+        for (b, block) in func.blocks.iter().enumerate() {
+            let Some(entry) = in_lat[b].clone() else {
+                continue;
+            };
+            if !reachable[b] {
+                continue;
+            }
+            let mut cur = entry;
+            let mut env = ins[b].clone();
+            for stmt in &block.statements {
+                for u in &stmt.uses {
+                    if u.variable != ind.var {
+                        continue;
+                    }
+                    let (clo, chi) = match cur {
+                        IntervalLat::Interval { lo, hi } => (lo, hi),
+                        IntervalLat::Top => (None, None),
+                    };
+                    let (elo, ehi) = match env.get(&ind.var) {
+                        Some(IntervalLat::Interval { lo, hi }) => (*lo, *hi),
+                        _ => (None, None),
+                    };
+                    let rlo = opt_lo_tighten(elo, clo);
+                    let rhi = opt_hi_tighten(ehi, chi);
+                    if (rlo, rhi) == (elo, ehi) {
+                        continue;
+                    }
+                    results.push(IntervalFact {
+                        function: func.name.clone(),
+                        variable: ind.var.clone(),
+                        use_pos: u.pos,
+                        lo: rlo,
+                        hi: rhi,
+                    });
+                }
+                for d in &stmt.defs {
+                    if d.variable == ind.var {
+                        env.insert(ind.var.clone(), cur.clone());
+                        let new = interval_transfer(d, &env);
+                        env.insert(ind.var.clone(), new.clone());
+                        cur = new;
+                    } else {
+                        env.insert(d.variable.clone(), interval_transfer(d, &env));
+                    }
                 }
             }
         }
@@ -11631,6 +11968,193 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].lo, None);
         assert_eq!(facts[0].hi, Some(10));
+    }
+
+    // ----- induction-exit bounds (X10 exit-value consumer) -----
+
+    /// Give the fixture's single region def (`i` in block 2) a
+    /// spelled-out `i + k` / `i - k` step value, and cut the
+    /// artificial break edges (blocks 2/3 → exit) so the exit block's
+    /// only predecessor is the header — the pure guard-failure shape.
+    fn exit_graph(
+        start: i64,
+        end: i64,
+        inclusive: bool,
+        descending: bool,
+        step: i64,
+    ) -> FunctionGraph {
+        let mut func = induction_graph(
+            Some(int_expr(start)),
+            Some(int_expr(end)),
+            inclusive,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.inductions[0].descending = descending;
+        func.blocks[2].successors = vec![3];
+        func.blocks[3].successors = vec![2];
+        let op = if descending { BinOp::Sub } else { BinOp::Add };
+        func.blocks[2].statements[0].defs[0].value = Some(DefValue::Expr(Expr::Binary {
+            op,
+            lhs: Box::new(Expr::Var("i".to_string())),
+            rhs: Box::new(int_expr(step)),
+        }));
+        func
+    }
+
+    #[test]
+    fn induction_exit_ascending_unit_step_is_exact() {
+        // `i := 0; while i < 10 { i++ }` — exit value is exactly 10;
+        // `interval-analysis` alone reports `[10, +inf)`.
+        let func = exit_graph(0, 10, false, false, 1);
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].lo, Some(10));
+        assert_eq!(facts[0].hi, Some(10));
+        assert_eq!(facts[0].use_pos, pos(5));
+    }
+
+    #[test]
+    fn induction_exit_step_two_bounds_overshoot() {
+        // Step 2 from 0 under `i < 10`: exit is the first reachable
+        // value >= 10 — [10, 11] covers both alignments.
+        let func = exit_graph(0, 10, false, false, 2);
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].lo, Some(10));
+        assert_eq!(facts[0].hi, Some(11));
+    }
+
+    #[test]
+    fn induction_exit_descending_unit_step() {
+        // `i := 10; while i > 0 { i-- }` — exit value is exactly 0.
+        let func = exit_graph(10, 0, false, true, 1);
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].lo, Some(0));
+        assert_eq!(facts[0].hi, Some(0));
+    }
+
+    #[test]
+    fn induction_exit_inclusive_bounds() {
+        // `i <= 10` exits with `i >= 11`; step 1 → exactly 11.
+        let func = exit_graph(0, 10, true, false, 1);
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].lo, Some(11));
+        assert_eq!(facts[0].hi, Some(11));
+    }
+
+    #[test]
+    fn induction_exit_break_edge_hulls_body_interval() {
+        // The stock fixture keeps break edges (blocks 2/3 → exit):
+        // the seed must hull the exit interval with the in-body
+        // interval — [10,10] ∪ [0,9] = [0,10].
+        let mut func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.blocks[2].statements[0].defs[0].value = Some(DefValue::Expr(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("i".to_string())),
+            rhs: Box::new(int_expr(1)),
+        }));
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].lo, Some(0));
+        assert_eq!(facts[0].hi, Some(10));
+    }
+
+    #[test]
+    fn induction_exit_empty_range_uses_start() {
+        // `i := 10; while i < 0 { i++ }` never iterates — the exit
+        // value is the start value.
+        let func = exit_graph(10, 0, false, false, 1);
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 1, "facts: {facts:?}");
+        assert_eq!(facts[0].lo, Some(10));
+        assert_eq!(facts[0].hi, Some(10));
+    }
+
+    #[test]
+    fn induction_exit_propagates_past_exit_block() {
+        // A use two blocks past the exit still sees the tracked
+        // interval.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.blocks[4].successors = vec![5];
+        func.blocks.push(BasicBlock {
+            id: 5,
+            statements: vec![stmt(vec![use_("i", 6)], vec![])],
+            successors: vec![],
+        });
+        let facts = induction_exit_bounds(&func);
+        assert_eq!(facts.len(), 2, "facts: {facts:?}");
+        assert!(facts.iter().all(|f| f.lo == Some(10) && f.hi == Some(10)));
+        assert!(facts.iter().any(|f| f.use_pos == pos(6)));
+    }
+
+    #[test]
+    fn induction_exit_skips_unmodeled_shapes() {
+        // No step value on the region def (Python `range`/Rust `for`
+        // pattern bindings land here) → skipped.
+        let func = induction_graph(
+            Some(int_expr(0)),
+            Some(int_expr(10)),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        assert!(induction_exit_bounds(&func).is_empty());
+
+        // Non-constant step → skipped.
+        let mut func = exit_graph(0, 10, false, false, 1);
+        func.blocks[2].statements[0].defs[0].value = Some(DefValue::Expr(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("i".to_string())),
+            rhs: Box::new(Expr::Var("k".to_string())),
+        }));
+        assert!(induction_exit_bounds(&func).is_empty());
+
+        // Symbolic end → the exit interval cannot be bounded →
+        // skipped.
+        let mut func = induction_graph(
+            Some(int_expr(0)),
+            Some(Expr::Var("n".to_string())),
+            false,
+            Some(LoopRegion {
+                header: 1,
+                body: 2,
+                latch: 3,
+                exit: 4,
+            }),
+            vec![],
+        );
+        func.blocks[2].successors = vec![3];
+        func.blocks[3].successors = vec![2];
+        func.blocks[2].statements[0].defs[0].value = Some(DefValue::Expr(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var("i".to_string())),
+            rhs: Box::new(int_expr(1)),
+        }));
+        assert!(induction_exit_bounds(&func).is_empty());
     }
 
     // ----- error-path reachability (X9 consumer) -----
