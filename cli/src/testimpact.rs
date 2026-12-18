@@ -6,7 +6,10 @@
 //! entities (shared `deadcode::entry_point` markers) and walks
 //! resolved `call_edge`s outward; this command renders per-test
 //! exercised sets, optionally filtered to entities matching
-//! `--entity`. `call_candidate` hints are not traversed.
+//! `--entity`. `--candidates` additionally reports low-confidence
+//! `call_candidate` hints adjacent to the exercised set (X16
+//! remainder) — possible targets of unresolved call sites, reported
+//! separately and never merged into `exercised`.
 
 use std::io::Write;
 use std::path::Path;
@@ -34,6 +37,10 @@ pub struct TestImpactOptions {
     /// Restrict exercised entities to ids containing this substring
     /// (case-insensitive); tests with no match are omitted.
     pub entity: Option<String>,
+    /// Also report `call_candidate` hints adjacent to each test's
+    /// exercised set (low-confidence possible callees of unresolved
+    /// call sites).
+    pub candidates: bool,
 }
 
 impl Default for TestImpactOptions {
@@ -44,6 +51,24 @@ impl Default for TestImpactOptions {
             per_test: usize::MAX,
             limit: 100,
             entity: None,
+            candidates: false,
+        }
+    }
+}
+
+/// Filter an entity list by the `--entity` substring.
+fn filtered_list(
+    list: &[strata_core::fact_store::ReachableEntity],
+    needle: &Option<String>,
+) -> Vec<strata_core::fact_store::ReachableEntity> {
+    match needle {
+        None => list.to_vec(),
+        Some(n) => {
+            let n = n.to_lowercase();
+            list.iter()
+                .filter(|e| e.entity.to_lowercase().contains(&n))
+                .cloned()
+                .collect()
         }
     }
 }
@@ -53,17 +78,7 @@ fn filtered(
     cov: &TestCoverage,
     needle: &Option<String>,
 ) -> Vec<strata_core::fact_store::ReachableEntity> {
-    match needle {
-        None => cov.exercised.clone(),
-        Some(n) => {
-            let n = n.to_lowercase();
-            cov.exercised
-                .iter()
-                .filter(|e| e.entity.to_lowercase().contains(&n))
-                .cloned()
-                .collect()
-        }
-    }
+    filtered_list(&cov.exercised, needle)
 }
 
 /// Run `strata test-impact <facts.db>`.
@@ -79,7 +94,7 @@ pub fn run(db_path: &str, opts: &TestImpactOptions, out: &mut dyn Write) -> Exit
             );
         }
     };
-    let coverage = match test_coverage(&store, opts.depth, opts.per_test) {
+    let coverage = match test_coverage(&store, opts.depth, opts.per_test, opts.candidates) {
         Ok(c) => c,
         Err(e) => {
             return cli_error(opts.json, "store_error", ErrorClass::Internal, e);
@@ -97,19 +112,34 @@ pub fn run(db_path: &str, opts: &TestImpactOptions, out: &mut dyn Write) -> Exit
         "db": db_path,
         "depth": opts.depth,
         "entity": opts.entity,
+        "candidates": opts.candidates,
     });
     if opts.json {
         let env = ResultEnvelope::new(
             "test_impact",
             request,
             serde_json::json!({
-                "tests": rows.iter().take(opts.limit).map(|(c, exercised)| serde_json::json!({
-                    "test": c.test,
-                    "exercised": exercised.iter().map(|e| serde_json::json!({
-                        "entity": e.entity,
-                        "depth": e.depth,
-                    })).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
+                "tests": rows.iter().take(opts.limit).map(|(c, exercised)| {
+                    let mut entry = serde_json::json!({
+                        "test": c.test,
+                        "exercised": exercised.iter().map(|e| serde_json::json!({
+                            "entity": e.entity,
+                            "depth": e.depth,
+                        })).collect::<Vec<_>>(),
+                    });
+                    if opts.candidates {
+                        entry["candidates"] = serde_json::json!(
+                            filtered_list(&c.candidates, &opts.entity)
+                                .iter()
+                                .map(|e| serde_json::json!({
+                                    "entity": e.entity,
+                                    "depth": e.depth,
+                                }))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    entry
+                }).collect::<Vec<_>>(),
                 "total_tests": rows.len(),
             }),
         );
@@ -128,6 +158,19 @@ pub fn run(db_path: &str, opts: &TestImpactOptions, out: &mut dyn Write) -> Exit
             }
             if exercised.len() > 10 {
                 let _ = writeln!(out, "    … {} more", exercised.len() - 10);
+            }
+            if opts.candidates {
+                let hints = filtered_list(&cov.candidates, &opts.entity);
+                if !hints.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "    + {} candidate hint(s) (low confidence)",
+                        hints.len()
+                    );
+                    for e in hints.iter().take(5) {
+                        let _ = writeln!(out, "      ? {} (depth {})", e.entity, e.depth);
+                    }
+                }
             }
         }
         if rows.len() > opts.limit {

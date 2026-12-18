@@ -115,11 +115,22 @@ Forces:
 - **Amended 2026-12-18 — `strata dead-code` listing:** the
   dead-code report partitions `[[suppress]]`-matched findings out
   of its listing (`rule_id = "deadcode.unreachable-function"` +
-  `entity` substring on the diagnostic message, `kind`/`path`
-  compose as usual); suppressed counts appear in text and
+  `entity` substring on the finding's `fact:symbol:` premise ids —
+  never the raw message, whose boilerplate would match every rule —
+  `kind`/`path` compose as usual); suppressed counts appear in text and
   `results.suppressed` in the `strata-result/1` payload. `--store`
   persists the raw set — stored diagnostics stay
   suppression-agnostic and `strata diagnostics` partitions at view
   time. `strata dossier`/`strata bundle` remain raw: they are
   per-entity evidence surfaces where hiding findings would defeat
   the command's purpose (same posture as `--record`/`--sarif`).
+- **Amended 2026-12-18 — pagination-aware diagnostics:**
+  `strata diagnostics` now collects via
+  `cli::diagnostics::collect_filtered`, which applies suppression
+  *during* keyset pagination: pages are fetched until `--limit`
+  **active** diagnostics are collected or the store is exhausted, so
+  suppressed rows no longer consume limit slots and `coverage.suppressed`
+  counts every suppressed row up to the returned cursor (each row
+  counted exactly once — the cursor resumes at the last consumed row
+  id). `apply_suppressions` remains for post-hoc partitioning of an
+  already-collected report.

@@ -151,7 +151,7 @@ fn usage() -> ! {
     eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
     eprintln!("  dossier <facts.db> <entity> [--limit N] [--json]");
     eprintln!("                           entity card: identity, callers/callees, findings, classifications, variants (X43)");
-    eprintln!("  test-impact <facts.db> [--entity SUBSTR] [--depth N] [--limit N] [--json]");
+    eprintln!("  test-impact <facts.db> [--entity SUBSTR] [--depth N] [--limit N] [--candidates] [--json]");
     eprintln!("                           test→entity coverage: which entities stored tests transitively call (X16)");
     eprintln!("  impact <facts.db> <entity> [--depth N] [--limit N] [--json]");
     eprintln!("                           counterfactual impact: transitive callers + covering tests if the entity changed (X32)");
@@ -4337,6 +4337,7 @@ fn real_main() -> ExitCode {
                         };
                         opts.entity = Some(v);
                     }
+                    "--candidates" => opts.candidates = true,
                     _ => usage(),
                 }
             }
@@ -4410,9 +4411,8 @@ fn real_main() -> ExitCode {
                 }
             }
             match FactStore::open(Path::new(&db)) {
-                Ok(store) => match diagnostics::collect(&store, &query) {
-                    Ok(mut report) => {
-                        diagnostics::apply_suppressions(&mut report, &db);
+                Ok(store) => match diagnostics::collect_filtered(&store, &query, &db) {
+                    Ok(report) => {
                         if json {
                             let doc = diagnostics::payload(&report);
                             let env = ResultEnvelope::new(

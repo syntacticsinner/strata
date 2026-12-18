@@ -27,12 +27,17 @@ pub struct DiagnosticsReport {
     pub malformed: usize,
     /// Distinct files the returned diagnostics point at.
     pub files: usize,
-    /// Total matching rows before deserialization.
+    /// Total matching rows examined (`collect`: the returned page;
+    /// `collect_filtered`: every row consumed up to the cursor,
+    /// including the row that filled the active limit).
     pub matched: usize,
     /// Diagnostics partitioned out by `[[suppress]]` rules
-    /// (`apply_suppressions`, X28 remainder).
+    /// (`apply_suppressions`, or during pagination in
+    /// `collect_filtered` — AUDIT-CLI-007).
     pub suppressed: usize,
     /// Next-page cursor from keyset pagination, when more rows exist.
+    /// `collect_filtered` resumes at the last *consumed* row id so
+    /// suppressed rows are never skipped or double-counted.
     pub cursor: Option<i64>,
 }
 
@@ -99,6 +104,94 @@ pub fn apply_suppressions(report: &mut DiagnosticsReport, db_path: &str) {
             .collect::<BTreeSet<_>>()
             .len();
     }
+}
+
+/// [`collect`] with `[[suppress]]` partitioning applied *during*
+/// pagination (AUDIT-CLI-007): pages are fetched until `query.limit`
+/// **active** (non-suppressed) diagnostics are collected or the store
+/// is exhausted, so suppressed rows do not consume `--limit` slots.
+/// `suppressed` counts every suppressed row consumed up to the
+/// returned cursor — each row is counted exactly once across pages
+/// because the keyset cursor resumes at the last consumed row id.
+/// With no suppress rules configured this is exactly [`collect`].
+pub fn collect_filtered(
+    store: &FactStore,
+    query: &FactQuery,
+    db_path: &str,
+) -> SqliteResult<DiagnosticsReport> {
+    let (rules, root) = crate::findings::suppressions_for(db_path);
+    if rules.is_empty() {
+        return collect(store, query);
+    }
+    let want = query.limit.unwrap_or(usize::MAX);
+    let mut report = DiagnosticsReport::default();
+    if want == 0 {
+        return Ok(report);
+    }
+    let today = strata_core::suppress::today();
+    let mut files = BTreeSet::new();
+    let mut after = query.after_id;
+    loop {
+        let mut page_query = query.clone();
+        page_query.after_id = after;
+        let (rows, next) = store.query_page_rows(&page_query)?;
+        if rows.is_empty() {
+            break;
+        }
+        // Id of the last row consumed on this page; the keyset cursor
+        // resumes strictly after it, so suppressed/malformed rows
+        // counted here are never recounted.
+        let mut consumed: Option<i64> = None;
+        let mut hit_limit = false;
+        for (row, id) in rows {
+            report.matched += 1;
+            let d = match serde_json::from_str::<Diagnostic>(&row.data) {
+                Ok(d) => d,
+                Err(_) => {
+                    report.malformed += 1;
+                    consumed = Some(id);
+                    continue;
+                }
+            };
+            let fields = MatchFields {
+                rule: "diagnostic".to_string(),
+                diag_kind: Some(kind_name(&d)),
+                rule_id: d.rule_id.clone(),
+                entity_text: format!("{} {}", d.producer, d.file),
+                path: Some(crate::findings::match_path(&d.file, &root)),
+            };
+            if rules.iter().any(|s| s.matches(&fields, today)) {
+                report.suppressed += 1;
+                consumed = Some(id);
+                continue;
+            }
+            if report.diagnostics.len() >= want {
+                // Row `id` and everything after it stays unconsumed;
+                // the cursor resumes at `consumed`.
+                hit_limit = true;
+                break;
+            }
+            files.insert(d.file.clone());
+            report.diagnostics.push(d);
+            consumed = Some(id);
+        }
+        if hit_limit {
+            report.cursor = consumed;
+            break;
+        }
+        // Whole page consumed. A full result page means more rows may
+        // exist; a short page means EOF.
+        if report.diagnostics.len() >= want {
+            report.cursor = next;
+            break;
+        }
+        match next {
+            Some(c) => after = Some(c),
+            None => break,
+        }
+    }
+    report.files = files.len();
+    Ok(report)
 }
 
 /// The `strata-diagnostics/1` document for `report`.

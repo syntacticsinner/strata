@@ -74,6 +74,20 @@ fn format_finding(f: &DeadCodeFinding) -> String {
     )
 }
 
+/// `entity` match text for `[[suppress]]` rules: the finding's
+/// `fact:symbol:` premise ids when present (entity substring rules
+/// target ids like `function:src/lib.rs::dead_a`), else the message.
+fn dead_code_entity_text(f: &DeadCodeFinding) -> String {
+    if f.derived_from.is_empty() {
+        return f.diagnostic.message.clone();
+    }
+    f.derived_from
+        .iter()
+        .map(|d| d.strip_prefix("fact:symbol:").unwrap_or(d.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Run `strata dead-code <facts.db>`.
 pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCode {
     let store = match FactStore::open(Path::new(db_path)) {
@@ -124,8 +138,10 @@ pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCo
     // apply. `--store` above persists the raw set (same posture as
     // `strata findings --record`): stored diagnostics stay
     // suppression-agnostic and `strata diagnostics` applies its own
-    // partition at view time. `entity` substrings match the
-    // diagnostic message (which embeds the entity id).
+    // partition at view time. `entity` substrings match the finding's
+    // `fact:symbol:` premise ids (falling back to the message, which
+    // embeds the entity id) — never the raw message, whose boilerplate
+    // ("possibly unreachable function …") would match every rule.
     let (rules, root) = crate::findings::suppressions_for(db_path);
     let mut suppressed_count = 0usize;
     let findings = if rules.is_empty() {
@@ -137,7 +153,7 @@ pub fn run(db_path: &str, opts: &DeadCodeOptions, out: &mut dyn Write) -> ExitCo
                 rule: "diagnostic".to_string(),
                 diag_kind: Some(crate::diagnostics::kind_name(&f.diagnostic)),
                 rule_id: f.diagnostic.rule_id.clone(),
-                entity_text: f.diagnostic.message.clone(),
+                entity_text: dead_code_entity_text(f),
                 path: Some(crate::findings::match_path(&f.diagnostic.file, &root)),
             });
         suppressed_count = suppressed.len();

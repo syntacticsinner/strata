@@ -1033,6 +1033,10 @@ pub struct FactQuery {
     pub after_id: Option<i64>,
 }
 
+/// An [`ExportedFact`] paired with its insertion id (the keyset
+/// cursor unit for [`FactStore::query_page_rows`]).
+pub type IdTaggedFact = (ExportedFact, i64);
+
 /// A fact row exported for portability (roadmap 2.6).
 ///
 /// Unlike [`Fact`], this preserves the stored JSON payload verbatim, so
@@ -2626,7 +2630,7 @@ impl FactStore {
     }
 
     /// Run an [`exported_sql`] query, returning each fact with its row id.
-    fn query_exported_rows(&self, query: &FactQuery) -> SqliteResult<Vec<(ExportedFact, i64)>> {
+    fn query_exported_rows(&self, query: &FactQuery) -> SqliteResult<Vec<IdTaggedFact>> {
         let (sql, params) = Self::exported_sql(query);
         let param_refs: Vec<&dyn rusqlite::ToSql> = params
             .iter()
@@ -2664,12 +2668,24 @@ impl FactStore {
     /// [`FactQuery::after_id`] (decimal string via `strata facts
     /// --cursor`) to fetch the following page (roadmap 2G).
     pub fn query_page(&self, query: &FactQuery) -> SqliteResult<(Vec<ExportedFact>, Option<i64>)> {
+        let (rows, cursor) = self.query_page_rows(query)?;
+        Ok((rows.into_iter().map(|(f, _)| f).collect(), cursor))
+    }
+
+    /// [`FactStore::query_page`] retaining each row's insertion id.
+    /// Callers that filter rows *after* the SQL `LIMIT` was applied
+    /// (e.g., view-layer suppression) need the ids to derive a
+    /// truncation-safe keyset cursor (AUDIT-CLI-007).
+    pub fn query_page_rows(
+        &self,
+        query: &FactQuery,
+    ) -> SqliteResult<(Vec<IdTaggedFact>, Option<i64>)> {
         let rows = self.query_exported_rows(query)?;
         let cursor = match (query.limit, rows.len()) {
             (Some(limit), n) if n == limit && n > 0 => rows.last().map(|(_, id)| *id),
             _ => None,
         };
-        Ok((rows.into_iter().map(|(f, _)| f).collect(), cursor))
+        Ok((rows, cursor))
     }
 
     /// Export every stored fact, ordered by insertion id.
