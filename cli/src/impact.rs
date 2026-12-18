@@ -59,7 +59,7 @@ fn covering_tests(
     entity_id: &str,
     depth: usize,
 ) -> Result<Vec<CoveringTest>, String> {
-    let coverage = test_coverage(store, depth, usize::MAX)?;
+    let coverage = test_coverage(store, depth, usize::MAX, false)?;
     let mut out = Vec::new();
     for cov in coverage {
         if let Some(min) = cov

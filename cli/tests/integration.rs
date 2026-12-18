@@ -1699,6 +1699,79 @@ fn diagnostics_suppress_rules_partition_by_rule_id() {
 }
 
 #[test]
+fn diagnostics_suppression_paginates_active_rows() {
+    use strata_cli::diagnostics;
+    use strata_core::diagnostics::{Diagnostic, DiagnosticKind, Severity};
+    use strata_core::fact_store::{Fact, FactQuery, FactStore, Provenance};
+    use strata_core::variant::Variant;
+
+    let dir = std::env::temp_dir().join(format!("strata-diag-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Suppressed rows must not consume `--limit` slots: with limit=2
+    // the first page returns the two *active* diagnostics and counts
+    // both suppressed rows; the cursor resumes after the last
+    // consumed row so nothing is skipped or double-counted.
+    std::fs::write(
+        dir.join("strata.toml"),
+        "[[suppress]]\nfinding = \"diagnostic\"\nrule_id = \"F401\"\n",
+    )
+    .unwrap();
+    let db = dir.join("facts.db");
+    let store = FactStore::open(&db).unwrap();
+    let diag = |rule_id: &str, file: &str| Fact::Diagnostic {
+        diagnostic: Diagnostic::new(
+            DiagnosticKind::AnalysisFinding,
+            Severity::Warning,
+            "d",
+            file,
+            1,
+            0,
+            "ruff",
+        )
+        .with_rule_id(rule_id),
+        provenance: Provenance {
+            source: file.to_string(),
+            producer: "ingest.ruff".to_string(),
+            ..Default::default()
+        },
+    };
+    // Insert order: suppressed, active, suppressed, active, active.
+    for f in [
+        diag("F401", "src/a.rs"),
+        diag("F841", "src/b.rs"),
+        diag("F401", "src/c.rs"),
+        diag("F841", "src/d.rs"),
+        diag("F841", "src/e.rs"),
+    ] {
+        store.insert_with_variant(&f, &Variant::agnostic()).unwrap();
+    }
+    drop(store);
+    let store = FactStore::open(&db).unwrap();
+
+    let mut query = FactQuery {
+        fact_type: Some("diagnostic".to_string()),
+        limit: Some(2),
+        ..Default::default()
+    };
+    let page1 = diagnostics::collect_filtered(&store, &query, &db.to_string_lossy()).unwrap();
+    let names: Vec<&str> = page1.diagnostics.iter().map(|d| d.file.as_str()).collect();
+    assert_eq!(names, vec!["src/b.rs", "src/d.rs"]);
+    assert_eq!(page1.suppressed, 2);
+    assert_eq!(page1.matched, 4);
+    let cursor = page1.cursor.expect("page 1 should have a cursor");
+
+    query.after_id = Some(cursor);
+    let page2 = diagnostics::collect_filtered(&store, &query, &db.to_string_lossy()).unwrap();
+    let names: Vec<&str> = page2.diagnostics.iter().map(|d| d.file.as_str()).collect();
+    assert_eq!(names, vec!["src/e.rs"]);
+    assert_eq!(page2.suppressed, 0);
+    assert_eq!(page2.cursor, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyze_with_callgraph_stores_call_edges() {
     let dir = std::env::temp_dir().join(format!("strata-analyze-cg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
