@@ -647,7 +647,9 @@ impl<'a> CfgBuilder<'a> {
     fn panic_method_edges(&mut self, node: Node) {
         let mut calls = Vec::new();
         panic_method_calls(node, self.source, &mut calls);
-        if calls.is_empty() {
+        let mut token_calls = Vec::new();
+        panic_token_calls(node, self.source, &mut token_calls);
+        if calls.is_empty() && token_calls.is_empty() {
             return;
         }
         let Some(c) = self.current else { return };
@@ -655,22 +657,30 @@ impl<'a> CfgBuilder<'a> {
         if !self.blocks[c].successors.contains(&exit) {
             self.edge(c, exit);
         }
-        let panic_calls: Vec<PanicCall> = calls
+        let mut panic_calls: Vec<PanicCall> = calls
             .iter()
             .map(|&call| panic_call_info(call, self.source))
             .collect();
+        panic_calls.extend(token_calls);
         // Fold into an existing panic-only record for this edge when
         // present — the hook runs per visited node so the same call
-        // sites can be collected more than once. A record shared with
-        // other producers (`panic_calls: None`) is left alone; the
-        // (from, to) group then stays unsuppressible.
+        // sites can be collected more than once (deduplicated on
+        // insert). A record shared with other producers
+        // (`panic_calls: None`) is left alone; the (from, to) group
+        // then stays unsuppressible.
         if let Some(rec) = self
             .error_edges
             .iter_mut()
             .find(|e| e.from == c && e.to == exit && e.panic_calls.is_some())
         {
-            rec.panic_calls.as_mut().unwrap().extend(panic_calls);
+            let existing = rec.panic_calls.as_mut().unwrap();
+            for pc in panic_calls {
+                if !existing.contains(&pc) {
+                    existing.push(pc);
+                }
+            }
         } else {
+            panic_calls.dedup();
             self.error_edges.push(ErrorEdge {
                 from: c,
                 to: exit,
@@ -999,6 +1009,10 @@ impl<'a> CfgBuilder<'a> {
                     self.diverging_macro_exit(expr);
                 }
                 self.panic_macro_edge(expr);
+                // `x.unwrap()` inside the argument token tree is flat
+                // tokens, not a `call_expression` — scan for it so
+                // the may-panic edge is still recorded (X9).
+                self.panic_method_edges(expr);
             }
             "block" => self.gen_seq(expr),
             k if is_item_or_comment(k) => {}
@@ -3383,6 +3397,55 @@ fn panic_method_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<Node<'a>>)
     }
 }
 
+/// [`PanicCall`] sites inside macro `token_tree`s under `node`.
+/// Token-tree contents are flat tokens — `x.unwrap()` inside
+/// `println!("{}", x.unwrap())` appears as
+/// `identifier . identifier token_tree` — so
+/// [`panic_method_calls`]'s `call_expression` matching cannot see
+/// them. Same descent rules as [`panic_method_calls`].
+fn panic_token_calls<'a>(node: Node<'a>, source: &str, out: &mut Vec<PanicCall>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
+    if matches!(node.kind(), "closure_expression" | "async_block") {
+        return;
+    }
+    if node.kind() == "token_tree" {
+        panic_calls_in_token_tree(node, source, out);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        panic_token_calls(child, source, out);
+    }
+}
+
+/// Scan one macro `token_tree` for `recv.method(..)` shapes and
+/// record [`PanicCall`]s for [`PANIC_METHODS`]. Mirrors
+/// [`push_trait_uses_in_token_tree`]'s `IDENT . IDENT (..)` window.
+/// The receiver counts as a plain variable only when the token before
+/// it is not `.`/`::` — `self.x.unwrap()` spells `self . x . unwrap`
+/// and `x` there is a field, not the local `x`.
+fn panic_calls_in_token_tree(tt: Node, source: &str, out: &mut Vec<PanicCall>) {
+    let children: Vec<Node> = tt.children(&mut tt.walk()).collect();
+    for (i, w) in children.windows(4).enumerate() {
+        if w[0].kind() == "identifier"
+            && w[1].kind() == "."
+            && w[2].kind() == "identifier"
+            && PANIC_METHODS.contains(&node_text(&w[2], source))
+            && w[3].kind() == "token_tree"
+            && node_text(&w[3], source).starts_with('(')
+        {
+            let plain_receiver =
+                i == 0 || !matches!(node_text(&children[i - 1], source), "." | "::");
+            out.push(PanicCall {
+                method: node_text(&w[2], source).to_string(),
+                receiver: plain_receiver.then(|| node_text(&w[0], source).to_string()),
+            });
+        }
+    }
+}
+
 /// Summarize one panic-method `call_expression` for
 /// [`ErrorEdge::panic_calls`]: the method name plus the receiver
 /// variable when the receiver expression is a plain identifier.
@@ -5651,6 +5714,42 @@ fn f() {
         assert!(
             error_path_analysis(&g3).is_empty(),
             "proven-None unwrap_err must be suppressed"
+        );
+    }
+
+    /// Panic-method calls inside macro token trees (`println!("{}",
+    /// x.unwrap())`) are flat tokens, not `call_expression`s — they
+    /// still record panic edges with receiver provenance so variant
+    /// suppression applies (X9 token-tree slice).
+    #[test]
+    fn panic_methods_in_macro_token_trees_record_edges() {
+        use strata_core::dataflow::error_path_analysis;
+
+        let src = "fn f(x: Option<i32>) {\n    match x {\n        Some(_) => println!(\"{:?}\", x.unwrap()),\n        None => {}\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert!(
+            g.error_edges
+                .iter()
+                .any(|e| e.panic_calls.as_ref().is_some_and(|c| !c.is_empty())),
+            "edges: {:?}",
+            g.error_edges
+        );
+        assert!(
+            error_path_analysis(&g).is_empty(),
+            "proven-Some unwrap inside a macro must be suppressed"
+        );
+
+        // Field receivers (`self.x.unwrap()`) are not nameable
+        // variables — the edge stays unsuppressible.
+        let field = "struct S { x: Option<i32> }\nimpl S {\n    fn f(&self) {\n        println!(\"{:?}\", self.x.unwrap());\n    }\n}";
+        let f2 = RustFile::parse_str(PathBuf::from("t2.rs"), field.to_string());
+        let graphs = function_graphs(&f2);
+        let g2 = graphs.iter().find(|g| g.name.contains("f")).unwrap();
+        assert_eq!(
+            error_path_analysis(g2).len(),
+            1,
+            "field-receiver unwrap must still report"
         );
     }
 
