@@ -85,10 +85,13 @@ recorded induction variables.
   `interval-analysis`, which defers them to constant propagation) —
   induction variables are never constant-propagated, so a point like
   `for i in 5..6` → `i ∈ [5,5]` is new information, not duplication.
-- **Known gaps:** `while`-style induction unmodeled (annotation
-  gap); step sizes other than 1 unmodeled; bounds evaluated at the
-  header exit env ignore per-iteration refinement (sound over-
-  approximation).
+- **Known gaps:** step sizes other than +1 unmodeled for Rust `for`
+  (Rust `while` slice accepts any positive constant step); bounds
+  evaluated at the header exit env ignore per-iteration refinement
+  (sound over-approximation); Rust `while` requires the update to be
+  the region's single `var = var + k` definition exiting only to the
+  condition header with no later in-block use — `var += k`,
+  mid-body updates, and post-update uses stay unmodeled.
 
 ## Evidence
 
@@ -124,3 +127,18 @@ recorded induction variables.
   exceeds the end bound — refining it would be unsound. Rust `for`
   headers never contain pattern-variable uses, so behavior there is
   unchanged.
+- **Amended 2026-12-18 — Rust `while` producer:** `gen_while` now
+  records `LoopInduction`s for `while var < end { ...; var = var +
+  k }` shapes (`<`/`<=` only, variable on the left, k a positive
+  integer constant — `var += k` and other step forms stay
+  unmodeled). The condition block serves as both `region.header`
+  and `region.latch` (`continue` and the back edge both target it),
+  so `loop_region` covers every loop-internal block. Soundness gates
+  beyond the Go producer's: the update must be the region's *single*
+  `var` definition, its block's only successor must be the header
+  (nothing in-region executes after it in an iteration), and no use
+  of `var` may follow it in that block — a post-update use could
+  observe `var == end` and the `[start, end)` refinement would be
+  unsound. `start` is the last pre-header `var` definition when its
+  value summarizes to an expression (`None` leaves the lower bound
+  open, e.g. for parameters).

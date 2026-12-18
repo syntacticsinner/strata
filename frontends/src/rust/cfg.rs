@@ -1561,7 +1561,178 @@ impl<'a> CfgBuilder<'a> {
         if let Some(t) = self.current.take() {
             self.edge(t, cond_b); // back edge
         }
+        // X10 while-style slice: `while i <cmp> end { ...; i = i + k }`
+        // records induction bounds when the update is the region's
+        // single definition positioned so no use can observe the
+        // post-update value.
+        if let Some(cond) = cond_node {
+            if let Some(ind) = self.while_induction(cond, c, cond_b, body_b, exit) {
+                self.inductions.push(ind);
+            }
+        }
         self.current = Some(exit);
+    }
+
+    /// X10 while-style slice: recognize `while var <cmp> end { ...;
+    /// var = var + k }` (k a positive integer constant) and record
+    /// the induction bounds. Mirrors the Go clause producer — only
+    /// ascending `<`/`<=` conditions with the variable on the left
+    /// qualify. The update must be the region's *single* definition
+    /// of `var`, live in a block whose only successor is the
+    /// condition header, with no later use of `var` in that block —
+    /// otherwise a use could observe the post-increment value and
+    /// the `[start, end)` refinement would be unsound. `start` is
+    /// the last pre-header definition of `var` when its value
+    /// summarizes to an expression (`None` leaves the lower bound
+    /// open, e.g. for parameters).
+    fn while_induction(
+        &self,
+        cond: Node,
+        pre: usize,
+        header: usize,
+        body: usize,
+        exit: usize,
+    ) -> Option<LoopInduction> {
+        // `var < end` / `var <= end` only.
+        let guard = self.guard_expr(cond)?;
+        let Expr::Binary { op, lhs, rhs } = &guard else {
+            return None;
+        };
+        let inclusive = match op {
+            BinOp::Lt => false,
+            BinOp::Le => true,
+            _ => return None,
+        };
+        let Expr::Var(var) = &**lhs else {
+            return None;
+        };
+        let var = var.clone();
+        let end = Some((**rhs).clone());
+
+        // Loop region: descendants of `body` that can reach `header`
+        // — the condition block doubles as latch (`continue` and the
+        // back edge both target it), so `bwd(header)` covers every
+        // loop-internal block while excluding the pre-header and
+        // post-loop code.
+        let n = self.blocks.len();
+        let mut fwd = vec![false; n];
+        let mut stack = vec![body];
+        while let Some(b) = stack.pop() {
+            if b >= n || fwd[b] {
+                continue;
+            }
+            fwd[b] = true;
+            stack.extend(self.blocks[b].successors.iter().copied());
+        }
+        let mut preds = vec![Vec::new(); n];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &s in &block.successors {
+                if s < n {
+                    preds[s].push(b);
+                }
+            }
+        }
+        let mut bwd = vec![false; n];
+        let mut stack = vec![header];
+        while let Some(b) = stack.pop() {
+            if b >= n || bwd[b] {
+                continue;
+            }
+            bwd[b] = true;
+            stack.extend(preds[b].iter().copied());
+        }
+        let in_region: Vec<bool> = (0..n).map(|i| fwd[i] && bwd[i]).collect();
+
+        // Exactly one definition of `var` in the region — the
+        // update. The consumer re-checks this count, but gathering
+        // the def here lets us validate its shape and position.
+        let mut defs = 0usize;
+        let mut found = None;
+        for (i, &r) in in_region.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for (si, stmt) in self.blocks[i].statements.iter().enumerate() {
+                for d in &stmt.defs {
+                    if d.variable == var {
+                        defs += 1;
+                        found = Some((i, si, d));
+                    }
+                }
+            }
+        }
+        if defs != 1 {
+            return None;
+        }
+        let (def_block, def_stmt, def) = found?;
+
+        // The update must be `var = var + k` / `var = k + var` with
+        // k a positive integer constant. Compound `var += k` lowers
+        // with `value: None` and stays unmodeled.
+        match &def.value {
+            Some(DefValue::Expr(Expr::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            })) => {
+                let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
+                let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
+                if !(var_side(lhs) && pos_const(rhs) || var_side(rhs) && pos_const(lhs)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+
+        // The update's block must exit only to the header — nothing
+        // in-region executes after it within an iteration.
+        let succ = &self.blocks[def_block].successors;
+        if succ.is_empty() || !succ.iter().all(|&s| s == header) {
+            return None;
+        }
+        // No use of `var` may follow the update in its own block (the
+        // def statement's own RHS read is fine — it sees the old
+        // value).
+        for stmt in &self.blocks[def_block].statements[def_stmt + 1..] {
+            if stmt.uses.iter().any(|u| u.variable == var)
+                || stmt.expr_uses.iter().any(|u| expr_has_var(&u.expr, &var))
+            {
+                return None;
+            }
+        }
+
+        // Start: the last definition of `var` in the pre-header
+        // block, when its value summarizes to an expression. The
+        // pre-header executes on every path into the loop, so its
+        // last `var` def is the reaching definition.
+        let mut start = None;
+        'outer: for stmt in self.blocks[pre].statements.iter().rev() {
+            for d in stmt.defs.iter().rev() {
+                if d.variable == var {
+                    start = match &d.value {
+                        Some(DefValue::Const(c)) => Some(Expr::Const(c.clone())),
+                        Some(DefValue::Expr(e)) => Some(e.clone()),
+                        Some(DefValue::Var(v)) => Some(Expr::Var(v.clone())),
+                        _ => None,
+                    };
+                    break 'outer;
+                }
+            }
+        }
+
+        Some(LoopInduction {
+            var,
+            start,
+            end,
+            inclusive,
+            pos: pos_of(&cond),
+            region: Some(LoopRegion {
+                header,
+                body,
+                latch: header,
+                exit,
+            }),
+        })
     }
 
     /// `loop { ... }`.
@@ -3762,6 +3933,16 @@ fn expr_summary(node: Node, source: &str) -> Option<Expr> {
     rhs_value(node, source).map(def_to_expr)
 }
 
+/// Whether `expr` mentions `var` anywhere (recursive).
+fn expr_has_var(expr: &Expr, var: &str) -> bool {
+    match expr {
+        Expr::Var(v) => v == var,
+        Expr::Unary { expr, .. } => expr_has_var(expr, var),
+        Expr::Binary { lhs, rhs, .. } => expr_has_var(lhs, var) || expr_has_var(rhs, var),
+        _ => false,
+    }
+}
+
 /// Collect [`CallRecord`]s from an expression subtree: every
 /// `call_expression` node contributes one record, and the walk
 /// descends into it so nested calls (arguments, receivers) are
@@ -4509,6 +4690,57 @@ fn f() -> i32 {
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         let g = function_graphs(&f).remove(0);
         assert!(g.inductions.is_empty());
+    }
+
+    #[test]
+    fn while_positive_step_records_induction_bounds() {
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i < n {\n        use_i(i);\n        i = i + 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(0)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+        let r = ind.region.expect("induction records region ids");
+        for id in [r.header, r.body, r.latch, r.exit] {
+            assert!(id < g.blocks.len(), "region id {id} out of range");
+        }
+    }
+
+    #[test]
+    fn while_le_condition_records_inclusive_bound() {
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i <= n {\n        use_i(i);\n        i = i + 2;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        assert!(g.inductions[0].inclusive);
+    }
+
+    #[test]
+    fn while_induction_rejects_unsafe_shapes() {
+        // `i += 1` lowers with no summarized value — unmodeled.
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i < n {\n        use_i(i);\n        i += 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        assert!(function_graphs(&f)[0].inductions.is_empty());
+
+        // A use after the update could observe the post-increment
+        // value — the [start, end) refinement would be unsound.
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i < n {\n        i = i + 1;\n        use_i(i);\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        assert!(function_graphs(&f)[0].inductions.is_empty());
+
+        // Two updates in the region are not a single induction step.
+        let src = "fn f(n: i32) {\n    let mut i = 0;\n    while i < n {\n        use_i(i);\n        i = i + 1;\n        i = i + 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        assert!(function_graphs(&f)[0].inductions.is_empty());
+
+        // Descending conditions are out of scope for the ascending
+        // [start, end) model.
+        let src = "fn f(n: i32) {\n    let mut i = 10;\n    while i > n {\n        use_i(i);\n        i = i - 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        assert!(function_graphs(&f)[0].inductions.is_empty());
     }
 
     #[test]
