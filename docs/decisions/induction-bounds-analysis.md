@@ -210,3 +210,18 @@ recorded induction variables.
   integer constant. Region ids match the C/C++ producer. Enhanced
   `for` (`for (T x : xs)`), `!=` conditions, non-constant steps,
   and missing update clauses stay unmodeled.
+- **Amended 2026-12-18 — descending inductions:** `LoopInduction`
+  gained `descending` (serde-defaulted `false`). Descending loops
+  (`for (i = n; i > 0; i--)`, `while i > 0 { i -= 1 }`) invert the
+  bound roles: `start` bounds the variable's *upper* side and `end`
+  its *lower* side — exclusive `>` contributes `end.lo + 1`,
+  inclusive `>=` contributes `end.lo` (`inclusive` doubles as the
+  `>=`-vs-`>` marker). Point-bound empty-range checks invert
+  accordingly (`start < end` proves no iteration). Producers must
+  pair the condition direction with a matching constant step —
+  descending requires `--`/`-= k`/`= var - k`, ascending `++`/`+= k`/
+  `= var + k` (`= k - var` is not monotone and never matches) — so
+  `for (i = n; i > 0; i++)` records nothing. Rust `while` and the
+  shared C/C++ `for`-clause producer (covering C and C++) emit
+  descending inductions; JS/TS, Java, Python `range`, and Go clause
+  producers remain ascending-only.

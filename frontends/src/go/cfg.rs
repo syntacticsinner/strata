@@ -1633,6 +1633,7 @@ fn for_clause_induction(
         start,
         end,
         inclusive,
+        descending: false,
         pos: pos_of(&init),
         region: None,
     })

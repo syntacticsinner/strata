@@ -834,6 +834,7 @@ impl<'a> CfgBuilder<'a> {
             start,
             end: Some(end),
             inclusive,
+            descending: false,
             pos: pos_of(&cond),
             region: Some(LoopRegion {
                 header: cond_b,

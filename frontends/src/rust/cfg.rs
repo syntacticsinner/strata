@@ -1618,14 +1618,17 @@ impl<'a> CfgBuilder<'a> {
         body: usize,
         exit: usize,
     ) -> Option<LoopInduction> {
-        // `var < end` / `var <= end` only.
+        // `var < end` / `var <= end` (ascending) or `var > end` /
+        // `var >= end` (descending), variable on the left only.
         let guard = self.guard_expr(cond)?;
         let Expr::Binary { op, lhs, rhs } = &guard else {
             return None;
         };
-        let inclusive = match op {
-            BinOp::Lt => false,
-            BinOp::Le => true,
+        let (inclusive, descending) = match op {
+            BinOp::Lt => (false, false),
+            BinOp::Le => (true, false),
+            BinOp::Gt => (false, true),
+            BinOp::Ge => (true, true),
             _ => return None,
         };
         let Expr::Var(var) = &**lhs else {
@@ -1691,18 +1694,23 @@ impl<'a> CfgBuilder<'a> {
         }
         let (def_block, def_stmt, def) = found?;
 
-        // The update must be `var = var + k` / `var = k + var` /
-        // `var += k` with k a positive integer constant — compound
-        // arithmetic lowers to the same `x + e` value shape.
+        // The update must step `var` toward `end` by a positive
+        // integer constant: `var = var + k` / `var = k + var` /
+        // `var += k` ascending, `var = var - k` / `var -= k`
+        // descending (`var = k - var` is not monotone and never
+        // matches). Compound arithmetic lowers to the same
+        // `x <op> e` value shape.
+        let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
+        let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
         match &def.value {
-            Some(DefValue::Expr(Expr::Binary {
-                op: BinOp::Add,
-                lhs,
-                rhs,
-            })) => {
-                let var_side = |e: &Expr| matches!(e, Expr::Var(v) if *v == var);
-                let pos_const = |e: &Expr| matches!(e, Expr::Const(ConstValue::Int(k)) if *k > 0);
-                if !(var_side(lhs) && pos_const(rhs) || var_side(rhs) && pos_const(lhs)) {
+            Some(DefValue::Expr(Expr::Binary { op, lhs, rhs })) => {
+                let ok = if descending {
+                    *op == BinOp::Sub && var_side(lhs) && pos_const(rhs)
+                } else {
+                    *op == BinOp::Add
+                        && (var_side(lhs) && pos_const(rhs) || var_side(rhs) && pos_const(lhs))
+                };
+                if !ok {
                     return None;
                 }
             }
@@ -1750,6 +1758,7 @@ impl<'a> CfgBuilder<'a> {
             start,
             end,
             inclusive,
+            descending,
             pos: pos_of(&cond),
             region: Some(LoopRegion {
                 header,
@@ -1927,6 +1936,7 @@ impl<'a> CfgBuilder<'a> {
                 start,
                 end,
                 inclusive,
+                descending: false,
                 pos: pos_of(&node),
                 region: Some(LoopRegion {
                     header: src,
@@ -4777,11 +4787,39 @@ fn f() -> i32 {
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         assert!(function_graphs(&f)[0].inductions.is_empty());
 
-        // Descending conditions are out of scope for the ascending
-        // [start, end) model.
-        let src = "fn f(n: i32) {\n    let mut i = 10;\n    while i > n {\n        use_i(i);\n        i = i - 1;\n    }\n}";
+        // A descending condition paired with an *ascending* step
+        // is not a coherent induction — `i` grows while `i > n`
+        // stays true, so the recorded bounds would be unsound.
+        let src = "fn f(n: i32) {\n    let mut i = 10;\n    while i > n {\n        use_i(i);\n        i = i + 1;\n    }\n}";
         let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
         assert!(function_graphs(&f)[0].inductions.is_empty());
+    }
+
+    #[test]
+    fn while_descending_records_induction_bounds() {
+        // `while i > n { i = i - 1 }` — descending toward `n`.
+        let src = "fn f(n: i32) {\n    let mut i = 10;\n    while i > n {\n        use_i(i);\n        i = i - 1;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        let ind = &g.inductions[0];
+        assert_eq!(ind.var, "i");
+        assert!(ind.descending);
+        assert!(!ind.inclusive);
+        assert!(matches!(ind.start, Some(Expr::Const(ConstValue::Int(10)))));
+        assert!(matches!(&ind.end, Some(Expr::Var(v)) if v == "n"));
+    }
+
+    #[test]
+    fn while_descending_compound_and_inclusive() {
+        // `i -= k` lowers to the same `i - k` shape; `>=` marks the
+        // end bound inclusive.
+        let src = "fn f(n: i32) {\n    let mut i = 10;\n    while i >= n {\n        use_i(i);\n        i -= 2;\n    }\n}";
+        let f = RustFile::parse_str(PathBuf::from("t.rs"), src.to_string());
+        let g = function_graphs(&f).remove(0);
+        assert_eq!(g.inductions.len(), 1);
+        assert!(g.inductions[0].descending);
+        assert!(g.inductions[0].inclusive);
     }
 
     #[test]
