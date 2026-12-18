@@ -263,3 +263,25 @@ recorded induction variables.
   `parenthesized_expression` (unwrapped via `unparen`); Go conditions
   unwrap `expression_list`/`parenthesized_expression` via the new
   `unwrap_expr`.
+- **Amended 2026-12-18 — `induction-exit` analysis:** a new
+  data-flow analysis (`core::dataflow::induction_exit_bounds`,
+  `strata dataflow --analysis induction-exit`, pass
+  `dataflow.induction-exit`) consumes the previously write-only
+  `LoopRegion::exit` ids. For each `LoopInduction` whose region
+  update def carries a constant positive step (extracted via
+  `induction_step` from the spelled-out `var <op> e` `DefValue` —
+  Python `range` bindings and Rust `for` patterns carry no step
+  and are skipped), it computes the guard-failure exit interval:
+  ascending `i < end` → `i >= end` with overshoot `<= end.hi - 1 +
+  k`, `i <= end` → `i >= end + 1` with `<= end.hi + k`; descending
+  mirrors (`i > end` → `i <= end`, `i >= end` → `i <= end - 1`).
+  Empty-range inductions exit with the start value. The seed is
+  hull-joined with the in-body interval when the exit block has a
+  reachable non-header predecessor (`break`/early exits keep
+  in-body values), then propagated forward with joins, cycle
+  widening (`interval_lat_widen`), and `interval_transfer`
+  redefinition — reporting `interval_bound` facts under
+  `analysis="induction-exit"` only where strictly tighter than the
+  standard interval environment. E2E: `while (i < 10) { i++ }`
+  post-loop use reports `[10, 10]` where `interval-analysis`
+  alone gives `[10, +inf)`.

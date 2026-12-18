@@ -16,10 +16,11 @@ use strata_core::cache::ContentCache;
 use strata_core::dataflow::{
     available_definitions, available_expressions, available_variables, branch_pruning,
     constant_propagation, constant_propagation_interprocedural, dead_stores, effect_analysis,
-    error_path_analysis, induction_bounds, interprocedural_summaries, interval_analysis, liveness,
-    maybe_null_analysis, maybe_option_none_analysis, maybe_result_err_analysis, null_analysis,
-    option_none_analysis, reaching_definitions, result_err_analysis, taint_analysis,
-    uninitialized_uses, unreachable_blocks, unused_variables, use_def_chains,
+    error_path_analysis, induction_bounds, induction_exit_bounds, interprocedural_summaries,
+    interval_analysis, liveness, maybe_null_analysis, maybe_option_none_analysis,
+    maybe_result_err_analysis, null_analysis, option_none_analysis, reaching_definitions,
+    result_err_analysis, taint_analysis, uninitialized_uses, unreachable_blocks, unused_variables,
+    use_def_chains,
 };
 use strata_core::error::ErrorClass;
 use strata_core::explain::{block_ref, positional_ref, MAX_DERIVED_FROM};
@@ -1861,6 +1862,63 @@ fn run_analysis_inner(
         }
         if !json {
             let _ = writeln!(out, "{} induction-bounded uses", total);
+        }
+    } else if analysis == "induction-exit" {
+        let mut total = 0usize;
+        for (graph, graph_variant) in graphs {
+            let stored_variant = if dest.active() {
+                variant.merge(graph_variant)
+            } else {
+                None
+            };
+            let facts = induction_exit_bounds(graph);
+            if facts.is_empty() {
+                continue;
+            }
+            if json {
+                json_functions.push(serde_json::json!({
+                    "function": graph.name,
+                    "results": facts,
+                }));
+                json_total += facts.len();
+            } else {
+                let _ = writeln!(out, "function {}", graph.name);
+            }
+            for f in &facts {
+                total += 1;
+                if !json {
+                    let _ = writeln!(
+                        out,
+                        "  use '{}' at {}:{} induction-exit-bound [{}, {}]",
+                        f.variable,
+                        f.use_pos.row + 1,
+                        f.use_pos.col,
+                        f.lo.map_or("-inf".to_string(), |v| v.to_string()),
+                        f.hi.map_or("+inf".to_string(), |v| v.to_string()),
+                    );
+                }
+                if dest.active() {
+                    // Exit bounds share the `interval_bound` fact
+                    // family — the `analysis` field distinguishes
+                    // them from `interval-analysis`/`induction-bounds`.
+                    let fact = Fact::IntervalBound {
+                        analysis: analysis.to_string(),
+                        function: f.function.clone(),
+                        variable: f.variable.clone(),
+                        use_row: f.use_pos.row,
+                        use_col: f.use_pos.col,
+                        lo: f.lo,
+                        hi: f.hi,
+                        provenance: provenance.clone(),
+                    };
+                    if let Some(fact_variant) = &stored_variant {
+                        dest.insert(fact, fact_variant.clone());
+                    }
+                }
+            }
+        }
+        if !json {
+            let _ = writeln!(out, "{} induction-exit-bounded uses", total);
         }
     } else if analysis == "error-path" {
         let mut total = 0usize;

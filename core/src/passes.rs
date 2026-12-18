@@ -189,6 +189,10 @@ pub static PASSES: &[AnalysisPass] = &[
     // induction variables — same fact family, distinguished by the
     // `analysis` field.
     dataflow_pass("dataflow.induction-bounds", &["interval_bound"]),
+    // Induction exit bounds report post-loop intervals for `for`/`while`
+    // induction variables — same fact family, `analysis` field
+    // distinguishes them.
+    dataflow_pass("dataflow.induction-exit", &["interval_bound"]),
     dataflow_pass("dataflow.error-path", &["error_path"]),
     dataflow_pass("dataflow.taint-analysis", &["tainted_use"]),
     dataflow_pass("dataflow.null-analysis", &["null_use"]),
