@@ -107,6 +107,9 @@ recorded induction variables.
 - `frontends/src/js/cfg.rs` — `gen_for` records JS/TS clause
   inductions (shared with `ts::cfg`); `for_clause_*` tests assert
   recorded/rejected shapes
+- `frontends/src/python/cfg.rs` — `gen_for` records `range(...)`
+  inductions via `range_bounds`; `for_range_*` tests assert
+  recorded/rejected shapes
 - `cli/src/dataflow.rs` — `induction-bounds` arm emitting
   `interval_bound` facts
 - `core/src/passes.rs` — `dataflow.induction-bounds` registry entry
@@ -184,3 +187,16 @@ recorded induction variables.
   producer (header = condition block, latch = update block).
   `for-in`/`for-of`, comma updates, `!=` conditions, non-constant
   steps, and missing update clauses stay unmodeled.
+- **Amended 2026-12-18 — Python `range` producer:** `gen_for`
+  records `LoopInduction`s for `for var in range(...)` — the
+  canonical counted loop. `range(stop)` records start 0;
+  `range(start, stop[, step])` summarizes both bounds, requiring a
+  three-argument step to be a positive integer constant (descending
+  `range(n, 0, -1)` and non-constant steps stay unmodeled). Splat
+  and keyword arguments are rejected (arity unknowable); non-`range`
+  iterables, non-identifier targets, and tuple unpacking stay
+  unmodeled. `region.header` is the iterable-evaluation block
+  (excluded from refinement — a `range(i, ...)` use there reads the
+  *outer* `i`), `region.body` the pattern-bind/body block,
+  `region.latch` the next-iteration block, `region.exit` the
+  post-loop block; `loop_region` covers body + latch.
