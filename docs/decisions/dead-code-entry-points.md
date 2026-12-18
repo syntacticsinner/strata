@@ -102,6 +102,8 @@ reflection).
   same-named functions alive; the bias is deliberate.
 - `explain-debt` `derived_from` coverage gains a producer
   (`strata-dead-code`) for the symbol-anchor links.
-- Follow-ups: persist visibility on `symbol` facts (X19);
-  file-level orphanage; a `--entry`/`strata.toml` root override once
-  the model proves useful on the corpus.
+- Follow-ups: ~~persist visibility on `symbol` facts~~ — landed
+  2026-12-19 as `symbol_visibility` facts (`public`/`protected` are
+  entry-point roots; see `symbol-visibility.md`); file-level
+  orphanage; a `--entry`/`strata.toml` root override once the model
+  proves useful on the corpus.

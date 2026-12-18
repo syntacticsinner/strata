@@ -747,6 +747,7 @@ fn collect_target_names(target: &Node, source: &str, scopes: &[String], out: &mu
                 },
                 signature: String::new(),
                 attributes: Vec::new(),
+                visibility: None,
             });
         }
         "pattern_list" | "tuple_pattern" | "list_pattern" => {
@@ -809,6 +810,7 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
     // Decorators on `function_definition`/`class_definition` live in
     // the enclosing `decorated_definition` node.
     let attributes = python_attributes(node, source);
+    let visibility = python_visibility(&name);
 
     Some(Symbol {
         name,
@@ -818,7 +820,17 @@ fn symbol_for_node(node: &Node, source: &str) -> Option<Symbol> {
         container: None,
         signature,
         attributes,
+        visibility,
     })
+}
+
+/// Python has no visibility syntax; the only signal is the
+/// underscore convention — `_`-prefixed names are private
+/// (`"private"`), everything else stays `None` (public-by-import is
+/// the default and recording it would mark every declaration
+/// externally visible — see [`Symbol::visibility`]).
+fn python_visibility(name: &str) -> Option<String> {
+    name.starts_with('_').then(|| "private".to_string())
 }
 
 /// Decorator texts (`@`-stripped, whitespace-normalized) from the
@@ -915,6 +927,24 @@ mod tests {
             .unwrap()
             .attributes
             .is_empty());
+    }
+
+    #[test]
+    fn visibility_underscore_convention() {
+        let f = PythonFile::parse_str(
+            PathBuf::from("t.py"),
+            "def _hidden():\n    pass\n\ndef shown():\n    pass\n".to_string(),
+        );
+        let vis_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .visibility
+                .clone()
+        };
+        assert_eq!(vis_of("_hidden").as_deref(), Some("private"));
+        assert_eq!(vis_of("shown"), None);
     }
 
     #[test]

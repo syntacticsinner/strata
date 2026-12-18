@@ -139,6 +139,33 @@ pub struct Symbol {
     /// attribute syntax.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<String>,
+    /// Effective visibility normalized to a canonical vocabulary
+    /// (capability X19 first slice), `None` when the language has no
+    /// visibility concept for the symbol or the frontend does not
+    /// model it. Canonical values:
+    ///
+    /// - `"public"` — reachable from outside the defining
+    ///   module/crate/package (Rust `pub`, Java `public`, Go exported
+    ///   (capitalized) names, JS/TS `export`, C/C++ `extern`-linkage
+    ///   declarations are *not* recorded — see below).
+    /// - `"protected"` — visible to subclasses/implementors (Java,
+    ///   C++, TS class members).
+    /// - `"package"` — visible within the immediate package/module
+    ///   (Java package-private, Go unexported names).
+    /// - `"restricted"` — visible within a bounded non-package scope
+    ///   (Rust `pub(crate)`/`pub(super)`/`pub(in path)`).
+    /// - `"private"` — scoped-private (Rust/Java/C++/TS private
+    ///   members, Python `_`-prefixed names, C/C++ `static`
+    ///   file-local linkage).
+    ///
+    /// Deliberately *not* recorded: C/C++ default extern linkage,
+    /// Python non-underscore module members, and non-exported JS/TS
+    /// declarations — all are importable/linkable/global by default
+    /// (or ambiguous between script and module scope), so recording
+    /// `"public"`/`"private"` would mislead consumers; treat `None`
+    /// as "no visibility signal", not "private".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
 }
 
 impl Symbol {
@@ -362,8 +389,9 @@ pub struct Reference {
 /// `SymbolKind::Variant` (Rust enum-variant symbols, X12 prerequisite);
 /// version 5 extended variant extraction across languages (X12);
 /// version 6 added `Symbol::attributes` (capability X16 test-marker
-/// slice).
-pub const SEMANTIC_SCHEMA_VERSION: u32 = 6;
+/// slice); version 7 added `Symbol::visibility` (capability X19
+/// first slice).
+pub const SEMANTIC_SCHEMA_VERSION: u32 = 7;
 
 /// The canonical per-file semantic model produced by a frontend's
 /// `semantic_model()`.
@@ -572,6 +600,7 @@ mod tests {
     fn symbol(start_row: usize) -> Symbol {
         Symbol {
             attributes: Vec::new(),
+            visibility: None,
             name: "f".to_string(),
             kind: SymbolKind::Function,
             range: TextRange {
