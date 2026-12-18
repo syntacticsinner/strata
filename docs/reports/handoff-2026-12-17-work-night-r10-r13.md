@@ -1,4 +1,4 @@
-# Handoff — Work Session (night effort), Rounds 10–13
+# Handoff — Work Session (night effort), Rounds 10–14
 
 ## Task Summary
 
@@ -10,6 +10,7 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 - Round 11: fixed all three findings with regression tests (enum import aliases, Rust match catch-all unit-variant exclusion, `reaches_exit` catch-handler semantics).
 - Round 11/12: resolved AUDIT-DF-010 by design + implementation — new `propagation_exits` annotation and `reaches_exit` redefinition ("propagates uncaught"), plus decision record `docs/decisions/uncaught-propagation-exits.md`.
 - Round 13: X9 variant-state suppression of provably-safe panic edges — `ErrorEdge::panic_calls` provenance + consumer-side suppression in `error_path_analysis`.
+- Round 14: X9 panic-method edges inside macro token trees — `println!("{}", x.unwrap())` now records `PanicCall`s (with receiver provenance) via token-tree scanning; the `macro_invocation` lowering arm now invokes the panic-method hook.
 
 **Status:**
 - [x] Complete — all committed to `main`; loop continues next kickoff
@@ -40,7 +41,7 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 **Files modified:**
 - `core/src/dataflow.rs` — `FunctionGraph::propagation_exits`; `ErrorEdge::panic_calls` + `PanicCall`; `is_option_some`/`is_result_ok`; grouped `error_path_analysis` with panic-edge suppression; tests
 - `core/src/cache.rs` — `CACHE_FORMAT_VERSION` 9 → 10 (annotation format changed twice this session)
-- `frontends/src/rust/cfg.rs` — propagation-exit marking at `?`/diverging exits; `panic_method_edges` records per-call `PanicCall`s; `may_exit_edge` downgrades panic-only records when mixed with assert producers; `panic_call_info`; regression tests
+- `frontends/src/rust/cfg.rs` — propagation-exit marking at `?`/diverging exits; `panic_method_edges` records per-call `PanicCall`s (incl. macro token trees via `panic_token_calls`/`panic_calls_in_token_tree`); `may_exit_edge` downgrades panic-only records when mixed with assert producers; `panic_call_info`; regression tests
 - `frontends/src/python.rs` + `frontends/src/python/cfg.rs` — AUDIT-FE-002 enum-alias fix; `raise` propagation exits; return does not mark
 - `frontends/src/{c,js,java,go}/cfg.rs` (+ `go/cfg.rs` literal) — `panic_calls: None` on `ErrorEdge` literals; propagation-exit producers per language
 - `docs/audits/findings-index.md` — FE-002/FE-003 resolved, DF-010 resolved-by-design, audit-history row
@@ -53,9 +54,9 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 ## Resume State
 
 **Current position:**
-- Active task/increment: none — Round 13 committed; loop continues next kickoff
-- Exact next action: select Round 14 batch per `work` effort table
-- Todo/done state: Rounds 10–13 done; X9 remainder, X10 while-induction, X12 remainder, `strata-result/1` breadth, roadmap 4.4 sandboxing open
+- Active task/increment: none — Round 14 committed; loop continues next kickoff
+- Exact next action: select Round 15 batch per `work` effort table
+- Todo/done state: Rounds 10–14 done; X9 remainder, X10 while-induction, X12 remainder, `strata-result/1` breadth, roadmap 4.4 sandboxing open
 
 **Durable state already written:**
 - [x] Roadmap/status docs updated through Round 13 (`capability-extensions.md` X9 row current)
@@ -70,7 +71,7 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 ## What Remains
 
 **Unfinished work:**
-- [ ] X9 remainder: Go value-based error idiom (`if err != nil` — explicitly non-CFG, needs value-flow), error-only uses/taint consumers, unwrap/expect inside macro token trees (documented deferral — tokens not parsed as `call_expression`), panic-edge suppression is block-entry-granular (same-block defs before the call are not modeled — `let y = Some(3); y.unwrap()` in one block still reports)
+- [ ] X9 remainder: Go value-based error idiom (`if err != nil` — explicitly non-CFG, needs value-flow), error-only uses/taint consumers
 - [ ] X10 remainder: `while`-style induction + trip-count beyond `for`-range inductions
 - [ ] X12 remainder: non-catch-all fallthrough arms, or-pattern unions, payload bindings, non-identifier scrutinees, user enums (needs AUDIT-FE-001 import evidence), TS-union extraction, interprocedural return summaries
 - [ ] `strata-result/1` breadth; roadmap 4.4 sandboxing
@@ -83,14 +84,14 @@ Autonomous `work` session at `night` effort continuing the capability-extension 
 - `ErrorEdge` grouping in `error_path_analysis` dedups by `(from,to)`; producers emitting duplicate `(from,to)` records with different provenance rely on the all-records rule — keep producers honest
 
 **Follow-up tasks:**
-- [ ] Round 12+ cadence audit due after ~3–5 more landed items (last: Round 10 covered #353–#363; #364 + this session's 6 commits are unaudited)
+- [ ] Round 12+ cadence audit due after ~3–5 more landed items (last: Round 10 covered #353–#363; #364 + this session's 7 commits are unaudited)
 - [ ] Consider statement-level variant envs if same-block suppression proves valuable
 
 ## Where to Look
 
 **For the next person working on this:**
 - Start here: `docs/planning/capability-extensions.md` rows X9/X10/X12 (remaining-work columns current as of 2026-12-17)
-- Key files: `core/src/dataflow.rs` (`error_path_analysis` ~line 3340, `variant_envs` ~line 4210, `ErrorEdge`/`PanicCall` ~line 520), `frontends/src/rust/cfg.rs` (`panic_method_edges` ~line 643, `panic_call_info` ~line 3381)
+- Key files: `core/src/dataflow.rs` (`error_path_analysis` ~line 3340, `variant_envs` ~line 4210, `ErrorEdge`/`PanicCall` ~line 520), `frontends/src/rust/cfg.rs` (`panic_method_edges` ~line 643, `panic_token_calls`/`panic_calls_in_token_tree`/`panic_call_info` ~line 3390)
 - Key functions/modules: `error_path_analysis`, `variant_envs`, `panic_method_calls`, `panic_call_info`, `may_exit_edge`, `try_split`
 - Related decisions: `docs/decisions/uncaught-propagation-exits.md`, `docs/decisions/error-path-analysis.md`, `docs/decisions/error-flow-edges.md`
 
@@ -109,12 +110,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo run -q -p strata-cli -- dataflow /tmp/strata-x9/suppress.rs --analysis error-path
 cargo run -q -p strata-cli -- dataflow /tmp/strata-x9/suppress2.rs --analysis error-path
+cargo run -q -p strata-cli -- dataflow /tmp/strata-x9/macro.rs --analysis error-path
 cargo test -p strata-frontends panic
 ```
 
 **Results:**
 - Build succeeded; all workspace tests pass; clippy `-D warnings` clean; fmt clean
-- Live verification: `Some`/`Ok`-arm `unwrap` and `None`-arm `unwrap_err` suppressed; `None`-arm `unwrap`, `?`-mixed blocks, redefined receivers, and unproven receivers still report
+- Live verification: `Some`/`Ok`-arm `unwrap` and `None`-arm `unwrap_err` suppressed; `None`-arm `unwrap`, `?`-mixed blocks, redefined receivers, and unproven receivers still report; `println!("{:?}", x.unwrap())` inside a proven-`Some` arm suppressed while unproven `g` reports
 
 **Manual checks:**
 - [x] Suppression is sound-conservative: mixed-producer groups and non-identifier receivers never suppress
@@ -172,6 +174,8 @@ cargo test -p strata-frontends panic
 
 **Commit messages:**
 ```
+01e362a - feat(rust): record panic-method edges inside macro token trees (X9)
+39046f4 - docs(reports): work-night handoff — rounds 10-13 X9 error-flow slices
 0d70e55 - feat(dataflow): suppress panic edges proven safe by variant state (X9)
 292e146 - feat(dataflow): propagation-exit annotations for uncaught error exits (X9)
 497466e - fix(dataflow): restrict error-path reaches_exit to the error-only region (AUDIT-DF-010)
