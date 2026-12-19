@@ -18,8 +18,9 @@ exists to fix, arriving through the source instead of the config file.
 
 `Symbol::attributes` + `symbol_attribute` facts (X16 slice,
 2026-12-19) already persist normalized attribute texts for Rust,
-Python (decorators), and Java (annotations); C/C++/Go/JS/TS emit no
-attributes today. The open question is which attributes suppress which
+Python (decorators), and Java (annotations); C/C++ extraction landed
+in the same change (`c_attributes`, functions/variables only);
+Go/JS/TS emit no attributes today. The open question is which attributes suppress which
 Strata findings, and where the check lives.
 
 ## Decision
@@ -67,20 +68,28 @@ unchanged).
 ## Consequences
 
 - `deadcode.unreachable-function` findings now respect
-  `#[allow(dead_code)]`, `#[expect(...)]`, and
-  `@SuppressWarnings("unused")` on the flagged entity.
-- New rules opt in by extending the two vocabulary tables — no schema
+  `#[allow(dead_code)]`, `#[expect(...)]`, `@SuppressWarnings("unused")`,
+  `[[maybe_unused]]`/`[[gnu::maybe_unused]]`, and
+  `__attribute__((unused))` on the flagged entity.
+- C/C++ `Symbol::attributes` extraction landed same-day
+  (`frontends::c::c_attributes`, shared with `cpp`): declaration-level
+  `attribute_declaration`/`attribute_specifier` children plus
+  `attribute_declaration`s inside declarator wrappers; parameter-list
+  attributes are excluded (they mark the parameter, not the function).
+  Other C/C++ symbol kinds (types, enums, macros, namespaces) still
+  record no attributes.
+- New rules opt in by extending the vocabulary tables — no schema
   or fact-family change (`symbol_attribute` facts are reused).
 - Known gaps (documented, safe direction): `warn`/`deny`/`forbid`
-  correctly do not suppress; `cfg_attr` guards, scope-level attribute
-  inheritance, C/C++ `[[maybe_unused]]`/`__attribute__((unused))`
-  (frontends emit no attributes yet), Python `# type: ignore`-style
-  comment suppressions (comment facts, different surface), and JS/TS
-  `eslint-disable` comments remain open.
-- Follow-ups: C/C++ attribute extraction (`maybe_unused`, `unused`),
-  `cfg_attr` guard evaluation for suppression attributes, scope-level
-  inheritance mirroring `test_gates`, additional rule mappings as
-  finding producers adopt the matcher.
+  correctly do not suppress; `cfg_attr` guards and scope-level
+  attribute inheritance (`#[allow]` on `mod`/`impl`, C++ access-label
+  regions) remain open; Python `# type: ignore`-style comment
+  suppressions (comment facts, different surface) and JS/TS
+  `eslint-disable` comments remain open; Go has no standard
+  suppression attribute.
+- Follow-ups: `cfg_attr` guard evaluation for suppression attributes,
+  scope-level inheritance mirroring `test_gates`, additional rule
+  mappings as finding producers adopt the matcher.
 
 ## Evidence or research links
 

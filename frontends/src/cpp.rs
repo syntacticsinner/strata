@@ -81,8 +81,8 @@ pub use crate::model::{
 };
 
 use crate::c::{
-    c_import, c_include_directive, c_visibility, is_doc_comment, node_text, normalize_ws,
-    signature_for, variable_signature_for, IncludeDirective,
+    c_attributes, c_import, c_include_directive, c_visibility, is_doc_comment, node_text,
+    normalize_ws, signature_for, variable_signature_for, IncludeDirective,
 };
 
 use crate::depth::DepthGuard;
@@ -902,7 +902,7 @@ fn declarator_symbol(
     if let Some(func) = function_declarator_for(&name_node) {
         let signature = signature_for(decl, declarator, &func, source, CPP_SPECIFIER_KINDS);
         Some(Symbol {
-            attributes: Vec::new(),
+            attributes: c_attributes(decl, Some(declarator), source),
             visibility: cpp_visibility(decl, source),
             name,
             kind: SymbolKind::Function,
@@ -923,7 +923,7 @@ fn declarator_symbol(
         let signature =
             variable_signature_for(decl, declarator, &name_node, source, CPP_SPECIFIER_KINDS);
         Some(Symbol {
-            attributes: Vec::new(),
+            attributes: c_attributes(decl, Some(declarator), source),
             visibility: cpp_visibility(decl, source),
             name,
             kind: SymbolKind::Variable,
@@ -1237,6 +1237,26 @@ mod tests {
         // extern linkage records no visibility.
         let k = symbols.iter().find(|s| s.name == "K").unwrap();
         assert_eq!(k.visibility, None);
+    }
+
+    #[test]
+    fn attributes_record_cpp11_and_gnu_forms() {
+        let src = "[[maybe_unused]] int f(void) { return 0; }\n__attribute__((unused)) static int g(void) { return 1; }\nstruct S { int x [[maybe_unused]]; void m(int p [[maybe_unused]]); };\nint h [[gnu::maybe_unused]] (void);\n";
+        let f = CppFile::parse_str(PathBuf::from("t.cpp"), src.to_string());
+        let symbols = f.symbols();
+        let attrs_of = |name: &str| {
+            symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .attributes
+                .clone()
+        };
+        assert_eq!(attrs_of("f"), vec!["maybe_unused".to_string()]);
+        assert_eq!(attrs_of("g"), vec!["unused".to_string()]);
+        assert_eq!(attrs_of("h"), vec!["gnu::maybe_unused".to_string()]);
+        // Parameter attributes mark the parameter, not the function.
+        assert!(attrs_of("m").is_empty(), "{:?}", attrs_of("m"));
     }
 
     #[test]

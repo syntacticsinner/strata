@@ -254,6 +254,9 @@ fn cfg_all_requires_test(args: &str) -> bool {
 /// - Java `@SuppressWarnings("...")` — the annotation's string values
 ///   are matched against the rule's Java suppression vocabulary
 ///   (case-insensitive).
+/// - C/C++ bare attribute names — `[[maybe_unused]]`,
+///   `[[gnu::maybe_unused]]`, `__attribute__((unused))` as recorded by
+///   `frontends::c::c_attributes`.
 ///
 /// `cfg_attr`-wrapped suppressions and module/impl-level attribute
 /// inheritance are not modeled — only attributes recorded directly on
@@ -285,7 +288,11 @@ pub fn suppresses_finding(attribute: &str, rule_id: &str) -> bool {
             });
         }
     }
-    false
+    // C/C++ attribute spellings: `[[maybe_unused]]`,
+    // `[[gnu::maybe_unused]]`, `__attribute__((unused))` — recorded as
+    // bare attribute names by `c_attributes`.
+    let head = attr.split(['(', ' ']).next().unwrap_or(attr).trim();
+    suppression_bare_attributes_for_rule(rule_id).contains(&head)
 }
 
 /// The lint names a `#[allow]`/`#[expect]` argument suppresses for a
@@ -305,6 +312,19 @@ fn suppression_lints_for_rule(rule_id: &str) -> &'static [&'static str] {
 fn suppression_values_for_rule(rule_id: &str) -> &'static [&'static str] {
     match rule_id {
         "deadcode.unreachable-function" => &["unused"],
+        _ => &[],
+    }
+}
+
+/// Bare C/C++ attribute names that suppress a Strata finding
+/// `rule_id` — `[[maybe_unused]]`, `[[gnu::maybe_unused]]`, and
+/// `__attribute__((unused))` spellings as recorded by
+/// `frontends::c::c_attributes`.
+fn suppression_bare_attributes_for_rule(rule_id: &str) -> &'static [&'static str] {
+    match rule_id {
+        "deadcode.unreachable-function" => {
+            &["maybe_unused", "unused", "gnu::maybe_unused", "gnu::unused"]
+        }
         _ => &[],
     }
 }
@@ -855,6 +875,23 @@ mod tests {
             "SuppressWarnings(\"unchecked\")",
             "SuppressWarnings(\"unused-ish\")",
             "Test",
+            "",
+        ] {
+            assert!(!suppresses_finding(attr, dead), "{attr}");
+        }
+    }
+
+    #[test]
+    fn c_cpp_attribute_matching() {
+        let dead = "deadcode.unreachable-function";
+        for attr in ["maybe_unused", "gnu::maybe_unused", "unused", "gnu::unused"] {
+            assert!(suppresses_finding(attr, dead), "{attr}");
+        }
+        for attr in [
+            "format(printf, 1, 2)",
+            "deprecated(\"why\")",
+            "noreturn",
+            "unused_params",
             "",
         ] {
             assert!(!suppresses_finding(attr, dead), "{attr}");
