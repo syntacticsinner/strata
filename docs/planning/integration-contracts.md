@@ -24,7 +24,7 @@ Implemented pieces (updated 2026-12-09):
 - Concept classifications, `strata entities`/`symbols`/`diff` entity ids, and semantic-diff comparisons use `EntityKey`-derived ids (qualified names for methods).
 - Interchange research shows mature systems distinguish declarations, references, symbol roles, qualified names, disambiguators, and external/unresolved symbols; Strata should adopt the same conceptual split without adopting an external schema as canonical.
 
-Remaining gaps: durable cross-revision identity (entity UIDs), persisted declaration-vs-reference facts and external-symbol candidates ([`references-and-external-symbols.md`](../decisions/references-and-external-symbols.md) proposes the `reference` fact family and `external:` identity form).
+Remaining gaps: durable cross-revision identity (entity UIDs). Declaration-vs-reference facts landed 2026-12-12 — `reference` facts persist `SemanticFile::references()` rows with the `external:` identity form per [`references-and-external-symbols.md`](../decisions/references-and-external-symbols.md); `call_candidate` facts cover same-name hints on unresolved edges.
 
 ### Problem
 
@@ -245,29 +245,33 @@ Suggested additions, in order of value:
 - Every frontend must declare its tier and assumptions for the produced semantic model.
 - Serialized forms must be stable enough for plugins and UIs.
 
-### Status (2026-12-08)
+### Status (updated 2026-12-19)
 
-Landed: items 1 (`schema_version`, now 2), 2 (`Symbol.container` +
+Landed: items 1 (`schema_version`, now **7** — per
+`SEMANTIC_SCHEMA_VERSION` history: v3 `Diagnostic::rule_id`, v4 `SymbolKind::Variant` (Rust enum
+variants, X12), v5 variant extraction across languages (X12),
+v6 `Symbol::attributes`, v7 `Symbol::visibility`), 2 (`Symbol.container` +
 `qualified_name()`), 5 (`extensions` map), and 6 (`SemanticFile.
 diagnostics` carrying frontend `Diagnostic`s; the C frontend emits
 `UnsupportedConstruct` for `#include_next` — other frontends do not
 yet emit that kind).
-Item 3 is partially landed: `SemanticFile::references()` derives the
-declaration/reference view and `CallEdge.candidates` records
-same-name target hints on unresolved edges, persisted as
-`call_candidate` facts by `strata calls --db` (no external-symbol
-candidates yet).
+Item 3 landed 2026-12-12: the `reference` fact family persists
+`SemanticFile::references()` rows (declaration-vs-reference view)
+with the `external:` identity form per
+[`references-and-external-symbols.md`](../decisions/references-and-external-symbols.md);
+`CallEdge.candidates`/`call_candidate` facts continue to record
+same-name target hints on unresolved edges. `Symbol` also gained
+`attributes` (v6) and `visibility` (v7) fields feeding
+`symbol_attribute`/`symbol_visibility` fact families consumed by
+`dead-code`, `test-impact`, and `strata api`.
 Item 4 is partially landed via `CallEdge.candidates`; receiver type
 hints and dynamic-call flags remain. Items 7–8 remain open.
-[`references-and-external-symbols.md`](../decisions/references-and-external-symbols.md)
-proposes the persisted `reference` fact family and `external:` identity
-form that would complete items 3–4 and 8.
 
 ## 6. Control-flow and data-flow model
 
 ### Current state
 
-`core::dataflow::FunctionGraph` is shared across all eight frontend CFG lowerings (`cpp::cfg` shares the `c::cfg` builder). It supports thirteen analyses but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
+`core::dataflow::FunctionGraph` is shared across all eight frontend CFG lowerings (`cpp::cfg` shares the `c::cfg` builder). It supports ~20 named analyses (reaching definitions, liveness, use-def chains, dead stores, unused variables, available expressions/definitions, constant propagation, branch pruning, interval/induction/trip-count bounds, error-path, taint, null/maybe-null, option-none/maybe-option-none, result-err/maybe-result-err, and cross-function effect summaries) but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
 
 ### Proposed contract
 
@@ -366,18 +370,18 @@ Before concept relationships and discovery arrive:
 
 ### Current state
 
-Protocol v1 supports one-shot JSON requests, manifests, command schemas, timeouts, and bounded output. `PluginTrust` is enforced (only `trusted-local` runs; `sandbox-required`/`remote-untrusted` refused), `PluginContext` supplies project/entity/variant/profile/payload/trust context, and `SUPPORTED_PAYLOADS` advertises `strata-entities/1`, `strata-facts/1`, and `strata-semantic-file/1`. [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) proposes the full payload catalog and plugin-fact provenance rules.
+Protocol v1 supports one-shot JSON requests, manifests, command schemas, timeouts, and bounded output. `PluginTrust` is enforced (only `trusted-local` runs; `sandbox-required`/`remote-untrusted` refused), `PluginContext` supplies project/entity/variant/profile/payload/trust context, and `SUPPORTED_PAYLOADS` advertises six payload schemas — `strata-build-model/1`, `strata-diagnostics/1`, `strata-entities/1`, `strata-facts/1`, `strata-semantic-file/1`, `strata-result/1` (updated 2026-12-19; catalog status table in [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md)). Plugin-produced facts persist via `plugin run --db` with plugin-identity provenance, and spawned plugins get a scrubbed environment + POSIX rlimits (`decisions/plugin-env-and-rlimits.md`). [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) proposes the full payload catalog and plugin-fact provenance rules.
 
 ### Proposed contract
 
 Define a payload catalog before adding more plugins:
 
-- `strata-entities/1`
-- future `strata-facts/1`
-- future `strata-query-result/1`
-- future `strata-diagnostics/1`
-- future `strata-build-model/1`
-- future `strata-change-plan/1`
+- `strata-entities/1` — implemented
+- `strata-facts/1` — implemented (advertised)
+- `strata-query-result/1` — realized as `strata-result/1` (implemented, advertised)
+- `strata-diagnostics/1` — implemented (advertised)
+- `strata-build-model/1` — implemented (advertised)
+- `strata-change-plan/1` — deferred (needs trust tier first)
 
 Plugin requests should eventually include:
 
@@ -401,9 +405,9 @@ Plugin requests should eventually include:
 
 ## 10. Query and API surfaces
 
-### Current state (updated 2026-12-09)
+### Current state (updated 2026-12-19)
 
-The CLI is the only user-facing interface. Every `--json` flag now emits the `strata-result/1` envelope (`core::result::ResultEnvelope` — schema name, normalized request, snapshot identity, status, results payload, limitations, coverage, page) wrapping the command's structured payload; `strata facts`/`reach`/`search`/`export`/`import` expose store-level queries (`export`/`import` and `concepts --export` intentionally bypass the envelope — they are file/payload formats), and `strata concepts --export` emits `strata-entities/1`. `strata-result/1` is advertised in `plugin::SUPPORTED_PAYLOADS`. `--json` command failures emit a `strata-error/1` object on stderr (`core::error::ErrorEnvelope` — schema, stable snake-case `code`, kebab-case exit `class` of usage/not-found/analysis-failed/internal, `message`, optional `context`) via the `cli_error` helper; failures before `--json` is parsed and non-`--json` commands keep plain-text errors. Remaining gaps: per-command payload normalization inside `results`, cursor pagination, and snapshot revision/config fingerprint.
+The CLI is the only user-facing interface. Every `--json` command emits the `strata-result/1` envelope (`core::result::ResultEnvelope` — schema name, normalized request, snapshot identity incl. git-worktree `revision` + `strata.toml` `config_fingerprint`, status, results payload, limitations, coverage, page) wrapping the command's structured payload; `strata facts`/`reach`/`search`/`export`/`import` expose store-level queries (`export`/`import` and `concepts --export` intentionally bypass the envelope — they are file/payload formats), and `strata concepts --export` emits `strata-entities/1`. `strata-result/1` is advertised in `plugin::SUPPORTED_PAYLOADS`. `--json` command failures emit a `strata-error/1` object on stderr (`core::error::ErrorEnvelope` — schema, stable snake-case `code`, kebab-case exit `class` of usage/not-found/analysis-failed/internal, `message`, optional `context`) via the `cli_error` helper; failures before `--json` is parsed and non-`--json` commands keep plain-text errors. Pagination landed across list surfaces: keyset cursors for `facts`/`callers`/`callees`/`search`/`reach` and shared `cli::page::Page` offset cursors for `findings`/`dead-code`/`clusters`/`workarounds`/`overrides`/`api` lists. Remaining gap: per-command payload normalization inside `results`.
 
 ### Proposed contract
 
@@ -498,9 +502,9 @@ Define explicit profiles instead of a vague fast/slow toggle:
 
 ## 12. Diagnostics and explanations
 
-### Current state (updated 2026-12-09)
+### Current state (updated 2026-12-19)
 
-`core::diagnostics::Diagnostic` exists: stable `DiagnosticKind` (parse_error/missing_token/unsupported_construct/analysis_finding/unknown), `Severity` (error/warning/info/unknown), message, file/row/col/end positions, display-only snippet, and producer. All eight frontends extract parse diagnostics into `SemanticFile::diagnostics`; `strata dataflow --db` and `strata entities --db` persist them as `diagnostic` facts with replace-on-rerun, and they appear in `dataflow --json` output. What remains missing is the wider contract surface: stable diagnostic/rule IDs, evidence items with derivation links, certainty labels, variant applicability, related-entity references, and a presentation model shared by CLI/LSP/UI.
+`core::diagnostics::Diagnostic` exists: stable `DiagnosticKind` (parse_error/missing_token/unsupported_construct/analysis_finding/unknown), `Severity` (error/warning/info/unknown), message, file/row/col/end positions, display-only snippet, and producer. All eight frontends extract parse diagnostics into `SemanticFile::diagnostics`; `strata dataflow --db` and `strata entities --db` persist them as `diagnostic` facts with replace-on-rerun, and they appear in `dataflow --json` output. `Diagnostic` now carries a stable `rule_id` (`{area}.{rule}`, attachable via `with_rule_id`) and structured severity/kind, but the wider contract surface remains missing: evidence items with derivation links, certainty labels, variant applicability, related-entity references, and a presentation model shared by CLI/LSP/UI.
 
 ### Proposed contract
 
@@ -520,9 +524,9 @@ Diagnostics should be facts or query results, not only strings.
 
 ## 13. Corpus and evaluation
 
-### Current state
+### Current state (updated 2026-12-19)
 
-Fixtures and two vertical-slice revisions exist. Real-world corpus research exists, but no corpus runner or baseline format exists.
+[`corpus/manifest.toml`](../../corpus/manifest.toml) pins 13 entries covering all eight languages (rust: ripgrep/fd, c: redis/postgres/curl, go: caddy, python: pytest/httpx, typescript: vscode, cpp: fmt, javascript: axios, java: gson, plus a multi-language adversarial sample) with revision, license, build systems, exclusions, expected capabilities, and known limitations per entry; `strata corpus` validates the manifest (`--strict`) and `corpus/baselines/*.json` hold per-project analysis baselines. Fixtures and two vertical-slice revisions also exist. Remaining gap: cross-run/cross-revision comparison and a versioned baseline-diff format.
 
 ### Proposed contract
 
@@ -698,8 +702,8 @@ Recommended order for contract stabilization:
 
 ## Evidence basis
 
-Based on inspection of `core/src/fact_store.rs`, `core/src/semantic_model.rs`, `core/src/dataflow.rs`, `core/src/concepts.rs`, `core/src/plugin.rs`, `cli/src/calls.rs`, `cli/src/concepts.rs`, and `frontends/src/model.rs` on 2026-12-08, plus the architecture, roadmap, and research docs.
+Based on inspection of `core/src/fact_store.rs`, `core/src/semantic_model.rs`, `core/src/dataflow.rs`, `core/src/concepts.rs`, `core/src/plugin.rs`, `core/src/corpus.rs`, `cli/src/calls.rs`, `cli/src/concepts.rs`, `cli/src/api.rs`, and `frontends/src/model.rs` on 2026-12-08, re-verified against code on 2026-12-19, plus the architecture, roadmap, and research docs.
 
 ## Last updated
 
-2026-12-11
+2026-12-19
