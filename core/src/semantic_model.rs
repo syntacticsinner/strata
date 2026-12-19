@@ -304,8 +304,8 @@ fn cfg_all_requires_test(args: &str) -> bool {
 ///   finding's rule (see [`suppression_lints_for_rule`]). `warn`/
 ///   `deny`/`forbid` do not suppress.
 /// - Java `@SuppressWarnings("...")` — the annotation's string values
-///   are matched against the rule's Java suppression vocabulary
-///   (case-insensitive).
+///   (single or `{...}` array-initializer form) are matched against
+///   the rule's Java suppression vocabulary (case-insensitive).
 /// - C/C++ bare attribute names — `[[maybe_unused]]`,
 ///   `[[gnu::maybe_unused]]`, `__attribute__((unused))` as recorded by
 ///   `frontends::c::c_attributes`.
@@ -333,6 +333,15 @@ pub fn suppresses_finding(attribute: &str, rule_id: &str) -> bool {
             .and_then(|s| s.trim_start().strip_prefix('('))
             .and_then(|s| s.strip_suffix(')'))
         {
+            // Java's multi-value form is an array initializer —
+            // `{"a", "b"}` — whose commas sit inside braces; unwrap it
+            // so each quoted value splits as its own segment.
+            let inner = inner
+                .trim()
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .map(str::trim)
+                .unwrap_or(inner);
             let values = suppression_values_for_rule(rule_id);
             return split_top_level_commas(inner).iter().any(|value| {
                 let value = value.trim().trim_matches('"').trim();
@@ -947,6 +956,8 @@ mod tests {
         for attr in [
             "SuppressWarnings(\"unused\")",
             "SuppressWarnings(\"rawtypes\", \"unused\")",
+            "SuppressWarnings({\"rawtypes\", \"unused\"})",
+            "SuppressWarnings({\"unused\"})",
             "java.lang.SuppressWarnings(\"unused\")",
             "SuppressWarnings(\"UNUSED\")",
         ] {
