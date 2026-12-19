@@ -56,6 +56,7 @@ L–XL complexity; each unlocks a cluster of dependent ideas:
 | X24 | Build-script/build-time computation analysis | Breadth | Speculative | `build.rs`/`try_compile` semantics doc + spike | Build models; security posture on build scripts |
 | X25 | Serialization/schema model (serde/protobuf/OpenAPI → wire entities) | Breadth | Speculative | Serde-derive extraction on Rust | LT5 boundary model |
 | X26 | Doc-claim extraction & drift | Breadth | Research needed | Parse `///` claims into checkable facts on Rust | Claim representation (new contract) |
+| X52 | Layered concept recognition (classifications as evidence) | Breadth | Proposed ([`../decisions/concept-evidence-layers.md`](../decisions/concept-evidence-layers.md)) | `EntityProfile::classifications` channel + predicate vocabulary v5 `concept_verdict` op + topologically ordered layered `classify` pass; `concept_override`s feed premise verdicts | Vocabulary v5 + `PredicateSpec` arm; cycle handling (hard error v1); precision debt cascades from leaf verdicts |
 
 ## Finding lifecycle and explanation
 

@@ -19,7 +19,7 @@ This document describes the concept system for representing higher-level roles, 
 
 - Human verdict overrides via `strata confirm <facts.db> <entity> <concept> --verdict V [--note TEXT]` / `strata overrides <facts.db>`: stored as `concept_override` facts — a fact family separate from inferred `concept_classification` facts — with `user_input` source kind and `certain` certainty (planning 2F/F5)
 
-Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 relations, scope/configuration conditioning, concept discovery, and builtin override/disable. Per-concept test suites exist as TOML case files evaluated by `core::concept_suite` (`tests/fixtures/concept-suites/`); version-migration tracking is still proposed. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
+Not yet implemented: concept relationship hierarchy/ontology beyond the four v1 relations, scope/configuration conditioning, concept discovery, and builtin override/disable. Per-concept test suites exist as TOML case files evaluated by `core::concept_suite` (`tests/fixtures/concept-suites/`); version-migration tracking is still proposed. Module and type-container entities (struct/enum/union/trait/class) are classified alongside file and function entities (planning 2F/F1); finer symbol kinds remain file-level evidence only. Layered concept recognition — larger patterns composed from smaller concepts' verdicts via a `concept_verdict` evidence channel — is proposed in [`../decisions/concept-evidence-layers.md`](../decisions/concept-evidence-layers.md). See [`../decisions/concept-definition-files.md`](../decisions/concept-definition-files.md).
 
 ## Predicate vocabulary
 
@@ -206,4 +206,4 @@ Based on the accompanying technical blueprint. The "Implemented subset" section 
 
 ## Last updated
 
-2026-12-12
+2026-12-19

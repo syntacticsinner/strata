@@ -101,6 +101,7 @@ Each decision record should contain:
 | [`uncaught-propagation-exits.md`](uncaught-propagation-exits.md) | Accepted | 2026-12-17 | `FunctionGraph::propagation_exits` block set marks uncaught `raise`/`throw`/`?`-exit points; `error_path_analysis::reaches_exit` tests propagation exits in the error-only region instead of any sink — closes the AUDIT-DF-010 `except: return` residual (capability X9 follow-on; `CACHE_FORMAT_VERSION` 9) |
 | [`symbol-visibility.md`](symbol-visibility.md) | Accepted | 2026-12-19 | `Symbol::visibility` canonical vocabulary (`public`/`protected`/`package`/`restricted`/`private`) + `symbol_visibility` facts; per-language extraction across all eight frontends; `deadcode` treats `public`/`protected` as entry-point roots (capability X19 first slice; `SEMANTIC_SCHEMA_VERSION` 7, `CACHE_FORMAT_VERSION` 13) |
 | [`attribute-level-suppressions.md`](attribute-level-suppressions.md) | Accepted | 2026-12-19 | `suppresses_finding` matcher over `symbol_attribute` facts; `deadcode.unreachable-function` honors Rust `allow`/`expect` lints and Java `@SuppressWarnings("unused")` — source-level counterpart of `[[suppress]]` (capability X18 slice) |
+| [`concept-evidence-layers.md`](concept-evidence-layers.md) | Proposed | 2026-12-19 | Classifications as evidence: `EntityProfile::classifications` channel + predicate vocabulary v5 `concept_verdict` op + topologically ordered layered classification pass, so larger patterns compose smaller concept verdicts |
 
 ## Creating a decision record
 
@@ -143,4 +144,4 @@ Decision records are based on the technical blueprint and subsequent implementat
 
 ## Last updated
 
-2026-12-17
+2026-12-19
