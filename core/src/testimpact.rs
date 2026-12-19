@@ -6,9 +6,10 @@
 //! Test recognition reuses [`crate::deadcode::entry_point`]'s
 //! `EntryPoint::Test` classification (test path components/basenames,
 //! `test_*`/`Test*` names, `tests/` directories) plus
-//! `symbol_attribute` facts carrying test-marker attributes
-//! (`#[test]`, `#[cfg(test)]`, `@Test`, ...) so the two features
-//! share one convention. Traversal walks resolved `call_edge` facts
+//! `symbol_attribute` facts carrying direct test-marker attributes
+//! (`#[test]`, `@Test`, ...) so the two features share one
+//! convention; `cfg(...)` test-context gates mark test-only code but
+//! do not root coverage on their own. Traversal walks resolved `call_edge` facts
 //! only by default; `call_candidate` hints (unresolved call sites'
 //! possible targets) are low-confidence and opt-in via
 //! `include_candidates` — reported separately as
@@ -23,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::deadcode::{entry_point, EntryPoint};
 use crate::entity::EntityKey;
 use crate::fact_store::{Fact, FactStore, ReachableEntity};
-use crate::semantic_model::is_test_marker_attribute;
+use crate::semantic_model::is_direct_test_marker_attribute;
 
 /// The set of entities one test-attributed function transitively
 /// exercises through resolved call edges.
@@ -79,9 +80,13 @@ pub fn test_coverage(
     }
 
     // Attribute-marked test roots: `symbol_attribute` facts whose
-    // attributes include a test marker (`#[test]`, `#[cfg(test)]`,
-    // `@Test`, ...) root coverage even when path/name heuristics
-    // miss (capability X16).
+    // attributes include a *direct* test marker (`#[test]`, `@Test`,
+    // ...) root coverage even when path/name heuristics miss
+    // (capability X16). `cfg(...)` test-context gates alone do not
+    // qualify — they mark test-only helpers/fixtures, not tests, so
+    // helpers inside `#[cfg(test)]` modules are not listed as
+    // separate coverage roots (audit observation, 2026-12-19 batch
+    // audit).
     for fact in store
         .query_by_type("symbol_attribute")
         .map_err(|e| e.to_string())?
@@ -94,7 +99,10 @@ pub fn test_coverage(
         else {
             continue;
         };
-        if !attributes.iter().any(|a| is_test_marker_attribute(a)) {
+        if !attributes
+            .iter()
+            .any(|a| is_direct_test_marker_attribute(a))
+        {
             continue;
         }
         let Some(key) = EntityKey::parse(entity_id) else {
@@ -420,6 +428,66 @@ mod tests {
         assert!(coverage[0].test.ends_with("::verify"));
         assert_eq!(coverage[0].exercised.len(), 1);
         assert!(coverage[0].exercised[0].entity.ends_with("::subject"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_gated_helpers_are_not_coverage_roots() {
+        let (dir, store) = temp_store("cfggate");
+        // `helper` carries only a `cfg(test)` gate (inherited from a
+        // test module or declared directly) — test-only code, not a
+        // test. `verify` carries a direct `test` marker and roots
+        // coverage; `helper` appears only in `verify`'s exercised set.
+        for id in [
+            "function:src/lib.rs::helper",
+            "function:src/lib.rs::verify",
+            "function:src/lib.rs::subject",
+        ] {
+            store.insert(&symbol(id)).unwrap();
+        }
+        for (entity_id, attrs) in [
+            ("function:src/lib.rs::helper", vec!["cfg(test)"]),
+            ("function:src/lib.rs::verify", vec!["test"]),
+        ] {
+            store
+                .insert(&Fact::SymbolAttribute {
+                    entity_id: entity_id.into(),
+                    attributes: attrs.into_iter().map(str::to_string).collect(),
+                    file_path: "src/lib.rs".into(),
+                    row: 0,
+                    col: 0,
+                    provenance: Default::default(),
+                })
+                .unwrap();
+        }
+        store
+            .insert(&edge(
+                "function:src/lib.rs::verify",
+                "function:src/lib.rs::helper",
+            ))
+            .unwrap();
+        store
+            .insert(&edge(
+                "function:src/lib.rs::helper",
+                "function:src/lib.rs::subject",
+            ))
+            .unwrap();
+
+        let coverage = test_coverage(&store, 8, usize::MAX, false).unwrap();
+        assert_eq!(coverage.len(), 1, "{coverage:?}");
+        assert!(coverage[0].test.ends_with("::verify"));
+        let exercised: Vec<&str> = coverage[0]
+            .exercised
+            .iter()
+            .map(|e| e.entity.as_str())
+            .collect();
+        assert_eq!(
+            exercised,
+            vec![
+                "function:src/lib.rs::helper",
+                "function:src/lib.rs::subject"
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
