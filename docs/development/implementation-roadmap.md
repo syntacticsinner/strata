@@ -592,6 +592,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 
 ## Last updated
 
+2026-12-19 (work session — capability X18 attribute-suppression slice: `core::semantic_model::suppresses_finding` maps `symbol_attribute` texts to finding `rule_id`s (`deadcode.unreachable-function` ← Rust `allow`/`expect` `dead_code`/`unused`/`unused_functions`, Java `@SuppressWarnings("unused")`); `dead_functions` drops suppressed findings; decision `docs/decisions/attribute-level-suppressions.md`)
+
 2026-12-19 (plan-session reconciliation — Phase 2 status annotations fact-checked against code: 2.1 eight-frontend Tier 1–3-lite status, 2.2 analysis count corrected to 26 (`ANALYSES`), 2.3/2.4/2.6 marked substantially landed, 2.5 plugin extensions noted, 2.7 marked Complete (all four foundation bullets verified), Phase 3 items annotated Not started (no LSP/explorer/UI code exists); `risks-and-unknowns.md` resolved four Unknowns — storage technology, compiler integration priorities, concept representation, graph-db-vs-indexes)
 
 2026-12-18 (roadmap 2.2 interval-analysis extension — per-edge guard strengthening generalized from `var <cmp> const` to `var <cmp> expr`: the other operand's interval supplies the bound (`x < n` caps `x` at `n.hi - 1`, `x == n + 1` confines `x` to the compound interval), `var <cmp> var` refines both sides against the pre-refinement environment; decision `docs/decisions/interval-analysis.md` updated)

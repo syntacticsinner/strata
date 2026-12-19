@@ -19,7 +19,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::entity::{EntityKey, EntityKind};
 use crate::explain::{fact_ref, MAX_DERIVED_FROM};
 use crate::fact_store::{Certainty, Fact, FactStore, Provenance};
-use crate::semantic_model::is_test_marker_attribute;
+use crate::semantic_model::{is_test_marker_attribute, suppresses_finding};
 
 /// Producer name recorded on persisted dead-code diagnostics.
 pub const DEAD_CODE_PRODUCER: &str = "strata-dead-code";
@@ -218,6 +218,34 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
         }
     }
 
+    // Source-level suppressions: `symbol_attribute` facts carrying a
+    // suppression attribute for this finding's rule (`#[allow(dead_code)]`,
+    // `#[expect(unused)]`, `@SuppressWarnings("unused")`) mark the entity
+    // as intentionally uncalled — the attribute-level counterpart of
+    // `strata.toml` `[[suppress]]` (X18; decision
+    // `attribute-level-suppressions.md`). Findings are dropped, not
+    // roots: a suppressed entity never enters `visited` either way, so
+    // its callees' reachability is unaffected.
+    let mut suppressed: BTreeSet<String> = BTreeSet::new();
+    for fact in store
+        .query_by_type("symbol_attribute")
+        .map_err(|e| e.to_string())?
+    {
+        if let Fact::SymbolAttribute {
+            entity_id,
+            attributes,
+            ..
+        } = &fact
+        {
+            if attributes
+                .iter()
+                .any(|a| suppresses_finding(a, "deadcode.unreachable-function"))
+            {
+                suppressed.insert(entity_id.clone());
+            }
+        }
+    }
+
     // BFS from entry-point roots.
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -244,7 +272,7 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
     // deterministic output.
     let mut findings = Vec::new();
     for (id, key) in &universe {
-        if visited.contains(id) {
+        if visited.contains(id) || suppressed.contains(id) {
             continue;
         }
         let mut derived_from = Vec::new();
@@ -495,6 +523,46 @@ mod tests {
         let findings = dead_functions(&store).unwrap();
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert!(findings[0].diagnostic.message.contains("::skipped`"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suppression_attributes_drop_findings() {
+        let (dir, store) = temp_store("suppress");
+        // `intentional` is unreachable but carries `#[allow(dead_code)]`;
+        // `expect_unused` carries `#[expect(unused)]`; `java_suppressed`
+        // carries `@SuppressWarnings("unused")`. `plain` has no
+        // suppression and is reported.
+        for id in [
+            "function:src/lib.rs::intentional",
+            "function:src/lib.rs::expect_unused",
+            "function:src/lib.rs::java_suppressed",
+            "function:src/lib.rs::plain",
+        ] {
+            store.insert(&symbol(id)).unwrap();
+        }
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::intentional",
+                &["allow(dead_code)"],
+            ))
+            .unwrap();
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::expect_unused",
+                &["expect(unused)"],
+            ))
+            .unwrap();
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::java_suppressed",
+                &["SuppressWarnings(\"unused\")"],
+            ))
+            .unwrap();
+
+        let findings = dead_functions(&store).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].diagnostic.message.contains("::plain`"));
         let _ = fs::remove_dir_all(&dir);
     }
 
