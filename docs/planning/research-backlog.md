@@ -52,9 +52,9 @@ This document tracks external research questions that should be answered before 
 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
-| What trust levels and sandbox mechanisms are required before non-local plugins? | Partially answered | Protocol v1 is trusted-local only; research recommends WASM/WASmtime for sandbox-required plugins and container/gVisor for remote workloads. | Plugin trust model and WASM sandbox spike. |
-| Should plugins run as subprocesses, WASM, containers, or a service? | Partially answered | Subprocesses remain trusted-local; WASM is preferred for sandbox-required plugins; containers/services are for remote-untrusted workloads. | Runtime isolation decision. |
-| How should plugin-produced facts record inputs, versions, and trust? | Partially answered | [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) proposes the provenance contract (`SourceKind::Plugin`, `plugin:<name>` producer, certainty reset, `trust:` assumption tag); awaiting acceptance. | Plugin provenance contract. |
+| What trust levels and sandbox mechanisms are required before non-local plugins? | Answered | Three-tier model (`trusted-local`/`sandbox-required`/`remote-untrusted`) recorded in [`plugin-and-build-sandboxing.md`](../research/plugin-and-build-sandboxing.md) and [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) (Proposed); [`wasm-plugin-runtime-options.md`](../research/wasm-plugin-runtime-options.md) pins Wasmtime embed + core-WASM ABI + Extism-style manifest for the sandbox tier. | Decision acceptance + WASM sandbox spike. |
+| Should plugins run as subprocesses, WASM, containers, or a service? | Answered | Subprocesses stay `trusted-local` (protocol v1); `sandbox-required` = embedded Wasmtime core-WASM modules with host-function capabilities and WASI denied ([`wasm-plugin-runtime-options.md`](../research/wasm-plugin-runtime-options.md)); containers/services deferred for `remote-untrusted` only. | WASM sandbox spike behind the Proposed payload-catalog decision. |
+| How should plugin-produced facts record inputs, versions, and trust? | Answered | [`plugin-payload-catalog.md`](../decisions/plugin-payload-catalog.md) (Proposed) specifies `SourceKind::Plugin`, `plugin:<name>` producer + manifest version, certainty reset at the trust boundary, `trust:<level>` assumption tags, `derived_from` consumption links, host-side payload validation. | Decision acceptance; `trust` column deferred to storage decision. |
 
 ## Mid-term research
 
@@ -179,4 +179,4 @@ The eight dreaming reports surfaced questions that are not yet roadmap commitmen
 
 ## Last updated
 
-2026-12-11
+2026-12-19
