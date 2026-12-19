@@ -67,4 +67,4 @@ Created 2026-12-08 from `docs/project-status.md`, the implementation roadmap, ar
 
 ## Last updated
 
-2026-12-12
+2026-12-19
