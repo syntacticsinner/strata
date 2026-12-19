@@ -43,9 +43,9 @@ This document tracks external research questions that should be answered before 
 | Question | Status | Why it matters | Expected output |
 |---|---|---|---|
 | Should entity/reference/search data be normalized tables, JSON facts, or both? | Partially answered | [`storage-normalization.md`](../decisions/storage-normalization.md) proposes JSON-canonical + per-query-pattern columns with corpus-measurement revisit triggers; awaiting acceptance. | Storage schema decision. |
-| Is SQLite FTS5 sufficient for symbol/path/content search? | Partially answered | `search_fts` FTS5 + bm25 `strata search` is implemented with sanitized fallback; tokenizer choice and corpus-scale benchmarks remain. | Search benchmark plan and tokenizer choice. |
+| Is SQLite FTS5 sufficient for symbol/path/content search? | Partially answered | `search_fts` FTS5 + bm25 `strata search` is implemented with sanitized fallback; [`search-substrate-tokenizers-and-projections.md`](../research/search-substrate-tokenizers-and-projections.md) records the tokenizer decision (unicode61 + index-time identifier splitting; trigram dual-table only on measured substring need). | Corpus-scale search benchmarks + identifier-splitting increment. |
 | What query API should CLI, plugins, LSP, and UI share? | Answered | [`structured-query-results.md`](../decisions/structured-query-results.md) (Accepted): `strata-result/1` envelope wraps all `--json` output with schema/params/snapshot/status/limitations/coverage/pagination; `strata-error/1` for failures; `--format json|text`; cursor pagination on `facts`/`callers`/`callees`/`search`/`reach`. | — |
-| When is a materialized graph projection justified versus on-demand traversal? | Partially answered | `strata reach` (bounded recursive-CTE traversal) and endpoint indexes exist; materialized projections await corpus measurements. | Projection/invalidation policy. |
+| When is a materialized graph projection justified versus on-demand traversal? | Partially answered | `strata reach` (bounded recursive-CTE traversal) and endpoint indexes exist; [`search-substrate-tokenizers-and-projections.md`](../research/search-substrate-tokenizers-and-projections.md) records explicit trigger criteria (deep/unbounded traversals, cross-family graph queries, measured corpus latency). | Corpus measurements against the recorded triggers. |
 | Should Strata import/export SCIP, Glean-like facts, or other index formats? | Partially answered | External formats are useful adapters, not canonical models. | Interchange adapter design if a concrete consumer appears. |
 
 ### Plugin and execution questions
@@ -179,4 +179,4 @@ The eight dreaming reports surfaced questions that are not yet roadmap commitmen
 
 ## Last updated
 
-2026-12-11
+2026-12-19

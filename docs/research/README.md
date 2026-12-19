@@ -61,6 +61,7 @@ See [`../development/research-protocol.md`](../development/research-protocol.md)
 | Agent Skills Ecosystem and Design Principles | Which open-source agent skills fit Strata's dev process, what do skill-authoring best practices say, and what further agent-support mechanisms fit current/future state? | 2026-12-11 | [`agent-development-support.md`](agent-development-support.md), [`evidence-first.md`](../decisions/evidence-first.md), [`plugin-runtime.md`](../decisions/plugin-runtime.md) |
 | TypeScript Semantic Producer Options | Should Strata's optional TypeScript semantic tier use the TS 6 Compiler API/tsserver, the TS 7 native API, LSP, or stay tree-sitter-only — and what adapter boundary should host it? | 2026-12-11 | [`typescript-semantic-producer.md`](../decisions/typescript-semantic-producer.md), [`plugin-runtime.md`](../decisions/plugin-runtime.md), [`next-frontend-depth.md`](../decisions/next-frontend-depth.md) |
 | C/C++ libclang Semantic Tier | Is libclang a viable optional producer for C/C++ semantic depth in a Rust host, what does its C API expose for C++, and what are its hard limits? | 2026-12-11 | [`next-frontend-depth.md`](../decisions/next-frontend-depth.md), [`compile-command-variants.md`](../decisions/compile-command-variants.md), [`variant-dimension.md`](../decisions/variant-dimension.md) |
+| Search Substrate: Tokenizers and Graph Projections | Is SQLite FTS5 sufficient for symbol/path/content search (which tokenizer?), and when is a materialized graph projection justified versus on-demand traversal? | 2026-12-19 | [`storage-normalization.md`](../decisions/storage-normalization.md), [`structured-query-results.md`](../decisions/structured-query-results.md), [`keyset-cursor-tokens.md`](../decisions/keyset-cursor-tokens.md) |
 
 ## Creating a research note
 
@@ -108,8 +109,8 @@ Keep these distinct. Research notes go here. Project observations go in document
 
 ## Evidence basis
 
-Research notes cover git/GitHub integration, the programming language landscape, prior art, corpus projects, configuration files, code-intelligence interchange schemas, frontend/search substrate options, editor/LSP integration, plugin/build sandboxing, compiler-backed semantic extraction, historical entity identity, agent-facing semantic interfaces, automated refactoring/change planning, temporal knowledge graphs/longitudinal software intelligence, ecosystem/dependency/supply-chain modeling, support for AI agents developing the repo itself, the agent-skills ecosystem/design survey that expanded it, TypeScript semantic-producer options, and the C/C++ libclang semantic-tier evaluation. They record external evidence and planning implications; current implementation state is tracked in [`../project-status.md`](../project-status.md).
+Research notes cover git/GitHub integration, the programming language landscape, prior art, corpus projects, configuration files, code-intelligence interchange schemas, frontend/search substrate options, editor/LSP integration, plugin/build sandboxing, compiler-backed semantic extraction, historical entity identity, agent-facing semantic interfaces, automated refactoring/change planning, temporal knowledge graphs/longitudinal software intelligence, ecosystem/dependency/supply-chain modeling, support for AI agents developing the repo itself, the agent-skills ecosystem/design survey that expanded it, TypeScript semantic-producer options, the C/C++ libclang semantic-tier evaluation, and the search-substrate tokenizer/graph-projection questions. They record external evidence and planning implications; current implementation state is tracked in [`../project-status.md`](../project-status.md).
 
 ## Last updated
 
-2026-12-11
+2026-12-19
