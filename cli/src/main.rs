@@ -150,7 +150,7 @@ fn usage() -> ! {
     eprintln!("  workarounds <facts.db> [--kind KIND] [--entity SUBSTR] [--limit N] [--cursor N] [--json]");
     eprintln!("                           TODO/FIXME/HACK/XXX/suppression markers in stored comment facts; kinds: todo fixme hack xxx suppression (X18)");
     eprintln!(
-        "  api <facts.db> [--entity SUBSTR] [--visibility LABEL] [--variant JSON] [--limit N] [--cursor N] [--json]"
+        "  api <facts.db> [--entity SUBSTR] [--visibility LABEL] [--variant JSON] [--variant-diff] [--limit N] [--cursor N] [--json]"
     );
     eprintln!("                           public/protected API surface from stored symbol_visibility facts (X19)");
     eprintln!("  dossier <facts.db> <entity> [--limit N] [--json]");
@@ -4321,6 +4321,7 @@ fn real_main() -> ExitCode {
                         Some(n) => opts.cursor = Some(n),
                         None => usage(),
                     },
+                    "--variant-diff" => opts.variant_diff = true,
                     _ => usage(),
                 }
             }
