@@ -221,7 +221,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 - Research options for production-grade storage
 - Create decision record when choosing
 
-**Status:** Unknown
+**Status:** Resolved — SQLite fact store (`core::fact_store`, JSON payloads canonical + normalized columns per demonstrated query pattern per [`decisions/storage-normalization.md`](decisions/storage-normalization.md)) plus `core::cache::ContentCache` content-addressed analysis artifacts; no dedicated graph database (graph indexes over SQLite `idx_*` columns; performance plan P6 requires a documented bottleneck first). Verified 2026-12-19.
 **Related:** Storage and query architecture
 
 ---
@@ -237,7 +237,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 - Consider community need and available expertise
 - Create decision record
 
-**Status:** Unknown
+**Status:** Resolved — priority order executed: eight language frontends (Rust, Python, Go, Java, C, C++, JS, TS) with `semantic_model` lowering, CFGs, and project call graphs, plus build parsers for Make/Cargo/CMake(+presets/compile_commands)/Meson/npm(package.json+tsconfig)/Gradle/Maven feeding the canonical `BuildProject` layer. Verified 2026-12-19.
 **Related:** Implementation roadmap, frontend model
 
 ---
@@ -302,7 +302,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 - Iterate on the representation
 - Create decision record
 
-**Status:** Unknown
+**Status:** Resolved — `core::concept_file` parses versioned TOML concept definitions (`op`-tagged predicate tables over the `Predicate` vocabulary) composed with builtins under unique-name enforcement; `[concepts] paths`/`disable` config; decision [`decisions/concept-definition-files.md`](decisions/concept-definition-files.md). Verified 2026-12-19.
 **Related:** Concepts architecture
 
 ---
@@ -334,7 +334,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 - Research graph database options
 - Create decision record based on evidence
 
-**Status:** Unknown
+**Status:** Resolved — graph indexes over the SQLite fact store: normalized `caller`/`callee`/`function`/`name`/`concept`/`module`/`ecosystem`/`diag_kind` columns with `idx_*` indexes plus `core::graph` traversal queries; no graph database introduced (consistent with `storage-normalization` posture and performance plan P6). Verified 2026-12-19.
 **Related:** Storage and query architecture
 
 ---
@@ -442,4 +442,4 @@ This document is based on the technical blueprint and general risk assessment fo
 
 ## Last updated
 
-2026-12-09
+2026-12-19
