@@ -61,6 +61,7 @@ Each decision record should contain:
 | [`compile-command-variants.md`](compile-command-variants.md) | Accepted | 2026-12-09 | `strata dataflow` evaluates C/C++ `#if` conditions against compile_commands.json `-D`/`-U` defines |
 | [`corpus-manifest.md`](corpus-manifest.md) | Accepted | 2026-12-09 | Corpus manifest format (`corpus/manifest.toml`) and pilot selection (nine enabled, three disabled) |
 | [`plugin-payload-catalog.md`](plugin-payload-catalog.md) | Proposed | 2026-12-09 | Plugin payload catalog, trust taxonomy, and plugin-fact provenance |
+| [`plugin-runtime.md`](plugin-runtime.md) | Accepted | 2026-12-08 | Out-of-process JSON-stdio plugin runtime (protocol v1): manifests, timeout + capability enforcement, trusted-local only |
 | [`structured-query-results.md`](structured-query-results.md) | Accepted | 2026-12-09 | `strata-result/1` envelope, `strata-error/1` errors, `--format` CLI surface |
 | [`analysis-orchestration.md`](analysis-orchestration.md) | Proposed | 2026-12-09 | In-process pass scheduler contract; first interprocedural value summaries |
 | [`diagnostics-model.md`](diagnostics-model.md) | Proposed | 2026-12-09 | Diagnostic payload v2: rule IDs, evidence refs, coverage/known-unknowns |
