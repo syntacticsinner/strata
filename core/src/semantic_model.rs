@@ -195,11 +195,63 @@ impl Symbol {
 /// - Rust `cfg(...)` predicates that *require* test context:
 ///   `cfg(test)` and `cfg(all(..., test, ...))` conjuncts. `cfg(any(...))`
 ///   and `cfg(not(test))` do not qualify — the item is not test-only.
+/// - `cfg_attr(G, a1, ..., an)` applied attributes — each applied
+///   segment is checked recursively, so `cfg_attr(feature = "x",
+///   cfg(test))` and `cfg_attr(test, tokio::test)` qualify. The gate
+///   `G` itself is ignored: applied attributes are treated as active
+///   in every stored variant (variant-scoped gate evaluation is not
+///   modeled here).
 pub fn is_test_marker_attribute(attribute: &str) -> bool {
     let attr = attribute.trim();
+    if let Some(applied) = cfg_attr_applied_attributes(attr) {
+        return applied.iter().any(|a| is_test_marker_attribute(a));
+    }
     if let Some(inner) = attr.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
         return cfg_predicate_requires_test(inner.trim());
     }
+    test_marker_leaf(attr)
+}
+
+/// Whether a normalized [`Symbol::attributes`] entry is a *direct*
+/// test marker — a test annotation (`#[test]`, `@Test`, ...) or a
+/// `cfg_attr`-applied marker — rather than a `cfg(...)` test-context
+/// gate. Gates mark test-only *code* (helpers, fixtures, gated
+/// modules); only direct markers identify a test when path/name
+/// heuristics miss, so `deadcode`/`testimpact` attribute-root scans
+/// use this stricter form to avoid listing cfg-gated helpers as
+/// tests (audit observation, 2026-12-19 batch audit).
+pub fn is_direct_test_marker_attribute(attribute: &str) -> bool {
+    let attr = attribute.trim();
+    if attr.starts_with("cfg(") {
+        return false;
+    }
+    if let Some(applied) = cfg_attr_applied_attributes(attr) {
+        return applied.iter().any(|a| is_direct_test_marker_attribute(a));
+    }
+    test_marker_leaf(attr)
+}
+
+/// The applied-attribute segments of a `cfg_attr(G, a1, ..., an)`
+/// attribute — everything after the first top-level comma — or
+/// `None` when `attribute` is not a `cfg_attr(...)` form. A bare
+/// `cfg_attr(G)` yields an empty list.
+fn cfg_attr_applied_attributes(attribute: &str) -> Option<Vec<String>> {
+    let attr = attribute.trim();
+    let inner = attr
+        .strip_prefix("cfg_attr(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    let mut segments = split_top_level_commas(inner);
+    if segments.is_empty() {
+        return Some(Vec::new());
+    }
+    segments.remove(0); // the guard predicate
+    Some(segments)
+}
+
+/// Whether the attribute's head names a test marker: bare attribute/
+/// annotation names whose final path segment is `test`, `bench`, or a
+/// JUnit-style test annotation (`Test`/`ParameterizedTest`/...).
+fn test_marker_leaf(attr: &str) -> bool {
     let head = attr.split(['(', ' ']).next().unwrap_or(attr);
     let leaf = head.rsplit(['.', ':', '>']).next().unwrap_or(head).trim();
     matches!(
@@ -815,6 +867,9 @@ mod tests {
             "org.junit.jupiter.api.Test",
             "ParameterizedTest(name = \"x\")",
             "bench",
+            "cfg_attr(feature = \"x\", cfg(test))",
+            "cfg_attr(test, tokio::test)",
+            "cfg_attr(all(unix, feature = \"x\"), allow(dead_code), cfg(test))",
         ] {
             assert!(is_test_marker_attribute(attr), "{attr}");
         }
@@ -827,9 +882,35 @@ mod tests {
             "inline",
             "pytest.mark.skip",
             "fixture",
+            "cfg_attr(test, ignore)",
+            "cfg_attr(feature = \"x\", allow(dead_code))",
+            "cfg_attr(test)",
             "",
         ] {
             assert!(!is_test_marker_attribute(attr), "{attr}");
+        }
+    }
+
+    #[test]
+    fn direct_test_marker_attributes_exclude_cfg_gates() {
+        for attr in [
+            "test",
+            "tokio::test",
+            "Test",
+            "cfg_attr(test, tokio::test)",
+            "cfg_attr(feature = \"x\", test)",
+        ] {
+            assert!(is_direct_test_marker_attribute(attr), "{attr}");
+        }
+        for attr in [
+            "cfg(test)",
+            "cfg(all(test, feature = \"x\"))",
+            "cfg_attr(feature = \"x\", cfg(test))",
+            "cfg_attr(test, ignore)",
+            "derive(Debug)",
+            "",
+        ] {
+            assert!(!is_direct_test_marker_attribute(attr), "{attr}");
         }
     }
 

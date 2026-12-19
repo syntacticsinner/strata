@@ -19,7 +19,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::entity::{EntityKey, EntityKind};
 use crate::explain::{fact_ref, MAX_DERIVED_FROM};
 use crate::fact_store::{Certainty, Fact, FactStore, Provenance};
-use crate::semantic_model::{is_test_marker_attribute, suppresses_finding};
+use crate::semantic_model::{is_direct_test_marker_attribute, suppresses_finding};
 
 /// Producer name recorded on persisted dead-code diagnostics.
 pub const DEAD_CODE_PRODUCER: &str = "strata-dead-code";
@@ -174,9 +174,12 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
     }
 
     // Test-attributed entities: `symbol_attribute` facts carrying a
-    // test-marker attribute (`#[test]`, `#[cfg(test)]`, `@Test`,
-    // `pytest.mark.*`, ...) mark their entity as an entry-point root
-    // even when path/name heuristics miss (capability X16).
+    // direct test marker (`#[test]`, `@Test`, ...) mark their entity
+    // as an entry-point root even when path/name heuristics miss
+    // (capability X16). `cfg(...)` test-context gates alone do not
+    // qualify — they mark test-only helpers/fixtures, not tests, so
+    // cfg-gated helpers stay subject to reachability (audit
+    // observation, 2026-12-19 batch audit).
     let mut attribute_roots: BTreeSet<String> = BTreeSet::new();
     for fact in store
         .query_by_type("symbol_attribute")
@@ -188,7 +191,10 @@ pub fn dead_functions(store: &FactStore) -> Result<Vec<DeadCodeFinding>, String>
             ..
         } = &fact
         {
-            if attributes.iter().any(|a| is_test_marker_attribute(a)) {
+            if attributes
+                .iter()
+                .any(|a| is_direct_test_marker_attribute(a))
+            {
                 attribute_roots.insert(entity_id.clone());
             }
         }
@@ -623,20 +629,43 @@ mod tests {
     }
 
     #[test]
-    fn cfg_test_gated_symbols_are_roots() {
+    fn cfg_test_gated_helpers_are_not_roots() {
         let (dir, store) = temp_store("cfgt");
-        // `#[cfg(test)]`-gated helper: only exists under test
-        // configuration, so it is an entry-point root.
-        store
-            .insert(&symbol("function:src/lib.rs::gated_helper"))
-            .unwrap();
-        store
-            .insert(&symbol("function:src/lib.rs::gated_target"))
-            .unwrap();
+        // `#[cfg(test)]` gates mark test-only *code*, not tests: a
+        // gated helper with no direct test marker is not an
+        // entry-point root (audit observation, 2026-12-19 batch
+        // audit). Reached from a real `#[test]` function it is
+        // exercised; an uncalled gated orphan is reported dead.
+        for id in [
+            "function:src/lib.rs::gated_helper",
+            "function:src/lib.rs::gated_target",
+            "function:src/lib.rs::run_checks",
+            "function:src/lib.rs::gated_orphan",
+        ] {
+            store.insert(&symbol(id)).unwrap();
+        }
         store
             .insert(&symbol_attribute(
                 "function:src/lib.rs::gated_helper",
                 &["cfg(test)"],
+            ))
+            .unwrap();
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::gated_orphan",
+                &["cfg(test)"],
+            ))
+            .unwrap();
+        store
+            .insert(&symbol_attribute(
+                "function:src/lib.rs::run_checks",
+                &["test"],
+            ))
+            .unwrap();
+        store
+            .insert(&edge(
+                "function:src/lib.rs::run_checks",
+                "function:src/lib.rs::gated_helper",
             ))
             .unwrap();
         store
@@ -646,7 +675,8 @@ mod tests {
             ))
             .unwrap();
         let findings = dead_functions(&store).unwrap();
-        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].diagnostic.message.contains("::gated_orphan"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
