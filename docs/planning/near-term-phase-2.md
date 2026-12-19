@@ -675,8 +675,10 @@ id, and `variant_contains` matches rendered atoms
 (2026-12-12) added the `all`/`not` combinators and `stage_name_contains`
 direct stage-name matching. Vocabulary v4 (2026-12-12) added
 `dataflow_evidence`: `EntityProfile::dataflow` carries persisted
-analysis-finding counts (`dead_store`/`unused_variable`/
-`unreachable_block`/`dead_branch`/`tainted_use`) loaded from the fact
+analysis-finding counts (all nine `FINDING_FACT_TYPES` families —
+`dead_store`/`unused_variable`/`unreachable_block`/`dead_branch`/
+`tainted_use`/`null_use`/`none_use`/`err_use`/`uninitialized_use`;
+coverage completed 2026-12-19) loaded from the fact
 store by `cli::concepts::load_dataflow_evidence` — `strata concepts
 --db`/`query --db` read them before classification and `strata analyze`
 runs `--with-dataflow` before the concepts pass so findings from the
