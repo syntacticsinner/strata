@@ -184,9 +184,27 @@ frontends is exactly the migration debt the contracts exist to prevent.
 
 Based on inspection of `core/src/semantic_model.rs`,
 `frontends/src/callgraph.rs`, `core/src/entity.rs`, and fact-store call-edge
-handling on 2026-12-09. This record proposes a fact-family design; nothing
-here is implemented.
+handling on 2026-12-09. This record proposes a fact-family design;
+nothing here was implemented at that date (see Landed slices).
+
+## Landed slices
+
+- **2026-12-12 — occurrence-level `reference` facts (first slice).**
+  `Fact::Reference { kind, text, file_path, row, col }` persists the
+  occurrence view (`SemanticFile::references()` over `calls` + `imports`)
+  via `strata entities --db`, replace-on-rerun per file, `text` indexed
+  under the `name` column. `kind`/`file`/`range`/`text` match §1; the
+  `container`, `resolution`, `target`, `candidates`, and `external`
+  fields remain unimplemented — references today record occurrences,
+  not links.
+- **2026-12-19 — X16 consumer note.** `core::testimpact`'s deferred
+  `reference`-fact join needs caller attribution: the §1 `container`
+  field (enclosing `function:` entity id) is the specified mechanism.
+  `Symbol::range` exists on all eight frontends, so innermost-range
+  attribution at extraction time is feasible; store-time position joins
+  are the alternative. Resolution-state enrichment (`resolved`/
+  `candidate`/`external`) remains project-layer work per §3.
 
 ## Last updated
 
-2026-12-09
+2026-12-19

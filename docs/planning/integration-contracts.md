@@ -271,7 +271,7 @@ hints and dynamic-call flags remain. Items 7–8 remain open.
 
 ### Current state
 
-`core::dataflow::FunctionGraph` is shared across all eight frontend CFG lowerings (`cpp::cfg` shares the `c::cfg` builder). It supports ~20 named analyses (reaching definitions, liveness, use-def chains, dead stores, unused variables, available expressions/definitions, constant propagation, branch pruning, interval/induction/trip-count bounds, error-path, taint, null/maybe-null, option-none/maybe-option-none, result-err/maybe-result-err, and cross-function effect summaries) but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
+`core::dataflow::FunctionGraph` is shared across all eight frontend CFG lowerings (`cpp::cfg` shares the `c::cfg` builder). It supports 26 named analyses (`core::dataflow::ANALYSES` — reaching definitions, liveness, use-def chains, dead stores, unused variables, available expressions/definitions, constant propagation, branch pruning, interval/induction/trip-count bounds, error-path, taint, null/maybe-null, option-none/maybe-option-none, result-err/maybe-result-err, interprocedural summaries, and cross-function effect summaries) but has documented subset limitations; function identity in CFGs is still display-name based (entity-key wiring is open).
 
 ### Proposed contract
 

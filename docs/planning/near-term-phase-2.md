@@ -56,7 +56,7 @@ delivered much of the remaining 2D/2E/2F/2G surface:
   `concept_override` disputes; `dead-code` (X2) + `test-impact`
   (X16) analyses consume `symbol_attribute`/`symbol_visibility`
   facts (X16/X19 semantic-model extensions, schema v7).
-- **2G:** ~35 CLI commands, universal `strata-result/1` +
+- **2G:** ~50 CLI commands, universal `strata-result/1` +
   `strata-error/1`, `Page` offset/keyset pagination across list
   surfaces, `strata analyze` umbrella with profiles, full
   `strata.toml` config (nested configs, engine gating,
