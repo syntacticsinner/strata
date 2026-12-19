@@ -17,8 +17,12 @@ Rules:
 | `strata-entities/1` | `strata concepts --export` | `strata plugin run --input`, external tools | stable |
 | `strata-facts/1` | `strata export <facts.db>` | `strata import <facts.db>` | stable (see note) |
 | `strata-semantic-file/1` | `SemanticFile` serde (`SEMANTIC_SCHEMA_VERSION`) | `entities --cache` artifacts (`SemanticCacheEntry` adds `diagnostics`), future frontends | stable |
+| `strata-result/1` | every CLI `--json` command (`core::result::ResultEnvelope`) | scripts, agents | stable (G1) |
+| `strata-error/1` | CLI `--json` failures (`cli_error`, stderr) | scripts, agents | stable (G1) |
+| `strata-diagnostics/1` | `strata diagnostics <facts.db>` | scripts, agents, plugins | stable (see body) |
+| `strata-findings-baseline/1` | `strata findings --record` | `strata findings --baseline`/`--compare` CI gates | stable (X3) |
+| `strata-bundle/1` | `strata bundle <facts.db> <entity>` | evidence consumers, plugins | stable (X40) |
 | plugin protocol v1 | `strata plugin run` | plugins | stable (see `decisions/plugin-runtime.md`) |
-| CLI `--json` outputs | all `--json` commands (`plugin run` emits protocol JSON natively) | scripts, agents | **unversioned — see below** |
 
 ## `strata-entities/1`
 
@@ -69,14 +73,15 @@ Produced by `cli::concepts::export_entities`; consumed by plugins via
 ## `strata-semantic-file/1`
 
 `core::semantic_model::SemanticFile` serializes with
-`SEMANTIC_SCHEMA_VERSION` (= 2): symbols, imports, exports, doc
+`SEMANTIC_SCHEMA_VERSION` (= 7): symbols (incl. `attributes` and
+`visibility`), imports, exports, doc
 comments, CFG/analysis extension points, structured diagnostics.
 Language frontends produce it; caches and (future) A4 extension
 payloads key off it.
 
 `SemanticFile.extensions` (added 2026-12-08, roadmap 2A/A4) is a
 namespaced map `"<language>.<name>" → JSON` for language-specific
-details; consumers must ignore unrecognized namespaces. All five
+details; consumers must ignore unrecognized namespaces. All eight
 frontends currently populate `"<lang>.parse_error"` (bool) so the
 parse-error signal survives lowering into the semantic model.
 
@@ -103,10 +108,17 @@ edges (name-match heuristic, capped at 8); `strata calls --db`
 persists them as `call_candidate` facts (`caller`, `callee_text`,
 `candidate`, position, provenance) — hints, never resolutions.
 
-## CLI `--json` outputs (unversioned)
+## CLI `--json` `data` payload shapes
 
-`strata versions --json`, `strata symbols --json`,
-`strata scan --json`, `strata calls --json`,
+Every `--json` command wraps its output in the `strata-result/1`
+envelope (`core::result::ResultEnvelope` — schema name, request
+parameters, snapshot identity, status, limitations, coverage, page
+metadata); failures emit `strata-error/1` on stderr. The shapes below
+are the inner `data` values; commands whose `data` is itself a
+versioned payload (`strata-diagnostics/1`,
+`strata-findings-baseline/1`, `strata-bundle/1`,
+`strata-build-model/1`) carry a `schema` marker inside. Commands:
+`strata versions --json`, `strata symbols --json`, `strata scan --json`, `strata calls --json`,
 `strata callers`/`callees --json`, `strata concepts --json`,
 `strata query --json`, `strata diff --json`, `strata entities --json`,
 `strata plugin list --json`, `strata config --json`,
@@ -115,7 +127,8 @@ persists them as `call_candidate` facts (`caller`, `callee_text`,
 `strata deps --json`, `strata passes --json`,
 and the build-model commands
 (`build`/`cargo`/`cmake`/`meson`/`package`/`compile-commands`/`cmake-presets`/`generated --json`) emit
-structured JSON but carry **no `schema` marker yet**. Shapes:
+their native model verbatim as `data` (unversioned inner shapes).
+Representative `data` shapes:
 
 - `versions`: `[{name, version, kind, source, capabilities?}]` —
   `capabilities` (with `--capabilities`) is
@@ -139,10 +152,11 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 - `overrides`: `{db, overrides: [{concept, entity, verdict, note}]}`
 - `dataflow`: `{file, analysis, total, functions: [{function, results}],
   diagnostics: [Diagnostic]}` (empty on `--cache` hits) where `results`
-  are the serialized per-analysis result structs
-  (`ReachingDefinition`, `UseDefChain`, `DeadStore`, `BlockLiveness`,
+  are the serialized per-analysis result structs (representative:
+  `ReachingDefinition`, `UseDefChain`, `DeadStore`, `BlockLiveness`,
   `BlockAvailable`, `BlockAvailableDefs`, `BlockAvailableExprs`,
-  `ConstantFact`, `UnusedVariable`, `UnreachableBlock`)
+  `ConstantFact`, `UnusedVariable`, `UnreachableBlock`; the set grows
+  with `core::dataflow::ANALYSES` — 26 analyses as of 2026-12-19)
 - build models: the serialized model verbatim (`BuildModel`,
   `CargoModel`, `CMakeModel`, `MesonModel`, `PackageModel`,
   `CompileDatabase`, `CMakePresets` — all derive `serde::Serialize`)
@@ -157,8 +171,8 @@ structured JSON but carry **no `schema` marker yet**. Shapes:
 plugin's protocol-v1 `output` value (arbitrary JSON, schema-validated
 against the manifest's command spec when declared); failures are
 reported on stderr with a non-zero exit code. 2G/G1 coverage is
-otherwise complete. Until envelopes land, treat the field names above
-as semi-stable.
+otherwise complete; the `data` field names above remain semi-stable
+(additive fields may appear without a version bump).
 
 ## `strata-diagnostics/1`
 
