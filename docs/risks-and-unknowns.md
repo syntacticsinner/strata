@@ -254,7 +254,7 @@ This document distinguishes risks (potential problems) from unknowns (things we 
 - Design language based on actual needs
 - Create decision record
 
-**Status:** Unknown
+**Status:** Resolved (direction) — [`research/declarative-rule-language-options.md`](research/declarative-rule-language-options.md) (2026-12-19) records the convergent substrate: Datalog-over-facts, non-recursive first (Angle production precedent), rules-as-data (TOML/`Predicate` pattern), no OO-class surface (QL trap). Concrete syntax/semantics still need a decision record when a consumer exists.
 **Related:** Analysis engines architecture
 
 ---
