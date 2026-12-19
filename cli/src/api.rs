@@ -49,6 +49,12 @@ pub struct ApiOptions {
     pub limit: Option<usize>,
     /// Offset into the row list (`--cursor`, default 0).
     pub cursor: Option<usize>,
+    /// Group the surface by variant instead of listing rows
+    /// (`--variant-diff`, X19): entities whose recorded visibility or
+    /// fact presence differs across observed variants are reported as
+    /// conditional; mutually exclusive with `--variant`, `--visibility`,
+    /// `--limit`, and `--cursor`.
+    pub variant_diff: bool,
 }
 
 /// One rendered API-surface row.
@@ -127,6 +133,107 @@ fn collect(store: &FactStore, opts: &ApiOptions) -> SqliteResult<Vec<ApiRow>> {
     Ok(rows)
 }
 
+/// One entity whose API-surface facts differ across variants.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConditionalApiEntity {
+    /// Entity id of the symbol.
+    pub entity_id: String,
+    /// Canonical variant strings the entity has `symbol_visibility`
+    /// facts under.
+    pub present_under: Vec<String>,
+    /// Observed variants the entity has no `symbol_visibility` fact
+    /// under.
+    pub absent_under: Vec<String>,
+    /// Visibility values recorded per variant (sorted, deduplicated).
+    pub visibilities: Vec<(String, Vec<String>)>,
+}
+
+/// Variant-differential view over `symbol_visibility` facts (X19):
+/// entities stable across every observed variant vs entities whose
+/// recorded visibility or fact presence is configuration-dependent.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ApiVariantDiff {
+    /// Every canonical variant string observed on facts (`"{}"` for
+    /// variant-agnostic or untagged legacy rows), sorted.
+    pub variants: Vec<String>,
+    /// Entity ids whose visibility is identical under every observed
+    /// variant and present under all of them.
+    pub shared: Vec<String>,
+    /// Entities absent under at least one variant or recording
+    /// different visibility values across variants.
+    pub conditional: Vec<ConditionalApiEntity>,
+}
+
+/// Compute the variant differential over `symbol_visibility` facts —
+/// one `(entity_id, variant, visibility)` triple per fact; duplicate
+/// rows collapse (presence and value-set, not count, drive the diff).
+fn collect_diff(store: &FactStore, entity: Option<&str>) -> SqliteResult<ApiVariantDiff> {
+    let facts = store.query_by_type_with_variants("symbol_visibility")?;
+    // entity -> variant -> set of visibility values
+    let mut by_entity: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = std::collections::BTreeMap::new();
+    let mut all: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (fact, variant) in &facts {
+        let Fact::SymbolVisibility {
+            entity_id,
+            visibility,
+            ..
+        } = fact
+        else {
+            continue;
+        };
+        if let Some(needle) = entity {
+            if !entity_id.to_lowercase().contains(&needle.to_lowercase()) {
+                continue;
+            }
+        }
+        let v = variant.clone().unwrap_or_else(|| "{}".to_string());
+        by_entity
+            .entry(entity_id.clone())
+            .or_default()
+            .entry(v.clone())
+            .or_default()
+            .insert(visibility.clone());
+        all.insert(v);
+    }
+    let variants: Vec<String> = all.iter().cloned().collect();
+    let mut diff = ApiVariantDiff {
+        variants: variants.clone(),
+        shared: Vec::new(),
+        conditional: Vec::new(),
+    };
+    for (entity_id, per_variant) in by_entity {
+        let present: std::collections::BTreeSet<String> = per_variant.keys().cloned().collect();
+        let absent: Vec<String> = variants
+            .iter()
+            .filter(|v| !present.contains(*v))
+            .cloned()
+            .collect();
+        // Distinct visibility values across variants — an entity
+        // recording `public` under one variant and `private` under
+        // another has a configuration-dependent surface.
+        let distinct: std::collections::BTreeSet<&String> =
+            per_variant.values().flatten().collect();
+        let uniform = distinct.len() <= 1;
+        if absent.is_empty() && uniform {
+            diff.shared.push(entity_id);
+        } else {
+            diff.conditional.push(ConditionalApiEntity {
+                entity_id,
+                present_under: present.into_iter().collect(),
+                absent_under: absent,
+                visibilities: per_variant
+                    .into_iter()
+                    .map(|(v, values)| (v, values.into_iter().collect()))
+                    .collect(),
+            });
+        }
+    }
+    Ok(diff)
+}
+
 /// Run `strata api <facts.db>`.
 pub fn run(db_path: &str, opts: &ApiOptions, out: &mut dyn Write) -> ExitCode {
     let store = match FactStore::open(Path::new(db_path)) {
@@ -140,6 +247,73 @@ pub fn run(db_path: &str, opts: &ApiOptions, out: &mut dyn Write) -> ExitCode {
             );
         }
     };
+    if opts.variant_diff
+        && (opts.variant.is_some()
+            || opts.visibility.is_some()
+            || opts.limit.is_some()
+            || opts.cursor.is_some())
+    {
+        return cli_error(
+            opts.json,
+            "usage_error",
+            ErrorClass::Usage,
+            "error: --variant-diff cannot be combined with --variant, --visibility, --limit, or --cursor".to_string(),
+        );
+    }
+    if opts.variant_diff {
+        let diff = match collect_diff(&store, opts.entity.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                return cli_error(
+                    opts.json,
+                    "store_error",
+                    ErrorClass::Internal,
+                    format!("error querying symbol_visibility facts: {e}"),
+                );
+            }
+        };
+        let request = serde_json::json!({
+            "db": db_path,
+            "entity": opts.entity,
+            "variant_diff": true,
+        });
+        if opts.json {
+            let env = ResultEnvelope::new(
+                "api",
+                request,
+                serde_json::json!({
+                    "variants": diff.variants,
+                    "shared": diff.shared,
+                    "conditional": diff.conditional,
+                }),
+            );
+            let _ = writeln!(out, "{}", env.to_json_string_pretty());
+        } else {
+            let _ = writeln!(
+                out,
+                "{} variant(s), {} stable, {} conditional:",
+                diff.variants.len(),
+                diff.shared.len(),
+                diff.conditional.len()
+            );
+            for entity in &diff.shared {
+                let _ = writeln!(out, "  stable      {entity}");
+            }
+            for c in &diff.conditional {
+                let _ = writeln!(
+                    out,
+                    "  conditional {} (present: {}, absent: {})",
+                    c.entity_id,
+                    c.present_under.join(", "),
+                    c.absent_under.join(", ")
+                );
+                for (variant, values) in &c.visibilities {
+                    let _ = writeln!(out, "    [{}] {}", variant, values.join(", "));
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let rows = match collect(&store, opts) {
         Ok(rows) => rows,
         Err(e) => {
@@ -406,6 +580,75 @@ mod tests {
         assert!(ids.contains(&"m::everywhere"), "{ids:?}");
         assert!(!ids.contains(&"m::win_only"), "{ids:?}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_diff_reports_conditional_surface() {
+        let (dir, store) = temp_store("vdiff");
+        let linux = Variant::platform("linux");
+        let windows = Variant::platform("windows");
+        // Stable: public under both variants.
+        insert_visibility_tagged(&store, "m::stable", "public", "a.rs", 0, Some(&linux));
+        insert_visibility_tagged(&store, "m::stable", "public", "a.rs", 0, Some(&windows));
+        // Conditional by value: public on linux, private on windows.
+        insert_visibility_tagged(&store, "m::flip", "public", "a.rs", 1, Some(&linux));
+        insert_visibility_tagged(&store, "m::flip", "private", "a.rs", 1, Some(&windows));
+        // Conditional by presence: only under linux.
+        insert_visibility_tagged(&store, "m::unix_only", "public", "a.rs", 2, Some(&linux));
+        drop(store);
+        let db_s = dir.join("facts.db").to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                variant_diff: true,
+                json: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let results = &doc["results"];
+        assert_eq!(results["variants"].as_array().unwrap().len(), 2);
+        let shared: Vec<&str> = results["shared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        assert_eq!(shared, vec!["m::stable"]);
+        let conditional = results["conditional"].as_array().unwrap();
+        assert_eq!(conditional.len(), 2, "{conditional:?}");
+        let flip = conditional
+            .iter()
+            .find(|c| c["entity_id"] == "m::flip")
+            .unwrap();
+        assert_eq!(flip["present_under"].as_array().unwrap().len(), 2);
+        let unix = conditional
+            .iter()
+            .find(|c| c["entity_id"] == "m::unix_only")
+            .unwrap();
+        assert_eq!(unix["absent_under"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            unix["absent_under"][0].as_str().unwrap(),
+            windows.to_canonical_string()
+        );
+
+        // --variant-diff rejects pagination/filter combos.
+        let mut out = Vec::new();
+        let code = run(
+            &db_s,
+            &ApiOptions {
+                variant_diff: true,
+                limit: Some(5),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
         let _ = fs::remove_dir_all(&dir);
     }
 
