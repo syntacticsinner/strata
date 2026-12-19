@@ -592,6 +592,8 @@ This roadmap is based on the technical blueprint's recommendation for a vertical
 
 ## Last updated
 
+2026-12-19 (work session — `dataflow_evidence` family-coverage fix (planning-session defect): `cli::concepts::DATAFLOW_FINDING_FAMILIES` + the index-projection guard now cover all nine `core::findings::FINDING_FACT_TYPES` — `null_use` was fetched-but-skipped since the family list gained it, and `none_use`/`err_use`/`uninitialized_use` were never counted; regression coverage in `dataflow_evidence_flows_from_fact_store_to_profiles`; `docs/architecture/concepts.md`/`project-status`/`near-term` family lists synced)
+
 2026-12-19 (work session — test-marker matcher refinement: `cfg_attr(G, ...)` applied attributes recognized by `is_test_marker_attribute`; new `is_direct_test_marker_attribute` distinguishes direct markers (`#[test]`/`@Test`/applied forms) from `cfg(...)` test-context gates — `deadcode`/`testimpact` attribute-root scans now require direct markers so `#[cfg(test)]`-gated helpers/fixtures stay subject to reachability instead of rooting as tests (2026-12-19 batch-audit observations 2–3))
 
 2026-12-19 (work session — capability X18 attribute-suppression slice + X19 `strata api --variant-diff`: `suppresses_finding` matcher over `symbol_attribute` facts (`deadcode.unreachable-function` ← Rust `allow`/`expect`, Java `@SuppressWarnings("unused")`, C/C++ `[[maybe_unused]]`/`__attribute__((unused))` via shared `frontends::c::c_attributes`); `api --variant-diff` reports shared vs conditional API-surface entities across observed variants; decision `docs/decisions/attribute-level-suppressions.md`)

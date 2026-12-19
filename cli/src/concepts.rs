@@ -343,7 +343,8 @@ struct CallEvidence {
 /// its functions (including entity-less deferred contexts) for file
 /// entities. Keys of the inner maps are fact-family names
 /// (`dead_store`, `unused_variable`, `unreachable_block`,
-/// `dead_branch`, `tainted_use`, `null_use`).
+/// `dead_branch`, `tainted_use`, `null_use`, `none_use`, `err_use`,
+/// `uninitialized_use`).
 #[derive(Default)]
 pub struct DataflowEvidence {
     /// `(repo-relative file, function leaf name)` -> family -> count.
@@ -352,11 +353,13 @@ pub struct DataflowEvidence {
     pub files: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
-/// Fact families counted as data-flow *findings* for concept evidence.
-/// Informational analyses (`reaching_definition`, `liveness`,
-/// `available_*`, `constant_propagation`, `interval_bound`,
-/// `use_def_chain`, `function_summary`, `function_effects`) are not
-/// findings and are not counted.
+/// Fact families counted as data-flow *findings* for concept evidence —
+/// keep in sync with `core::findings::FINDING_FACT_TYPES` (all current
+/// finding families are data-flow analyses). Informational analyses
+/// (`reaching_definition`, `liveness`, `available_*`,
+/// `constant_propagation`, `interval_bound`, `trip_count`,
+/// `error_path`, `use_def_chain`, `function_summary`,
+/// `function_effects`) are not findings and are not counted.
 const DATAFLOW_FINDING_FAMILIES: &[&str] = &[
     "dead_store",
     "unused_variable",
@@ -364,6 +367,9 @@ const DATAFLOW_FINDING_FAMILIES: &[&str] = &[
     "dead_branch",
     "tainted_use",
     "null_use",
+    "none_use",
+    "err_use",
+    "uninitialized_use",
 ];
 
 /// Repo-relative path for a fact's provenance `source`, or `None` when
@@ -410,15 +416,10 @@ pub fn load_dataflow_evidence(
         .query_index_rows_for_types(DATAFLOW_FINDING_FAMILIES)
         .map_err(io::Error::other)?;
     for row in rows {
-        // Only the five finding families below contribute counts —
-        // `null_use` rows are fetched (they share the family list)
-        // but skipped, matching the previous `Fact` match arms.
-        if !matches!(
-            row.fact_type.as_str(),
-            "dead_store" | "unused_variable" | "unreachable_block" | "dead_branch" | "tainted_use"
-        ) {
-            continue;
-        }
+        // Only the finding families below contribute counts — the
+        // fetched set is exactly `DATAFLOW_FINDING_FAMILIES`, so this
+        // guard is a defensive recheck, not a filter.
+        debug_assert!(DATAFLOW_FINDING_FAMILIES.contains(&row.fact_type.as_str()));
         let fact_variant = match row.variant.as_deref() {
             Some(s) => Variant::from_canonical_string(s).ok_or_else(|| {
                 io::Error::new(
@@ -2978,6 +2979,50 @@ mod tests {
                 provenance: prov(&root.join("app/src/format.rs")),
             })
             .unwrap();
+        // The remaining finding families count too — `null_use` was
+        // fetched-but-skipped and `none_use`/`err_use`/
+        // `uninitialized_use` were absent from the family list
+        // (planning-session defect, 2026-12-19).
+        for fact in [
+            Fact::NullUse {
+                analysis: "null-analysis".to_string(),
+                function: "transform_record".to_string(),
+                variable: "p".to_string(),
+                use_row: 5,
+                use_col: 6,
+                call_context: vec![],
+                provenance: prov(&root.join("app/src/lib.rs")),
+            },
+            Fact::NoneUse {
+                analysis: "option-none-analysis".to_string(),
+                function: "transform_record".to_string(),
+                variable: "opt".to_string(),
+                use_row: 7,
+                use_col: 8,
+                call_context: vec![],
+                provenance: prov(&root.join("app/src/lib.rs")),
+            },
+            Fact::ErrUse {
+                analysis: "result-err-analysis".to_string(),
+                function: "transform_record".to_string(),
+                variable: "res".to_string(),
+                use_row: 9,
+                use_col: 10,
+                call_context: vec![],
+                provenance: prov(&root.join("app/src/lib.rs")),
+            },
+            Fact::UninitializedUse {
+                analysis: "uninitialized-uses".to_string(),
+                function: "transform_record".to_string(),
+                variable: "u".to_string(),
+                use_row: 11,
+                use_col: 12,
+                definite: true,
+                provenance: prov(&root.join("app/src/lib.rs")),
+            },
+        ] {
+            store.insert(&fact).unwrap();
+        }
         // A fact sourced outside the repo root is skipped.
         store
             .insert(&Fact::DeadStore {
@@ -3013,6 +3058,24 @@ mod tests {
                 .and_then(|m| m.get("unused_variable")),
             Some(&1)
         );
+        // Every finding family contributes — regression coverage for the
+        // fetched-but-skipped `null_use` and the missing
+        // `none_use`/`err_use`/`uninitialized_use` families.
+        for family in ["null_use", "none_use", "err_use", "uninitialized_use"] {
+            assert_eq!(
+                evidence.functions.get(&key).and_then(|m| m.get(family)),
+                Some(&1),
+                "{family} should count for transform_record"
+            );
+            assert_eq!(
+                evidence
+                    .files
+                    .get("app/src/lib.rs")
+                    .and_then(|m| m.get(family)),
+                Some(&1),
+                "{family} should count for app/src/lib.rs"
+            );
+        }
 
         let ctx = load_context(&root).unwrap();
         let profiles = build_profiles(&ctx, &evidence);
