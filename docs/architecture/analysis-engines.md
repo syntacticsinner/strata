@@ -233,8 +233,8 @@ Test not only whether the expected warning appears, but also whether its evidenc
 
 ## Evidence basis
 
-This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for all eight frontend languages (Rust, Python, Go, C, JavaScript/TypeScript, C++, Java — twenty-two analyses: reaching definitions, liveness, dead stores, use-def chains, available variables, available definitions, available expressions, constant propagation, unused variables, unreachable blocks, branch pruning, interval analysis, taint analysis, null analysis, maybe-null analysis, option-none analysis, maybe-option-none analysis, result-err analysis, maybe-result-err analysis, interprocedural summaries, effect analysis, uninitialized uses). See [`../project-status.md`](../project-status.md) for the current inventory.
+This document is based on the accompanying technical blueprint, plus the implemented CFG/data-flow increments for all eight frontend languages (Rust, Python, Go, C, JavaScript/TypeScript, C++, Java — twenty-six analyses: reaching definitions, liveness, dead stores, use-def chains, available variables, available definitions, available expressions, constant propagation, unused variables, unreachable blocks, branch pruning, interval analysis, taint analysis, null analysis, maybe-null analysis, option-none analysis, maybe-option-none analysis, result-err analysis, maybe-result-err analysis, interprocedural summaries, effect analysis, uninitialized uses, induction bounds, induction exit, trip count, error path — canonical list `core::dataflow::ANALYSES`). See [`../project-status.md`](../project-status.md) for the current inventory.
 
 ## Last updated
 
-2026-12-15
+2026-12-19
