@@ -28,6 +28,54 @@ The near-term goal is not merely "more features." It is to finish Phase 2 with c
 
 This order intentionally puts contracts before breadth. Some items can proceed in parallel once their dependencies are clear, but schema changes should land before many new producers depend on them.
 
+## Progress since this plan (through 2026-12-19)
+
+Dated addendum — inline notes below run through 2026-12-14; the
+capability-catalog era (X1–X50, `capability-extensions.md`) then
+delivered much of the remaining 2D/2E/2F/2G surface:
+
+- **2D:** `core::dataflow::ANALYSES` now lists 26 analyses —
+  added since this plan: the null/result/option error-value
+  families, `interprocedural-summaries`, `effect-analysis`,
+  `uninitialized-uses` (X1), `induction-bounds`/`induction-exit`/
+  `trip-count` (X10, all eight frontend producers + descending +
+  `exact` early-exit flag), `error-path` (X9 producer slices),
+  plus `variant`-aware `interval_bound` facts.
+- **2E:** fact families grew to 46 types with per-family schema
+  versioning; normalized index columns cover
+  caller/callee/function/name/concept/module/ecosystem/diag_kind;
+  `strata facts` gained `--name`/`--concept`/`--module`/
+  `--ecosystem`/`--diag-kind` filters and keyset pagination;
+  `ContentCache` covers dataflow CFGs, project call graphs,
+  semantic models, entity variants, and corpus passes; digest-skip
+  incremental reruns cover every `analyze` pass.
+- **2F:** findings lifecycle landed — baselines (`--record`/
+  `--baseline`/`--compare`), SARIF export, `[[suppress]]` with
+  `path` globs, `strata explain`/`explain-debt` provenance surfaces,
+  `clusters`/`disagree` grouping, `oracles` consistency checks,
+  `concept_override` disputes; `dead-code` (X2) + `test-impact`
+  (X16) analyses consume `symbol_attribute`/`symbol_visibility`
+  facts (X16/X19 semantic-model extensions, schema v7).
+- **2G:** ~35 CLI commands, universal `strata-result/1` +
+  `strata-error/1`, `Page` offset/keyset pagination across list
+  surfaces, `strata analyze` umbrella with profiles, full
+  `strata.toml` config (nested configs, engine gating,
+  `default_variant`, generated-file tagging), plugin payload
+  catalog (`SUPPORTED_PAYLOADS` six `strata-*/1` schemas) +
+  `plugin run --db` provenance writes.
+- **2H:** corpus manifest + runner with nine pilots across all
+  eight languages, refreshed baselines, `corpus run --with-*`
+  metrics, `strata eval` expectation harness, planted-bug
+  mutation evaluation; performance plan B1–B8 landed except
+  re-scoped B6.
+
+**Phase 2 exit assessment (2026-12-19):** every 2A–2H workstream
+has landed slices; the honest remainder is depth, not coverage —
+type-aware Tier 3, context sensitivity, finer CFG-lowering gaps,
+per-command payload normalization, plugin sandboxing v2, and the
+deeper per-ecosystem build semantics listed inline below.
+Phase 3 entry preconditions (see `mid-term-phase-3-4.md`) are met.
+
 ## 2A — Contract/schema hardening
 
 ### Goal
@@ -949,4 +997,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-14
+2026-12-19

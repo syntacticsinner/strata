@@ -49,6 +49,59 @@ M1 Query/service contracts
 
 M1 and M4 are foundational. M2 and M3 should not bypass them. M5–M8 run continuously but become release gates before broad adoption.
 
+## Progress since this plan (through 2026-12-19)
+
+Dated addendum — the "Current state"/"Planned work" sections below
+reflect 2026-12-12; landed deltas since then:
+
+- **M1 (query/service contracts):** substantially advanced. Every
+  `--json` command emits `strata-result/1`; `strata-error/1` on
+  stderr; keyset+offset pagination across ~15 list commands; new
+  query surfaces landed: `strata api` (X19 visibility surface),
+  `dossier` (X43 entity card), `bundle` (X40 evidence export),
+  `impact` (X32 counterfactual), `test-impact` (X16), `clusters`
+  (X29), `workarounds` (X18), `disagree` (X27), findings lifecycle
+  (`--sarif`, `--compare`, `--variant-diff`, `--base`, baselines),
+  `dead-code`, `oracles`, `eval`, `ingest`, `mutate`,
+  `explain`/`explain-debt`, `passes`, `build-model`, `entities`,
+  `search`/`reach`. Still open: unified entity/symbol lookup API,
+  graph-traversal beyond `reach`/`callers`/`callees`, unified
+  diagnostics/change-impact model, run status/progress.
+- **M4 (corpus/benchmarks):** manifest + `strata corpus run` landed
+  with nine enabled pilots covering **all eight languages** plus a
+  polyglot entry (three disabled candidates); baselines refreshed
+  2026-12-14; `corpus run --with-*` metric collection, digest-skip
+  incremental reruns, `strata eval` expectation harness, and
+  mutation/planted-bug evaluation exist. The "one corpus pilot per
+  major language family" precondition is **met**.
+- **M5 (performance):** the B1–B8 lossless plan landed except B6,
+  re-scoped to "only if a measured consumer needs it"
+  (`planning/performance-and-efficiency.md` landed-status log
+  through the eleventh batch): WAL+`synchronous=NORMAL`,
+  `transact`/`prepare_cached`, rayon parallelism across entities/
+  callgraph/concepts/dataflow, completed `ContentCache`, digest-skip
+  incremental for all `analyze` passes.
+- **M6 (reliability):** `diagnostic` fact family + `DiagnosticKind`
+  model, `[[suppress]]` config with `path` globs, corpus-run
+  entry-failure surfacing, oracle consistency checks landed;
+  finer resource limits remain open.
+- **M7 (security):** input-hardening slices (roadmap 4.4) + plugin
+  env scrubbing/POSIX rlimits landed; trust-tier sandboxing for
+  untrusted plugins remains gated (decision
+  `plugin-env-and-rlimits.md` — v1 is not a security boundary).
+- **M8 (release):** release-plz automation landed (release PRs →
+  tags/releases per `decisions/release-process.md`), conventional
+  PR-title CI, `cargo deny`; formal versioning/compatibility
+  policy for payloads remains open.
+
+**Precondition check (2026-12-19):** entity identity + schema
+versioning (semantic schema v7, fact schema versioning, cache v13),
+fact/provenance migration path, structured diagnostics model,
+corpus pilots per language family, structured query output, and
+analysis-pass contracts (`core::passes`) are all in place — the
+Phase 3 entry preconditions are met; per-workstream decision gates
+(Gate A–D) still apply.
+
 ## M1 — Query/service contracts
 
 ### Goal
@@ -734,4 +787,4 @@ Based on `docs/project-status.md`, `docs/development/implementation-roadmap.md`,
 
 ## Last updated
 
-2026-12-12
+2026-12-19
