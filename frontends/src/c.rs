@@ -606,7 +606,7 @@ fn declarator_symbol(
     if let Some(func) = function_declarator_for(&name_node) {
         let signature = c_signature(decl, declarator, &func, source);
         Some(Symbol {
-            attributes: Vec::new(),
+            attributes: c_attributes(decl, Some(declarator), source),
             visibility: c_visibility(decl, source),
             name,
             kind: SymbolKind::Function,
@@ -626,7 +626,7 @@ fn declarator_symbol(
     } else {
         let signature = c_variable_signature(decl, declarator, &name_node, source);
         Some(Symbol {
-            attributes: Vec::new(),
+            attributes: c_attributes(decl, Some(declarator), source),
             visibility: c_visibility(decl, source),
             name,
             kind: SymbolKind::Variable,
@@ -918,6 +918,113 @@ pub(crate) fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `Symbol::attributes` for a C declaration: `[[...]]`
+/// `attribute_declaration` and `__attribute__((...))`
+/// `attribute_specifier` children of `decl`, plus `attribute_declaration`s
+/// inside `declarator` wrappers (`int g [[maybe_unused]](void)`).
+/// Shared with the C++ frontend, which uses the same grammar node kinds.
+///
+/// Normalized forms: `maybe_unused`, `gnu::maybe_unused`,
+/// `deprecated("reason")`, `unused`, `format(printf, 1, 2)`.
+pub(crate) fn c_attributes(decl: &Node, declarator: Option<&Node>, source: &str) -> Vec<String> {
+    let mut attrs = Vec::new();
+    let mut cursor = decl.walk();
+    for child in decl.named_children(&mut cursor) {
+        match child.kind() {
+            "attribute_declaration" => collect_attribute_declaration(&child, source, &mut attrs),
+            "attribute_specifier" => collect_attribute_specifier(&child, source, &mut attrs),
+            _ => {}
+        }
+    }
+    if let Some(d) = declarator {
+        collect_declarator_attributes(d, source, &mut attrs);
+    }
+    attrs
+}
+
+/// `attribute_declaration` nodes inside a declarator subtree, skipping
+/// parameter lists — `int f(int p [[maybe_unused]])` marks the
+/// parameter, not the function.
+fn collect_declarator_attributes(node: &Node, source: &str, out: &mut Vec<String>) {
+    let _depth = DepthGuard::enter();
+    if !_depth.is_active() {
+        return;
+    }
+    match node.kind() {
+        "attribute_declaration" => {
+            collect_attribute_declaration(node, source, out);
+            return;
+        }
+        "parameter_list" | "parameter_declaration" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_declarator_attributes(&child, source, out);
+    }
+}
+
+/// One `[[...]]` group: each `attribute` child records
+/// `name`/`prefix::name` plus its optional argument list.
+fn collect_attribute_declaration(node: &Node, source: &str, out: &mut Vec<String>) {
+    let mut cursor = node.walk();
+    for attr in node.named_children(&mut cursor) {
+        if attr.kind() != "attribute" {
+            continue;
+        }
+        let Some(name) = attr
+            .child_by_field_name("name")
+            .map(|n| node_text(&n, source).trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let head = match attr
+            .child_by_field_name("prefix")
+            .map(|n| node_text(&n, source).trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(prefix) => format!("{prefix}::{name}"),
+            None => name,
+        };
+        let mut child_cursor = attr.walk();
+        let args = attr
+            .named_children(&mut child_cursor)
+            .find(|c| c.kind() == "argument_list")
+            .map(|c| normalize_ws(node_text(&c, source)))
+            .unwrap_or_default();
+        push_attribute(out, format!("{head}{args}"));
+    }
+}
+
+/// `__attribute__((...))`: each top-level argument inside the argument
+/// list becomes one attribute entry (`unused`, `format(printf, 1, 2)`).
+fn collect_attribute_specifier(node: &Node, source: &str, out: &mut Vec<String>) {
+    let mut cursor = node.walk();
+    let Some(args) = node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "argument_list")
+    else {
+        return;
+    };
+    let mut inner = args.walk();
+    for arg in args.named_children(&mut inner) {
+        match arg.kind() {
+            "identifier" => push_attribute(out, node_text(&arg, source).trim().to_string()),
+            "call_expression" => {
+                push_attribute(out, normalize_ws(node_text(&arg, source)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_attribute(out: &mut Vec<String>, attr: String) {
+    if !attr.is_empty() && !out.contains(&attr) {
+        out.push(attr);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1168,6 +1275,29 @@ mod tests {
         assert_eq!(vis_of("hidden").as_deref(), Some("private"));
         // Default extern linkage is deliberately unrecorded.
         assert_eq!(vis_of("exported"), None);
+    }
+
+    #[test]
+    fn attributes_record_gnu_and_c23_forms() {
+        let f = CFile::parse_str(
+            PathBuf::from("t.c"),
+            "__attribute__((unused)) static int f(void) { return 0; }\nint g [[maybe_unused]] (void);\n__attribute__((unused, format(printf, 1, 2))) int h(void) { return 0; }\n"
+                .to_string(),
+        );
+        let attrs_of = |name: &str| {
+            f.symbols()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .attributes
+                .clone()
+        };
+        assert_eq!(attrs_of("f"), vec!["unused".to_string()]);
+        assert_eq!(attrs_of("g"), vec!["maybe_unused".to_string()]);
+        assert_eq!(
+            attrs_of("h"),
+            vec!["unused".to_string(), "format(printf, 1, 2)".to_string()]
+        );
     }
 }
 

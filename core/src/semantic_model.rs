@@ -240,6 +240,95 @@ fn cfg_all_requires_test(args: &str) -> bool {
     })
 }
 
+/// Whether a normalized [`Symbol::attributes`] entry suppresses a
+/// Strata finding — the source-level counterpart of `strata.toml`
+/// `[[suppress]]` (capability X18 attribute-suppression slice;
+/// `docs/decisions/attribute-level-suppressions.md`).
+///
+/// Recognized forms:
+///
+/// - Rust `allow(<lints>)`/`expect(<lints>)` — comma-separated lint
+///   names; a finding is suppressed when any listed lint names the
+///   finding's rule (see [`suppression_lints_for_rule`]). `warn`/
+///   `deny`/`forbid` do not suppress.
+/// - Java `@SuppressWarnings("...")` — the annotation's string values
+///   are matched against the rule's Java suppression vocabulary
+///   (case-insensitive).
+/// - C/C++ bare attribute names — `[[maybe_unused]]`,
+///   `[[gnu::maybe_unused]]`, `__attribute__((unused))` as recorded by
+///   `frontends::c::c_attributes`.
+///
+/// `cfg_attr`-wrapped suppressions and module/impl-level attribute
+/// inheritance are not modeled — only attributes recorded directly on
+/// the symbol count.
+pub fn suppresses_finding(attribute: &str, rule_id: &str) -> bool {
+    let attr = attribute.trim();
+    if let Some(inner) = attr
+        .strip_prefix("allow(")
+        .or_else(|| attr.strip_prefix("expect("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let lints = suppression_lints_for_rule(rule_id);
+        return split_top_level_commas(inner)
+            .iter()
+            .any(|lint| lints.contains(&lint.trim()));
+    }
+    let head = attr.split(['(', ' ']).next().unwrap_or(attr);
+    let leaf = head.rsplit(['.', ':', '>']).next().unwrap_or(head).trim();
+    if leaf == "SuppressWarnings" {
+        if let Some(inner) = attr
+            .strip_prefix(head)
+            .and_then(|s| s.trim_start().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let values = suppression_values_for_rule(rule_id);
+            return split_top_level_commas(inner).iter().any(|value| {
+                let value = value.trim().trim_matches('"').trim();
+                values.iter().any(|v| value.eq_ignore_ascii_case(v))
+            });
+        }
+    }
+    // C/C++ attribute spellings: `[[maybe_unused]]`,
+    // `[[gnu::maybe_unused]]`, `__attribute__((unused))` — recorded as
+    // bare attribute names by `c_attributes`.
+    let head = attr.split(['(', ' ']).next().unwrap_or(attr).trim();
+    suppression_bare_attributes_for_rule(rule_id).contains(&head)
+}
+
+/// The lint names a `#[allow]`/`#[expect]` argument suppresses for a
+/// Strata finding `rule_id` (Rust vocabulary). Extend as new finding
+/// rules gain source-level suppression mappings.
+fn suppression_lints_for_rule(rule_id: &str) -> &'static [&'static str] {
+    match rule_id {
+        // `dead_code` is rustc's lint; `unused`/`unused_functions` are
+        // the lint groups that contain it.
+        "deadcode.unreachable-function" => &["dead_code", "unused", "unused_functions"],
+        _ => &[],
+    }
+}
+
+/// The `@SuppressWarnings` string values that suppress a Strata
+/// finding `rule_id` (Java vocabulary, matched case-insensitively).
+fn suppression_values_for_rule(rule_id: &str) -> &'static [&'static str] {
+    match rule_id {
+        "deadcode.unreachable-function" => &["unused"],
+        _ => &[],
+    }
+}
+
+/// Bare C/C++ attribute names that suppress a Strata finding
+/// `rule_id` — `[[maybe_unused]]`, `[[gnu::maybe_unused]]`, and
+/// `__attribute__((unused))` spellings as recorded by
+/// `frontends::c::c_attributes`.
+fn suppression_bare_attributes_for_rule(rule_id: &str) -> &'static [&'static str] {
+    match rule_id {
+        "deadcode.unreachable-function" => {
+            &["maybe_unused", "unused", "gnu::maybe_unused", "gnu::unused"]
+        }
+        _ => &[],
+    }
+}
+
 /// Split on commas not nested inside parens/brackets/braces or string
 /// literals (mirrors the Rust frontend's `split_top_level_commas`).
 fn split_top_level_commas(input: &str) -> Vec<String> {
@@ -741,6 +830,71 @@ mod tests {
             "",
         ] {
             assert!(!is_test_marker_attribute(attr), "{attr}");
+        }
+    }
+
+    #[test]
+    fn suppression_attribute_matching() {
+        let dead = "deadcode.unreachable-function";
+        for attr in [
+            "allow(dead_code)",
+            "allow(unused)",
+            "allow(dead_code, clippy::all)",
+            "expect(dead_code)",
+            "expect(unused_functions)",
+        ] {
+            assert!(suppresses_finding(attr, dead), "{attr}");
+        }
+        for attr in [
+            "warn(dead_code)",
+            "deny(dead_code)",
+            "allow(clippy::pedantic)",
+            "allow(missing_docs)",
+            "inline",
+            "cfg(test)",
+            "",
+        ] {
+            assert!(!suppresses_finding(attr, dead), "{attr}");
+        }
+        // Unknown rules have no suppression vocabulary.
+        assert!(!suppresses_finding("allow(dead_code)", "other.rule"));
+    }
+
+    #[test]
+    fn java_suppress_warnings_matching() {
+        let dead = "deadcode.unreachable-function";
+        for attr in [
+            "SuppressWarnings(\"unused\")",
+            "SuppressWarnings(\"rawtypes\", \"unused\")",
+            "java.lang.SuppressWarnings(\"unused\")",
+            "SuppressWarnings(\"UNUSED\")",
+        ] {
+            assert!(suppresses_finding(attr, dead), "{attr}");
+        }
+        for attr in [
+            "SuppressWarnings(\"unchecked\")",
+            "SuppressWarnings(\"unused-ish\")",
+            "Test",
+            "",
+        ] {
+            assert!(!suppresses_finding(attr, dead), "{attr}");
+        }
+    }
+
+    #[test]
+    fn c_cpp_attribute_matching() {
+        let dead = "deadcode.unreachable-function";
+        for attr in ["maybe_unused", "gnu::maybe_unused", "unused", "gnu::unused"] {
+            assert!(suppresses_finding(attr, dead), "{attr}");
+        }
+        for attr in [
+            "format(printf, 1, 2)",
+            "deprecated(\"why\")",
+            "noreturn",
+            "unused_params",
+            "",
+        ] {
+            assert!(!suppresses_finding(attr, dead), "{attr}");
         }
     }
 }
